@@ -347,24 +347,26 @@ impl App {
                     (self.threshold.clone(), self.strategy, self.window.clone());
                 self.pending = Some(Pending::Save);
                 return self.action(move |s| {
-                    let mut p = s.policy()?;
                     let n = threshold.parse::<f64>()?;
-                    if window == "All windows" {
-                        p.threshold_pct = n;
-                    } else {
-                        p.window_thresholds.insert(window, n);
-                    }
-                    p.strategy = strategy;
-                    s.set_policy(&p)?;
+                    s.update_policy(|p| {
+                        if window == "All windows" {
+                            p.threshold_pct = n;
+                        } else {
+                            p.window_thresholds.insert(window, n);
+                        }
+                        p.strategy = strategy;
+                        Ok(())
+                    })?;
                     s.reconcile(now_ms())?;
                     Ok("Routing policy saved.".into())
                 });
             }
             Message::Pause => {
                 return self.action(|s| {
-                    let mut p = s.policy()?;
-                    p.paused = !p.paused;
-                    s.set_policy(&p)?;
+                    let p = s.update_policy(|p| {
+                        p.paused = !p.paused;
+                        Ok(())
+                    })?;
                     s.reconcile(now_ms())?;
                     Ok(if p.paused {
                         "Automatic routing paused."

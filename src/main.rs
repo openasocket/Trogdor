@@ -138,7 +138,14 @@ async fn execute(cli: Cli) -> Result<u8> {
                     s.policy.strategy
                 );
                 if s.accounts.is_empty() {
-                    println!("No accounts yet. Start with: trogdor add codex personal");
+                    println!(
+                        "No accounts yet. Start with:\n{}",
+                        profiles::cli_command(
+                            &std::env::current_exe()?,
+                            &store.root,
+                            &["add", "codex", "personal"]
+                        )
+                    );
                 }
                 for a in s.accounts {
                     println!(
@@ -184,23 +191,24 @@ async fn execute(cli: Cli) -> Result<u8> {
             stale_after,
             paused,
         } => {
-            let mut p = store.policy()?;
-            if let Some(key) = window {
-                let value = threshold.context("A window override requires --threshold.")?;
-                p.window_thresholds.insert(key, value);
-            } else if let Some(n) = threshold {
-                p.threshold_pct = n;
-            }
-            if let Some(s) = strategy {
-                p.strategy = s;
-            }
-            if let Some(s) = stale_after {
-                p.stale_after_secs = s;
-            }
-            if let Some(v) = paused {
-                p.paused = v;
-            }
-            store.set_policy(&p)?;
+            let p = store.update_policy(|p| {
+                if let Some(key) = window {
+                    let value = threshold.context("A window override requires --threshold.")?;
+                    p.window_thresholds.insert(key, value);
+                } else if let Some(n) = threshold {
+                    p.threshold_pct = n;
+                }
+                if let Some(s) = strategy {
+                    p.strategy = s;
+                }
+                if let Some(s) = stale_after {
+                    p.stale_after_secs = s;
+                }
+                if let Some(v) = paused {
+                    p.paused = v;
+                }
+                Ok(())
+            })?;
             store.reconcile(now_ms())?;
             println!("{}", serde_json::to_string_pretty(&p)?);
         }
@@ -233,7 +241,8 @@ async fn execute(cli: Cli) -> Result<u8> {
             let mut last_wait_error = String::new();
             if wait && !store.snapshot(now_ms())?.service_running() {
                 eprintln!(
-                    "[trogdor] Monitor is stopped. Start it with trogdor start so waiting can observe fresh capacity."
+                    "[trogdor] Monitor is stopped. Start it in this store so waiting can observe fresh capacity:\n{}",
+                    profiles::cli_command(&std::env::current_exe()?, &store.root, &["start"])
                 );
             }
             let (chosen, lease) = loop {

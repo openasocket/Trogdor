@@ -8,6 +8,18 @@ fn cli(root: &std::path::Path) -> Command {
 fn onboarding_policy_and_empty_route_exit_code() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
+    let empty = cli(&root).arg("status").output().unwrap();
+    assert!(empty.status.success());
+    let onboarding = trogdor::profiles::cli_command(
+        std::path::Path::new(env!("CARGO_BIN_EXE_trogdor")),
+        &root,
+        &["add", "codex", "personal"],
+    );
+    assert!(
+        String::from_utf8(empty.stdout)
+            .unwrap()
+            .contains(&onboarding)
+    );
     assert!(
         cli(&root)
             .args(["add", "codex", "personal"])

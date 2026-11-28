@@ -147,12 +147,26 @@ impl Store {
         read_policy(&self.connect()?)
     }
     pub fn set_policy(&self, policy: &Policy) -> Result<()> {
+        self.update_policy(|current| {
+            *current = policy.clone();
+            Ok(())
+        })
+        .map(|_| ())
+    }
+    /// Read and apply a field edit under the same lock so concurrent clients
+    /// preserve each other's unrelated settings.
+    pub fn update_policy(&self, edit: impl FnOnce(&mut Policy) -> Result<()>) -> Result<Policy> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut policy = read_policy(&tx)?;
+        edit(&mut policy)?;
         policy.validate()?;
-        self.connect()?.execute(
+        tx.execute(
             "UPDATE settings SET body=?1 WHERE id=1",
-            [serde_json::to_string(policy)?],
+            [serde_json::to_string(&policy)?],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(policy)
     }
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         validate_id(id)?;

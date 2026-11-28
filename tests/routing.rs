@@ -38,6 +38,56 @@ fn setup() -> (tempfile::TempDir, Store) {
     (dir, s)
 }
 #[test]
+fn concurrent_policy_edits_preserve_unrelated_windows() {
+    let (_dir, store) = setup();
+    let barrier = Arc::new(Barrier::new(8));
+    let jobs: Vec<_> = (0..8)
+        .map(|i| {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                store
+                    .update_policy(|policy| {
+                        // Widen the overlap: a read outside the transaction would lose edits.
+                        thread::sleep(std::time::Duration::from_millis(15));
+                        policy
+                            .window_thresholds
+                            .insert(format!("window-{i}"), 70.0 + i as f64);
+                        Ok(())
+                    })
+                    .unwrap();
+            })
+        })
+        .collect();
+    for job in jobs {
+        job.join().unwrap();
+    }
+    let policy = store.policy().unwrap();
+    for i in 0..8 {
+        assert_eq!(
+            policy.window_thresholds.get(&format!("window-{i}")),
+            Some(&(70.0 + i as f64))
+        );
+    }
+}
+#[test]
+fn invalid_policy_edit_rolls_back_every_field() {
+    let (_dir, store) = setup();
+    assert!(
+        store
+            .update_policy(|p| {
+                p.paused = true;
+                p.threshold_pct = 101.0;
+                Ok(())
+            })
+            .is_err()
+    );
+    let policy = store.policy().unwrap();
+    assert!(!policy.paused);
+    assert_eq!(policy.threshold_pct, 90.0);
+}
+#[test]
 fn weekly_window_and_override_bind_selection() {
     let (_d, s) = setup();
     s.observe("first", &observation(4., 92.)).unwrap();

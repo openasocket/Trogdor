@@ -23,6 +23,11 @@ The reviewed Crew implementation includes Unix-specific profile/shell and PTY pa
 
 ## Crew participation
 
+The repository requires all five enabled Codex Crew skills. Their direct
+application, follow-up findings, and proof are recorded in
+[Crew workflow](crew-workflow.md). The consultations below are an additional,
+separate source of feedback; their status does not stand in for skill use.
+
 Actual Maestro `ask` consultations, not role-play:
 
 | Reviewer | Applied guidance |
