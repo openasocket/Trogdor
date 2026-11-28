@@ -1,0 +1,507 @@
+use crate::{model::*, profiles};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pub root: PathBuf,
+}
+#[derive(Debug)]
+pub struct RouteUnavailable(pub String);
+impl std::fmt::Display for RouteUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RouteUnavailable {}
+impl Store {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root = std::path::absolute(root.as_ref())?;
+        profiles::private_dir(&root)?;
+        for name in [
+            "state.sqlite3",
+            "state.sqlite3-wal",
+            "state.sqlite3-shm",
+            "monitor.lock",
+        ] {
+            if let Ok(m) = fs::symlink_metadata(root.join(name)) {
+                ensure!(!profiles::is_link(&m), "Unsafe link in Trogdor storage.");
+            }
+        }
+        let store = Self { root };
+        let conn = store.connect()?;
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            version <= 1,
+            "This account store needs a newer version of Trogdor."
+        );
+        conn.execute_batch("PRAGMA journal_mode=WAL;
+          CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, provider TEXT NOT NULL, enabled INTEGER NOT NULL, daily_limit INTEGER, authenticated INTEGER NOT NULL DEFAULT 0, last_launch INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS observations(account_id TEXT PRIMARY KEY REFERENCES accounts(id), body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS active(provider TEXT PRIMARY KEY, account_id TEXT REFERENCES accounts(id));
+          CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS service(id INTEGER PRIMARY KEY CHECK(id=1), seen INTEGER);
+          CREATE TABLE IF NOT EXISTS metadata(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS leases(id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id), expires INTEGER NOT NULL);
+          CREATE INDEX IF NOT EXISTS leases_expiry ON leases(expires);")?;
+        let has_auth: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='authenticated')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_auth {
+            conn.execute_batch(
+                "ALTER TABLE accounts ADD COLUMN authenticated INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version=1;")?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings VALUES(1,?1)",
+            [serde_json::to_string(&Policy::default())?],
+        )?;
+        Ok(store)
+    }
+    fn connect(&self) -> Result<Connection> {
+        for name in ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"] {
+            if let Ok(m) = fs::symlink_metadata(self.root.join(name)) {
+                ensure!(!profiles::is_link(&m), "Unsafe link in Trogdor storage.");
+            }
+        }
+        let conn = Connection::open(self.root.join("state.sqlite3"))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        Ok(conn)
+    }
+    pub fn add(&self, provider: Provider, id: &str, daily_limit: Option<u64>) -> Result<Account> {
+        validate_id(id)?;
+        ensure!(
+            daily_limit.is_none_or(|n| n > 0 && n <= 1_000_000_000_000),
+            "Daily token budget must be between 1 and one trillion."
+        );
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n: usize = tx.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+        ensure!(n < 20, "This version supports up to 20 accounts.");
+        let account = Account {
+            id: id.into(),
+            provider,
+            enabled: true,
+            daily_token_limit: daily_limit,
+            authenticated: false,
+        };
+        tx.execute(
+            "INSERT INTO accounts(id,provider,enabled,daily_limit) VALUES(?1,?2,1,?3)",
+            params![id, provider.as_str(), daily_limit.map(|n| n as i64)],
+        )
+        .context("That account name already exists. Choose another name.")?;
+        profiles::profile_dir(&self.root, &account)?;
+        tx.commit()?;
+        Ok(account)
+    }
+    pub fn accounts(&self) -> Result<Vec<Account>> {
+        read_accounts(&self.connect()?)
+    }
+    pub fn is_demo(&self) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE name='demo' AND value='true')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn mark_demo(&self) -> Result<()> {
+        self.connect()?
+            .execute("INSERT OR REPLACE INTO metadata VALUES('demo','true')", [])?;
+        Ok(())
+    }
+    pub fn require_live(&self) -> Result<()> {
+        ensure!(
+            !self.is_demo()?,
+            "This is a demonstration store. Use a separate data directory for real accounts."
+        );
+        Ok(())
+    }
+    pub fn mark_authenticated(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        ensure!(
+            self.connect()?
+                .execute("UPDATE accounts SET authenticated=1 WHERE id=?1", [id])?
+                == 1,
+            "Account not found."
+        );
+        Ok(())
+    }
+    pub fn account(&self, id: &str) -> Result<Account> {
+        validate_id(id)?;
+        self.accounts()?
+            .into_iter()
+            .find(|a| a.id == id)
+            .context("Account not found. Run trogdor status to list accounts.")
+    }
+    pub fn policy(&self) -> Result<Policy> {
+        read_policy(&self.connect()?)
+    }
+    pub fn set_policy(&self, policy: &Policy) -> Result<()> {
+        policy.validate()?;
+        self.connect()?.execute(
+            "UPDATE settings SET body=?1 WHERE id=1",
+            [serde_json::to_string(policy)?],
+        )?;
+        Ok(())
+    }
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        validate_id(id)?;
+        ensure!(
+            self.connect()?.execute(
+                "UPDATE accounts SET enabled=?1 WHERE id=?2",
+                params![enabled, id]
+            )? == 1,
+            "Account not found."
+        );
+        Ok(())
+    }
+    pub fn observe(&self, id: &str, observation: &Observation) -> Result<()> {
+        validate_id(id)?;
+        observation.validate()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut merged = observation.clone();
+        if let Some(previous) = read_observation(&tx, id)? {
+            // Concurrent refresh completion must never move observation time backward.
+            if previous.observed_at_ms > observation.observed_at_ms {
+                return Ok(());
+            }
+            if !observation.quota_complete {
+                for window in previous.windows {
+                    if !merged.windows.iter().any(|w| w.key == window.key) {
+                        merged.windows.push(window);
+                    }
+                }
+            }
+        }
+        merged.validate()?;
+        tx.execute("INSERT INTO observations VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET body=excluded.body", params![id, serde_json::to_string(&merged)?])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn heartbeat(&self, now: i64) -> Result<()> {
+        self.connect()?.execute(
+            "INSERT INTO service VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET seen=excluded.seen",
+            [now],
+        )?;
+        Ok(())
+    }
+    pub fn request_monitor_stop(&self, stop: bool) -> Result<()> {
+        self.connect()?.execute("INSERT INTO metadata VALUES('stop_monitor',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value",[if stop{"true"}else{"false"}])?;
+        Ok(())
+    }
+    pub fn monitor_stop_requested(&self) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE name='stop_monitor' AND value='true')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn snapshot(&self, now: i64) -> Result<Snapshot> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let policy = read_policy(&tx)?;
+        let mut accounts = vec![];
+        for account in read_accounts(&tx)? {
+            let observation = read_observation(&tx, &account.id)?;
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM active WHERE account_id=?1)",
+                [&account.id],
+                |r| r.get(0),
+            )?;
+            let sessions = tx.query_row(
+                "SELECT COUNT(*) FROM leases WHERE account_id=?1 AND expires>?2",
+                params![account.id, now],
+                |r| r.get(0),
+            )?;
+            accounts.push(AccountView {
+                readiness: readiness(&account, observation.as_ref(), &policy, now),
+                account,
+                observation,
+                active,
+                sessions,
+            });
+        }
+        let mut stmt = tx.prepare("SELECT body FROM events ORDER BY id DESC LIMIT 30")?;
+        let events: Vec<Event> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|r| Ok(serde_json::from_str(&r?)?))
+            .collect::<Result<_>>()?;
+        let service_seen_at_ms = tx
+            .query_row("SELECT seen FROM service WHERE id=1", [], |r| r.get(0))
+            .optional()?
+            .flatten();
+        Ok(Snapshot {
+            accounts,
+            policy,
+            events,
+            service_seen_at_ms,
+            now_ms: now,
+        })
+    }
+    /// A single IMMEDIATE transaction selects, audits and optionally reserves a launch.
+    pub fn select(
+        &self,
+        provider: Provider,
+        explicit: Option<&str>,
+        reserve: bool,
+        now: i64,
+    ) -> Result<(Account, Option<String>)> {
+        self.select_inner(provider, explicit, reserve, false, now)
+    }
+    pub fn preview(&self, provider: Provider, explicit: Option<&str>, now: i64) -> Result<Account> {
+        Ok(self.select_inner(provider, explicit, false, true, now)?.0)
+    }
+    fn select_inner(
+        &self,
+        provider: Provider,
+        explicit: Option<&str>,
+        reserve: bool,
+        preview: bool,
+        now: i64,
+    ) -> Result<(Account, Option<String>)> {
+        if let Some(id) = explicit {
+            validate_id(id)?;
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let policy = read_policy(&tx)?;
+        ensure!(
+            !policy.paused || explicit.is_some(),
+            RouteUnavailable(
+                "Automatic routing is paused. Resume it or explicitly select an account.".into()
+            )
+        );
+        tx.execute("DELETE FROM leases WHERE expires<=?1", [now])?;
+        if reserve {
+            let count: usize = tx.query_row("SELECT COUNT(*) FROM leases", [], |r| r.get(0))?;
+            ensure!(
+                count < 20,
+                RouteUnavailable(
+                    "20 managed sessions are already running. Wait for one to finish.".into()
+                )
+            );
+        }
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT account_id FROM active WHERE provider=?1",
+                [provider.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut candidates = vec![];
+        for account in read_accounts(&tx)?
+            .into_iter()
+            .filter(|a| a.provider == provider)
+        {
+            let observation = read_observation(&tx, &account.id)?;
+            let state = readiness(&account, observation.as_ref(), &policy, now);
+            let allowed = state == Readiness::Ready
+                || (explicit == Some(account.id.as_str())
+                    && matches!(state, Readiness::Unknown | Readiness::Stale));
+            if allowed && explicit.is_none_or(|id| id == account.id) {
+                let pressure = observation.as_ref().map_or(100.0, Observation::pressure);
+                let last: i64 = tx.query_row(
+                    "SELECT last_launch FROM accounts WHERE id=?1",
+                    [&account.id],
+                    |r| r.get(0),
+                )?;
+                candidates.push((account, pressure, last));
+            }
+        }
+        if candidates.is_empty() {
+            bail!(RouteUnavailable(format!(
+                "No eligible {provider} accounts. Refresh quotas, sign in, or wait for a reset. Unknown quota requires --account NAME; configured limits still apply."
+            )));
+        }
+        let next_key = format!("next_{}", provider.as_str());
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT value FROM metadata WHERE name=?1",
+                [&next_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        candidates.sort_by(|a, b| {
+            (Some(&b.0.id) == pending.as_ref())
+                .cmp(&(Some(&a.0.id) == pending.as_ref()))
+                .then_with(|| match policy.strategy {
+                    Strategy::LeastUsed => a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)),
+                    Strategy::FillThenSwitch => (Some(&b.0.id) == current.as_ref())
+                        .cmp(&(Some(&a.0.id) == current.as_ref()))
+                        .then(b.1.total_cmp(&a.1)),
+                    Strategy::RoundRobin => a.2.cmp(&b.2),
+                })
+                .then(a.0.id.cmp(&b.0.id))
+        });
+        let chosen = candidates.remove(0).0;
+        if explicit.is_some() && !reserve && !preview {
+            let o = read_observation(&tx, &chosen.id)?;
+            ensure!(
+                readiness(&chosen, o.as_ref(), &policy, now) == Readiness::Ready,
+                "Selecting the next automatic account requires fresh quota. Use run --account for an explicit launch."
+            );
+            tx.execute("INSERT INTO metadata VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",params![next_key,chosen.id])?;
+        }
+        if reserve {
+            tx.execute("DELETE FROM metadata WHERE name=?1", [&next_key])?;
+        }
+        if current.as_deref() != Some(&chosen.id) {
+            tx.execute("INSERT INTO active VALUES(?1,?2) ON CONFLICT(provider) DO UPDATE SET account_id=excluded.account_id", params![provider.as_str(), chosen.id])?;
+            let event = Event {
+                at_ms: now,
+                provider,
+                from: current,
+                to: Some(chosen.id.clone()),
+                reason: if explicit.is_some() {
+                    "Selected explicitly"
+                } else {
+                    "Selected below all configured limits"
+                }
+                .into(),
+            };
+            tx.execute(
+                "INSERT INTO events(body) VALUES(?1)",
+                [serde_json::to_string(&event)?],
+            )?;
+            tx.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 1000)", [])?;
+        }
+        let lease = if reserve {
+            // Monotonic ordering also works when concurrent launches share a millisecond.
+            let stamp: i64 = tx.query_row(
+                "SELECT MAX(COALESCE(MAX(last_launch),0)+1,?1) FROM accounts",
+                [now],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE accounts SET last_launch=?1 WHERE id=?2",
+                params![stamp, chosen.id],
+            )?;
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO leases VALUES(?1,?2,?3)",
+                params![id, chosen.id, now + 15000],
+            )?;
+            Some(id)
+        } else {
+            None
+        };
+        if preview {
+            tx.rollback()?;
+        } else {
+            tx.commit()?;
+        }
+        Ok((chosen, lease))
+    }
+    pub fn renew(&self, lease: &str, now: i64) -> Result<()> {
+        ensure!(
+            self.connect()?.execute(
+                "UPDATE leases SET expires=?1 WHERE id=?2",
+                params![now + 15000, lease]
+            )? == 1,
+            "Session reservation expired."
+        );
+        Ok(())
+    }
+    pub fn renew_or_restore(&self, lease: &str, account: &str, now: i64) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases WHERE id=?1)",
+            [lease],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            let count: usize =
+                tx.query_row("SELECT COUNT(*) FROM leases WHERE expires>?1", [now], |r| {
+                    r.get(0)
+                })?;
+            ensure!(
+                count < 20,
+                "Session accounting is full after wake. Existing process remains running."
+            );
+        }
+        tx.execute("INSERT INTO leases VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires",params![lease,account,now+15000])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn release(&self, lease: &str) -> Result<()> {
+        self.connect()?
+            .execute("DELETE FROM leases WHERE id=?1", [lease])?;
+        Ok(())
+    }
+    pub fn reconcile(&self, now: i64) -> Result<()> {
+        let snapshot = self.snapshot(now)?;
+        if snapshot.policy.paused {
+            return Ok(());
+        }
+        for provider in Provider::ALL {
+            if snapshot.accounts.iter().any(|a| {
+                a.account.provider == provider && a.active && a.readiness == Readiness::Ready
+            }) {
+                continue;
+            }
+            // No eligible replacement is a normal waiting state; never fabricate a recovery.
+            if snapshot
+                .accounts
+                .iter()
+                .any(|a| a.account.provider == provider && a.readiness == Readiness::Ready)
+            {
+                self.select(provider, None, false, now)?;
+            }
+        }
+        Ok(())
+    }
+}
+fn read_accounts(conn: &Connection) -> Result<Vec<Account>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,provider,enabled,daily_limit,authenticated FROM accounts ORDER BY provider,id",
+    )?;
+    stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+            r.get::<_, Option<u64>>(3)?,
+            r.get::<_, bool>(4)?,
+        ))
+    })?
+    .map(|row| {
+        let (id, provider, enabled, daily_token_limit, authenticated) = row?;
+        Ok(Account {
+            id,
+            provider: provider.parse()?,
+            enabled,
+            daily_token_limit,
+            authenticated,
+        })
+    })
+    .collect()
+}
+fn read_policy(conn: &Connection) -> Result<Policy> {
+    let raw: String = conn.query_row("SELECT body FROM settings WHERE id=1", [], |r| r.get(0))?;
+    let p: Policy = serde_json::from_str(&raw)?;
+    p.validate()?;
+    Ok(p)
+}
+fn read_observation(conn: &Connection, id: &str) -> Result<Option<Observation>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT body FROM observations WHERE account_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|r| Ok(serde_json::from_str(&r)?)).transpose()
+}

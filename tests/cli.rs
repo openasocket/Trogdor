@@ -1,0 +1,163 @@
+use std::process::Command;
+fn cli(root: &std::path::Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_trogdor"));
+    c.arg("--data-dir").arg(root);
+    c
+}
+#[test]
+fn onboarding_policy_and_empty_route_exit_code() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    assert!(
+        cli(&root)
+            .args(["add", "codex", "personal"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        cli(&root)
+            .args(["policy", "--window", "weekly", "--threshold", "80"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let s = cli(&root).args(["status", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&s.stdout).unwrap();
+    assert_eq!(v["policy"]["window_thresholds"]["weekly"], 80.);
+    let out = cli(&root)
+        .args(["run", "codex", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75));
+    assert!(out.stdout.is_empty());
+    assert!(
+        cli(&root)
+            .args(["run", "codex", "--account", "personal", "--dry-run"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        trogdor::store::Store::open(&root)
+            .unwrap()
+            .snapshot(trogdor::now_ms())
+            .unwrap()
+            .events
+            .is_empty()
+    );
+}
+#[test]
+fn monitor_is_exclusive_and_once_releases_lock() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let s = trogdor::store::Store::open(&root).unwrap();
+    let lock = trogdor::service::lock(&s).unwrap();
+    assert!(
+        !cli(&root)
+            .args(["monitor", "--once"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    drop(lock);
+    assert!(
+        cli(&root)
+            .args(["monitor", "--once"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!s.snapshot(trogdor::now_ms()).unwrap().service_running());
+}
+#[test]
+fn detached_monitor_acknowledges_start_and_stop() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let out = cli(&root).arg("start").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = trogdor::store::Store::open(&root).unwrap();
+    let running = s.snapshot(trogdor::now_ms()).unwrap().service_running();
+    let stopped = cli(&root).arg("stop").output().unwrap();
+    assert!(stopped.status.success());
+    assert!(running);
+    assert!(!s.snapshot(trogdor::now_ms()).unwrap().service_running());
+}
+#[test]
+fn demo_cannot_invoke_real_providers() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let s = trogdor::store::Store::open(&root).unwrap();
+    trogdor::service::seed_demo(&s).unwrap();
+    for args in [
+        vec!["run", "codex", "--account", "personal"],
+        vec!["login", "personal"],
+        vec!["refresh"],
+        vec!["monitor", "--once"],
+    ] {
+        let out = cli(&root).args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("demonstration store"));
+    }
+}
+#[cfg(unix)]
+#[test]
+fn launch_preserves_stdout_arguments_and_exit_without_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let fake = bin.join("codex");
+    std::fs::write(&fake,"#!/bin/sh\nprintf '%s\\n' \"$CODEX_HOME\" \"${OPENAI_API_KEY-unset}\" \"$@\"\nprintf 'run\\n' >> \"$CODEX_HOME/count\"\nexit 42\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        cli(&root)
+            .args(["add", "codex", "personal"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let out = cli(&root)
+        .env("PATH", &bin)
+        .env("OPENAI_API_KEY", "must-be-scrubbed")
+        .args([
+            "run",
+            "codex",
+            "--account",
+            "personal",
+            "--",
+            "exec",
+            "$(touch bad)",
+            "two words",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(42));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "{}\nunset\nexec\n$(touch bad)\ntwo words\n",
+            root.join("profiles/personal").display()
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("profiles/personal/count")).unwrap(),
+        "run\n"
+    );
+    let s = trogdor::store::Store::open(&root).unwrap();
+    assert_eq!(
+        s.snapshot(trogdor::now_ms()).unwrap().accounts[0].sessions,
+        0
+    );
+}

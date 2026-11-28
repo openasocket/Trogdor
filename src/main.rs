@@ -1,0 +1,303 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::{path::PathBuf, process::Stdio, time::Duration};
+use trogdor::{model::*, now_ms, profiles, service, store::Store};
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Keep AI CLI accounts isolated, monitored, and ready to route."
+)]
+struct Cli {
+    #[arg(long, global = true, help = "Use a separate account store")]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Commands,
+}
+#[derive(Subcommand)]
+enum Commands {
+    /// Create an isolated profile. Your existing CLI profile is unchanged.
+    Add {
+        provider: Provider,
+        name: String,
+        #[arg(long)]
+        daily_token_limit: Option<u64>,
+    },
+    /// Sign in using the provider's native CLI in this account's profile.
+    Login { account: String },
+    /// Show accounts, quota freshness, and routing status.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the background monitor (Ctrl+C stops it without stopping sessions).
+    Monitor {
+        #[arg(long)]
+        once: bool,
+    },
+    /// Start a monitor independently of this terminal or desktop window.
+    Start,
+    /// Stop the background monitor. Running CLI processes continue.
+    Stop,
+    /// Refresh observations once. Never makes an inference request.
+    Refresh,
+    /// Configure routing. WINDOW is five-hour, weekly, or local-daily.
+    Policy {
+        #[arg(long)]
+        threshold: Option<f64>,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long)]
+        strategy: Option<Strategy>,
+        #[arg(long)]
+        stale_after: Option<u64>,
+        #[arg(long)]
+        paused: Option<bool>,
+    },
+    /// Select an account for subsequent launches; running processes stay pinned.
+    Switch { account: String },
+    /// Pause or re-enable an account.
+    Enable {
+        account: String,
+        #[arg(long, default_value="true", action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Launch a native CLI with an isolated account. Failed commands are never replayed.
+    Run {
+        provider: Provider,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        wait: bool,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+}
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    match execute(cli).await {
+        Ok(code) => std::process::ExitCode::from(code),
+        Err(error) => {
+            eprintln!("Trogdor: {error}");
+            std::process::ExitCode::from(1)
+        }
+    }
+}
+async fn execute(cli: Cli) -> Result<u8> {
+    let store = Store::open(match cli.data_dir {
+        Some(p) => p,
+        None => profiles::default_data_dir()?,
+    })?;
+    match cli.command {
+        Commands::Add {
+            provider,
+            name,
+            daily_token_limit,
+        } => {
+            store.add(provider, &name, daily_token_limit)?;
+            println!(
+                "Created {provider} account '{name}'. Sign in with:\n{}",
+                profiles::cli_command(&std::env::current_exe()?, &store.root, &["login", &name])
+            );
+        }
+        Commands::Login { account } => {
+            store.require_live()?;
+            let account = store.account(&account)?;
+            let mut command = std::process::Command::new(profiles::executable(account.provider)?);
+            profiles::configure(&mut command, &store.root, &account)?;
+            match account.provider {
+                Provider::Codex => {
+                    command.arg("login");
+                }
+                Provider::Claude => {
+                    command.args(["auth", "login"]);
+                }
+            }
+            let status = tokio::process::Command::from(command).status().await?;
+            if status.success() {
+                store.mark_authenticated(&account.id)?;
+                service::refresh(&store).await?;
+            }
+            return Ok(status.code().unwrap_or(1).clamp(0, 255) as u8);
+        }
+        Commands::Status { json } => {
+            let s = store.snapshot(now_ms())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                println!(
+                    "Trogdor · monitor {} · switch at {:.0}% · {}",
+                    if s.service_running() {
+                        "running"
+                    } else {
+                        "stopped"
+                    },
+                    s.policy.threshold_pct,
+                    s.policy.strategy
+                );
+                if s.accounts.is_empty() {
+                    println!("No accounts yet. Start with: trogdor add codex personal");
+                }
+                for a in s.accounts {
+                    println!(
+                        "{:<20} {:<7} {:<18} peak={} age={} sessions={} {}",
+                        a.account.id,
+                        a.account.provider,
+                        a.readiness,
+                        a.observation
+                            .as_ref()
+                            .filter(|o| !o.windows.is_empty())
+                            .map(|o| format!("{:.0}%", o.pressure()))
+                            .unwrap_or_else(|| "unknown".into()),
+                        a.observation
+                            .as_ref()
+                            .map(|o| format!(
+                                "{}s",
+                                s.now_ms.saturating_sub(o.observed_at_ms) / 1000
+                            ))
+                            .unwrap_or_else(|| "never".into()),
+                        a.sessions,
+                        if a.active { "selected" } else { "" }
+                    );
+                }
+            }
+        }
+        Commands::Monitor { once } => service::monitor(store, once).await?,
+        Commands::Start => {
+            service::start(&store)?;
+            println!("Monitor running. It continues after the desktop closes.");
+        }
+        Commands::Stop => {
+            service::stop(&store)?;
+            println!("Monitor stopped. Running CLI processes continue.");
+        }
+        Commands::Refresh => {
+            service::refresh(&store).await?;
+            println!("Account observations refreshed.");
+        }
+        Commands::Policy {
+            threshold,
+            window,
+            strategy,
+            stale_after,
+            paused,
+        } => {
+            let mut p = store.policy()?;
+            if let Some(key) = window {
+                let value = threshold.context("A window override requires --threshold.")?;
+                p.window_thresholds.insert(key, value);
+            } else if let Some(n) = threshold {
+                p.threshold_pct = n;
+            }
+            if let Some(s) = strategy {
+                p.strategy = s;
+            }
+            if let Some(s) = stale_after {
+                p.stale_after_secs = s;
+            }
+            if let Some(v) = paused {
+                p.paused = v;
+            }
+            store.set_policy(&p)?;
+            store.reconcile(now_ms())?;
+            println!("{}", serde_json::to_string_pretty(&p)?);
+        }
+        Commands::Switch { account } => {
+            let a = store.account(&account)?;
+            store.select(a.provider, Some(&account), false, now_ms())?;
+            println!(
+                "Selected {account} for future launches. Running sessions keep their current account."
+            );
+        }
+        Commands::Enable { account, enabled } => {
+            store.set_enabled(&account, enabled)?;
+            store.reconcile(now_ms())?;
+            println!("{account}: {}", if enabled { "enabled" } else { "paused" });
+        }
+        Commands::Run {
+            provider,
+            account,
+            dry_run,
+            wait,
+            args,
+        } => {
+            store.require_live()?;
+            if let Some(id) = &account {
+                anyhow::ensure!(
+                    store.account(id)?.provider == provider,
+                    "Account belongs to another provider."
+                );
+            }
+            let mut last_wait_error = String::new();
+            if wait && !store.snapshot(now_ms())?.service_running() {
+                eprintln!(
+                    "[trogdor] Monitor is stopped. Start it with trogdor start so waiting can observe fresh capacity."
+                );
+            }
+            let (chosen, lease) = loop {
+                let selection = if dry_run {
+                    store
+                        .preview(provider, account.as_deref(), now_ms())
+                        .map(|a| (a, None))
+                } else {
+                    store.select(provider, account.as_deref(), true, now_ms())
+                };
+                match selection {
+                    Ok(selected) => break selected,
+                    Err(e) if wait && e.is::<trogdor::store::RouteUnavailable>() => {
+                        let message = e.to_string();
+                        if message != last_wait_error {
+                            eprintln!("{message} Waiting for fresh capacity; Ctrl+C cancels.");
+                            last_wait_error = message;
+                        }
+                        tokio::select! { _=tokio::signal::ctrl_c()=>return Ok(130), _=tokio::time::sleep(Duration::from_secs(5))=>{} }
+                    }
+                    Err(e) => {
+                        eprintln!("Trogdor: {e}");
+                        return Ok(if e.is::<trogdor::store::RouteUnavailable>() {
+                            75
+                        } else {
+                            1
+                        });
+                    }
+                }
+            };
+            if dry_run {
+                println!("Would launch {provider} with account '{}'.", chosen.id);
+                return Ok(0);
+            }
+            let lease = lease.context("No session reservation.")?;
+            let result = run_child(&store, &chosen, &lease, args).await;
+            if store.release(&lease).is_err() {
+                eprintln!("[trogdor] Session cleanup delayed; reservation will expire.");
+            }
+            return result;
+        }
+    }
+    Ok(0)
+}
+async fn run_child(store: &Store, account: &Account, lease: &str, args: Vec<String>) -> Result<u8> {
+    let mut command = std::process::Command::new(profiles::executable(account.provider)?);
+    profiles::configure(&mut command, &store.root, account)?;
+    command
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let mut command = tokio::process::Command::from(command);
+    let mut child = command.spawn()?;
+    eprintln!(
+        "[trogdor] {} · account {} · pinned for this process",
+        account.provider, account.id
+    );
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            status=child.wait()=>return Ok(status?.code().unwrap_or(1).clamp(0,255) as u8),
+            _=heartbeat.tick()=>{let (s,l,a)=(store.clone(),lease.to_owned(),account.id.clone());if !matches!(tokio::task::spawn_blocking(move||s.renew_or_restore(&l,&a,now_ms())).await,Ok(Ok(()))){eprintln!("[trogdor] Session accounting delayed. Your CLI remains running.");}}
+        }
+    }
+}
