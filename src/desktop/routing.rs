@@ -1,7 +1,7 @@
 use super::*;
 use iced::{
     Fill,
-    widget::{column, text, toggler},
+    widget::{button, column, text, toggler},
 };
 use std::sync::{Arc, Mutex};
 use trogdor::crew::{Availability, Locations};
@@ -120,11 +120,23 @@ impl App {
                 }
             ),
             RoutingMode::Standalone => {
-                if self.snapshot.as_ref().is_some_and(|s| s.policy.paused) {
-                    "Trogdor mode · routing paused".into()
-                } else {
-                    "Trogdor mode · standalone routing".into()
-                }
+                let status = match &self.snapshot {
+                    None => "checking accounts",
+                    Some(s) if s.accounts.is_empty() => "account setup needed",
+                    Some(s) if s.policy.paused => "routing paused",
+                    Some(s) if !s.service_running() => "monitor stopped",
+                    Some(s)
+                        if !s.accounts.iter().any(|a| {
+                            a.readiness == Readiness::Ready
+                                && (s.policy.provider_order.is_empty()
+                                    || s.policy.provider_order.contains(&a.account.provider))
+                        }) =>
+                    {
+                        "waiting for eligible capacity"
+                    }
+                    Some(_) => "owns account handoffs",
+                };
+                format!("Trogdor mode · {status}")
             }
         }
     }
@@ -159,28 +171,83 @@ impl App {
         let c = appearance::colors(self.theme);
         let crew = self.routing_mode() == RoutingMode::Crew;
         let toggle = self.crew_mode_toggle();
+        let needs_accounts = !crew
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.accounts.is_empty());
+        if compact {
+            let mut controls = column![
+                text("Routing engine").size(18),
+                text(self.routing_header()).size(12).color(c.accent),
+                toggle,
+                text(if crew {
+                    "Crew owns account and context handoffs."
+                } else {
+                    "Trogdor owns account selection and context transfer for managed turns."
+                })
+                .size(12)
+                .color(c.muted),
+            ]
+            .spacing(8);
+            if needs_accounts {
+                controls = controls.push(
+                    button("Connect accounts")
+                        .padding(10)
+                        .style(appearance::secondary)
+                        .on_press_maybe((!self.routing_locked()).then_some(Message::OpenSetup)),
+                );
+            }
+            return controls.into();
+        }
+        let guidance = if self.routing_target.is_some() {
+            Some("Changing mode…")
+        } else if self.monitor_starting {
+            Some("Preparing the monitor…")
+        } else if self.busy || self.setup.is_some() {
+            Some("Finish the current action before changing engines.")
+        } else if self.policy_edited || self.budget_edit.is_some() {
+            Some("Save or cancel your edits before changing engines.")
+        } else if self.args.demo {
+            Some("Routing changes are disabled for sample accounts.")
+        } else if crew && self.crew_availability.running != Some(true) {
+            Some("Waiting for Crew. Trogdor will not take over automatically.")
+        } else {
+            None
+        };
         let mut controls = column![
             text("Routing engine").size(20),
             text(self.routing_header()).size(15).color(c.accent),
             toggle,
             text(self.crew_availability.label()).size(12).color(c.muted),
-
-            text(if self.routing_target.is_some() { "Changing mode…" }
-                else if self.monitor_starting { "Preparing the monitor…" }
-                else if self.busy || self.setup.is_some() { "Finish the current action before changing engines." }
-                else if self.policy_edited || self.budget_edit.is_some() { "Save or cancel your edits before changing engines." }
-                else if self.args.demo { "Routing changes are disabled for sample accounts." }
-                else if crew && self.crew_availability.running != Some(true) { "Waiting for Crew. Local usage remains visible; Trogdor will not take over automatically." }
-                else { "Changes apply immediately and are remembered." }).size(12).color(c.muted),
-            text("This switch controls Trogdor’s integration. It does not stop Crew or change existing sessions.").size(12).color(c.muted),
-        ].spacing(12).width(Fill);
-        if !compact {
-            controls = controls.push(text(if crew {
-                "Account selection and failover belong to Crew. Trogdor monitors its existing accounts and usage."
+            text(if crew {
+                "Crew owns routing and context handoffs. Trogdor monitors."
             } else {
-                "Trogdor routes new work through its private profiles. Crew accounts stay separate."
-            }).size(13));
+                "Trogdor chooses accounts and carries saved context between managed turns."
+            })
+            .size(12)
+            .color(c.muted),
+        ]
+        .spacing(10)
+        .width(Fill);
+        if let Some(guidance) = guidance {
+            controls = controls.push(text(guidance).size(12).color(c.muted));
         }
+        if needs_accounts {
+            controls = controls
+                .push(text("Connect accounts to route work. Monitored Crew accounts stay with Crew until imported.").size(12).color(c.accent))
+                .push(button("Connect accounts").padding(10).style(appearance::secondary)
+                    .on_press_maybe((!self.routing_locked()).then_some(Message::OpenSetup)));
+        }
+        controls = controls.push(
+            text(if crew {
+                "Switching modes leaves existing Crew sessions with their current owner."
+            } else {
+                "Codex / Claude · existing sessions stay pinned. Interrupted turns require review."
+            })
+            .size(12)
+            .color(c.muted),
+        );
         controls.into()
     }
     pub(super) fn change_routing(&mut self, use_crew: bool) -> Task<Message> {

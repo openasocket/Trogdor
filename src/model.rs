@@ -393,11 +393,46 @@ pub struct Event {
     pub to: Option<String>,
     pub reason: String,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HandoffStatus {
+    Prepared,
+    Delivered,
+    Completed,
+    ReviewRequired,
+    Recovered,
+}
+impl fmt::Display for HandoffStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Prepared => "Context saved · awaiting delivery",
+            Self::Delivered => "Context delivered · awaiting completion",
+            Self::Completed => "Context delivered · turn completed",
+            Self::ReviewRequired => "Interrupted · review required",
+            Self::Recovered => "Recovery reviewed by user",
+        })
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Handoff {
+    pub id: String,
+    pub conversation: String,
+    pub at_ms: i64,
+    pub from_provider: Provider,
+    pub from_account: String,
+    pub to_provider: Provider,
+    pub to_account: String,
+    pub completed_turns: usize,
+    pub context_bytes: usize,
+    pub status: HandoffStatus,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub accounts: Vec<AccountView>,
     pub policy: Policy,
     pub events: Vec<Event>,
+    #[serde(default)]
+    pub handoffs: Vec<Handoff>,
     pub service_seen_at_ms: Option<i64>,
     pub now_ms: i64,
 }

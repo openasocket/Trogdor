@@ -289,9 +289,20 @@ impl App {
         let header = row![
             column![
                 text("All accounts").size(22),
-                text(format!("{} accounts · Crew + Trogdor", all.len()))
-                    .size(11)
-                    .color(c.muted)
+                text(
+                    if self.routing_mode() == RoutingMode::Standalone
+                        && self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.accounts.is_empty())
+                    {
+                        format!("{} monitored · routing setup needed", all.len())
+                    } else {
+                        format!("{} accounts · Crew + Trogdor", all.len())
+                    }
+                )
+                .size(11)
+                .color(c.muted)
             ]
             .spacing(3)
             .width(230),

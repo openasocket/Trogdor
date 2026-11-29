@@ -29,6 +29,8 @@ pub struct Turn {
     pub provider: Provider,
     pub account: String,
     pub activity: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Handoff>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pending {
@@ -37,6 +39,8 @@ pub struct Pending {
     pub account: String,
     pub started_at_ms: i64,
     pub activity: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Handoff>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
@@ -152,10 +156,30 @@ fn save(store: &Store, c: &Conversation) -> Result<()> {
         body.len() <= MAX_RECORD,
         "Conversation record is too large; the pending turn needs review."
     );
-    store.connect()?.execute(
+    let mut connection = store.connect()?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT INTO conversations VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
         params![c.id, body],
     )?;
+    let handoff = match &c.pending {
+        Some(pending) => pending.handoff.as_ref(),
+        None => c.turns.last().and_then(|turn| turn.handoff.as_ref()),
+    };
+    if let Some(handoff) = handoff {
+        let body = serde_json::to_string(handoff)?;
+        ensure!(
+            body.len() <= 8192,
+            "Handoff metadata exceeds its size limit."
+        );
+        tx.execute(
+            "INSERT INTO conversation_handoffs VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            params![handoff.id,handoff.at_ms,body],
+        )?;
+        // Bound the timeline; full receipts remain in their durable conversation checkpoints.
+        tx.execute("DELETE FROM conversation_handoffs WHERE id NOT IN (SELECT id FROM conversation_handoffs ORDER BY at_ms DESC,id DESC LIMIT 1000)", [])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 /// Explicit human recovery: acknowledge work that may already have happened.
@@ -167,16 +191,20 @@ pub fn recover(store: &Store, id: &str, summary: &str) -> Result<()> {
         "Provide a recovery summary after reviewing the interrupted work."
     );
     let mut c = load(store, id)?.context("Conversation not found.")?;
-    let p = c
+    let mut p = c
         .pending
         .take()
         .context("There is no interrupted turn to recover.")?;
+    if let Some(handoff) = &mut p.handoff {
+        handoff.status = HandoffStatus::Recovered;
+    }
     c.turns.push(Turn {
         request: p.request,
         response: format!("User-reviewed recovery: {summary}"),
         provider: p.provider,
         account: p.account,
         activity: p.activity,
+        handoff: p.handoff,
     });
     save(store, &c)
 }
@@ -269,12 +297,29 @@ pub async fn turn(
     );
     let prompt = c.prompt(request)?;
     let (account, lease) = select_route(store, primary, &c.allowed_providers)?;
+    let handoff = c
+        .turns
+        .last()
+        .filter(|last| last.provider != account.provider || last.account != account.id)
+        .map(|last| Handoff {
+            id: uuid::Uuid::new_v4().to_string(),
+            conversation: c.id.clone(),
+            at_ms: now_ms(),
+            from_provider: last.provider,
+            from_account: last.account.clone(),
+            to_provider: account.provider,
+            to_account: account.id.clone(),
+            completed_turns: c.turns.len(),
+            context_bytes: prompt.len(),
+            status: HandoffStatus::Prepared,
+        });
     c.pending = Some(Pending {
         request: request.into(),
         provider: account.provider,
         account: account.id.clone(),
         started_at_ms: now_ms(),
         activity: vec![],
+        handoff,
     });
     if let Err(e) = checkpoint(store, &c).await {
         let _ = store.release(&lease);
@@ -288,22 +333,29 @@ pub async fn turn(
     let _ = store.release(&lease);
     match result {
         Ok(Ok(response)) => {
-            let p = c
+            let mut p = c
                 .pending
                 .take()
                 .context("Pending checkpoint disappeared.")?;
+            if let Some(handoff) = &mut p.handoff {
+                handoff.status = HandoffStatus::Completed;
+            }
             let turn = Turn {
                 request: p.request,
                 response,
                 provider: p.provider,
                 account: p.account,
                 activity: p.activity,
+                handoff: p.handoff,
             };
             c.turns.push(turn.clone());
             checkpoint(store, &c).await?;
             Ok(turn)
         }
         _ => {
+            if let Some(handoff) = c.pending.as_mut().and_then(|p| p.handoff.as_mut()) {
+                handoff.status = HandoffStatus::ReviewRequired;
+            }
             // Preserve the last durable partial checkpoint even if a final save fails.
             let _ = checkpoint(store, &c).await;
             bail!(
@@ -387,10 +439,11 @@ async fn execute(
         .context("Could not start the selected harness.")?;
     let mut stdin = child.stdin.take().context("Harness input unavailable.")?;
     let input = prompt.as_bytes().to_vec();
-    let writer = tokio::spawn(async move {
+    let writer = async move {
         stdin.write_all(&input).await?;
         stdin.shutdown().await
-    });
+    };
+    tokio::pin!(writer);
     let mut reader =
         tokio::io::BufReader::new(child.stdout.take().context("Harness output unavailable.")?);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
@@ -400,13 +453,23 @@ async fn execute(
     let mut response = String::new();
     let mut completed = false;
     let mut line = Vec::new();
-    loop {
+    let mut input_delivered = false;
+    let mut output_finished = false;
+    while !input_delivered || !output_finished {
         // read_until is cancellation-safe: heartbeat does not discard partial bytes.
         let mut limited = (&mut reader).take((MAX_LINE + 1 - line.len()) as u64);
         tokio::select! {
-            read = limited.read_until(b'\n',&mut line) => {
+            sent = &mut writer, if !input_delivered => {
+                sent?;
+                input_delivered = true;
+                if let Some(handoff) = c.pending.as_mut().and_then(|p| p.handoff.as_mut()) {
+                    handoff.status = HandoffStatus::Delivered;
+                    checkpoint(store,c).await?;
+                }
+            }
+            read = limited.read_until(b'\n',&mut line), if !output_finished => {
                 let n = read?;
-                if n == 0 && line.is_empty() {break;}
+                if n == 0 && line.is_empty() {output_finished = true; continue;}
                 bytes += line.len(); lines += 1;
                 ensure!(line.len() <= MAX_LINE && bytes <= MAX_RECORD && lines <= 4096,"Harness output exceeded its limit.");
                 let event: Value = serde_json::from_slice(&line).context("Harness returned invalid JSON.")?;
@@ -431,7 +494,6 @@ async fn execute(
             }
         }
     }
-    writer.await??;
     let status = child.wait().await?;
     ensure!(
         status.success() && completed && !response.trim().is_empty(),

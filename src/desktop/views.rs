@@ -65,7 +65,7 @@ impl App {
             (Page::Accounts, "Accounts"),
             (Page::Conversation, "Conversation"),
             (Page::Routing, "Routing"),
-            (Page::Activity, "Activity"),
+            (Page::Activity, "Handoffs"),
             (Page::Settings, "Settings"),
         ] {
             let active = self.setup.is_none() && self.page == page;
@@ -443,13 +443,97 @@ impl App {
         ].spacing(14),c).width(310).height(Fill)].spacing(14).height(Fill).into()
     }
     fn activity_view<'a>(&'a self, s: &'a Snapshot, c: Colors) -> Element<'a, Message> {
-        let range = page_range(self.event_page, s.events.len(), 5);
-        let page = range.start / 5;
+        let tabs = row![
+            button("Context handoffs")
+                .padding(10)
+                .on_press(Message::RoutingDecisions(false))
+                .style(if self.routing_decisions {
+                    secondary
+                } else {
+                    primary
+                }),
+            button("Account decisions")
+                .padding(10)
+                .on_press(Message::RoutingDecisions(true))
+                .style(if self.routing_decisions {
+                    primary
+                } else {
+                    secondary
+                }),
+        ]
+        .spacing(8);
+        if !self.routing_decisions {
+            let range = page_range(self.event_page, s.handoffs.len(), 3);
+            let page = range.start / 3;
+            let mut body = column![
+                text("Trogdor handoffs").size(24),
+                text("Account changes with a saved context checkpoint. Delivery and completion are recorded separately.").size(12).color(c.muted),
+                tabs,
+            ].spacing(10);
+            for h in &s.handoffs[range] {
+                let route = format!(
+                    "{} · {} → {} · {}",
+                    h.from_provider, h.from_account, h.to_provider, h.to_account
+                );
+                body = body.push(
+                    row![
+                        column![
+                            hint(compact(&route, 85), route, c),
+                            text(format!(
+                                "{} · {} prior turns · {} bytes of context",
+                                h.conversation, h.completed_turns, h.context_bytes
+                            ))
+                            .size(12)
+                            .color(c.muted),
+                            text(h.status.to_string()).size(12).color(
+                                if h.status == HandoffStatus::ReviewRequired {
+                                    c.negative
+                                } else {
+                                    c.accent
+                                }
+                            ),
+                        ]
+                        .spacing(4)
+                        .width(Fill),
+                        button("Review context")
+                            .padding(10)
+                            .style(secondary)
+                            .on_press_maybe(
+                                (!self.busy)
+                                    .then(|| Message::ReviewHandoff(h.conversation.clone()))
+                            ),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                );
+            }
+            if s.handoffs.is_empty() {
+                body = body.push(text("No managed conversation has changed accounts yet.").size(18))
+                    .push(text("Trogdor hands off before the next turn when its routing rules select another eligible account. Saved requests, responses and tool activity go with it.").size(13).color(c.muted))
+                    .push(button(if s.accounts.is_empty() {"Connect accounts"} else {"Open conversation"}).padding(12).style(primary)
+                        .on_press_maybe((!self.busy && !self.args.demo).then_some(if s.accounts.is_empty() {Message::OpenSetup} else {Message::OpenChat})));
+            }
+            return panel(
+                body.push(Space::new().height(Fill)).push(pager(
+                    page,
+                    s.handoffs.len(),
+                    3,
+                    Message::EventsPage,
+                    c,
+                )),
+                c,
+            )
+            .height(Fill)
+            .into();
+        }
+        let range = page_range(self.event_page, s.events.len(), 4);
+        let page = range.start / 4;
         let mut body = column![
-            text("Routing activity").size(24),
-            text("Why an account changed, and where the next turn will go.")
+            text("Trogdor account decisions").size(24),
+            text("Selections for new work. Context delivery is recorded under Context handoffs.")
                 .size(13)
-                .color(c.muted)
+                .color(c.muted),
+            tabs,
         ]
         .spacing(8);
         for e in &s.events[range] {
@@ -492,7 +576,7 @@ impl App {
             body.push(Space::new().height(Fill)).push(pager(
                 page,
                 s.events.len(),
-                5,
+                4,
                 Message::EventsPage,
                 c,
             )),
@@ -543,7 +627,7 @@ impl App {
                 .padding(12)
                 .height(Fill)
                 .on_action(Message::ChatInput),
-            text("Saved requests, responses and tool activity travel with the next turn.")
+            text("Trogdor selects each turn’s account and carries saved requests, responses and tool activity.")
                 .size(12)
                 .color(c.muted),
             row![
@@ -576,7 +660,16 @@ impl App {
             let page = self.chat_turn_page.min(count.saturating_sub(1));
             let transcript = if let Some(turn) = saved.turns.get(page) {
                 format!(
-                    "YOU\n{}\n\n{} · {}\n{}\n\nREPORTED TOOL ACTIVITY\n{}",
+                    "{}YOU\n{}\n\n{} · {}\n{}\n\nREPORTED TOOL ACTIVITY\n{}",
+                    turn.handoff.as_ref().map_or(String::new(), |h| format!(
+                        "TROGDOR HANDOFF\n{} · {} → {} · {}\n{} · {} prior turns\n\n",
+                        h.from_provider,
+                        h.from_account,
+                        h.to_provider,
+                        h.to_account,
+                        h.status,
+                        h.completed_turns
+                    )),
                     turn.request,
                     turn.provider,
                     turn.account,

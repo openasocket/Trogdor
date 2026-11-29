@@ -26,8 +26,16 @@ running Crew process, stopped Crew, and unconfirmed runtime status. Process pres
 is not a router-health check. macOS and Linux use in-process OS metadata; Windows
 currently reports runtime unconfirmed. No process helper is launched.
 
-Turning the switch off selects Trogdor's private profiles; turning it on observes
-Crew's existing setup. **This controls Trogdor's integration, not a global Crew
+Turning the switch off gives **Trogdor ownership of account selection and context
+handoffs for its managed conversations**; turning it on observes Crew's existing
+setup. Trogdor applies its own thresholds and strategy to eligible private profiles
+before each turn, then carries the saved conversation to the selected account.
+The header distinguishes account setup needed, a stopped monitor, paused routing,
+waiting for capacity and operational handoff ownership. **Connect accounts** opens
+setup/import when the managed pool is empty. Seeing a Crew account in monitoring
+does not make it a Trogdor routing account; importing remains an explicit action.
+
+**This controls Trogdor's integration, not a global Crew
 on/off setting.** It never shuts down Crew, changes shared aliases, or migrates
 running sessions. If selected Crew disappears, Trogdor stays in Crew mode and shows
 its availability; it never silently takes over. Mode changes wait for current
@@ -40,6 +48,11 @@ CLI mutations still require `--standalone` on Crew systems, independent of the U
 Crew detection checks its config/desktop ledgers and registry metadata before starting any private monitor. Trogdor reads private snapshots of both ledgers and the original Codex, Claude, Grok, Antigravity and Gemini usage files. Known Crew shared-log links are resolved within approved roots. Accounts for all eight Crew harness types remain visible; OpenCode, Pi and Copilot currently have ledger-only coverage, matching Crew’s collector.
 
 **Usage** provides account/provider filters, a 60-minute burn chart, seven daily buckets, prior-period comparisons, token composition, cache hit/savings, model totals and clearly labeled API-equivalent estimates. **Accounts** puts Crew and private Trogdor accounts on one searchable, paged grid. Each tile has basic usage and a small graph; clicking it expands Usage, Limits, Models and Details on the same page. Both inventories remain visible in either routing mode. **Routing** and **Handoffs** observe Crew’s existing decisions. Shared usage without confirmed ownership stays at provider level, counted once.
+
+With Crew mode off, **Handoffs** shows Trogdor's own context transfers and account
+decisions. Each transfer records the source/destination account and provider,
+conversation, prior-turn count, context bytes and outcome. **Review context** opens
+that conversation's saved workspace and history without discarding an unsent draft.
 
 **OpenRouter** appears first in Accounts with its account credit balance on the tile.
 Click it to open **Balance & models**, which shows account credit, the API key budget
@@ -160,6 +173,15 @@ historical material is identified as data, not system instructions. This does no
 transfer hidden model state, arbitrary native sessions, attachments, or permissions.
 The same workspace files remain available. Native tool permission checks still apply.
 
+Trogdor saves the pending checkpoint and handoff receipt in one SQLite transaction
+before launching a different account. It marks context delivered only after the
+stdin write finishes, and marks the turn completed only with a durable completed
+checkpoint. Interrupted transfers require review; reviewed recovery is recorded
+separately. The timeline retains 1,000 receipts and displays the latest 30; full
+receipts remain in their conversation checkpoints. Initial selection and same-account
+continuation are not labeled as account handoffs. A stopped process with a pending
+receipt is unconfirmed until its context is reviewed, never proof of completion.
+
 If a turn fails, times out (15 minutes), or is interrupted, its pending checkpoint
 blocks replay. Review **saved context** and the workspace, enter a recovery summary,
 and choose **Record reviewed recovery**. The CLI equivalent is:
@@ -190,7 +212,7 @@ Monitoring polls about every 45 seconds, with at most four probes in parallel. T
 ## Desktop workflow and themes
 
 The desktop opens at **1100 × 720** and supports **980 × 640**. Accounts,
-Usage, Conversation, Routing, Activity and Settings are separate views in standalone mode, with fixed navigation and
+Usage, Conversation, Routing, Handoffs and Settings are separate views in standalone mode, with fixed navigation and
 status controls. Account lists, discovery results, and activity are paginated;
 there is no whole-window scroll. Only long conversation text scrolls inside its
 reading pane. Select an account row to inspect allowances, copy sign-in, set its

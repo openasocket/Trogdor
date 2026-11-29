@@ -15,6 +15,7 @@ fn portable_context_keeps_roles_activity_and_unicode_without_silent_truncation()
             provider: Provider::Codex,
             account: "one".into(),
             activity: vec![serde_json::json!({"tool":"migration","result":"completed"})],
+            handoff: None,
         }],
     };
     let prompt = c.prompt("Continue here").unwrap();
@@ -223,6 +224,187 @@ fi
         assert_eq!(saved.turns.len(), 3);
         assert_eq!(saved.turns[2].provider, Provider::Claude);
         assert!(saved.pending.is_none());
+        assert!(saved.turns[0].handoff.is_none());
+        let same_provider = saved.turns[1].handoff.as_ref().unwrap();
+        assert_eq!(
+            (&*same_provider.from_account, &*same_provider.to_account),
+            ("one", "two")
+        );
+        assert_eq!(same_provider.completed_turns, 1);
+        assert_eq!(same_provider.context_bytes, next.len());
+        let cross_provider = saved.turns[2].handoff.as_ref().unwrap();
+        assert_eq!(cross_provider.from_provider, Provider::Codex);
+        assert_eq!(cross_provider.to_provider, Provider::Claude);
+        assert_eq!(cross_provider.completed_turns, 2);
+        assert_eq!(cross_provider.context_bytes, fallback.len());
+        let timeline = f.store.snapshot(now_ms()).unwrap().handoffs;
+        assert_eq!(timeline.len(), 2);
+        assert!(
+            timeline
+                .iter()
+                .all(|h| h.status == HandoffStatus::Completed)
+        );
+        assert!(timeline.iter().all(|h| h.conversation == "work"));
+    }
+    #[test]
+    fn handoff_delivery_is_observed_before_completion_and_receipt_is_updated_in_place() {
+        let f = Fixture::new();
+        success(f.chat("Preserve this context").output().unwrap());
+        observe(&f.store, "one", 99.);
+        let mut next = f
+            .chat("Continue on the next account")
+            .env("TROGDOR_FIXTURE_SLOW", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut delivered = None;
+        for _ in 0..100 {
+            if let Some(h) = f.store.snapshot(now_ms()).unwrap().handoffs.first()
+                && h.status == HandoffStatus::Delivered
+            {
+                delivered = Some(h.clone());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(next.wait().unwrap().success());
+        let delivered = delivered.expect("stdin delivery must be recorded while target works");
+        let history = f.store.snapshot(now_ms()).unwrap().handoffs;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, delivered.id);
+        assert_eq!(history[0].status, HandoffStatus::Completed);
+        assert!(f.received("two").contains("Preserve this context"));
+    }
+    #[test]
+    fn failed_handoff_keeps_context_requires_review_and_never_retries_another_account() {
+        let f = Fixture::new();
+        success(f.chat("Completed original work").output().unwrap());
+        observe(&f.store, "one", 99.);
+        assert!(
+            !f.chat("Interrupted target work")
+                .env("TROGDOR_FIXTURE_FAIL", "1")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let checkpoint = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(checkpoint.turns.len(), 1);
+        let handoff = checkpoint
+            .pending
+            .as_ref()
+            .unwrap()
+            .handoff
+            .as_ref()
+            .unwrap();
+        assert_eq!(handoff.status, HandoffStatus::ReviewRequired);
+        let history = f.store.snapshot(now_ms()).unwrap().handoffs;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, handoff.id);
+        assert_eq!(history[0].status, HandoffStatus::ReviewRequired);
+        assert!(!f.chat("Do not replay").output().unwrap().status.success());
+        assert_eq!(
+            fs::read_to_string(f.store.root.join("profiles/two/calls.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(!f.store.root.join("profiles/other/calls.txt").exists());
+        conversation::recover(
+            &f.store,
+            "work",
+            "Reviewed target files; do not repeat completed actions.",
+        )
+        .unwrap();
+        let recovered = f.store.snapshot(now_ms()).unwrap().handoffs;
+        assert_eq!(recovered[0].id, handoff.id);
+        assert_eq!(recovered[0].status, HandoffStatus::Recovered);
+        assert!(
+            conversation::load(&f.store, "work")
+                .unwrap()
+                .unwrap()
+                .pending
+                .is_none()
+        );
+    }
+    #[test]
+    fn a_failed_handoff_checkpoint_never_launches_or_replaces_saved_context() {
+        let f = Fixture::new();
+        success(f.chat("Durable original").output().unwrap());
+        observe(&f.store, "one", 99.);
+        let db = rusqlite::Connection::open(f.store.root.join("state.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_handoff BEFORE INSERT ON conversation_handoffs BEGIN SELECT RAISE(ABORT,'fixture checkpoint failure'); END;").unwrap();
+        assert!(!f.chat("Must not launch").output().unwrap().status.success());
+        let saved = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(saved.turns.len(), 1);
+        assert!(saved.pending.is_none());
+        assert!(f.store.snapshot(now_ms()).unwrap().handoffs.is_empty());
+        assert!(!f.store.root.join("profiles/two/received.txt").exists());
+        let leases: usize = db
+            .query_row("SELECT COUNT(*) FROM leases", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(leases, 0);
+    }
+    #[test]
+    fn unavailable_capacity_preserves_context_and_does_not_claim_a_transfer() {
+        let f = Fixture::new();
+        success(
+            f.chat("Remember the existing workspace decisions")
+                .output()
+                .unwrap(),
+        );
+        observe(&f.store, "one", 99.);
+        observe(&f.store, "two", 99.);
+        assert!(
+            !f.chat("Wait for real capacity")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let saved = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(saved.turns.len(), 1);
+        assert!(saved.pending.is_none());
+        assert!(f.store.snapshot(now_ms()).unwrap().handoffs.is_empty());
+        assert!(!f.store.root.join("profiles/two/received.txt").exists());
+        assert!(!f.store.root.join("profiles/other/received.txt").exists());
+    }
+    #[test]
+    fn failed_completion_commit_cannot_mark_a_handoff_complete_or_allow_replay() {
+        let f = Fixture::new();
+        success(f.chat("Original durable turn").output().unwrap());
+        observe(&f.store, "one", 99.);
+        let db = rusqlite::Connection::open(f.store.root.join("state.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_completed BEFORE UPDATE ON conversations WHEN json_type(NEW.body,'$.pending')='null' BEGIN SELECT RAISE(ABORT,'fixture completion failure'); END;").unwrap();
+        assert!(
+            !f.chat("Target completes but commit fails")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let saved = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(saved.turns.len(), 1);
+        assert!(saved.pending.is_some());
+        let history = f.store.snapshot(now_ms()).unwrap().handoffs;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, HandoffStatus::Delivered);
+        assert!(
+            !f.chat("Retry must be blocked")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            fs::read_to_string(f.store.root.join("profiles/two/calls.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     }
     #[test]
     fn provider_fallback_is_never_implicit() {

@@ -124,6 +124,8 @@ enum Message {
     AppearanceSaved(Result<(), String>),
     AccountsPage(usize),
     EventsPage(usize),
+    RoutingDecisions(bool),
+    ReviewHandoff(String),
     Filter(String),
     Inspect(String),
     CloseInspector,
@@ -210,6 +212,7 @@ struct App {
     preferences_dirty: bool,
     account_page: usize,
     event_page: usize,
+    routing_decisions: bool,
     account_filter: String,
     inspected: Option<String>,
     budget_edit: Option<(String, String)>,
@@ -415,6 +418,7 @@ impl App {
             preferences_dirty: false,
             account_page: args.capture_account_page.unwrap_or(0),
             event_page: 0,
+            routing_decisions: false,
             account_filter: String::new(),
             inspected: None,
             budget_edit: None,
@@ -667,7 +671,10 @@ impl App {
                         self.notice = self
                             .error
                             .is_none()
-                            .then(|| format!("{} mode is active and saved.", outcome.mode));
+                            .then(|| match outcome.mode {
+                                RoutingMode::Crew => "Crew owns routing and context handoffs. Trogdor is monitoring.".into(),
+                                RoutingMode::Standalone => "Trogdor owns routing and context handoffs for managed conversations. Connect accounts if setup is needed.".into(),
+                            });
                         self.snapshot = None;
                         self.crew_snapshot = None;
 
@@ -962,6 +969,23 @@ impl App {
                     self.setup = None;
                 }
             }
+            Message::RoutingDecisions(show) => {
+                self.routing_decisions = show;
+                self.event_page = 0;
+            }
+            Message::ReviewHandoff(id) => {
+                if self.busy || self.routing_mode() == RoutingMode::Crew {
+                    return Task::none();
+                }
+                if !self.chat_request.text().trim().is_empty() {
+                    self.error = Some("Send or clear your conversation draft before opening another saved context.".into());
+                    return Task::none();
+                }
+                self.chat_id = id;
+                self.chat_saved = None;
+                self.page = Page::Conversation;
+                return self.update(Message::ChatReview);
+            }
             Message::ChatId(v) => {
                 if !self.busy {
                     self.chat_id = v;
@@ -1004,10 +1028,21 @@ impl App {
                 self.busy = false;
                 match result {
                     Ok(turn) => {
-                        self.notice = Some(format!(
-                            "{} · {} · context checkpoint saved",
-                            turn.provider, turn.account
-                        ));
+                        self.notice = Some(if let Some(handoff) = &turn.handoff {
+                            format!(
+                                "Trogdor handed off {} · {} → {} · {}; {} prior turns carried forward.",
+                                handoff.from_provider,
+                                handoff.from_account,
+                                handoff.to_provider,
+                                handoff.to_account,
+                                handoff.completed_turns
+                            )
+                        } else {
+                            format!(
+                                "{} · {} · context checkpoint saved",
+                                turn.provider, turn.account
+                            )
+                        });
                         self.chat_request = text_editor::Content::new();
                     }
                     Err(e) => self.error = Some(e),
@@ -1035,6 +1070,9 @@ impl App {
                 self.busy = false;
                 match result {
                     Ok(saved) => {
+                        if let Some(saved) = &saved {
+                            self.chat_workspace = saved.workspace.to_string_lossy().into_owned();
+                        }
                         self.chat_turn_page = saved.as_ref().map_or(0, |s| {
                             (s.turns.len() + usize::from(s.pending.is_some())).saturating_sub(1)
                         });
@@ -1530,6 +1568,78 @@ impl App {
 #[cfg(test)]
 mod ux_tests {
     use super::*;
+    #[test]
+    fn standalone_readiness_never_claims_an_empty_or_unready_pool_can_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut app = app(store.clone());
+        app.snapshot = Some(store.snapshot(now_ms()).unwrap());
+        assert!(app.routing_header().contains("account setup needed"));
+        store.add(Provider::Codex, "one", None).unwrap();
+        app.snapshot = Some(store.snapshot(now_ms()).unwrap());
+        assert!(app.routing_header().contains("monitor stopped"));
+        store.heartbeat(now_ms()).unwrap();
+        app.snapshot = Some(store.snapshot(now_ms()).unwrap());
+        assert!(
+            app.routing_header()
+                .contains("waiting for eligible capacity")
+        );
+        store
+            .observe(
+                "one",
+                &Observation {
+                    observed_at_ms: now_ms(),
+                    source: "fixture".into(),
+                    windows: vec![QuotaWindow {
+                        key: "weekly".into(),
+                        label: "Weekly".into(),
+                        used_pct: 10.,
+                        resets_at_ms: None,
+                    }],
+                    usage_complete: true,
+                    quota_complete: true,
+                    tokens_24h: 0,
+                    tokens_per_minute: 0.,
+                    note: None,
+                },
+            )
+            .unwrap();
+        app.snapshot = Some(store.snapshot(now_ms()).unwrap());
+        assert!(app.routing_header().contains("owns account handoffs"));
+        store
+            .update_policy(|p| {
+                p.paused = true;
+                Ok(())
+            })
+            .unwrap();
+        app.snapshot = Some(store.snapshot(now_ms()).unwrap());
+        assert!(app.routing_header().contains("routing paused"));
+    }
+    #[test]
+    fn reviewing_handoff_context_preserves_drafts_and_restores_its_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        app.chat_request = text_editor::Content::with_text("Unsaved request");
+        let _ = app.update(Message::ReviewHandoff("different".into()));
+        assert_eq!(app.chat_id, "work");
+        assert_eq!(app.chat_request.text(), "Unsaved request");
+        assert!(app.error.as_ref().unwrap().contains("draft"));
+        app.chat_request = text_editor::Content::new();
+        let _ = app.update(Message::ReviewHandoff("different".into()));
+        assert_eq!(app.chat_id, "different");
+        assert_eq!(app.page, Page::Conversation);
+        assert!(app.busy);
+        let saved = conversation::Conversation {
+            id: "different".into(),
+            workspace: dir.path().join("project"),
+            turns: vec![],
+            pending: None,
+            allowed_providers: vec![Provider::Codex],
+        };
+        let _ = app.update(Message::ChatLoaded(Ok(Some(saved.clone()))));
+        assert_eq!(PathBuf::from(&app.chat_workspace), saved.workspace);
+        assert!(!app.busy);
+    }
     #[test]
     fn saved_mode_and_runtime_are_distinct_and_crew_exit_never_enables_private_routing() {
         let dir = tempfile::tempdir().unwrap();

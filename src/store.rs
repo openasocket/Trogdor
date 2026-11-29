@@ -52,6 +52,8 @@ impl Store {
           CREATE INDEX IF NOT EXISTS leases_expiry ON leases(expires);
           CREATE TABLE IF NOT EXISTS imports(source TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id));
           CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, body TEXT NOT NULL);")?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS conversation_handoffs(id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, body TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS conversation_handoffs_recent ON conversation_handoffs(at_ms DESC, id DESC);")?;
         let has_auth: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='authenticated')",
             [],
@@ -378,10 +380,15 @@ impl Store {
             .query_row("SELECT seen FROM service WHERE id=1", [], |r| r.get(0))
             .optional()?
             .flatten();
+        let handoffs = tx.prepare("SELECT substr(body,1,8193) FROM conversation_handoffs ORDER BY at_ms DESC,id DESC LIMIT 30")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|r| Ok(serde_json::from_str(&r?)?))
+            .collect::<Result<Vec<Handoff>>>()?;
         Ok(Snapshot {
             accounts,
             policy,
             events,
+            handoffs,
             service_seen_at_ms,
             now_ms: now,
         })

@@ -236,6 +236,17 @@ async fn execute(cli: Cli) -> Result<u8> {
                 .unwrap_or(Provider::Codex);
             let result =
                 conversation::turn(&store, &session, &workspace, provider, &prompt).await?;
+            if let Some(handoff) = &result.handoff {
+                eprintln!(
+                    "[trogdor] handoff {} · {} -> {} · {} · {} prior turns · {}",
+                    handoff.from_provider,
+                    handoff.from_account,
+                    handoff.to_provider,
+                    handoff.to_account,
+                    handoff.completed_turns,
+                    handoff.status
+                );
+            }
             eprintln!(
                 "[trogdor] {} · {} · context checkpoint saved",
                 result.provider, result.account
