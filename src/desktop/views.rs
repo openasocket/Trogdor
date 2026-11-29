@@ -83,10 +83,11 @@ impl App {
             return self.monitoring_view();
         }
         let c = appearance::colors(self.theme);
-        let running = self
-            .snapshot
-            .as_ref()
-            .is_some_and(Snapshot::service_running);
+        let running = self.embedded.is_some()
+            || self
+                .snapshot
+                .as_ref()
+                .is_some_and(Snapshot::service_running);
         let locked = self.setup.as_ref().is_some_and(setup::Setup::is_locked);
         let status = if self.args.demo {
             "Demo accounts"
@@ -102,7 +103,7 @@ impl App {
         } else {
             c.muted
         };
-        let header = row![
+        let mut header = row![
             image(self.wordmark.clone()).width(38).height(38),
             column![
                 row![
@@ -135,28 +136,30 @@ impl App {
             pick_list(DesktopTheme::ALL, Some(self.theme), Message::Appearance)
                 .width(120)
                 .padding([8, 10]),
-            button(
-                text(if running {
-                    "Stop monitor"
-                } else {
-                    "Start monitor"
-                })
-                .size(13)
-                .font(appearance::font_semibold())
-            )
-            .padding([9, 14])
-            .style(secondary)
-            .on_press_maybe(
-                (!self.busy && !locked && !self.args.demo).then_some(if running {
-                    Message::Stop
-                } else {
-                    Message::Start
-                })
-            )
         ]
         .spacing(10)
         .align_y(Alignment::Center)
         .height(46);
+        if !self.args.demo {
+            header = header.push(
+                button(
+                    text(if running {
+                        "Stop monitor"
+                    } else {
+                        "Start monitor"
+                    })
+                    .size(13)
+                    .font(appearance::font_semibold()),
+                )
+                .padding([9, 14])
+                .style(secondary)
+                .on_press_maybe((!self.busy && !locked).then_some(if running {
+                    Message::Stop
+                } else {
+                    Message::Start
+                })),
+            );
+        }
         let mut nav_items = row![].spacing(3).align_y(Alignment::Center);
         for (page, label) in [
             (Page::Usage, "Usage"),

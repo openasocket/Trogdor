@@ -237,6 +237,25 @@ impl Store {
             .execute("INSERT OR REPLACE INTO metadata VALUES('demo','true')", [])?;
         Ok(())
     }
+    /// True only when the store has never held accounts (including soft-removed accounts),
+    /// events, conversations, or imports. Prevents `--demo` from poisoning a live data dir.
+    pub fn is_fresh_empty(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        for table in [
+            "accounts",
+            "removed_accounts",
+            "events",
+            "conversations",
+            "imports",
+        ] {
+            let count: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+            if count > 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     pub fn require_live(&self) -> Result<()> {
         ensure!(
             !self.is_demo()?,

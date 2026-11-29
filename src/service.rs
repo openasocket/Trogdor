@@ -214,8 +214,8 @@ pub fn seed_demo(store: &Store) -> Result<()> {
         return Ok(());
     }
     anyhow::ensure!(
-        store.accounts()?.is_empty(),
-        "Demo mode requires an empty data directory."
+        store.is_fresh_empty()?,
+        "Demo mode requires a separate, empty data directory."
     );
     let now = now_ms();
     store.mark_demo()?;
@@ -325,5 +325,19 @@ mod refresh_tests {
         refresh_provider(&store, Provider::Claude).await.unwrap();
         drop(lock);
         refresh_provider(&store, Provider::Codex).await.unwrap();
+    }
+
+    #[test]
+    fn seed_demo_refuses_store_with_removed_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.add(Provider::Codex, "real-acct", None).unwrap();
+        store.remove_account("private:codex:real-acct").unwrap();
+        assert!(store.accounts().unwrap().is_empty());
+        assert!(
+            seed_demo(&store).is_err(),
+            "demo mode must never poison a store with removed real accounts"
+        );
+        assert!(!store.is_demo().unwrap());
     }
 }

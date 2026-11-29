@@ -2591,6 +2591,7 @@ impl App {
                                 "Monitoring inside Trogdor. Closing the app stops monitoring."
                                     .into(),
                             );
+                            return self.load(false);
                         }
                         Err(e) => self.error = Some(e.to_string()),
                     }
@@ -2599,6 +2600,7 @@ impl App {
             Message::Stop => {
                 self.embedded = None;
                 self.notice = Some("Monitoring paused. Native CLI sessions continue.".into());
+                return self.load(false);
             }
             Message::Threshold(v) => {
                 self.threshold = v;
