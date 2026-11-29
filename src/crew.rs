@@ -381,15 +381,106 @@ fn native(h: &str) -> &str {
         _ => ".copilot",
     }
 }
+fn is_regular_nonempty(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| !profiles::is_link(&m) && m.is_file() && m.len() > 0)
+}
+
+fn dir_chain_safe(base: &Path, dir: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(base) else {
+        return false;
+    };
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if !std::fs::symlink_metadata(&cur).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn claude_json_has_oauth(path: &Path) -> bool {
+    if !is_regular_nonempty(path) {
+        return false;
+    }
+    let Ok(bytes) = profiles::read_bounded(path, 2 * 1024 * 1024) else {
+        return false;
+    };
+    // Fast pre-check avoids full JSON DOM allocation for empty stub profiles every 5s.
+    if !bytes.windows(14).any(|w| w == b"\"oauthAccount\"") {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .is_some_and(|v| {
+            v.get("oauthAccount")
+                .is_some_and(serde_json::Value::is_object)
+        })
+}
+
+fn has_profile_auth(base: &Path, h: &str, dir: &Path) -> bool {
+    if !dir_chain_safe(base, dir) {
+        return false;
+    }
+    match h {
+        "claude" => {
+            is_regular_nonempty(&dir.join(".credentials.json"))
+                || claude_json_has_oauth(&dir.join(".claude.json"))
+        }
+        "codex" | "opencode" | "grok" | "pi" => is_regular_nonempty(&dir.join("auth.json")),
+        "antigravity" => {
+            is_regular_nonempty(&dir.join("antigravity-oauth-token"))
+                || is_regular_nonempty(&dir.join("jetski-standalone-oauth-token"))
+        }
+        "gemini" => is_regular_nonempty(&dir.join("oauth_creds.json")),
+        "copilot" => is_regular_nonempty(&dir.join("config.json")),
+        _ => false,
+    }
+}
+
 fn root(home: &Path, h: &str, id: &str) -> PathBuf {
     if id == "local" || id == format!("{h}-local") {
-        home.join(native(h))
-    } else if matches!(h, "codex" | "claude" | "opencode") {
-        home.join(format!(".{h}-{}", id.to_ascii_lowercase()))
+        return home.join(native(h));
+    }
+    let lower = id.to_ascii_lowercase();
+    let prefix = format!("{h}-");
+    if matches!(h, "codex" | "claude" | "opencode") {
+        let standard = home.join(format!(".{h}-{lower}"));
+        // Check standard path first (so re-authenticating into standard wins), then fall back
+        // to Crew Studio's double-prefixed launcher dir (e.g. `.claude-claude-claude-fyc`)
+        // when standard is an empty stub.
+        let mut candidates = vec![standard.clone()];
+        if lower.starts_with(&prefix) {
+            candidates.push(home.join(format!(".{h}-{h}-{lower}")));
+            candidates.push(home.join(format!(".{lower}")));
+        }
+        for candidate in candidates {
+            if has_profile_auth(home, h, &candidate) {
+                return candidate;
+            }
+        }
+        standard
     } else {
-        home.join(".crew-homes")
-            .join(format!("{h}-{}", id.to_ascii_lowercase()))
-            .join(native(h))
+        let standard = home
+            .join(".crew-homes")
+            .join(format!("{h}-{lower}"))
+            .join(native(h));
+        let mut candidates = vec![standard.clone()];
+        if lower.starts_with(&prefix) {
+            candidates.push(
+                home.join(".crew-homes")
+                    .join(format!("{h}-{h}-{lower}"))
+                    .join(native(h)),
+            );
+            candidates.push(home.join(".crew-homes").join(&lower).join(native(h)));
+        }
+        for candidate in candidates {
+            if has_profile_auth(home, h, &candidate) {
+                return candidate;
+            }
+        }
+        standard
     }
 }
 fn log_name(h: &str) -> &str {
@@ -1078,6 +1169,28 @@ mod availability_tests {
             }
             .label()
             .contains("routing")
+        );
+    }
+
+    #[test]
+    fn root_prefers_authenticated_double_prefixed_crew_claude_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let stub = home.join(".claude-claude-fyc");
+        let authed = home.join(".claude-claude-claude-fyc");
+        std::fs::create_dir(&stub).unwrap();
+        std::fs::create_dir(&authed).unwrap();
+        std::fs::write(stub.join(".claude.json"), b"{}").unwrap();
+        std::fs::write(
+            authed.join(".claude.json"),
+            br#"{"oauthAccount":{"accountUuid":"abc-123"}}"#,
+        )
+        .unwrap();
+        assert_eq!(root(home, "claude", "claude-fyc"), authed);
+        // Without auth in any variant, keep the standard single-prefixed path.
+        assert_eq!(
+            root(home, "claude", "claude-empty"),
+            home.join(".claude-claude-empty")
         );
     }
 }

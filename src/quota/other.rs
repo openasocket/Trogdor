@@ -69,15 +69,19 @@ pub(super) fn parse_gemini(data: &Value) -> Result<Probe> {
         .enumerate()
     {
         let model = label(b["modelId"].as_str().context("Missing quota model.")?)?;
+        let reset_ms = reset(b["resetTime"].as_str());
+        let remaining = match b.get("remainingFraction") {
+            Some(v) => v.as_f64().context("Missing remaining quota.")?,
+            // Proto3 JSON omits default-zero float fields when a bucket hits 0% remaining.
+            None if reset_ms.is_some() => 0.0,
+            None => anyhow::bail!("Missing remaining quota."),
+        };
         push(
             &mut windows,
             format!("gemini-{i}"),
             model,
-            100. * (1.
-                - b["remainingFraction"]
-                    .as_f64()
-                    .context("Missing remaining quota.")?),
-            reset(b["resetTime"].as_str()),
+            100. * (1. - remaining),
+            reset_ms,
         )?;
     }
     ensure!(!windows.is_empty(), "Gemini did not report quotas.");

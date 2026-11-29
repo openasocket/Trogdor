@@ -373,26 +373,42 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
 }
 impl App {
     pub(super) fn load_quotas(&mut self, force: bool) -> Task<Message> {
-        self.load_quotas_for(force, None)
+        // Periodic polls and global Refresh stay strictly in-process HTTPS (no CLI subprocesses).
+        self.load_quotas_for(true, force, false, None)
     }
-    pub(super) fn load_account_quota(&mut self, key: String) -> Task<Message> {
-        self.load_quotas_for(true, Some(key))
+    pub(super) fn load_account_quota(&mut self, crew_owner: bool, key: String) -> Task<Message> {
+        // Explicit single-account "Check quota now" allows ephemeral isolated CLI fallback.
+        self.load_quotas_for(crew_owner, true, true, Some(key))
     }
-    fn load_quotas_for(&mut self, force: bool, only_key: Option<String>) -> Task<Message> {
+    fn load_quotas_for(
+        &mut self,
+        crew_owner: bool,
+        force: bool,
+        allow_cli_fallback: bool,
+        only_key: Option<String>,
+    ) -> Task<Message> {
         if self.quota_polling
             || self.args.demo
             || (self.args.capture.is_some() && !self.args.capture_live_quotas)
         {
             return Task::none();
         }
-        let Some(mut snapshot) = self.crew_inventory.clone() else {
+        let Some(mut snapshot) = (if crew_owner {
+            self.crew_inventory.clone()
+        } else {
+            self.private_inventory.clone()
+        }) else {
             return Task::none();
         };
-        let Some(locations) = &self.crew_candidate else {
+        let home = if let Some(locations) = &self.crew_candidate {
+            locations.home.clone()
+        } else if let Some(dirs) = directories_next::BaseDirs::new() {
+            dirs.home_dir().to_path_buf()
+        } else {
             return Task::none();
         };
+        let store_root = (!crew_owner).then(|| self.store.root.clone());
         self.quota_polling = true;
-        let home = locations.home.clone();
         let settings = self.refresh.clone();
         let collector = self.quota_collector.clone();
         let persist_store =
@@ -402,12 +418,16 @@ impl App {
                 let persisted = {
                     let mut guard = collector.lock().await;
                     let dirty = guard
-                        .refresh_scheduled_for(
+                        .refresh_with_options(
                             &mut snapshot,
                             &home,
                             &settings,
-                            force,
-                            only_key.as_deref(),
+                            trogdor::quota::RefreshOptions {
+                                store_root: store_root.as_deref(),
+                                force,
+                                allow_cli_fallback,
+                                only_key: only_key.as_deref(),
+                            },
                         )
                         .await;
                     (dirty && persist_store.is_some()).then(|| guard.export_persisted())
@@ -416,19 +436,30 @@ impl App {
                     let _ =
                         tokio::task::spawn_blocking(move || store.save_quota_cache(&cache)).await;
                 }
-                Ok(snapshot)
+                (crew_owner, Ok(snapshot))
             },
-            Message::QuotasLoaded,
+            |(owner, res)| Message::QuotasLoaded(owner, res),
         )
     }
-    pub(super) fn apply_quotas(&mut self, quotas: &crew::Snapshot) {
-        if let Some(current) = &mut self.crew_inventory {
-            merge_quotas(current, quotas);
-        }
-        if self.routing_mode() == RoutingMode::Crew
-            && let Some(current) = &mut self.crew_snapshot
-        {
-            merge_quotas(current, quotas);
+    pub(super) fn apply_quotas(&mut self, crew_owner: bool, quotas: &crew::Snapshot) {
+        if crew_owner {
+            if let Some(current) = &mut self.crew_inventory {
+                merge_quotas(current, quotas);
+            }
+            if self.routing_mode() == RoutingMode::Crew
+                && let Some(current) = &mut self.crew_snapshot
+            {
+                merge_quotas(current, quotas);
+            }
+        } else {
+            if let Some(current) = &mut self.private_inventory {
+                merge_quotas(current, quotas);
+            }
+            if self.routing_mode() == RoutingMode::Standalone
+                && let Some(current) = &mut self.crew_snapshot
+            {
+                merge_quotas(current, quotas);
+            }
         }
     }
     pub(super) fn cloud_burn(&self) -> Option<(&'static str, Vec<f64>)> {
@@ -1352,7 +1383,10 @@ impl App {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center);
-                if owner {
+                if matches!(
+                    a.harness.as_str(),
+                    "claude" | "codex" | "antigravity" | "gemini" | "copilot" | "grok"
+                ) {
                     plan_row = plan_row.push(
                         button(if self.quota_polling {
                             "Checking…"
@@ -1363,7 +1397,7 @@ impl App {
                         .padding([6, 12])
                         .on_press_maybe(
                             (!self.quota_polling)
-                                .then(|| Message::CheckAccountQuota(a.key.clone())),
+                                .then(|| Message::CheckAccountQuota(owner, a.key.clone())),
                         ),
                     );
                 }
@@ -1512,22 +1546,40 @@ impl App {
         .into()
     }
 }
-fn quota_state(a: &crew::Account) -> &'static str {
+fn quota_state(a: &crew::Account) -> String {
     match a.quota_status.as_str() {
-        "fresh" => "Provider quota received; each window shows its observation age.",
+        "fresh" => "Provider quota received; each window shows its observation age.".into(),
         "standby_daily" => {
             "Inactive standby account (checked once per day). Shows overage readiness; run Check quota now or activate before automatic routing."
+                .into()
+        }
+        state if state.starts_with("stale · ") => {
+            let reason = state.trim_start_matches("stale · ");
+            format!(
+                "Latest quota refresh failed ({}). Previous windows are retained as stale.",
+                compact(reason, 180)
+            )
         }
         state if state.starts_with("stale") => {
-            "Latest quota refresh failed. Previous windows are retained as stale."
+            "Latest quota refresh failed. Previous windows are retained as stale.".into()
         }
-        "auth_required" => "Sign in to this account using its native CLI.",
-        "cli_missing" => "Provider CLI is not installed or could not be found.",
-        "pending" => "Native quota refresh is queued.",
-        "unsupported" => "This provider does not expose a supported subscription quota protocol.",
-        "not_applicable" => "No subscription quota applies to this account.",
+        state if state.starts_with("unavailable · ") => {
+            let reason = state.trim_start_matches("unavailable · ");
+            format!(
+                "Quota unavailable: {}. Usage history remains available.",
+                compact(reason, 180)
+            )
+        }
+        "auth_required" => "Sign in to this account using its native CLI.".into(),
+        "cli_missing" => "Provider CLI is not installed or could not be found.".into(),
+        "pending" => "Native quota refresh is queued.".into(),
+        "unsupported" => {
+            "This provider does not expose a supported subscription quota protocol.".into()
+        }
+        "not_applicable" => "No subscription quota applies to this account.".into(),
         _ => {
             "The provider did not return quota. Check its native sign-in; usage history remains available."
+                .into()
         }
     }
 }
@@ -1564,7 +1616,7 @@ pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot
         if let Some(q) = quotas.accounts.iter().find(|q| {
             q.key == account.key
                 && q.root == account.root
-                && q.vendor_source == trogdor::quota::SOURCE
+                && trogdor::quota::is_trogdor_source(&q.vendor_source)
         }) {
             account.limits = q.limits.clone();
             account.plan_type = q.plan_type.clone();

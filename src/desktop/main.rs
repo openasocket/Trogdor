@@ -137,8 +137,8 @@ enum Message {
         Option<trogdor::openrouter::Activity>,
     ),
     OpenRouterLoaded(trogdor::openrouter::Overview),
-    QuotasLoaded(Result<trogdor::crew::Snapshot, String>),
-    CheckAccountQuota(String),
+    QuotasLoaded(bool, Result<trogdor::crew::Snapshot, String>),
+    CheckAccountQuota(bool, String),
     OpenRouterModelSelected(accounts::ModelChoice),
     AccountTab(accounts::Detail),
     RemoveAccount(String),
@@ -283,6 +283,7 @@ struct App {
     refresh_quota: String,
     quota_polling: bool,
     native_quotas: Option<trogdor::crew::Snapshot>,
+    private_quotas: Option<trogdor::crew::Snapshot>,
     activity_polled: Option<Instant>,
     menu_bar_enabled: bool,
     player: Option<music::Player>,
@@ -602,6 +603,7 @@ impl App {
             refresh: preferences.refresh.clone(),
             quota_polling: false,
             native_quotas: None,
+            private_quotas: None,
             activity_polled: None,
             menu_bar_enabled: preferences.menu_bar,
             player: if capture {
@@ -841,7 +843,7 @@ impl App {
             && !matches!(
                 &message,
                 Message::InventoryLoaded(_, _, _)
-                    | Message::QuotasLoaded(_)
+                    | Message::QuotasLoaded(_, _)
                     | Message::OpenRouterLoaded(_)
                     | Message::RoutingChanged(_)
                     | Message::CrewAvailability(_)
@@ -928,24 +930,32 @@ impl App {
                             };
                             return Task::batch([quotas, sessions]);
                         } else {
+                            let mut s = s;
+                            if let Some(quotas) = &self.private_quotas {
+                                accounts::merge_quotas(&mut s, quotas);
+                            }
                             self.private_inventory = Some(s);
                         }
                     }
                     Err(e) => self.error = Some(e),
                 }
             }
-            Message::QuotasLoaded(result) => {
+            Message::QuotasLoaded(crew_owner, result) => {
                 self.quota_polling = false;
                 match result {
                     Ok(quotas) => {
-                        self.apply_quotas(&quotas);
-                        self.native_quotas = Some(quotas);
+                        self.apply_quotas(crew_owner, &quotas);
+                        if crew_owner {
+                            self.native_quotas = Some(quotas);
+                        } else {
+                            self.private_quotas = Some(quotas);
+                        }
                     }
                     Err(error) => self.error = Some(error),
                 }
             }
-            Message::CheckAccountQuota(key) => {
-                return self.load_account_quota(key);
+            Message::CheckAccountQuota(crew_owner, key) => {
+                return self.load_account_quota(crew_owner, key);
             }
             Message::OpenRouterLoaded(s) => {
                 self.openrouter_polling = false;
@@ -1157,7 +1167,10 @@ impl App {
                 }
                 self.usage_polling = false;
                 match result {
-                    Ok(s) => {
+                    Ok(mut s) => {
+                        if let Some(quotas) = &self.private_quotas {
+                            accounts::merge_quotas(&mut s, quotas);
+                        }
                         self.private_inventory = Some(s.clone());
                         self.crew_snapshot = Some(s);
                     }
@@ -2415,7 +2428,7 @@ impl App {
                         s.accounts
                             .iter()
                             .filter(|a| {
-                                a.vendor_source == trogdor::quota::SOURCE
+                                trogdor::quota::is_trogdor_source(&a.vendor_source)
                                     && a.limits.iter().any(|l| l.fresh(now_ms()))
                             })
                             .count()
@@ -3111,5 +3124,58 @@ mod ux_tests {
 
         let _ = app.update(Message::AppearanceSaved(Ok(())));
         assert!(!app.preferences_saving);
+    }
+
+    #[test]
+    fn standalone_usage_retains_checked_private_quotas() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        let now = now_ms();
+        let root = dir.path().join("profiles/standby/.claude");
+        let checked = trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![trogdor::crew::Account {
+                key: "claude:standby".into(),
+                id: "standby".into(),
+                harness: "claude".into(),
+                root: root.clone(),
+                vendor_source: trogdor::quota::SOURCE_CLI.into(),
+                quota_status: "fresh".into(),
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly · All models".into(),
+                    used_pct: 42.0,
+                    reset_at: Some(now + 86_400_000),
+                    observed_at: now,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = app.update(Message::QuotasLoaded(false, Ok(checked)));
+
+        // Subsequent StandaloneUsage poll returns fresh usage without direct quota windows;
+        // checked private quotas must be preserved on both private_inventory and crew_snapshot.
+        let usage_poll = trogdor::crew::Snapshot {
+            observed_at: now + 5_000,
+            accounts: vec![trogdor::crew::Account {
+                key: "claude:standby".into(),
+                id: "standby".into(),
+                harness: "claude".into(),
+                root,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let epoch = app.mode_epoch;
+        let _ = app.update(Message::StandaloneUsage(epoch, Ok(usage_poll)));
+        let priv_acct = &app.private_inventory.as_ref().unwrap().accounts[0];
+        let snap_acct = &app.crew_snapshot.as_ref().unwrap().accounts[0];
+        assert_eq!(priv_acct.limits.len(), 1);
+        assert_eq!(priv_acct.limits[0].used_pct, 42.0);
+        assert_eq!(priv_acct.vendor_source, trogdor::quota::SOURCE_CLI);
+        assert_eq!(snap_acct.limits.len(), 1);
+        assert_eq!(snap_acct.limits[0].used_pct, 42.0);
     }
 }

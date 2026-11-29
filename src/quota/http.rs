@@ -167,7 +167,7 @@ fn account_credentials_with_source(
     match provider {
         Provider::Codex => {
             let path = config.join("auth.json");
-            if path.try_exists()? {
+            if std::fs::symlink_metadata(&path).is_ok() {
                 return Ok((file(&path)?, "Profile file"));
             }
             let hash = config_hash(config);
@@ -178,7 +178,7 @@ fn account_credentials_with_source(
         Provider::Claude => {
             // A profile's credential file takes precedence; never fall back to another account.
             let path = config.join(".credentials.json");
-            if path.try_exists()? {
+            if std::fs::symlink_metadata(&path).is_ok() {
                 return Ok((file(&path)?, "Profile file"));
             }
             let suffix = if native {
@@ -196,7 +196,7 @@ fn account_credentials_with_source(
         Provider::Antigravity => {
             for name in ["antigravity-oauth-token", "jetski-standalone-oauth-token"] {
                 let path = config.join(name);
-                if path.try_exists()? {
+                if std::fs::symlink_metadata(&path).is_ok() {
                     return Ok((file(&path)?, "Profile file"));
                 }
             }
@@ -402,15 +402,19 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
         } else {
             format!("{group} · {}", label(title)?)
         };
+        let reset_ms = reset(b["resetTime"].as_str());
+        let remaining = match b.get("remainingFraction") {
+            Some(v) => v.as_f64().context("Missing remaining quota.")?,
+            // Proto3 JSON omits default-zero float fields when a bucket is 100% exhausted (0% remaining).
+            None if reset_ms.is_some() => 0.0,
+            None => anyhow::bail!("Missing remaining quota."),
+        };
         push(
             &mut windows,
             format!("antigravity-{i}"),
             name,
-            100. * (1.
-                - b["remainingFraction"]
-                    .as_f64()
-                    .context("Missing remaining quota.")?),
-            reset(b["resetTime"].as_str()),
+            100. * (1. - remaining),
+            reset_ms,
         )?;
     }
     ensure!(!windows.is_empty(), "Antigravity did not report quota.");
@@ -440,15 +444,16 @@ mod tests {
         assert_eq!(p.windows[0].resets_at_ms, Some(1796112000000));
         let data = json!({"groups":[{"displayName":"Gemini Models","buckets":[
             {"window":"Five Hour","remainingFraction":0.75,"resetTime":"2026-12-04T00:00:00Z"},
-            {"window":"Weekly","remainingFraction":0.2}]}]});
+            {"window":"Weekly","resetTime":"2026-12-05T00:00:00Z"}]}]});
         let p = parse_antigravity(&data).unwrap();
         assert_eq!(p.windows.len(), 2);
         assert_eq!(p.windows[0].used_pct, 25.);
-        assert_eq!(p.windows[1].used_pct, 80.);
+        assert_eq!(p.windows[1].used_pct, 100.);
         for bad in [
             json!(null),
             json!({}),
             json!({"groups":[{"displayName":"Gemini","buckets":[{"window":"Weekly","remainingFraction":1.1}]}]}),
+            json!({"groups":[{"displayName":"Gemini","buckets":[{"window":"Weekly","resetTime":"not-a-timestamp"}]}]}),
         ] {
             assert!(parse_antigravity(&bad).is_err());
         }

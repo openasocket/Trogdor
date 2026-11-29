@@ -1,5 +1,8 @@
-//! Trogdor-owned, in-process quota readers. Monitoring never starts a provider CLI.
+//! Trogdor-owned quota readers. Background monitoring uses in-process HTTPS only;
+//! explicit manual checks may fall back to ephemeral, zero-inference isolated CLI probes
+//! when Keychain ACLs block direct reads or inactive OAuth access tokens expire.
 mod http;
+mod isolated;
 mod other;
 pub use http::CredentialMetadata;
 
@@ -28,6 +31,12 @@ use std::{
 static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const MAX_BYTES: usize = 256 * 1024;
 pub const SOURCE: &str = "Trogdor · direct quota API";
+pub const SOURCE_CLI: &str = "Trogdor · isolated CLI quota probe";
+
+pub fn is_trogdor_source(source: &str) -> bool {
+    source == SOURCE || source == SOURCE_CLI
+}
+
 /// Inactive standby accounts are checked once per day so users can see overage readiness
 /// without aggressive background polling. Stale daily readings still cannot authorize
 /// automatic routing without a fresh check.
@@ -43,6 +52,8 @@ pub struct PersistedQuota {
     pub plan: Option<String>,
     pub confirmed: bool,
     pub error: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 /// Active accounts use the configured per-provider cadence; inactive standby accounts
@@ -205,16 +216,99 @@ pub fn parse_antigravity(raw: &str) -> Result<Probe> {
         plan: None,
     })
 }
-/// Read only the selected concrete account. No subprocess or login/refresh-token mutation.
-pub async fn probe(provider: Provider, config: &Path, native: bool) -> Result<Probe> {
+fn sanitize_error(err: &anyhow::Error) -> String {
+    let raw = format!("{err:#}");
+    let mut flat = String::new();
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space && !flat.is_empty() {
+                flat.push(' ');
+                prev_space = true;
+            }
+        } else {
+            flat.push(mapped);
+            prev_space = false;
+        }
+        if flat.len() >= 240 {
+            break;
+        }
+    }
+    let trimmed = flat.trim();
+    if trimmed.is_empty() {
+        "Quota refresh failed.".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn probe_with_fallback_checked(
+    provider: Provider,
+    config: &Path,
+    expected_root: Option<&Path>,
+    native: bool,
+    allow_cli_fallback: bool,
+) -> Result<(Probe, &'static str)> {
     let _permit = PROBES.acquire().await?;
     let concrete = config.canonicalize()?;
-    let result = http::probe(provider, &concrete, native).await;
-    ensure!(
-        config.canonicalize()? == concrete,
-        "Account alias changed during quota read."
-    );
-    result
+    if let Some(expected) = expected_root {
+        ensure!(
+            concrete == expected,
+            "Account alias changed before quota read."
+        );
+    }
+    match http::probe(provider, &concrete, native).await {
+        Ok(result) => {
+            ensure!(
+                config.canonicalize()? == concrete,
+                "Account alias changed during quota read."
+            );
+            Ok((result, SOURCE))
+        }
+        Err(_) if allow_cli_fallback => {
+            let cli_res = isolated::probe(provider, &concrete, native).await;
+            ensure!(
+                config.canonicalize()? == concrete,
+                "Account alias changed during quota read."
+            );
+            match cli_res {
+                Ok(result) => Ok((result, SOURCE_CLI)),
+                Err(cli_err) => Err(cli_err),
+            }
+        }
+        Err(http_err) => {
+            ensure!(
+                config.canonicalize()? == concrete,
+                "Account alias changed during quota read."
+            );
+            Err(http_err)
+        }
+    }
+}
+
+/// Read only the selected concrete account. Background monitoring (`allow_cli_fallback = false`)
+/// uses strictly in-process HTTPS. Explicit manual single-account checks (`allow_cli_fallback = true`)
+/// try in-process HTTPS first and fall back to an ephemeral, zero-inference isolated CLI probe when
+/// Keychain ACLs block direct reads or short-lived OAuth access tokens on inactive accounts expire.
+pub async fn probe_with_fallback(
+    provider: Provider,
+    config: &Path,
+    native: bool,
+    allow_cli_fallback: bool,
+) -> Result<(Probe, &'static str)> {
+    probe_with_fallback_checked(provider, config, None, native, allow_cli_fallback).await
+}
+
+/// Read only the selected concrete account in-process. No subprocess or login/refresh-token mutation.
+pub async fn probe(provider: Provider, config: &Path, native: bool) -> Result<Probe> {
+    probe_with_fallback(provider, config, native, false)
+        .await
+        .map(|(p, _)| p)
 }
 struct Cached {
     root: PathBuf,
@@ -224,13 +318,19 @@ struct Cached {
     plan: Option<String>,
     confirmed: bool,
     error: Option<String>,
+    source: &'static str,
 }
 impl Cached {
-    fn update(root: PathBuf, prior: Option<Self>, result: Result<Probe>, now: i64) -> Self {
+    fn update(
+        root: PathBuf,
+        prior: Option<Self>,
+        result: Result<(Probe, &'static str)>,
+        now: i64,
+    ) -> Self {
         let prior = prior.filter(|old| old.root == root);
-        let error = result.as_ref().err().map(|e| e.to_string());
-        let (limits, plan, confirmed) = match result {
-            Ok(probe) => (
+        let error = result.as_ref().err().map(sanitize_error);
+        let (limits, plan, confirmed, source) = match result {
+            Ok((probe, src)) => (
                 probe
                     .windows
                     .into_iter()
@@ -245,14 +345,16 @@ impl Cached {
                     .collect(),
                 probe.plan,
                 true,
+                src,
             ),
             Err(_) => {
-                let (mut limits, plan) =
-                    prior.map(|old| (old.limits, old.plan)).unwrap_or_default();
+                let (mut limits, plan, src) = prior
+                    .map(|old| (old.limits, old.plan, old.source))
+                    .unwrap_or_else(|| (Vec::new(), None, SOURCE));
                 for l in &mut limits {
                     l.unconfirmed = true;
                 }
-                (limits, plan, false)
+                (limits, plan, false, src)
             }
         };
         Self {
@@ -263,6 +365,7 @@ impl Cached {
             plan,
             confirmed,
             error,
+            source,
         }
     }
 
@@ -280,12 +383,19 @@ impl Cached {
             return None;
         }
         if let Some(err) = &p.error
-            && (err.len() > 256 || err.chars().any(char::is_control))
+            && (err.len() > 512 || err.chars().any(char::is_control))
         {
             return None;
         }
+        let source = match p.source.as_deref() {
+            Some(s) if s == SOURCE_CLI => SOURCE_CLI,
+            Some(s) if s == SOURCE => SOURCE,
+            None => SOURCE,
+            Some(_) => return None,
+        };
         let limits_valid = p.limits.iter().all(|l| {
             !l.local_budget
+                && (p.confirmed || l.unconfirmed)
                 && l.used_pct.is_finite()
                 && (0.0..=100.0).contains(&l.used_pct)
                 && l.observed_at > 0
@@ -306,6 +416,7 @@ impl Cached {
             plan: p.plan,
             confirmed: p.confirmed,
             error: p.error,
+            source,
         })
     }
 
@@ -317,6 +428,7 @@ impl Cached {
             plan: self.plan.clone(),
             confirmed: self.confirmed,
             error: self.error.clone(),
+            source: Some(self.source.into()),
         }
     }
 
@@ -333,7 +445,16 @@ impl Cached {
         }
     }
 }
-fn allowed_root(home_canon: &Path, harness: &str, canonical_root: &Path) -> bool {
+fn is_strict_descendant(path: &Path, container: &Path) -> bool {
+    path != container && path.starts_with(container)
+}
+
+fn allowed_root(
+    home_canon: &Path,
+    store_profiles_canon: Option<&Path>,
+    harness: &str,
+    canonical_root: &Path,
+) -> bool {
     let relative = match harness {
         "codex" => ".codex",
         "claude" => ".claude",
@@ -343,14 +464,32 @@ fn allowed_root(home_canon: &Path, harness: &str, canonical_root: &Path) -> bool
         "copilot" => ".copilot",
         _ => return false,
     };
+    let crew_homes = home_canon.join(".crew-homes");
     canonical_root == home_canon.join(relative)
-        || canonical_root.starts_with(home_canon.join(".crew-homes"))
+        || is_strict_descendant(canonical_root, &crew_homes)
+        || store_profiles_canon.is_some_and(|p| is_strict_descendant(canonical_root, p))
         || canonical_root.parent() == Some(home_canon)
             && canonical_root
                 .file_name()
                 .and_then(|s| s.to_str())
                 .is_some_and(|s| s.starts_with(&format!(".{harness}-")))
 }
+
+fn cache_key(is_private: bool, account_key: &str) -> String {
+    if is_private {
+        format!("private:{account_key}")
+    } else {
+        account_key.to_string()
+    }
+}
+#[derive(Clone, Copy, Default)]
+pub struct RefreshOptions<'a> {
+    pub store_root: Option<&'a Path>,
+    pub force: bool,
+    pub allow_cli_fallback: bool,
+    pub only_key: Option<&'a str>,
+}
+
 #[derive(Default)]
 pub struct Collector {
     cache: BTreeMap<String, Cached>,
@@ -402,11 +541,38 @@ impl Collector {
         force: bool,
         only_key: Option<&str>,
     ) -> bool {
+        self.refresh_with_options(
+            snapshot,
+            home,
+            settings,
+            RefreshOptions {
+                force,
+                only_key,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn refresh_with_options(
+        &mut self,
+        snapshot: &mut crate::crew::Snapshot,
+        home: &Path,
+        settings: &crate::refresh::Settings,
+        opts: RefreshOptions<'_>,
+    ) -> bool {
         let now = crate::now_ms();
         let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        let is_private = opts.store_root.is_some();
+        let store_profiles_canon = opts
+            .store_root
+            .map(|r| r.join("profiles"))
+            .and_then(|p| p.canonicalize().ok());
+        // CLI subprocess fallback is strictly limited to explicit single-account checks.
+        let cli_fallback = opts.allow_cli_fallback && opts.only_key.is_some();
         let mut jobs = tokio::task::JoinSet::new();
         for account in snapshot.accounts.iter().take(200) {
-            if let Some(target) = only_key
+            if let Some(target) = opts.only_key
                 && account.key != target
             {
                 continue;
@@ -415,55 +581,82 @@ impl Collector {
             let Ok(root) = account.root.canonicalize() else {
                 continue;
             };
-            if !allowed_root(&home_canon, harness, &root) {
+            if !allowed_root(&home_canon, store_profiles_canon.as_deref(), harness, &root) {
                 continue;
             }
+            let ckey = cache_key(is_private, &account.key);
             let base_interval = settings.get(harness).quota_secs;
             let interval = interval_secs(account, settings, now);
-            if self.cache.get(&account.key).is_some_and(|cached| {
+            if self.cache.get(&ckey).is_some_and(|cached| {
                 // Failed probes use the base retry interval instead of blocking for 24h.
                 let effective = if cached.confirmed {
                     interval
                 } else {
                     base_interval
                 };
-                !force && cached.root == root && cached.within_interval(effective, now)
+                !opts.force && cached.root == root && cached.within_interval(effective, now)
             }) {
                 continue;
             }
-            let native = account.id == "local" || account.id == format!("{harness}-local");
-            let key = account.key.clone();
+            let native =
+                !is_private && (account.id == "local" || account.id == format!("{harness}-local"));
             let requested = account.root.clone();
             let harness = harness.to_string();
             jobs.spawn(async move {
                 let result = if let Ok(provider) = harness.parse::<Provider>() {
-                    probe(provider, &requested, native).await
+                    probe_with_fallback_checked(
+                        provider,
+                        &requested,
+                        Some(&root),
+                        native,
+                        cli_fallback,
+                    )
+                    .await
                 } else {
-                    other::probe(&harness, &root).await
+                    let res = other::probe(&harness, &root).await.map(|p| (p, SOURCE));
+                    if requested.canonicalize().ok().as_deref() != Some(root.as_path()) {
+                        Err(anyhow::anyhow!("Account alias changed during quota read."))
+                    } else {
+                        res
+                    }
                 };
-                (key, root, result)
+                (ckey, root, result)
             });
         }
         let mut dirty = false;
-        while let Some(Ok((key, root, result))) = jobs.join_next().await {
-            let prior = self.cache.remove(&key);
+        while let Some(Ok((ckey, root, result))) = jobs.join_next().await {
+            let prior = self.cache.remove(&ckey);
             self.cache
-                .insert(key, Cached::update(root, prior, result, now));
+                .insert(ckey, Cached::update(root, prior, result, now));
             dirty = true;
         }
 
-        if only_key.is_none() {
+        if opts.only_key.is_none() {
             let before = self.cache.len();
-            self.cache
-                .retain(|key, _| snapshot.accounts.iter().any(|a| &a.key == key));
+            self.cache.retain(|key, _| {
+                if key.starts_with("private:") != is_private {
+                    return true;
+                }
+                snapshot
+                    .accounts
+                    .iter()
+                    .any(|a| cache_key(is_private, &a.key) == *key)
+            });
             if self.cache.len() != before {
                 dirty = true;
             }
         }
         for a in &mut snapshot.accounts {
-            if let Some(cached) = self.cache.get(&a.key).filter(|c| {
+            let ckey = cache_key(is_private, &a.key);
+            if let Some(cached) = self.cache.get(&ckey).filter(|c| {
                 a.root.canonicalize().is_ok_and(|root| {
-                    root == c.root && allowed_root(&home_canon, &a.harness, &root)
+                    root == c.root
+                        && allowed_root(
+                            &home_canon,
+                            store_profiles_canon.as_deref(),
+                            &a.harness,
+                            &root,
+                        )
                 })
             }) {
                 if let Some(error) = &cached.error {
@@ -474,12 +667,13 @@ impl Collector {
                 }
                 // A failed direct read must not erase separately observed Crew/native limits.
                 // Their original timestamps and source remain authoritative.
-                if !cached.confirmed && a.vendor_source != SOURCE && !a.limits.is_empty() {
+                if !cached.confirmed && !is_trogdor_source(&a.vendor_source) && !a.limits.is_empty()
+                {
                     continue;
                 }
                 a.limits = cached.limits.clone();
                 a.plan_type = cached.plan.clone();
-                a.vendor_source = SOURCE.into();
+                a.vendor_source = cached.source.into();
                 a.quota_status = if cached.confirmed && !cached.limits.is_empty() {
                     if cached.limits.iter().all(|l| l.fresh(now)) {
                         "fresh".into()
@@ -520,15 +714,18 @@ mod tests {
         let mut cached = Cached::update(
             root.clone(),
             None,
-            Ok(Probe {
-                windows: vec![QuotaWindow {
-                    key: "weekly".into(),
-                    label: "Weekly".into(),
-                    used_pct: 34.,
-                    resets_at_ms: None,
-                }],
-                plan: None,
-            }),
+            Ok((
+                Probe {
+                    windows: vec![QuotaWindow {
+                        key: "weekly".into(),
+                        label: "Weekly".into(),
+                        used_pct: 34.,
+                        resets_at_ms: None,
+                    }],
+                    plan: None,
+                },
+                SOURCE,
+            )),
             at,
         );
         cached.checked = Some(Instant::now() - Duration::from_secs(65));
@@ -570,7 +767,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let at = crate::now_ms() - 130_000;
         let probe = parse_antigravity("Gemini Models\tWeekly Limit Remaining\t30%").unwrap();
-        let old = Cached::update(root.clone(), None, Ok(probe), at - 30_000);
+        let old = Cached::update(root.clone(), None, Ok((probe, SOURCE)), at - 30_000);
         let failed = Cached::update(
             root.clone(),
             Some(old),
@@ -653,7 +850,7 @@ mod tests {
     #[test]
     fn failed_probe_keeps_original_age_and_alias_change_discards_old_account_quota() {
         let initial = parse_antigravity("Gemini Models\tWeekly Limit Remaining\t30%").unwrap();
-        let first = Cached::update(PathBuf::from("one"), None, Ok(initial), 1000);
+        let first = Cached::update(PathBuf::from("one"), None, Ok((initial, SOURCE)), 1000);
         let failed = Cached::update(
             PathBuf::from("one"),
             Some(first),
@@ -700,6 +897,7 @@ mod tests {
                 plan: Some("Plus".into()),
                 confirmed: true,
                 error: None,
+                source: SOURCE,
             },
         );
         store.save_quota_cache(&first.export_persisted()).unwrap();
@@ -770,6 +968,7 @@ mod tests {
                 plan: None,
                 confirmed: true,
                 error: None,
+                source: None,
             })
             .is_none()
         );
@@ -782,6 +981,7 @@ mod tests {
                 plan: None,
                 confirmed: true,
                 error: None,
+                source: None,
             })
             .is_none()
         );
@@ -794,6 +994,7 @@ mod tests {
                 plan: None,
                 confirmed: true,
                 error: None,
+                source: None,
             })
             .is_none()
         );
@@ -808,6 +1009,7 @@ mod tests {
                 plan: None,
                 confirmed: true,
                 error: None,
+                source: None,
             })
             .is_none()
         );
@@ -820,6 +1022,7 @@ mod tests {
                 plan: None,
                 confirmed: true,
                 error: None,
+                source: None,
             })
             .is_none()
         );
@@ -835,9 +1038,160 @@ mod tests {
                 plan: None,
                 confirmed: true,
                 error: None,
+                source: None,
             },
         );
         collector.load_persisted(entries);
         assert!(collector.export_persisted().is_empty());
+
+        // Reject unconfirmed cache row claiming confirmed limits
+        assert!(
+            Cached::from_persisted(PersistedQuota {
+                root: abs.clone(),
+                checked_at_ms: now - 10_000,
+                limits: vec![valid_limit(now - 10_000)],
+                plan: None,
+                confirmed: false,
+                error: Some("failed".into()),
+                source: Some(SOURCE.into()),
+            })
+            .is_none()
+        );
+
+        // Cached::update sanitizes multiline/oversized errors so persistence always survives restart.
+        let noisy_err = anyhow::anyhow!(format!("line1\n\t{}\x07", "x".repeat(600)));
+        let updated = Cached::update(abs, None, Err(noisy_err), now - 5_000);
+        let persisted = updated.to_persisted();
+        assert!(persisted.error.as_deref().unwrap().len() <= 240);
+        assert!(
+            !persisted
+                .error
+                .as_deref()
+                .unwrap()
+                .chars()
+                .any(char::is_control)
+        );
+        assert!(Cached::from_persisted(persisted).is_some());
+    }
+
+    #[tokio::test]
+    async fn crew_and_private_cache_namespaces_never_evict_or_collide() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let store_root = d.path().join("store");
+        let crew_root = home.join(".codex-work");
+        let priv_root = store_root.join("profiles/work/.codex");
+        std::fs::create_dir_all(&crew_root).unwrap();
+        std::fs::create_dir_all(&priv_root).unwrap();
+        let crew_root = crew_root.canonicalize().unwrap();
+        let priv_root = priv_root.canonicalize().unwrap();
+        let now = crate::now_ms();
+
+        let make_cached = |root: PathBuf, used_pct: f64, source: &'static str| Cached {
+            root,
+            checked: Some(Instant::now()),
+            checked_at_ms: now - 1_000,
+            limits: vec![crate::usage::Limit {
+                label: "Weekly".into(),
+                used_pct,
+                reset_at: Some(now + 86_400_000),
+                observed_at: now - 1_000,
+                local_budget: false,
+                unconfirmed: false,
+            }],
+            plan: Some("Plus".into()),
+            confirmed: true,
+            error: None,
+            source,
+        };
+
+        let mut collector = Collector::default();
+        collector.cache.insert(
+            "codex:work".into(),
+            make_cached(crew_root.clone(), 12.0, SOURCE),
+        );
+        collector.cache.insert(
+            "private:codex:work".into(),
+            make_cached(priv_root.clone(), 88.0, SOURCE_CLI),
+        );
+        collector.cache.insert(
+            "private:claude:standby".into(),
+            make_cached(priv_root.clone(), 45.0, SOURCE_CLI),
+        );
+
+        let settings = crate::refresh::Settings::default();
+        // A Crew background poll must NOT evict private entries or collide on `codex:work`.
+        let mut crew_snap = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "codex:work".into(),
+                id: "work".into(),
+                harness: "codex".into(),
+                active: true,
+                root: crew_root,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let dirty = collector
+            .refresh_with_options(&mut crew_snap, &home, &settings, RefreshOptions::default())
+            .await;
+        assert!(!dirty);
+        assert_eq!(crew_snap.accounts[0].limits[0].used_pct, 12.0);
+        assert_eq!(crew_snap.accounts[0].vendor_source, SOURCE);
+        assert!(collector.cache.contains_key("private:codex:work"));
+        assert!(collector.cache.contains_key("private:claude:standby"));
+
+        // Private snapshot reads its own namespaced entry without touching Crew.
+        let mut priv_snap = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "codex:work".into(),
+                id: "work".into(),
+                harness: "codex".into(),
+                active: true,
+                root: priv_root,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = collector
+            .refresh_with_options(
+                &mut priv_snap,
+                &home,
+                &settings,
+                RefreshOptions {
+                    store_root: Some(&store_root),
+                    only_key: Some("codex:work"),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(priv_snap.accounts[0].limits[0].used_pct, 88.0);
+        assert_eq!(priv_snap.accounts[0].vendor_source, SOURCE_CLI);
+        assert!(collector.cache.contains_key("codex:work"));
+    }
+
+    #[tokio::test]
+    async fn probe_with_fallback_disabled_stays_strictly_in_process() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let err = probe_with_fallback(Provider::Antigravity, &root, false, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no readable sign-in"), "{err}");
+
+        // Gemini proto3 zero-omission accepts valid resetTime and rejects invalid resetTime.
+        let exhausted = other::parse_gemini(
+            &json!({"buckets":[{"modelId":"gemini-pro","resetTime":"2026-12-05T00:00:00Z"}]}),
+        )
+        .unwrap();
+        assert_eq!(exhausted.windows[0].used_pct, 100.0);
+        assert!(
+            other::parse_gemini(
+                &json!({"buckets":[{"modelId":"gemini-pro","resetTime":"garbage"}]})
+            )
+            .is_err()
+        );
     }
 }
