@@ -15,6 +15,45 @@ use std::{
 static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const MAX_BYTES: usize = 256 * 1024;
 pub const SOURCE: &str = "Trogdor · direct quota API";
+/// Inactive standby accounts are checked once per day so users can see overage readiness
+/// without aggressive background polling. Stale daily readings still cannot authorize
+/// automatic routing without a fresh check.
+pub const INACTIVE_QUOTA_SECS: u64 = 86_400;
+
+/// Serializable snapshot of a direct quota probe stored in SQLite so daily standby
+/// cadences survive app restarts without fabricating fresh observation timestamps.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PersistedQuota {
+    pub root: PathBuf,
+    pub checked_at_ms: i64,
+    pub limits: Vec<crate::usage::Limit>,
+    pub plan: Option<String>,
+    pub confirmed: bool,
+    pub error: Option<String>,
+}
+
+/// Active accounts use the configured per-provider cadence; inactive standby accounts
+/// fall back to the daily check cadence unless explicitly refreshed.
+pub fn is_active_account(account: &crate::crew::Account, now: i64) -> bool {
+    account.active
+        || account.active_sessions > 0
+        || (account.metrics.fresh(now)
+            && account.metrics.velocity.is_finite()
+            && account.metrics.velocity > 0.0)
+}
+
+pub fn interval_secs(
+    account: &crate::crew::Account,
+    settings: &crate::refresh::Settings,
+    now: i64,
+) -> u64 {
+    let base = settings.get(&account.harness).quota_secs;
+    if is_active_account(account, now) {
+        base
+    } else {
+        base.max(INACTIVE_QUOTA_SECS)
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub struct Probe {
     pub windows: Vec<QuotaWindow>,
@@ -166,7 +205,8 @@ pub async fn probe(provider: Provider, config: &Path, native: bool) -> Result<Pr
 }
 struct Cached {
     root: PathBuf,
-    checked: Instant,
+    checked: Option<Instant>,
+    checked_at_ms: i64,
     limits: Vec<crate::usage::Limit>,
     plan: Option<String>,
     confirmed: bool,
@@ -204,19 +244,127 @@ impl Cached {
         };
         Self {
             root,
-            checked: Instant::now(),
+            checked: Some(Instant::now()),
+            checked_at_ms: now,
             limits,
             plan,
             confirmed,
             error,
         }
     }
+
+    fn from_persisted(p: PersistedQuota) -> Option<Self> {
+        if p.checked_at_ms <= 0
+            || !p.root.is_absolute()
+            || (p.confirmed && p.limits.is_empty())
+            || p.limits.len() > 16
+        {
+            return None;
+        }
+        if let Some(plan) = &p.plan
+            && label(plan).is_err()
+        {
+            return None;
+        }
+        if let Some(err) = &p.error
+            && (err.len() > 256 || err.chars().any(char::is_control))
+        {
+            return None;
+        }
+        let limits_valid = p.limits.iter().all(|l| {
+            !l.local_budget
+                && l.used_pct.is_finite()
+                && (0.0..=100.0).contains(&l.used_pct)
+                && l.observed_at > 0
+                && l.observed_at <= p.checked_at_ms
+                && l.reset_at.is_none_or(|r| r > 0)
+                && !l.label.is_empty()
+                && l.label.len() <= 80
+                && !l.label.chars().any(char::is_control)
+        });
+        if !limits_valid {
+            return None;
+        }
+        Some(Self {
+            root: p.root,
+            checked: None,
+            checked_at_ms: p.checked_at_ms,
+            limits: p.limits,
+            plan: p.plan,
+            confirmed: p.confirmed,
+            error: p.error,
+        })
+    }
+
+    fn to_persisted(&self) -> PersistedQuota {
+        PersistedQuota {
+            root: self.root.clone(),
+            checked_at_ms: self.checked_at_ms,
+            limits: self.limits.clone(),
+            plan: self.plan.clone(),
+            confirmed: self.confirmed,
+            error: self.error.clone(),
+        }
+    }
+
+    fn within_interval(&self, interval_secs: u64, now: i64) -> bool {
+        if let Some(checked) = self.checked {
+            checked.elapsed() < Duration::from_secs(interval_secs)
+        } else {
+            let interval_ms = i64::try_from(interval_secs)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000);
+            self.checked_at_ms > 0
+                && self.checked_at_ms <= now
+                && now.saturating_sub(self.checked_at_ms) < interval_ms
+        }
+    }
+}
+fn allowed_root(home_canon: &Path, harness: &str, canonical_root: &Path) -> bool {
+    let relative = match harness {
+        "codex" => ".codex",
+        "claude" => ".claude",
+        "antigravity" => ".gemini/antigravity-cli",
+        "gemini" => ".gemini",
+        "grok" => ".grok",
+        "copilot" => ".copilot",
+        _ => return false,
+    };
+    canonical_root == home_canon.join(relative)
+        || canonical_root.starts_with(home_canon.join(".crew-homes"))
+        || canonical_root.parent() == Some(home_canon)
+            && canonical_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with(&format!(".{harness}-")))
 }
 #[derive(Default)]
 pub struct Collector {
     cache: BTreeMap<String, Cached>,
 }
 impl Collector {
+    /// Restore previously persisted direct-quota observations (preserving original timestamps).
+    pub fn load_persisted(&mut self, entries: BTreeMap<String, PersistedQuota>) {
+        let max_ts = crate::now_ms().saturating_add(5_000);
+        for (key, entry) in entries.into_iter().take(200) {
+            if entry.checked_at_ms > max_ts {
+                continue;
+            }
+            if let Some(cached) = Cached::from_persisted(entry) {
+                self.cache.entry(key).or_insert(cached);
+            }
+        }
+    }
+
+    /// Snapshot cached direct-quota readings for SQLite persistence across restarts.
+    pub fn export_persisted(&self) -> BTreeMap<String, PersistedQuota> {
+        self.cache
+            .iter()
+            .take(200)
+            .map(|(k, v)| (k.clone(), v.to_persisted()))
+            .collect()
+    }
+
     /// At most four native probes at once; failed reads never renew a prior limit's timestamp.
     pub async fn refresh(&mut self, snapshot: &mut crate::crew::Snapshot, home: &Path) {
         self.refresh_scheduled(snapshot, home, &Default::default(), false)
@@ -228,49 +376,45 @@ impl Collector {
         home: &Path,
         settings: &crate::refresh::Settings,
         force: bool,
-    ) {
+    ) -> bool {
+        self.refresh_scheduled_for(snapshot, home, settings, force, None)
+            .await
+    }
+    /// Returns `true` iff the internal cache changed (a probe finished or an obsolete key was evicted).
+    pub async fn refresh_scheduled_for(
+        &mut self,
+        snapshot: &mut crate::crew::Snapshot,
+        home: &Path,
+        settings: &crate::refresh::Settings,
+        force: bool,
+        only_key: Option<&str>,
+    ) -> bool {
         let now = crate::now_ms();
+        let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
         let mut jobs = tokio::task::JoinSet::new();
         for account in snapshot.accounts.iter().take(200) {
-            let harness = account.harness.as_str();
-            if ![
-                "codex",
-                "claude",
-                "antigravity",
-                "gemini",
-                "copilot",
-                "grok",
-            ]
-            .contains(&harness)
+            if let Some(target) = only_key
+                && account.key != target
             {
                 continue;
             }
+            let harness = account.harness.as_str();
             let Ok(root) = account.root.canonicalize() else {
                 continue;
             };
-            let relative = match harness {
-                "codex" => ".codex",
-                "claude" => ".claude",
-                "antigravity" => ".gemini/antigravity-cli",
-                "gemini" => ".gemini",
-                "grok" => ".grok",
-                _ => ".copilot",
-            };
-            let allowed = root == home.join(relative)
-                || root.starts_with(home.join(".crew-homes"))
-                || root.parent() == Some(home)
-                    && root
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.starts_with(&format!(".{harness}-")));
-            if !allowed {
+            if !allowed_root(&home_canon, harness, &root) {
                 continue;
             }
+            let base_interval = settings.get(harness).quota_secs;
+            let interval = interval_secs(account, settings, now);
             if self.cache.get(&account.key).is_some_and(|cached| {
-                !force
-                    && cached.root == root
-                    && cached.checked.elapsed()
-                        < Duration::from_secs(settings.get(harness).quota_secs)
+                // Failed probes use the base retry interval instead of blocking for 24h.
+                let effective = if cached.confirmed {
+                    interval
+                } else {
+                    base_interval
+                };
+                !force && cached.root == root && cached.within_interval(effective, now)
             }) {
                 continue;
             }
@@ -287,20 +431,28 @@ impl Collector {
                 (key, root, result)
             });
         }
+        let mut dirty = false;
         while let Some(Ok((key, root, result))) = jobs.join_next().await {
             let prior = self.cache.remove(&key);
             self.cache
                 .insert(key, Cached::update(root, prior, result, now));
+            dirty = true;
         }
 
-        self.cache
-            .retain(|key, _| snapshot.accounts.iter().any(|a| &a.key == key));
+        if only_key.is_none() {
+            let before = self.cache.len();
+            self.cache
+                .retain(|key, _| snapshot.accounts.iter().any(|a| &a.key == key));
+            if self.cache.len() != before {
+                dirty = true;
+            }
+        }
         for a in &mut snapshot.accounts {
-            if let Some(cached) = self
-                .cache
-                .get(&a.key)
-                .filter(|c| a.root.canonicalize().is_ok_and(|root| root == c.root))
-            {
+            if let Some(cached) = self.cache.get(&a.key).filter(|c| {
+                a.root.canonicalize().is_ok_and(|root| {
+                    root == c.root && allowed_root(&home_canon, &a.harness, &root)
+                })
+            }) {
                 if let Some(error) = &cached.error {
                     let note = format!("{} direct quota: {error}", a.harness);
                     if snapshot.notices.len() < 32 && !snapshot.notices.contains(&note) {
@@ -315,8 +467,16 @@ impl Collector {
                 a.limits = cached.limits.clone();
                 a.plan_type = cached.plan.clone();
                 a.vendor_source = SOURCE.into();
-                a.quota_status = if cached.confirmed {
-                    "fresh".into()
+                a.quota_status = if cached.confirmed && !cached.limits.is_empty() {
+                    if cached.limits.iter().all(|l| l.fresh(now)) {
+                        "fresh".into()
+                    } else if !is_active_account(a, now) {
+                        "standby_daily".into()
+                    } else {
+                        "stale".into()
+                    }
+                } else if cached.confirmed {
+                    "unavailable".into()
                 } else {
                     format!(
                         "{} · {}",
@@ -330,6 +490,7 @@ impl Collector {
                 };
             }
         }
+        dirty
     }
 }
 
@@ -357,7 +518,7 @@ mod tests {
             }),
             at,
         );
-        cached.checked = Instant::now() - Duration::from_secs(65);
+        cached.checked = Some(Instant::now() - Duration::from_secs(65));
         let checked = cached.checked;
         let mut collector = Collector::default();
         collector.cache.insert("codex:fixture".into(), cached);
@@ -366,6 +527,7 @@ mod tests {
                 key: "codex:fixture".into(),
                 id: "fixture".into(),
                 harness: "codex".into(),
+                active: true,
                 root,
                 ..Default::default()
             }],
@@ -495,5 +657,174 @@ mod tests {
             3000,
         );
         assert!(switched.limits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inactive_account_uses_daily_standby_cadence_and_persists_across_restarts() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let root = home.join(".codex-standby");
+        std::fs::create_dir(&root).unwrap();
+        let store = crate::store::Store::open(d.path().join("store")).unwrap();
+        let now = crate::now_ms();
+        let four_hours_ago = now - 4 * 3_600 * 1_000;
+
+        let mut first = Collector::default();
+        first.cache.insert(
+            "codex:standby".into(),
+            Cached {
+                root: root.clone(),
+                checked: None,
+                checked_at_ms: four_hours_ago,
+                limits: vec![crate::usage::Limit {
+                    label: "Weekly".into(),
+                    used_pct: 22.0,
+                    reset_at: Some(now + 86_400_000),
+                    observed_at: four_hours_ago,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                plan: Some("Plus".into()),
+                confirmed: true,
+                error: None,
+            },
+        );
+        store.save_quota_cache(&first.export_persisted()).unwrap();
+
+        // Simulate app restart: load persisted daily check into a fresh Collector.
+        let mut restarted = Collector::default();
+        restarted.load_persisted(store.load_quota_cache().unwrap());
+
+        let mut snapshot = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "codex:standby".into(),
+                id: "standby".into(),
+                harness: "codex".into(),
+                active: false,
+                active_sessions: 0,
+                root: root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default(); // 45s for active accounts
+        assert_eq!(
+            interval_secs(&snapshot.accounts[0], &settings, now),
+            INACTIVE_QUOTA_SECS
+        );
+
+        // Inactive account was checked 4h ago -> must NOT re-probe yet, must return dirty=false
+        // (zero idle SQLite writes), must surface standby_daily, and must NEVER mark a 4h-old limit fresh.
+        let dirty = restarted
+            .refresh_scheduled(&mut snapshot, &home, &settings, false)
+            .await;
+        assert!(!dirty);
+        let a = &snapshot.accounts[0];
+        assert_eq!(a.quota_status, "standby_daily");
+        assert_eq!(a.limits.len(), 1);
+        assert_eq!(a.limits[0].used_pct, 22.0);
+        assert_eq!(a.limits[0].observed_at, four_hours_ago);
+        assert!(!a.limits[0].fresh(now));
+
+        // Activating the account switches it back to the fast configured interval immediately.
+        snapshot.accounts[0].active = true;
+        assert_eq!(
+            interval_secs(&snapshot.accounts[0], &settings, now),
+            settings.get("codex").quota_secs
+        );
+    }
+
+    #[test]
+    fn persisted_quota_rejects_poisoned_fields_and_future_timestamps() {
+        let now = crate::now_ms();
+        let abs = std::env::temp_dir().join("trogdor-quota-test");
+        let valid_limit = |observed_at: i64| crate::usage::Limit {
+            label: "Weekly".into(),
+            used_pct: 25.0,
+            reset_at: Some(now + 86_400_000),
+            observed_at,
+            local_budget: false,
+            unconfirmed: false,
+        };
+        // Reject out-of-range percentage
+        let mut bad_pct = valid_limit(now - 10_000);
+        bad_pct.used_pct = 105.0;
+        assert!(
+            Cached::from_persisted(PersistedQuota {
+                root: abs.clone(),
+                checked_at_ms: now - 10_000,
+                limits: vec![bad_pct],
+                plan: None,
+                confirmed: true,
+                error: None,
+            })
+            .is_none()
+        );
+        // Reject time-bomb observed_at > checked_at_ms
+        assert!(
+            Cached::from_persisted(PersistedQuota {
+                root: abs.clone(),
+                checked_at_ms: now - 10_000,
+                limits: vec![valid_limit(now + 30_000)],
+                plan: None,
+                confirmed: true,
+                error: None,
+            })
+            .is_none()
+        );
+        // Reject confirmed with empty limits
+        assert!(
+            Cached::from_persisted(PersistedQuota {
+                root: abs.clone(),
+                checked_at_ms: now - 10_000,
+                limits: vec![],
+                plan: None,
+                confirmed: true,
+                error: None,
+            })
+            .is_none()
+        );
+        // Reject local_budget=true and control chars in label
+        let mut local_l = valid_limit(now - 10_000);
+        local_l.local_budget = true;
+        assert!(
+            Cached::from_persisted(PersistedQuota {
+                root: abs.clone(),
+                checked_at_ms: now - 10_000,
+                limits: vec![local_l],
+                plan: None,
+                confirmed: true,
+                error: None,
+            })
+            .is_none()
+        );
+        // Reject relative path
+        assert!(
+            Cached::from_persisted(PersistedQuota {
+                root: PathBuf::from("relative/path"),
+                checked_at_ms: now - 10_000,
+                limits: vec![valid_limit(now - 10_000)],
+                plan: None,
+                confirmed: true,
+                error: None,
+            })
+            .is_none()
+        );
+        // load_persisted rejects future checked_at_ms
+        let mut collector = Collector::default();
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "codex:future".into(),
+            PersistedQuota {
+                root: abs.clone(),
+                checked_at_ms: now + 60_000,
+                limits: vec![valid_limit(now + 60_000)],
+                plan: None,
+                confirmed: true,
+                error: None,
+            },
+        );
+        collector.load_persisted(entries);
+        assert!(collector.export_persisted().is_empty());
     }
 }

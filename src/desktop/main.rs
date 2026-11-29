@@ -98,6 +98,7 @@ enum CaptureCrewStatus {
 enum CaptureView {
     Providers,
     Settings,
+    SettingsAbout,
     Usage,
     UsageModels,
     Dashboard,
@@ -134,6 +135,7 @@ enum Message {
     ),
     OpenRouterLoaded(trogdor::openrouter::Overview),
     QuotasLoaded(Result<trogdor::crew::Snapshot, String>),
+    CheckAccountQuota(String),
     OpenRouterModelSelected(accounts::ModelChoice),
     AccountTab(accounts::Detail),
     RemoveAccount(String),
@@ -147,8 +149,8 @@ enum Message {
     RoutingChanged(Result<std::sync::Arc<routing::Transition>, String>),
     CrewAvailability(trogdor::crew::Availability),
     MusicEnabled(bool),
-    SettingsMusic(bool),
-    SettingsRefresh,
+    SettingsTab(settings::SettingsTab),
+    CopyHomestarUrl,
     RefreshProvider(String),
     RefreshUsage(String),
     RefreshQuota(String),
@@ -247,8 +249,7 @@ struct App {
     music: MusicPreferences,
     fire: FirePreferences,
     fire_draft: [String; 4],
-    settings_music: bool,
-    settings_refresh: bool,
+    settings_tab: settings::SettingsTab,
     refresh: refresh::Settings,
     refresh_provider: String,
     refresh_usage: String,
@@ -529,6 +530,13 @@ impl App {
             .then(|| crew_candidate.clone())
             .flatten();
         let embedded = None;
+        let mut collector = trogdor::quota::Collector::default();
+        if !args.demo
+            && !capture
+            && let Ok(persisted) = store.load_quota_cache()
+        {
+            collector.load_persisted(persisted);
+        }
         let mut app = Self {
             mode,
             crew_candidate,
@@ -540,8 +548,13 @@ impl App {
             music: preferences.music,
             fire: preferences.fire,
             fire_draft: preferences.fire.thresholds.map(|n| n.to_string()),
-            settings_music: false,
-            settings_refresh: args.capture_refresh_provider.is_some(),
+            settings_tab: if args.capture_refresh_provider.is_some() {
+                settings::SettingsTab::Refresh
+            } else if matches!(args.capture_view, Some(CaptureView::SettingsAbout)) {
+                settings::SettingsTab::About
+            } else {
+                settings::SettingsTab::Appearance
+            },
             refresh_provider: "claude".into(),
             refresh_usage: preferences.refresh.get("claude").usage_secs.to_string(),
             refresh_quota: preferences.refresh.get("claude").quota_secs.to_string(),
@@ -557,7 +570,7 @@ impl App {
             },
             crew_locations,
             crew_observer: Default::default(),
-            quota_collector: Default::default(),
+            quota_collector: std::sync::Arc::new(tokio::sync::Mutex::new(collector)),
             crew_snapshot: None,
             crew_inventory: None,
             private_inventory: None,
@@ -857,6 +870,9 @@ impl App {
                     Err(error) => self.error = Some(error),
                 }
             }
+            Message::CheckAccountQuota(key) => {
+                return self.load_account_quota(key);
+            }
             Message::OpenRouterLoaded(s) => {
                 self.openrouter_polling = false;
                 self.openrouter_models.refresh(&s.models);
@@ -949,11 +965,13 @@ impl App {
                     }
                 }
             }
-            Message::SettingsMusic(v) => {
-                self.settings_music = v;
-                self.settings_refresh = false;
+            Message::SettingsTab(tab) => {
+                self.settings_tab = tab;
             }
-            Message::SettingsRefresh => self.settings_refresh = true,
+            Message::CopyHomestarUrl => {
+                self.notice = Some("Copied https://homestarrunner.com to clipboard.".into());
+                return iced::clipboard::write("https://homestarrunner.com".to_string());
+            }
             Message::RefreshProvider(p) => self.edit_refresh_provider(p),
             Message::RefreshUsage(v) => self.refresh_usage = v,
             Message::RefreshQuota(v) => self.refresh_quota = v,
@@ -1091,6 +1109,10 @@ impl App {
                                 CaptureView::Providers => Page::Providers,
                                 CaptureView::Policy | CaptureView::Routing => Page::Routing,
                                 CaptureView::Settings => Page::Settings,
+                                CaptureView::SettingsAbout => {
+                                    self.settings_tab = settings::SettingsTab::About;
+                                    Page::Settings
+                                }
                                 CaptureView::Activity => Page::Activity,
                                 CaptureView::Inspector
                                 | CaptureView::BudgetEditor
@@ -1700,6 +1722,10 @@ impl App {
                                     self.usage_detail = monitoring::Detail::Routing;
                                 }
                                 CaptureView::Settings => self.page = Page::Settings,
+                                CaptureView::SettingsAbout => {
+                                    self.page = Page::Settings;
+                                    self.settings_tab = settings::SettingsTab::About;
+                                }
                                 CaptureView::Inspector | CaptureView::BudgetEditor => {
                                     self.inspected = self
                                         .snapshot

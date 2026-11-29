@@ -54,7 +54,8 @@ impl Store {
           CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, body TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS removed_accounts(key TEXT PRIMARY KEY);")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS conversation_handoffs(id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, body TEXT NOT NULL);
-          CREATE INDEX IF NOT EXISTS conversation_handoffs_recent ON conversation_handoffs(at_ms DESC, id DESC);")?;
+          CREATE INDEX IF NOT EXISTS conversation_handoffs_recent ON conversation_handoffs(at_ms DESC, id DESC);
+          CREATE TABLE IF NOT EXISTS quota_cache(account_key TEXT PRIMARY KEY, body TEXT NOT NULL);")?;
         let has_auth: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='authenticated')",
             [],
@@ -183,6 +184,50 @@ impl Store {
             "INSERT INTO metadata(name,value) VALUES('desktop-preferences',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
             [serde_json::to_string(preferences)?],
         )?;
+        Ok(())
+    }
+    pub fn load_quota_cache(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, crate::quota::PersistedQuota>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT substr(account_key, 1, 257), substr(body, 1, 16385) FROM quota_cache ORDER BY account_key LIMIT 200",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let Ok((key, raw)) = row else {
+                continue;
+            };
+            if raw.len() > 16384 || key.is_empty() || key.len() > 256 {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<crate::quota::PersistedQuota>(&raw) {
+                out.insert(key, entry);
+            }
+        }
+        Ok(out)
+    }
+    pub fn save_quota_cache(
+        &self,
+        cache: &std::collections::BTreeMap<String, crate::quota::PersistedQuota>,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM quota_cache", [])?;
+        for (key, entry) in cache.iter().take(200) {
+            if key.is_empty() || key.len() > 256 {
+                continue;
+            }
+            let body = serde_json::to_string(entry)?;
+            if body.len() <= 16384 {
+                tx.execute(
+                    "INSERT INTO quota_cache(account_key, body) VALUES(?1, ?2)",
+                    params![key, body],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn mark_demo(&self) -> Result<()> {

@@ -31,7 +31,7 @@ fn sanitize_intensity(v: f32) -> f32 {
 
 fn sanitize_time(t: f32) -> f32 {
     if t.is_finite() {
-        t.rem_euclid(3600.0)
+        t.rem_euclid(600.0)
     } else {
         0.0
     }
@@ -51,12 +51,12 @@ impl Flame {
             time: sanitize_time(self.time),
             intensity: sanitize_intensity(self.intensity),
             width: if bounds.width.is_finite() {
-                bounds.width.max(1.0)
+                bounds.width.clamp(1.0, 16384.0)
             } else {
                 1.0
             },
             height: if bounds.height.is_finite() {
-                bounds.height.max(1.0)
+                bounds.height.clamp(1.0, 16384.0)
             } else {
                 1.0
             },
@@ -220,16 +220,17 @@ mod tests {
         )));
 
         let active = Flame {
-            time: 7205.5,
+            time: 1205.5,
             intensity: 1.5,
             theme: DesktopTheme::Graphite,
         };
         let u2 = active.uniform(
-            Rectangle::new(iced::Point::ORIGIN, iced::Size::new(116.0, 52.0)),
+            Rectangle::new(iced::Point::ORIGIN, iced::Size::new(1e20, 52.0)),
             false,
         );
         assert!((u2.time - 5.5).abs() < 1e-4);
         assert_eq!(u2.intensity, 1.0);
+        assert_eq!(u2.width, 16384.0);
         assert!(active.should_draw(Rectangle::new(
             iced::Point::ORIGIN,
             iced::Size::new(116.0, 52.0),

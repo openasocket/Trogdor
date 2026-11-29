@@ -333,6 +333,18 @@ impl App {
                     ..c
                 },
             )
+        } else if let Some(note) = &self.notice {
+            row![
+                hint(compact(note, 100), note, Colors { ink: c.accent, ..c },),
+                Space::new().width(Fill),
+                button("Dismiss")
+                    .padding([3, 10])
+                    .style(secondary)
+                    .on_press(Message::Dismiss),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
         } else if let Some(s) = snap {
             let text = format!(
                 "Read-only · {} source files · {}ms scan · {}",
@@ -970,54 +982,51 @@ impl App {
             };
             let fire_time = if self.motion { self.elapsed } else { 2.7 };
             let stage = fire_stage_name(fire_intensity, pace_fresh);
-            let pace_card = sub_card(
+            let stage_pill = container(text(stage).size(11).color(
+                if pace_fresh && fire_intensity > 0.01 {
+                    c.accent
+                } else {
+                    c.muted
+                },
+            ))
+            .padding([2, 7])
+            .style(move |_| container::Style {
+                background: Some(c.surface.into()),
+                border: Border {
+                    width: 1.,
+                    color: c.line,
+                    radius: 5.into(),
+                },
+                ..Default::default()
+            });
+            let pace_overlay = container(
                 column![
                     row![
-                        column![
-                            text("15-MIN PACE").size(10).color(c.muted),
-                            row![
-                                text(if pace_fresh {
-                                    rate(pace_velocity)
-                                } else {
-                                    "—".into()
-                                })
-                                .size(30)
-                                .font(Font::MONOSPACE),
-                                text("tok/m").size(11).color(c.muted)
-                            ]
-                            .spacing(5)
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(2)
-                        .width(Fill),
-                        shader(flame::Flame {
-                            time: fire_time,
-                            intensity: fire_intensity,
-                            theme: self.theme,
-                        })
-                        .width(116)
-                        .height(52),
+                        text("15-MIN PACE").size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        stage_pill,
                     ]
-                    .spacing(6)
                     .align_y(Alignment::Center),
                     row![
                         text(if pace_fresh {
-                            format!("{pace_tps:.1} tok/s · 5m avg")
+                            rate(pace_velocity)
                         } else {
-                            "Stale · refresh needed".into()
+                            "—".into()
                         })
-                        .size(11)
-                        .color(c.muted),
-                        Space::new().width(Fill),
-                        text(stage)
-                            .size(11)
-                            .color(if pace_fresh && fire_intensity > 0.01 {
-                                c.accent
-                            } else {
-                                c.muted
-                            }),
+                        .size(30)
+                        .font(Font::MONOSPACE),
+                        text("tok/m").size(11).color(c.muted)
                     ]
+                    .spacing(5)
                     .align_y(Alignment::Center),
+                    Space::new().height(Fill),
+                    text(if pace_fresh {
+                        format!("{pace_tps:.1} tok/s · 5m avg")
+                    } else {
+                        "Stale · refresh needed".into()
+                    })
+                    .size(11)
+                    .color(c.muted),
                     text(format!(
                         "Last active: {} · 5h: {}",
                         m.last_activity.map_or("None".into(), |t| age(t, now)),
@@ -1026,10 +1035,36 @@ impl App {
                     .size(10)
                     .color(c.muted),
                 ]
-                .spacing(5),
-                c,
+                .spacing(4),
             )
-            .width(Fill);
+            .padding(10)
+            .width(Fill)
+            .height(114);
+            let pace_card = container(
+                stack![
+                    shader(flame::Flame {
+                        time: fire_time,
+                        intensity: fire_intensity,
+                        theme: self.theme,
+                    })
+                    .width(Fill)
+                    .height(114),
+                    pace_overlay,
+                ]
+                .width(Fill)
+                .height(114),
+            )
+            .clip(true)
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(c.raised.into()),
+                border: Border {
+                    width: 1.,
+                    color: c.line,
+                    radius: 8.into(),
+                },
+                ..Default::default()
+            });
 
             detail = detail.push(pace_card).push(self.composition(m, c)).push(
                 text(format!(

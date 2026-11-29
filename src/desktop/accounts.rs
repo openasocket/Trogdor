@@ -230,22 +230,35 @@ fn capacity_card<'a>(
     fresh: bool,
     c: Colors,
 ) -> Element<'a, Message> {
+    capacity_card_with_badge(title, used, value, None, legend, footer, fresh, c)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capacity_card_with_badge<'a>(
+    title: &str,
+    used: Option<f64>,
+    value: String,
+    badge: Option<&'static str>,
+    legend: String,
+    footer: String,
+    fresh: bool,
+    c: Colors,
+) -> Element<'a, Message> {
+    let badge_text = badge.unwrap_or(if used.is_none() && fresh {
+        "No percentage"
+    } else if used.is_none() {
+        "Unavailable"
+    } else if fresh {
+        "Current"
+    } else {
+        "Last known"
+    });
     container(
         column![
             text(title.to_owned()).size(14),
             row![
                 text(value).size(24).width(Fill),
-                text(if used.is_none() && fresh {
-                    "No percentage"
-                } else if used.is_none() {
-                    "Unavailable"
-                } else if fresh {
-                    "Current"
-                } else {
-                    "Last known"
-                })
-                .size(11)
-                .color(c.muted)
+                text(badge_text).size(11).color(c.muted)
             ]
             .align_y(Alignment::Center)
             .spacing(8),
@@ -301,16 +314,18 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
     for chunk in windows.chunks(2) {
         let mut line = row![].spacing(12);
         for (label, limit) in chunk {
-            let (used, value, legend, footer, fresh) = match limit {
+            let (used, value, badge, legend, footer, fresh) = match limit {
                 Some(l) => {
                     let fresh = l.fresh(now);
+                    let standby = !fresh && !l.unconfirmed && a.quota_status == "standby_daily";
                     (
                         Some(l.used_pct),
-                        if fresh {
+                        if fresh || standby {
                             format!("{:.1}% remaining", 100. - l.used_pct)
                         } else {
                             "Refresh needed".into()
                         },
+                        standby.then_some("Standby · daily"),
                         format!(
                             "{:.1}% used{}",
                             l.used_pct,
@@ -318,6 +333,8 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
                                 " · your local budget"
                             } else if fresh {
                                 " · filled portion"
+                            } else if standby {
+                                " · daily standby check (refresh before routing)"
                             } else {
                                 " · last report, not verified capacity"
                             }
@@ -333,6 +350,7 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
                 None => (
                     None,
                     "Not available".into(),
+                    None,
                     "No reported allowance to plot".into(),
                     if a.quota_status == "fresh" {
                         format!("{} did not return this window", provider_name(&a.harness))
@@ -342,7 +360,9 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
                     false,
                 ),
             };
-            line = line.push(capacity_card(label, used, value, legend, footer, fresh, c));
+            line = line.push(capacity_card_with_badge(
+                label, used, value, badge, legend, footer, fresh, c,
+            ));
         }
         if chunk.len() == 1 {
             line = line.push(Space::new().width(Fill));
@@ -353,6 +373,12 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
 }
 impl App {
     pub(super) fn load_quotas(&mut self, force: bool) -> Task<Message> {
+        self.load_quotas_for(force, None)
+    }
+    pub(super) fn load_account_quota(&mut self, key: String) -> Task<Message> {
+        self.load_quotas_for(true, Some(key))
+    }
+    fn load_quotas_for(&mut self, force: bool, only_key: Option<String>) -> Task<Message> {
         if self.quota_polling
             || self.args.demo
             || (self.args.capture.is_some() && !self.args.capture_live_quotas)
@@ -369,13 +395,27 @@ impl App {
         let home = locations.home.clone();
         let settings = self.refresh.clone();
         let collector = self.quota_collector.clone();
+        let persist_store =
+            (!self.args.demo && self.args.capture.is_none()).then(|| self.store.clone());
         Task::perform(
             async move {
-                collector
-                    .lock()
-                    .await
-                    .refresh_scheduled(&mut snapshot, &home, &settings, force)
-                    .await;
+                let persisted = {
+                    let mut guard = collector.lock().await;
+                    let dirty = guard
+                        .refresh_scheduled_for(
+                            &mut snapshot,
+                            &home,
+                            &settings,
+                            force,
+                            only_key.as_deref(),
+                        )
+                        .await;
+                    (dirty && persist_store.is_some()).then(|| guard.export_persisted())
+                };
+                if let (Some(store), Some(cache)) = (persist_store, persisted) {
+                    let _ =
+                        tokio::task::spawn_blocking(move || store.save_quota_cache(&cache)).await;
+                }
                 Ok(snapshot)
             },
             Message::QuotasLoaded,
@@ -1296,7 +1336,7 @@ impl App {
             }
             Detail::Limits => {
                 body = column![quota_cards(a, c)].spacing(12);
-                body = body.push(
+                let mut plan_row = row![
                     text(format!(
                         "Plan: {} · {}",
                         a.plan_type.as_deref().unwrap_or("Not reported"),
@@ -1307,8 +1347,27 @@ impl App {
                         }
                     ))
                     .size(12)
-                    .color(c.muted),
-                );
+                    .color(c.muted)
+                    .width(Fill)
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+                if owner {
+                    plan_row = plan_row.push(
+                        button(if self.quota_polling {
+                            "Checking…"
+                        } else {
+                            "Check quota now"
+                        })
+                        .style(secondary)
+                        .padding([6, 12])
+                        .on_press_maybe(
+                            (!self.quota_polling)
+                                .then(|| Message::CheckAccountQuota(a.key.clone())),
+                        ),
+                    );
+                }
+                body = body.push(plan_row);
                 if !a.quota_status.is_empty() {
                     body = body.push(text(quota_state(a)).size(12).color(c.muted));
                 }
@@ -1328,10 +1387,13 @@ impl App {
                         c,
                     ));
                 }
-                if !a
-                    .limits
-                    .iter()
-                    .any(|l| !l.local_budget && l.fresh(now_ms()))
+                let healthy_standby = a.quota_status == "standby_daily"
+                    && a.limits.iter().any(|l| !l.local_budget && !l.unconfirmed);
+                if !healthy_standby
+                    && !a
+                        .limits
+                        .iter()
+                        .any(|l| !l.local_budget && l.fresh(now_ms()))
                 {
                     body=body.push(text(if !owner {"This private profile has no verified provider quota. Its original native account appears as a separate tile; sign in to this private profile before routing with it."}else{"Check this account's native sign-in and refresh. Token burn does not establish remaining subscription allowance."}).size(13).color(c.muted));
                     if !owner {
@@ -1453,6 +1515,9 @@ impl App {
 fn quota_state(a: &crew::Account) -> &'static str {
     match a.quota_status.as_str() {
         "fresh" => "Provider quota received; each window shows its observation age.",
+        "standby_daily" => {
+            "Inactive standby account (checked once per day). Shows overage readiness; run Check quota now or activate before automatic routing."
+        }
         state if state.starts_with("stale") => {
             "Latest quota refresh failed. Previous windows are retained as stale."
         }
@@ -1474,6 +1539,10 @@ pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
     }
     let stale = limits.iter().any(|l| !l.fresh(now));
     let peak = limits.iter().map(|l| l.used_pct).fold(0.0, f64::max);
+    if stale && a.quota_status == "standby_daily" {
+        let newest = limits.iter().map(|l| l.observed_at).max().unwrap_or(0);
+        return format!("Standby {:.0}% used · {}", peak, age(newest, now));
+    }
     format!(
         "Quota {:.0}% peak · {}",
         peak,

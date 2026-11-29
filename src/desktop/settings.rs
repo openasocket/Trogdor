@@ -1,9 +1,19 @@
 use super::*;
 use appearance::{panel, primary, secondary};
 use iced::{
-    Fill,
-    widget::{Space, button, checkbox, column, pick_list, row, slider, text, text_input},
+    Alignment, Border, Fill, Font,
+    widget::{
+        Space, button, checkbox, column, container, image, pick_list, row, slider, text, text_input,
+    },
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsTab {
+    Appearance,
+    Music,
+    Refresh,
+    About,
+}
 
 impl App {
     pub(super) fn edit_refresh_provider(&mut self, provider: String) {
@@ -139,12 +149,12 @@ impl App {
             text(format!("{} · applied intervals", appearance::provider_name(&self.refresh_provider))).size(15).color(c.accent),
             text(format!("Local usage interval: {} s", active.usage_secs)).size(14),
             text(if no_probe { "Quota checks: unavailable".into() } else { format!("Quota/API interval: {} s", active.quota_secs) }).size(14),
-            text("Local usage keeps updating during quota/API checks. Running checks finish normally; at most four native probes run at once.").size(13).color(c.muted),
-            text("Slower polling leaves older readings on screen. Observation ages and routing freshness limits stay unchanged; stale quota cannot authorize a handoff.").size(13).color(c.muted),
-            text("Refresh on an account or provider page checks now, without waiting for the timer. These settings only control Trogdor; Crew’s own refresh rates are unchanged.").size(13).color(c.muted),
+            text("Active accounts use these intervals; inactive standby accounts run a read-only check once per day (saved across restarts) to show overage readiness without aggressive polling.").size(13).color(c.muted),
+            text("Slower polling and daily standby checks keep their original observation timestamps; stale quota still cannot authorize automatic routing without a fresh check.").size(13).color(c.muted),
+            text("Use Check quota now on any standby account, or Refresh, to check immediately without waiting for the timer. Crew’s own refresh rates are unchanged.").size(13).color(c.muted),
             Space::new().height(Fill),
             text(if self.preferences_saving { "Saving preferences…" } else { "Save provider rates keeps these intervals for the next launch." }).size(12).color(c.muted),
-        ].spacing(12);
+        ].spacing(8);
         row![
             panel(controls, c).width(Fill).height(Fill),
             panel(summary, c).width(Fill).height(Fill)
@@ -256,48 +266,183 @@ impl App {
         }
         fire = fire.push(text(valid.as_ref().err().map(String::as_str).unwrap_or("Intensity rises smoothly between stages. Full fire begins at the final threshold.").to_owned()).size(12).color(if valid.is_ok() { c.muted } else { c.negative }))
             .push(button("Save fire stages").style(primary).padding(10).on_press_maybe((valid.is_ok() && !self.preferences_saving).then_some(Message::SaveFire)));
-        let left: Element<'_, Message> = if self.settings_music {
-            sound.into()
-        } else {
-            fire.into()
-        };
-        let content: Element<'_, Message> = if self.settings_refresh {
-            self.refresh_view()
-        } else {
+        let about_view = || -> Element<'_, Message> {
+            let tribute_card = container(
+                column![
+                    text("In honor of QZW, RIP Homie.").size(18).color(c.accent),
+                    text("\"Cookie fall on floor, same time pick up!\"")
+                        .size(15)
+                        .font(Font::MONOSPACE)
+                        .color(c.ink),
+                ]
+                .spacing(8),
+            )
+            .padding([14, 16])
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(c.raised.into()),
+                border: Border {
+                    width: 1.5,
+                    color: c.accent,
+                    radius: 8.into(),
+                },
+                ..Default::default()
+            });
+
+            let left_col = column![
+                row![
+                    image(self.wordmark.clone()).width(64).height(64),
+                    column![
+                        text("TROGDOR").size(24).font(Font::MONOSPACE),
+                        text(format!(
+                            "Burninating the tokens · v{}",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .size(12)
+                        .color(c.accent),
+                        text("Consummate V's. One beefy arm. Zero credential tampering.")
+                            .size(11)
+                            .color(c.muted),
+                    ]
+                    .spacing(3),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+                text("Why Trogdor?").size(16),
+                text(
+                    "We chose this visual and name to honor a friend who passed some time ago. \
+                     He was a huge fan of Homestar Runner and Trogdor — the kind of friend whose \
+                     humor, energy, and one-liners stay with you forever.",
+                )
+                .size(13)
+                .color(c.muted),
+                tribute_card,
+                Space::new().height(Fill),
+                text("Keep the fire burning — and burninate responsibly.")
+                    .size(12)
+                    .color(c.muted),
+            ]
+            .spacing(14);
+
+            let support_item = |title: &'static str, detail: &'static str| {
+                container(
+                    column![
+                        text(title).size(13).color(c.ink),
+                        text(detail).size(12).color(c.muted),
+                    ]
+                    .spacing(3),
+                )
+                .padding([9, 12])
+                .width(Fill)
+                .style(move |_| container::Style {
+                    background: Some(c.background.into()),
+                    border: Border {
+                        width: 0.,
+                        color: iced::Color::TRANSPARENT,
+                        radius: 6.into(),
+                    },
+                    ..Default::default()
+                })
+            };
+
+            let right_col = column![
+                text("Support Homestar Runner").size(20),
+                text(
+                    "If Trogdor brings a grin to your terminal, please support Homestar Runner \
+                     and keep the spirit alive:",
+                )
+                .size(13)
+                .color(c.muted),
+                support_item(
+                    "Buy some merch",
+                    "Grab a shirt, hoodie, or classic Trogdor gear from their official shop.",
+                ),
+                support_item(
+                    "Watch their videos",
+                    "Queue up classic Strong Bad Emails, toons, and shorts.",
+                ),
+                support_item(
+                    "Play their games",
+                    "Fire up Trogdor!, Peasant's Quest, and the arcade classics.",
+                ),
+                row![
+                    container(
+                        text("https://homestarrunner.com")
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .color(c.accent),
+                    )
+                    .padding([9, 12])
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(c.raised.into()),
+                        border: Border {
+                            width: 1.,
+                            color: c.line,
+                            radius: 6.into(),
+                        },
+                        ..Default::default()
+                    }),
+                    button("Copy link")
+                        .padding([9, 14])
+                        .style(primary)
+                        .on_press(Message::CopyHomestarUrl),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                Space::new().height(Fill),
+                text("Local-first monitoring & routing · read-only credential observation.")
+                    .size(11)
+                    .color(c.muted),
+            ]
+            .spacing(10);
+
             row![
-                panel(left, c).width(Fill).height(Fill),
-                panel(appearance, c).width(Fill).height(Fill)
+                panel(left_col, c).width(Fill).height(Fill),
+                panel(right_col, c).width(Fill).height(Fill),
             ]
             .spacing(14)
             .height(Fill)
             .into()
         };
+
+        let content: Element<'_, Message> = match self.settings_tab {
+            SettingsTab::Refresh => self.refresh_view(),
+            SettingsTab::About => about_view(),
+            SettingsTab::Music => row![
+                panel(sound, c).width(Fill).height(Fill),
+                panel(appearance, c).width(Fill).height(Fill)
+            ]
+            .spacing(14)
+            .height(Fill)
+            .into(),
+            SettingsTab::Appearance => row![
+                panel(fire, c).width(Fill).height(Fill),
+                panel(appearance, c).width(Fill).height(Fill)
+            ]
+            .spacing(14)
+            .height(Fill)
+            .into(),
+        };
+        let tab_button = |label: &'static str, tab: SettingsTab| {
+            let active = self.settings_tab == tab;
+            button(label)
+                .padding(10)
+                .style(move |t, s| {
+                    if active {
+                        primary(t, s)
+                    } else {
+                        secondary(t, s)
+                    }
+                })
+                .on_press(Message::SettingsTab(tab))
+        };
         column![
             row![
-                button("Appearance & fire")
-                    .padding(10)
-                    .style(if self.settings_music || self.settings_refresh {
-                        secondary
-                    } else {
-                        primary
-                    })
-                    .on_press(Message::SettingsMusic(false)),
-                button("Music")
-                    .padding(10)
-                    .style(if self.settings_music && !self.settings_refresh {
-                        primary
-                    } else {
-                        secondary
-                    })
-                    .on_press(Message::SettingsMusic(true)),
-                button("Refresh rates")
-                    .padding(10)
-                    .style(if self.settings_refresh {
-                        primary
-                    } else {
-                        secondary
-                    })
-                    .on_press(Message::SettingsRefresh)
+                tab_button("Appearance & fire", SettingsTab::Appearance),
+                tab_button("Music", SettingsTab::Music),
+                tab_button("Refresh rates", SettingsTab::Refresh),
+                tab_button("About", SettingsTab::About),
             ]
             .spacing(8),
             content
