@@ -130,14 +130,21 @@ pub(crate) fn executable_named(name: &str) -> Result<PathBuf> {
     if let Some(home) = directories_next::BaseDirs::new() {
         dirs.extend([
             home.home_dir().join(".local/bin"),
+            home.home_dir().join(".cargo/bin"),
             home.home_dir().join(".grok/bin"),
         ]);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Microsoft/WinGet/Links"));
     }
     #[cfg(unix)]
     dirs.extend([
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
     ]);
+    #[cfg(target_os = "linux")]
+    dirs.push(PathBuf::from("/snap/bin"));
     for dir in dirs {
         if !dir.is_absolute() {
             continue;

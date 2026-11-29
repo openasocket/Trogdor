@@ -53,7 +53,7 @@ impl Availability {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 fn is_crew_executable(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|s| s.to_str()),
@@ -106,7 +106,50 @@ fn running_process() -> Option<bool> {
     }
     Some(false)
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn running_process() -> Option<bool> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return None;
+    }
+    struct Guard(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = Guard(snap);
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
+        return None;
+    }
+    for _ in 0..8192 {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        if is_crew_executable(Path::new(&name)) {
+            return Some(true);
+        }
+        if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+            return Some(false);
+        }
+    }
+    None
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn running_process() -> Option<bool> {
     None
 }

@@ -4,8 +4,6 @@ mod appearance;
 mod flame;
 mod icon;
 mod layout;
-// Projection types are used by the macOS popover and portable projection tests.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod menu;
 mod monitoring;
 mod music;
@@ -13,6 +11,7 @@ mod providers;
 mod routing;
 mod settings;
 mod setup;
+mod status_window;
 mod views;
 use clap::Parser;
 use iced::{Element, Subscription, Task, widget::text_editor};
@@ -107,6 +106,7 @@ enum CaptureView {
     Accounts,
     Routing,
     Conversation,
+    StatusPanel,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -209,6 +209,9 @@ enum Message {
     Frame,
     Icon,
     MenuTick,
+    TrayAction(menu::Action),
+    TrayPage(usize),
+    CloseTrayPanel,
     NextRoutes(u64, Result<menu::NextRoutes, String>),
     Loaded(u64, Result<Snapshot, String>),
     Finished(Result<String, String>),
@@ -225,7 +228,7 @@ enum Message {
     Login(String),
     Launch(String),
     Motion(bool),
-    Event(iced::Event),
+    Event(iced::window::Id, iced::Event),
     Capture,
     LayoutChecked(Result<(), String>),
     Captured(iced::window::Screenshot),
@@ -279,6 +282,10 @@ struct App {
     usage_account: String,
     usage_detail: monitoring::Detail,
     dock_heat: Option<u8>,
+    main_window: iced::window::Id,
+    tray_window: Option<iced::window::Id>,
+    tray_page: usize,
+    capture_status_panel: bool,
     next_routes: Option<menu::NextRoutes>,
     routes_polling: bool,
     route_warning_keys: std::collections::BTreeSet<String>,
@@ -330,6 +337,58 @@ enum Pending {
     Budget,
     Save,
 }
+fn main_window_settings(args: &Args) -> iced::window::Settings {
+    let hidden = args.capture.is_some();
+    let status_capture = matches!(args.capture_view, Some(CaptureView::StatusPanel));
+    let size = if status_capture {
+        iced::Size::new(480., 680.)
+    } else if hidden {
+        iced::Size::new(args.capture_width as f32, args.capture_height as f32)
+    } else {
+        iced::Size::new(1100., 720.)
+    };
+    iced::window::Settings {
+        size,
+        min_size: Some(if status_capture {
+            iced::Size::new(480., 680.)
+        } else {
+            iced::Size::new(980., 640.)
+        }),
+        visible: !hidden,
+        exit_on_close_request: false,
+        icon: iced::window::icon::from_rgba(icon::pixels(0., 0.), 128, 128).ok(),
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: "dev.trogdor.Trogdor".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn tray_panel_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: iced::Size::new(480., 680.),
+        resizable: false,
+        decorations: false,
+        level: iced::window::Level::AlwaysOnTop,
+        exit_on_close_request: false,
+        icon: iced::window::icon::from_rgba(icon::pixels(0., 0.), 128, 128).ok(),
+        #[cfg(target_os = "windows")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            skip_taskbar: true,
+            corner_preference: iced::window::settings::CornerPreference::Round,
+            ..Default::default()
+        },
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: "dev.trogdor.Trogdor".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
     if let Some(command) = args.command.take() {
@@ -365,36 +424,56 @@ fn main() -> anyhow::Result<()> {
     if hidden {
         icon::prepare_capture();
     }
-    let size = if hidden {
-        iced::Size::new(args.capture_width as f32, args.capture_height as f32)
-    } else {
-        iced::Size::new(1100., 720.)
-    };
-    iced::application(
+    iced::daemon(
         move || App::new(store.clone(), args.clone()),
         App::update,
-        App::view,
+        App::window_view,
     )
-    .title("Trogdor · Account control")
+    .title(App::window_title)
     .settings(iced::Settings {
         default_text_size: 14.into(),
         ..Default::default()
     })
-    .theme(|app: &App| appearance::theme(app.theme))
+    .theme(|app: &App, _| appearance::theme(app.theme))
     .subscription(App::subscription)
-    .window(iced::window::Settings {
-        size,
-        min_size: Some(iced::Size::new(980., 640.)),
-        visible: !hidden,
-        icon: iced::window::icon::from_rgba(icon::pixels(0., 0.), 128, 128).ok(),
-        ..Default::default()
-    })
     .run()?;
+    menu::shutdown();
     Ok(())
 }
 impl App {
+    fn window_title(&self, id: iced::window::Id) -> String {
+        if self.tray_window == Some(id) || self.capture_status_panel {
+            "Trogdor · Status".into()
+        } else {
+            "Trogdor · Account control".into()
+        }
+    }
+    fn window_view(&self, id: iced::window::Id) -> Element<'_, Message> {
+        if self.tray_window == Some(id) || self.capture_status_panel {
+            self.status_panel_view()
+        } else {
+            self.view()
+        }
+    }
+    fn toggle_tray_panel(&mut self) -> Task<Message> {
+        if let Some(id) = self.tray_window.take() {
+            return iced::window::close(id);
+        }
+        let (id, open) = iced::window::open(tray_panel_settings());
+        self.tray_window = Some(id);
+        Task::batch([open.discard(), iced::window::gain_focus(id)])
+    }
+    fn close_tray_panel(&mut self) -> Task<Message> {
+        if let Some(id) = self.tray_window.take() {
+            iced::window::close(id)
+        } else {
+            Task::none()
+        }
+    }
     fn new(store: Store, args: Args) -> (Self, Task<Message>) {
         let capture = args.capture.is_some();
+        let capture_status_panel = matches!(args.capture_view, Some(CaptureView::StatusPanel));
+        let (main_window, open_window) = iced::window::open(main_window_settings(&args));
         let (preferences, mut preference_error) = match store.desktop_preferences() {
             Ok(p) => (p, None),
             Err(_) => (
@@ -511,6 +590,10 @@ impl App {
             usage_account: "All accounts".into(),
             usage_detail: monitoring::Detail::Usage,
             dock_heat: None,
+            main_window,
+            tray_window: None,
+            tray_page: 0,
+            capture_status_panel,
             next_routes: None,
             routes_polling: false,
             route_warning_keys: Default::default(),
@@ -616,6 +699,7 @@ impl App {
         (
             app,
             Task::batch([
+                open_window.discard(),
                 load,
                 capture,
                 monitor,
@@ -695,8 +779,11 @@ impl App {
                     | Message::Frame
                     | Message::Icon
                     | Message::MenuTick
+                    | Message::TrayAction(_)
+                    | Message::TrayPage(_)
+                    | Message::CloseTrayPanel
                     | Message::NextRoutes(_, _)
-                    | Message::Event(_)
+                    | Message::Event(_, _)
                     | Message::Navigate(_)
                     | Message::AppearanceSaved(_)
                     | Message::Capture
@@ -897,7 +984,12 @@ impl App {
             },
             Message::MenuBar(v) => {
                 self.menu_bar_enabled = v;
-                return self.music_changed();
+                let close = if v {
+                    Task::none()
+                } else {
+                    self.close_tray_panel()
+                };
+                return Task::batch([close, self.music_changed()]);
             }
             Message::MusicEnabled(enabled) => {
                 self.music.enabled = enabled;
@@ -1502,6 +1594,9 @@ impl App {
                 }
             }
             Message::MenuTick => return self.menu_tick(),
+            Message::TrayAction(action) => return self.handle_tray_action(action),
+            Message::TrayPage(page) => self.tray_page = page,
+            Message::CloseTrayPanel => return self.close_tray_panel(),
             Message::Frame => self.elapsed = self.started.elapsed().as_secs_f32(),
             Message::Icon => {
                 if self.args.capture.is_none() {
@@ -1514,10 +1609,43 @@ impl App {
                     let rgba = icon::pixels(0., intensity);
                     #[cfg(target_os = "macos")]
                     icon::dock(&rgba);
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(target_os = "linux")]
+                    {
+                        menu::native::update_launcher_progress(intensity);
+                        if let Ok(icon) = iced::window::icon::from_rgba(rgba, 128, 128) {
+                            return iced::window::set_icon(self.main_window, icon);
+                        }
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        use iced::window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                        let mut tasks = vec![];
+                        let taskbar_rgba = rgba.clone();
+                        tasks.push(
+                            iced::window::run(self.main_window, move |window| {
+                                if let Ok(handle) = window.window_handle()
+                                    && let RawWindowHandle::Win32(win32) = handle.as_raw()
+                                {
+                                    menu::native::set_taskbar_icon(
+                                        win32.hwnd.get() as *mut std::ffi::c_void,
+                                        &taskbar_rgba,
+                                    );
+                                }
+                            })
+                            .discard(),
+                        );
+                        if let Ok(icon) = iced::window::icon::from_rgba(rgba, 128, 128) {
+                            tasks.push(iced::window::set_icon(self.main_window, icon));
+                        }
+                        return Task::batch(tasks);
+                    }
+                    #[cfg(not(any(
+                        target_os = "macos",
+                        target_os = "linux",
+                        target_os = "windows"
+                    )))]
                     if let Ok(icon) = iced::window::icon::from_rgba(rgba, 128, 128) {
-                        return iced::window::latest()
-                            .and_then(move |id| iced::window::set_icon(id, icon.clone()));
+                        return iced::window::set_icon(self.main_window, icon);
                     }
                 }
             }
@@ -1593,6 +1721,7 @@ impl App {
                                     setup.step = 2;
                                     self.setup = Some(setup);
                                 }
+                                CaptureView::StatusPanel => {}
                             }
                         } else if first_empty {
                             self.page = Page::Accounts;
@@ -1797,10 +1926,16 @@ impl App {
                     return self.save_appearance();
                 }
             }
-            Message::Event(iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                ..
-            })) => {
+            Message::Event(
+                id,
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }),
+            ) => {
+                if self.tray_window == Some(id) {
+                    return self.close_tray_panel();
+                }
                 if !self.setup.as_ref().is_some_and(|s| s.busy) {
                     self.setup = None;
                     if self.budget_edit.is_some() {
@@ -1811,13 +1946,33 @@ impl App {
                     }
                 }
             }
-            Message::Event(iced::Event::Window(iced::window::Event::Unfocused)) => {
-                self.focused = false
+            Message::Event(id, iced::Event::Window(iced::window::Event::CloseRequested)) => {
+                if self.tray_window == Some(id) {
+                    return self.close_tray_panel();
+                }
+                menu::shutdown();
+                let close = self.close_tray_panel();
+                return Task::batch([close, iced::exit()]);
             }
-            Message::Event(iced::Event::Window(iced::window::Event::Focused)) => {
-                self.focused = true
+            Message::Event(id, iced::Event::Window(iced::window::Event::Closed)) => {
+                if self.tray_window == Some(id) {
+                    self.tray_window = None;
+                } else if id == self.main_window {
+                    menu::shutdown();
+                    return iced::exit();
+                }
             }
-            Message::Event(_) => {}
+            Message::Event(id, iced::Event::Window(iced::window::Event::Unfocused)) => {
+                if id == self.main_window {
+                    self.focused = false;
+                }
+            }
+            Message::Event(id, iced::Event::Window(iced::window::Event::Focused)) => {
+                if id == self.main_window {
+                    self.focused = true;
+                }
+            }
+            Message::Event(_, _) => {}
             Message::Capture => {
                 if self.polling
                     || (self.page == Page::Usage && (self.inventory_polling || self.usage_polling))
@@ -1894,9 +2049,7 @@ impl App {
                     eprintln!("Layout failed: {error}");
                     std::process::exit(2);
                 }
-                return iced::window::latest()
-                    .and_then(iced::window::screenshot)
-                    .map(Message::Captured);
+                return iced::window::screenshot(self.main_window).map(Message::Captured);
             }
             Message::Captured(shot) => {
                 if let Some(path) = &self.args.capture {
@@ -1927,7 +2080,7 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             iced::time::every(Duration::from_secs(self.refresh.tick_secs())).map(|_| Message::Poll),
-            iced::event::listen().map(Message::Event),
+            iced::event::listen_with(|event, _, id| Some(Message::Event(id, event))),
         ];
         if self.args.capture.is_none() {
             subscriptions.push(iced::time::every(Duration::from_secs(5)).map(|_| Message::Icon));
@@ -2404,5 +2557,102 @@ mod ux_tests {
         app.pending = Some(Pending::Recovery);
         let _ = app.update(Message::Finished(Ok("Recovery saved".into())));
         assert!(app.chat_request.text().is_empty());
+    }
+
+    #[test]
+    fn tray_panel_toggle_navigation_escape_and_disable_state_transitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        app.inspected = Some("keep-me".into());
+        assert!(app.tray_window.is_none());
+
+        let _ = app.update(Message::TrayAction(menu::Action::TogglePanel));
+        let tray_id = app.tray_window.expect("tray window opens on TogglePanel");
+        assert_ne!(tray_id, app.main_window);
+        assert_eq!(app.window_title(tray_id), "Trogdor · Status");
+        assert_eq!(
+            app.window_title(app.main_window),
+            "Trogdor · Account control"
+        );
+
+        let _ = app.update(Message::TrayPage(2));
+        assert_eq!(app.tray_page, 2);
+
+        // Escape inside the tray panel closes only the tray panel, preserving main window state.
+        let _ = app.update(Message::Event(
+            tray_id,
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                physical_key: iced::keyboard::key::Physical::Code(
+                    iced::keyboard::key::Code::Escape,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers: iced::keyboard::Modifiers::default(),
+                text: None,
+                repeat: false,
+            }),
+        ));
+        assert!(app.tray_window.is_none());
+        assert_eq!(app.inspected.as_deref(), Some("keep-me"));
+
+        // Navigating from the tray panel closes it and routes the main window.
+        let _ = app.update(Message::TrayAction(menu::Action::TogglePanel));
+        assert!(app.tray_window.is_some());
+        let _ = app.update(Message::TrayAction(menu::Action::Settings));
+        assert!(app.tray_window.is_none());
+        assert_eq!(app.page, Page::Settings);
+
+        // Disabling the status icon in Settings also closes any open tray panel.
+        let _ = app.update(Message::TrayAction(menu::Action::TogglePanel));
+        assert!(app.tray_window.is_some());
+        app.preferences_saving = true;
+        let _ = app.update(Message::MenuBar(false));
+        assert!(!app.menu_bar_enabled);
+        assert!(app.tray_window.is_none());
+
+        // Second TogglePanel closes an open panel cleanly.
+        let _ = app.update(Message::TrayAction(menu::Action::TogglePanel));
+        assert!(app.tray_window.is_some());
+        let _ = app.update(Message::TrayAction(menu::Action::TogglePanel));
+        assert!(app.tray_window.is_none());
+    }
+
+    #[test]
+    fn status_panel_view_builds_cleanly_for_hostile_strings_and_missing_quotas() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        let now = now_ms();
+        let accounts = (0..10)
+            .map(|i| trogdor::crew::Account {
+                key: format!("claude:acct-{i}"),
+                harness: "claude".into(),
+                label: format!("Hostile\x07\x1b[31m\rLabel {i}"),
+                active: i == 0,
+                metrics: trogdor::analytics::Metrics {
+                    observed_at: now,
+                    last_activity: if i == 0 { Some(now) } else { None },
+                    minute_burn: if i == 0 { vec![0, 25, 100] } else { vec![] },
+                    velocity: 42.,
+                    tokens_24h: 1200,
+                    ..Default::default()
+                },
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly\x00".into(),
+                    used_pct: if i % 2 == 0 { f64::NAN } else { 64.5 },
+                    reset_at: None,
+                    observed_at: now,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                ..Default::default()
+            })
+            .collect();
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            accounts,
+            ..Default::default()
+        });
+        app.tray_page = 99; // Clamped safely by page_range.
+        let _ = app.status_panel_view();
     }
 }

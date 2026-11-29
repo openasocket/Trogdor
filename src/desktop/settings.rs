@@ -195,8 +195,16 @@ impl App {
             checkbox(self.motion)
                 .label("Animate token burn")
                 .on_toggle(Message::Motion),
-            checkbox(self.menu_bar_enabled).label("Show macOS menu-bar status").on_toggle(Message::MenuBar),
-            text("Menu shows accounts, usage and provisional routes. Closing Trogdor also closes its menu.").size(12).color(c.muted),
+            checkbox(self.menu_bar_enabled)
+                .label(if cfg!(target_os = "macos") {
+                    "Show menu-bar status"
+                } else if cfg!(target_os = "windows") {
+                    "Show system-tray status"
+                } else {
+                    "Show top-bar status icon"
+                })
+                .on_toggle(Message::MenuBar),
+            text("Status icon opens visual account graphs and provisional routes. Closing Trogdor also closes its status icon.").size(12).color(c.muted),
             Space::new().height(4),
             text(self.routing_header()).size(12).color(c.accent),
             self.crew_mode_toggle(),

@@ -5,8 +5,8 @@ use monitoring::{amount, rate};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(super) struct Entry {
-    title: String,
-    children: Vec<Entry>,
+    pub(super) title: String,
+    pub(super) children: Vec<Entry>,
 }
 impl Entry {
     fn text(title: impl Into<String>) -> Self {
@@ -329,6 +329,30 @@ impl App {
             sections: entries,
         }
     }
+    pub(super) fn handle_tray_action(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::TogglePanel => return self.toggle_tray_panel(),
+            Action::Refresh => return self.update(Message::Refresh),
+            _ => {}
+        }
+        let close = self.close_tray_panel();
+        let page = match action {
+            Action::Accounts | Action::Account(_) => Page::Accounts,
+            Action::Routing => Page::Routing,
+            Action::Handoffs => Page::Activity,
+            Action::Settings => Page::Settings,
+            Action::Refresh | Action::TogglePanel => unreachable!(),
+        };
+        let nav = self.update(Message::Navigate(page));
+        if let Action::Account(key) = action {
+            self.show_removed = false;
+            self.account_filter.clear();
+            let _ = self.update(Message::ProviderAccountLimits(key));
+        }
+        #[cfg(target_os = "macos")]
+        native::activate();
+        Task::batch([close, nav, iced::window::gain_focus(self.main_window)])
+    }
     pub(super) fn menu_tick(&mut self) -> Task<Message> {
         if self.args.capture.is_some() {
             return Task::none();
@@ -338,31 +362,25 @@ impl App {
             let dashboard = self.menu_dashboard();
             native::update(self.menu_bar_enabled, &dashboard, false);
             if let Some(action) = native::take_action() {
-                if action == Action::Refresh {
-                    return self.update(Message::Refresh);
-                }
-                let page = match action {
-                    Action::Accounts | Action::Account(_) => Page::Accounts,
-                    Action::Routing => Page::Routing,
-                    Action::Handoffs => Page::Activity,
-                    Action::Settings => Page::Settings,
-                    Action::Refresh => unreachable!(),
-                };
-                let nav = self.update(Message::Navigate(page));
-                if let Action::Account(key) = action {
-                    self.show_removed = false;
-                    self.account_filter.clear();
-                    let _ = self.update(Message::ProviderAccountLimits(key));
-                }
-                native::activate();
-                return Task::batch([
-                    nav,
-                    iced::window::latest().and_then(iced::window::gain_focus),
-                ]);
+                return self.handle_tray_action(action);
+            }
+        }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let dashboard = self.menu_dashboard();
+            let heat = (self.fire.intensity(self.live_burn()) * 4.) as u8;
+            native::update(self.menu_bar_enabled, &dashboard, heat);
+            if let Some(action) = native::take_action() {
+                return self.handle_tray_action(action);
             }
         }
         Task::none()
     }
+}
+
+pub(super) fn shutdown() {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    native::shutdown();
 }
 
 fn valid_percent(value: f64) -> Option<f64> {
@@ -402,6 +420,8 @@ pub(super) struct Dashboard {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Action {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    TogglePanel,
     Accounts,
     Routing,
     Handoffs,
@@ -412,4 +432,12 @@ pub(super) enum Action {
 
 #[cfg(target_os = "macos")]
 #[path = "status_panel.rs"]
+pub(super) mod native;
+
+#[cfg(target_os = "windows")]
+#[path = "tray_windows.rs"]
+pub(super) mod native;
+
+#[cfg(target_os = "linux")]
+#[path = "tray_linux.rs"]
 pub(super) mod native;
