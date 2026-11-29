@@ -730,3 +730,102 @@ fn independent_observer_reads_and_updates_native_burn_with_no_crew_install() {
         320
     );
 }
+
+#[test]
+fn antigravity_scanner_skips_step_outputs_and_grok_reads_model_usage() {
+    let t = temp();
+    let now = now_ms();
+    let agy_root = t.path().join("agy");
+    write(
+        &agy_root.join("conv-1/.system_generated/steps/1/output.txt"),
+        "step output ignored",
+    );
+    write(
+        &agy_root.join("conv-1/.system_generated/logs/transcript.jsonl"),
+        &format!(
+            "{}\n",
+            json!({"type":"PLANNER_RESPONSE","created_at":iso(now + 1000),"model":"gemini-pro","input_tokens":50,"output_tokens":20,"cache_read_tokens":30})
+        ),
+    );
+    let grok_root = t.path().join("grok");
+    write(
+        &grok_root.join("session-1/updates.jsonl"),
+        &format!(
+            "{}\n",
+            json!({"timestamp_us":(now - 500)*1000,"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":100,"outputTokens":20,"cachedReadTokens":50,"modelUsage":{"grok-4-code":{"totalTokens":120}}}}}})
+        ),
+    );
+    let sources = vec![
+        Source {
+            root: agy_root,
+            harness: "antigravity".into(),
+            accounts: vec![],
+        },
+        Source {
+            root: grok_root,
+            harness: "grok".into(),
+            accounts: vec![],
+        },
+    ];
+    let scan = Scanner::default().scan(&sources, now).unwrap();
+    assert!(scan.partial.is_empty());
+    assert_eq!(scan.samples.len(), 2);
+    let agy = scan
+        .samples
+        .iter()
+        .find(|(h, _, _)| h == "antigravity")
+        .unwrap();
+    assert_eq!(agy.2.tokens.total(), 100);
+    let grok = scan.samples.iter().find(|(h, _, _)| h == "grok").unwrap();
+    assert_eq!(grok.2.model, "grok-4-code");
+    assert_eq!(grok.2.tokens.total(), 120);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_log_symlink_and_unscanned_provider_do_not_break_usage_freshness_or_attribution() {
+    use std::os::unix::fs::symlink;
+    let t = temp();
+    let l = loc(&t);
+    let now = now_ms();
+    let c = registry(&l.config);
+    add(&c, "claude-local", "claude");
+    add(&c, "secondary", "claude");
+    add(&c, "copilot-local", "copilot");
+    let native_projects = l.home.join(".claude/projects");
+    write(
+        &native_projects.join("proj/subagents/agent-1.jsonl"),
+        &format!(
+            "{}\n",
+            json!({"timestamp":iso(now-1000),"sessionId":"sess-owned","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":20}}})
+        ),
+    );
+    write(
+        &native_projects.join("proj/unowned.jsonl"),
+        &format!(
+            "{}\n",
+            json!({"timestamp":iso(now-1000),"message":{"id":"m2","model":"claude-sonnet-4-5","usage":{"input_tokens":50,"output_tokens":10}}})
+        ),
+    );
+    let secondary_root = l.home.join(".claude-secondary");
+    fs::create_dir_all(&secondary_root).unwrap();
+    symlink(&native_projects, secondary_root.join("projects")).unwrap();
+    write(
+        &secondary_root.join("history.jsonl"),
+        "{\"sessionId\":\"sess-owned\"}\n",
+    );
+    let mut observer = Observer::default();
+    let s = observer.read_independent(&l, now).unwrap();
+    // Unscanned copilot must not zero out aggregate observed_at when claude was scanned.
+    assert_eq!(s.metrics.observed_at, now);
+    assert!(s.metrics.fresh(now));
+    assert_eq!(s.metrics.tokens_24h, 180);
+    let secondary = s.accounts.iter().find(|a| a.id == "secondary").unwrap();
+    assert_eq!(secondary.coverage, "Shared local logs");
+    assert_eq!(secondary.metrics.tokens_24h, 120);
+    // Unattributed session in shared native dir stays provider-level, not assigned to claude-local.
+    let local = s.accounts.iter().find(|a| a.id == "claude-local").unwrap();
+    assert_eq!(local.metrics.tokens_24h, 0);
+    let claude = s.providers.iter().find(|p| p.harness == "claude").unwrap();
+    assert_eq!(claude.unassigned_tokens_24h, 60);
+}

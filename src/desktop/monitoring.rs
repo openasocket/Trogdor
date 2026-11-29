@@ -172,7 +172,10 @@ impl App {
         if let Some(s) = snap {
             providers.extend(s.providers.iter().map(|p| p.harness.clone()));
         }
-        if !matches!(self.page, Page::Accounts | Page::Providers) {
+        if !matches!(
+            self.page,
+            Page::Accounts | Page::Providers | Page::Usage | Page::Settings
+        ) {
             nav = nav.push(Space::new().width(Fill)).push(
                 pick_list(
                     providers,
@@ -185,6 +188,30 @@ impl App {
         }
         let content = if self.page == Page::Settings {
             self.settings_view()
+        } else if self.page == Page::Usage {
+            self.usage_snapshot().map_or_else(
+                || {
+                    panel(
+                        column![
+                            text(if self.error.is_some() {
+                                "Usage data is unavailable"
+                            } else {
+                                "Reading local usage…"
+                            })
+                            .size(24),
+                            text(
+                                "Trogdor observes local provider logs without changing credentials."
+                            )
+                            .color(c.muted)
+                        ]
+                        .spacing(12),
+                        c,
+                    )
+                    .height(Fill)
+                    .into()
+                },
+                |usage| self.usage_view(&usage, c),
+            )
         } else if self.page == Page::Accounts {
             self.account_tiles(c)
         } else if self.page == Page::Providers {
@@ -261,47 +288,199 @@ impl App {
         .id("viewport")
         .into()
     }
-    fn selected_metrics<'a>(&self, s: &'a crew::Snapshot) -> &'a Metrics {
-        if let Some(a) = s.accounts.iter().find(|a| a.key == self.usage_account) {
+    /// Combine disjoint native/Crew and private Trogdor usage inventories for the Usage page,
+    /// flame animation, Dock icon, Settings burn meter, and menu bar.
+    pub(super) fn usage_snapshot(&self) -> Option<crew::Snapshot> {
+        let crew = self.crew_inventory.as_ref().or_else(|| {
+            (self.routing_mode() == RoutingMode::Crew)
+                .then_some(self.crew_snapshot.as_ref())
+                .flatten()
+        });
+        let private = self.private_inventory.as_ref().or_else(|| {
+            (self.routing_mode() == RoutingMode::Standalone)
+                .then_some(self.crew_snapshot.as_ref())
+                .flatten()
+        });
+        if crew.is_none() && private.is_none() {
+            return None;
+        }
+        let crew_keys: BTreeSet<&str> = crew
+            .into_iter()
+            .flat_map(|s| s.accounts.iter().map(|a| a.key.as_str()))
+            .collect();
+        let private_keys: BTreeSet<&str> = private
+            .into_iter()
+            .flat_map(|s| s.accounts.iter().map(|a| a.key.as_str()))
+            .collect();
+        let mut accounts = Vec::new();
+        for (prefix, snap) in [("crew", crew), ("private", private)] {
+            let Some(snap) = snap else { continue };
+            for a in &snap.accounts {
+                let full_key = format!("{prefix}:{}", a.key);
+                if self.removed_accounts.contains(&full_key) {
+                    continue;
+                }
+                let mut account = a.clone();
+                if crew_keys.contains(a.key.as_str()) && private_keys.contains(a.key.as_str()) {
+                    account.key = full_key;
+                }
+                accounts.push(account);
+            }
+        }
+        let mut providers_map: BTreeMap<String, crew::ProviderUsage> = BTreeMap::new();
+        for snap in [crew, private].into_iter().flatten() {
+            for p in &snap.providers {
+                providers_map
+                    .entry(p.harness.clone())
+                    .and_modify(|existing| {
+                        existing.accounts += p.accounts;
+                        let existing_empty = existing.metrics.observed_at == 0
+                            && existing.metrics.last_activity.is_none();
+                        let incoming_empty =
+                            p.metrics.observed_at == 0 && p.metrics.last_activity.is_none();
+                        if existing_empty && !incoming_empty {
+                            existing.metrics = p.metrics.clone();
+                            existing.unassigned_tokens_24h = p.unassigned_tokens_24h;
+                            existing.coverage = p.coverage.clone();
+                        } else if !incoming_empty {
+                            existing.metrics =
+                                Metrics::combine([&existing.metrics, &p.metrics].into_iter());
+                            existing.unassigned_tokens_24h = existing
+                                .unassigned_tokens_24h
+                                .saturating_add(p.unassigned_tokens_24h);
+                            if existing.coverage != p.coverage {
+                                existing.coverage = "Local & private profile logs".into();
+                            }
+                        }
+                    })
+                    .or_insert_with(|| p.clone());
+            }
+        }
+        let providers: Vec<_> = providers_map.into_values().collect();
+        let mut metrics = if !providers.is_empty() {
+            Metrics::combine(providers.iter().map(|p| &p.metrics))
+        } else {
+            Metrics::combine([crew, private].into_iter().flatten().map(|s| &s.metrics))
+        };
+        if metrics.minute_burn.len() < 60 {
+            metrics.minute_burn.resize(60, 0);
+        }
+        if metrics.daily_burn.len() < 7 {
+            metrics.daily_burn.resize(7, 0);
+        }
+        let observed_at = crew
+            .map_or(0, |s| s.observed_at)
+            .max(private.map_or(0, |s| s.observed_at));
+        let mut notices = Vec::new();
+        let mut seen_notices = BTreeSet::new();
+        for snap in [crew, private].into_iter().flatten() {
+            for n in &snap.notices {
+                if seen_notices.insert(n.as_str()) {
+                    notices.push(n.clone());
+                }
+            }
+        }
+        Some(crew::Snapshot {
+            observed_at,
+            accounts,
+            providers,
+            metrics,
+            handoffs: vec![],
+            notices,
+            source_files: crew.map_or(0, |s| s.source_files)
+                + private.map_or(0, |s| s.source_files),
+            bytes_read: crew.map_or(0, |s| s.bytes_read) + private.map_or(0, |s| s.bytes_read),
+            scan_ms: crew.map_or(0, |s| s.scan_ms) + private.map_or(0, |s| s.scan_ms),
+        })
+    }
+    fn selected_metrics<'a>(
+        s: &'a crew::Snapshot,
+        selected_provider: &str,
+        selected_account: &str,
+    ) -> &'a Metrics {
+        if let Some(a) = s.accounts.iter().find(|a| a.key == selected_account) {
             return &a.metrics;
         }
         s.providers
             .iter()
-            .find(|p| p.harness == self.usage_provider)
+            .find(|p| p.harness == selected_provider)
             .map_or(&s.metrics, |p| &p.metrics)
     }
-    pub(super) fn usage_view<'a>(
-        &'a self,
-        s: &'a crew::Snapshot,
-        c: Colors,
-    ) -> Element<'a, Message> {
+    pub(super) fn usage_view(&self, s: &crew::Snapshot, c: Colors) -> Element<'_, Message> {
+        let now = now_ms();
+        let mut providers = vec!["All providers".to_string()];
+        providers.extend(s.providers.iter().map(|p| p.harness.clone()));
+        let selected_provider = if providers.iter().any(|p| p == &self.usage_provider) {
+            self.usage_provider.as_str()
+        } else {
+            "All providers"
+        };
+        let mut accounts = vec!["All accounts".to_string()];
+        accounts.extend(
+            s.accounts
+                .iter()
+                .filter(|a| selected_provider == "All providers" || a.harness == selected_provider)
+                .map(|a| a.key.clone()),
+        );
+        let selected_account = if accounts.iter().any(|a| a == &self.usage_account) {
+            self.usage_account.as_str()
+        } else {
+            "All accounts"
+        };
         let provider = s
             .accounts
             .iter()
-            .find(|a| a.key == self.usage_account)
+            .find(|a| a.key == selected_account)
             .map(|a| a.harness.as_str())
-            .unwrap_or(&self.usage_provider);
+            .unwrap_or(selected_provider);
         let c = if provider == "All providers" {
             c
         } else {
             appearance::provider_colors(provider, c)
         };
-        let m = self.selected_metrics(s);
-        let mut accounts = vec!["All accounts".into()];
-        accounts.extend(
-            s.accounts
-                .iter()
-                .filter(|a| {
-                    self.usage_provider == "All providers" || a.harness == self.usage_provider
-                })
-                .map(|a| a.key.clone()),
-        );
-        let title = if self.usage_account != "All accounts" {
-            self.usage_account.clone()
-        } else if self.usage_provider != "All providers" {
-            format!("{} usage", self.usage_provider)
+        let m = Self::selected_metrics(s, selected_provider, selected_account);
+        let all_selected =
+            selected_provider == "All providers" && selected_account == "All accounts";
+        let title = if selected_account != "All accounts" {
+            selected_account.to_string()
+        } else if selected_provider != "All providers" {
+            format!("{} usage", appearance::provider_name(selected_provider))
         } else {
             "Across your providers".into()
+        };
+        let (pace_fresh, pace_velocity, observed_line) = if all_selected {
+            let newest = s
+                .providers
+                .iter()
+                .map(|p| p.metrics.observed_at)
+                .max()
+                .unwrap_or(m.observed_at);
+            let any_fresh =
+                s.fresh(now) && (s.providers.iter().any(|p| p.metrics.fresh(now)) || m.fresh(now));
+            let some_stale = s
+                .providers
+                .iter()
+                .any(|p| p.metrics.observed_at > 0 && !p.metrics.fresh(now));
+            let line = format!(
+                "Usage observed {}{}",
+                age(newest, now),
+                if !any_fresh {
+                    " · stale"
+                } else if some_stale {
+                    " · mixed cadence"
+                } else {
+                    ""
+                }
+            );
+            (any_fresh, s.burn(now), line)
+        } else {
+            let fresh = s.fresh(now) && m.fresh(now);
+            let line = format!(
+                "Usage observed {}{}",
+                age(m.observed_at, now),
+                if m.fresh(now) { "" } else { " · stale" }
+            );
+            (fresh, m.velocity, line)
         };
         let totals = row![
             metric(
@@ -328,24 +507,26 @@ impl App {
             column![
                 row![
                     column![
-                        text(title).size(22),
-                        text(format!(
-                            "Usage observed {}{}",
-                            age(m.observed_at, now_ms()),
-                            if m.fresh(now_ms()) { "" } else { " · stale" }
-                        ))
-                        .size(11)
-                        .color(c.muted)
+                        text(compact(&title, 24)).size(20),
+                        text(observed_line).size(11).color(c.muted)
                     ],
                     Space::new().width(Fill),
                     pick_list(
+                        providers,
+                        Some(selected_provider.to_string()),
+                        Message::UsageProvider
+                    )
+                    .width(142)
+                    .padding(9),
+                    pick_list(
                         accounts,
-                        Some(self.usage_account.clone()),
+                        Some(selected_account.to_string()),
                         Message::UsageAccount
                     )
-                    .width(240)
-                    .padding(10)
+                    .width(188)
+                    .padding(9)
                 ]
+                .spacing(8)
                 .align_y(Alignment::Center),
                 text(if m.last_activity.is_none() {
                     "No usage observed for this selection. Check account source coverage."
@@ -353,12 +534,12 @@ impl App {
                 } else {
                     s.accounts
                         .iter()
-                        .find(|a| a.key == self.usage_account)
+                        .find(|a| a.key == selected_account)
                         .map(|a| a.coverage.clone())
                         .or_else(|| {
                             s.providers
                                 .iter()
-                                .find(|p| p.harness == self.usage_provider)
+                                .find(|p| p.harness == selected_provider)
                                 .map(|p| p.coverage.clone())
                         })
                         .unwrap_or_else(|| {
@@ -410,11 +591,19 @@ impl App {
         let toggle = row![
             button("Tokens")
                 .padding([10, 12])
-                .style(secondary)
+                .style(if self.usage_detail != Detail::Routing {
+                    primary
+                } else {
+                    secondary
+                })
                 .on_press(Message::UsageDetail(Detail::Usage)),
             button("Models & value")
                 .padding([10, 12])
-                .style(secondary)
+                .style(if self.usage_detail == Detail::Routing {
+                    primary
+                } else {
+                    secondary
+                })
                 .on_press(Message::UsageDetail(Detail::Routing))
         ]
         .spacing(6);
@@ -427,12 +616,8 @@ impl App {
                         Space::new().width(Fill),
                         shader(flame::Flame {
                             time: self.elapsed,
-                            intensity: if self.usage_provider == "All providers"
-                                && self.usage_account == "All accounts"
-                            {
-                                self.fire.intensity(s.burn(now_ms()))
-                            } else if s.fresh(now_ms()) && m.fresh(now_ms()) {
-                                self.fire.intensity(m.velocity)
+                            intensity: if pace_fresh {
+                                self.fire.intensity(pace_velocity)
                             } else {
                                 0.
                             }
@@ -444,8 +629,8 @@ impl App {
                 )
                 .push(
                     row![
-                        text(if s.fresh(now_ms()) && m.fresh(now_ms()) {
-                            rate(m.velocity)
+                        text(if pace_fresh {
+                            rate(pace_velocity)
                         } else {
                             "—".into()
                         })
@@ -453,6 +638,7 @@ impl App {
                         .font(Font::MONOSPACE),
                         text("tok / min").size(12).color(c.muted)
                     ]
+                    .spacing(8)
                     .align_y(Alignment::Center),
                 )
                 .push(
@@ -490,7 +676,7 @@ impl App {
                     text(format!(
                         "Last activity: {}",
                         m.last_activity
-                            .map_or("None observed".into(), |t| age(t, now_ms()))
+                            .map_or("None observed".into(), |t| age(t, now))
                     ))
                     .size(11)
                     .color(c.muted),
@@ -503,7 +689,7 @@ impl App {
                 for model in m.top_models.iter().take(4) {
                     detail = detail.push(
                         row![
-                            hint(compact(&model.model, 23), &model.model, c),
+                            hint(compact(&model.model, 23), model.model.clone(), c),
                             Space::new().width(Fill),
                             text(amount(model.tokens)).size(12)
                         ]
@@ -516,7 +702,7 @@ impl App {
         let unassigned: u64 = s
             .providers
             .iter()
-            .filter(|p| self.usage_provider == "All providers" || p.harness == self.usage_provider)
+            .filter(|p| selected_provider == "All providers" || p.harness == selected_provider)
             .map(|p| p.unassigned_tokens_24h)
             .sum();
         detail=detail.push(Space::new().height(Fill)).push(text(if unassigned>0{format!("{} tokens / 24h have no confirmed account owner; counted once in provider totals.",amount(unassigned))}else{"Local logs measure this device. Missing history is marked in source coverage.".into()}).size(11).color(c.muted));
@@ -641,4 +827,131 @@ impl App {
         panel(list, c).height(Fill).into()
     }
 }
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn metrics(now: i64, tokens_24h: u64, velocity: f64) -> Metrics {
+        Metrics {
+            observed_at: now,
+            tokens_24h,
+            tokens_7d: tokens_24h,
+            velocity,
+            minute_burn: vec![10; 60],
+            daily_burn: vec![tokens_24h / 7; 7],
+            last_activity: (tokens_24h > 0).then_some(now - 1000),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn standalone_usage_plumbs_crew_inventory_and_disambiguates_owners_without_zeroing_freshness() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("private")).unwrap();
+        let mut args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        args.capture = Some(dir.path().join("proof.png"));
+        args.capture_home = Some(dir.path().into());
+        let mut app = App::new(store, args).0;
+        let now = now_ms();
+        let crew_snap = crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                crew::Account {
+                    key: "codex:work".into(),
+                    id: "work".into(),
+                    harness: "codex".into(),
+                    metrics: metrics(now, 500, 120.),
+                    coverage: "Local logs".into(),
+                    ..Default::default()
+                },
+                crew::Account {
+                    key: "antigravity:antigravity-local".into(),
+                    id: "antigravity-local".into(),
+                    harness: "antigravity".into(),
+                    metrics: metrics(now, 800, 200.),
+                    coverage: "Local logs".into(),
+                    ..Default::default()
+                },
+            ],
+            providers: vec![
+                crew::ProviderUsage {
+                    harness: "codex".into(),
+                    accounts: 1,
+                    metrics: metrics(now, 500, 120.),
+                    coverage: "Local session logs".into(),
+                    ..Default::default()
+                },
+                crew::ProviderUsage {
+                    harness: "antigravity".into(),
+                    accounts: 1,
+                    metrics: metrics(now, 800, 200.),
+                    coverage: "Local session logs".into(),
+                    ..Default::default()
+                },
+            ],
+            metrics: metrics(now, 1300, 320.),
+            source_files: 12,
+            ..Default::default()
+        };
+        // Standalone private inventory has an imported account with no local logs yet (observed_at == 0).
+        let empty_private = crew::Snapshot {
+            observed_at: now,
+            accounts: vec![crew::Account {
+                key: "codex:work".into(),
+                id: "work".into(),
+                harness: "codex".into(),
+                metrics: Metrics::default(),
+                coverage: "Private profile logs".into(),
+                ..Default::default()
+            }],
+            providers: vec![crew::ProviderUsage {
+                harness: "codex".into(),
+                accounts: 1,
+                metrics: Metrics::default(),
+                coverage: "No local activity observed".into(),
+                ..Default::default()
+            }],
+            metrics: Metrics::default(),
+            ..Default::default()
+        };
+        let _ = app.update(Message::InventoryLoaded(true, Ok(crew_snap), None));
+        let _ = app.update(Message::StandaloneUsage(app.mode_epoch, Ok(empty_private)));
+        let usage = app.usage_snapshot().expect("unified usage snapshot");
+        assert_eq!(usage.metrics.tokens_24h, 1300);
+        assert_eq!(usage.metrics.observed_at, now);
+        assert!(usage.metrics.fresh(now));
+        assert_eq!(usage.providers.len(), 2);
+        assert!((app.live_burn() - 320.).abs() < 1e-6);
+        let keys: Vec<_> = usage.accounts.iter().map(|a| a.key.as_str()).collect();
+        assert!(keys.contains(&"crew:codex:work"));
+        assert!(keys.contains(&"private:codex:work"));
+        assert!(keys.contains(&"antigravity:antigravity-local"));
+        // Removed accounts are excluded from Usage account selection.
+        app.removed_accounts.insert("private:codex:work".into());
+        let filtered = app.usage_snapshot().unwrap();
+        assert!(
+            !filtered
+                .accounts
+                .iter()
+                .any(|a| a.key == "private:codex:work")
+        );
+    }
+    #[test]
+    fn demo_mode_live_burn_uses_demo_snapshot_without_local_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("demo")).unwrap();
+        service::seed_demo(&store).unwrap();
+        let mut args = Args::try_parse_from([
+            "trogdor-desktop",
+            "--data-dir",
+            dir.path().join("demo").to_str().unwrap(),
+            "--demo",
+        ])
+        .unwrap();
+        args.capture = Some(dir.path().join("demo.png"));
+        let mut app = App::new(store.clone(), args).0;
+        app.snapshot = Some(store.snapshot(now_ms()).unwrap());
+        app.private_inventory = Some(crew::Snapshot::default());
+        assert!(app.live_burn() > 0.);
+    }
+}

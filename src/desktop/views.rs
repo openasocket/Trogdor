@@ -100,6 +100,11 @@ impl App {
             setup.view(self.snapshot.as_ref(), c).map(Message::Setup)
         } else if self.page == Page::Settings {
             self.settings_view()
+        } else if self.page == Page::Usage {
+            self.usage_snapshot().map_or_else(
+                || panel(text("Reading local usage…"), c).height(Fill).into(),
+                |usage| self.usage_view(&usage, c),
+            )
         } else if self.page == Page::Accounts {
             self.account_tiles(c)
         } else if self.page == Page::Providers {
@@ -107,9 +112,9 @@ impl App {
         } else if let Some(s) = &self.snapshot {
             match self.page {
                 Page::Settings => self.settings_view(),
-                Page::Usage => self.crew_snapshot.as_ref().map_or_else(
+                Page::Usage => self.usage_snapshot().map_or_else(
                     || panel(text("Reading local usage…"), c).height(Fill).into(),
-                    |usage| self.usage_view(usage, c),
+                    |usage| self.usage_view(&usage, c),
                 ),
                 Page::Accounts => self.account_tiles(c),
                 Page::Providers => self.providers_view(c),
