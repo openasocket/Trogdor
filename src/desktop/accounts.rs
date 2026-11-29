@@ -249,20 +249,43 @@ impl App {
         };
         let locations = self.crew_candidate.clone();
         let store = self.store.clone();
+        let collector = self.quota_collector.clone();
+        let live =
+            !self.args.demo && (self.args.capture.is_none() || self.args.capture_live_quotas);
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                let now=now_ms();
-                let activity=locations.as_ref().map_or_else(Default::default, |l| openrouter::activity(l,now));
-                let result=observer.lock().map_err(|_|anyhow::anyhow!("Account reader stopped.")).and_then(|mut o| {
-                    if read_crew { locations.as_ref().map_or_else(||Ok(Default::default()), |l|o.read(l,now)) } else { o.standalone(&store,now) }
-                }).map_err(|_|"Some configured accounts could not be refreshed. Previous observations are retained.".into());
-                (read_crew,result,activity)
-            }).await.unwrap_or_else(|_|(read_crew,Err("Account reader could not finish.".into()),Default::default()))
+                let activity = if let Some(l) = locations.clone() {
+                    tokio::task::spawn_blocking(move || openrouter::activity(&l, now_ms()))
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                let result = if read_crew {
+                    if let Some(l) = locations {
+                        read_observed(observer, l, collector, live).await
+                    } else {
+                        Ok(Default::default())
+                    }
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        observer
+                            .lock()
+                            .map_err(|_| "Account reader stopped.".into())
+                            .and_then(|mut o| {
+                                o.standalone(&store, now_ms())
+                                    .map_err(|_| "Private usage could not be read.".into())
+                            })
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Account reader stopped.".into()))
+                };
+                (read_crew, result, activity)
             },
             |(crew, s, a)| Message::InventoryLoaded(crew, s, a),
         )
     }
+
     pub(super) fn all_accounts(&self) -> Vec<Account<'_>> {
         let mut rows = Vec::new();
         for (owner, snapshot) in [
@@ -283,9 +306,28 @@ impl App {
                 a.key(),
             )
         });
+        rows.retain(|a| !self.removed_accounts.contains(&a.key()));
         rows
     }
     pub(super) fn account_tiles(&self, c: Colors) -> Element<'_, Message> {
+        if self.show_removed {
+            let mut list=column![row![text("Removed accounts").size(22), Space::new().width(Fill),button("Back to accounts").on_press(Message::ShowRemoved(false))].spacing(12),text("Restoring a managed account keeps it disabled. Credentials and conversation history are preserved.").size(13)].spacing(16);
+            for key in &self.removed_accounts {
+                list = list.push(
+                    row![
+                        text(key).width(Fill),
+                        button("Restore").on_press_maybe(
+                            (!self.busy).then(|| Message::RestoreAccount(key.clone()))
+                        )
+                    ]
+                    .spacing(12),
+                );
+            }
+            if self.removed_accounts.is_empty() {
+                list = list.push(text("No removed accounts."));
+            }
+            return scrollable(list).into();
+        }
         let all = self.all_accounts();
         let mut providers = vec!["All providers".to_string()];
         providers.extend(
@@ -326,6 +368,10 @@ impl App {
             ]
             .spacing(3)
             .width(230),
+            button("Removed")
+                .padding(10)
+                .style(secondary)
+                .on_press(Message::ShowRemoved(true)),
             text_input("Find any account…", &self.account_filter)
                 .on_input(Message::Filter)
                 .padding(10),
@@ -365,6 +411,10 @@ impl App {
                 ]
                 .spacing(4)
                 .width(Fill),
+                button("Remove")
+                    .padding(10)
+                    .style(secondary)
+                    .on_press_maybe((!self.busy).then(|| Message::RemoveAccount(a.key()))),
                 button("Collapse account")
                     .padding(10)
                     .style(secondary)
@@ -402,6 +452,31 @@ impl App {
                         })
                         .on_press(Message::AccountTab(detail)),
                 );
+            }
+            if self.removal.as_deref() == Some(&a.key()) {
+                let effect = if matches!(a, Account::Local(false, _)) {
+                    "Remove this account from Trogdor routing? Running sessions keep their profile. Credentials and history are kept for restoration."
+                } else {
+                    "Remove this account from Trogdor's view? Its provider credentials and Crew configuration will stay intact."
+                };
+                return column![panel(
+                    column![
+                        title,
+                        text(effect).size(16),
+                        row![
+                            button("Remove from Trogdor")
+                                .on_press_maybe((!self.busy).then_some(Message::ConfirmRemoval)),
+                            button("Cancel")
+                                .style(secondary)
+                                .on_press(Message::CancelRemoval)
+                        ]
+                        .spacing(12)
+                    ]
+                    .spacing(20),
+                    c
+                )]
+                .spacing(12)
+                .into();
             }
             let detail = match a {
                 Account::Cloud => self.cloud_detail(c),
@@ -837,10 +912,15 @@ impl App {
         if !o.fresh(now_ms()) {
             body=body.push(text(if self.openrouter_polling {"Refreshing OpenRouter metadata…"}else{"OpenRouter key information is missing or stale. Refresh retries after the one-minute cooldown."}).size(12).color(c.accent));
         }
-        scrollable(body.padding([0, 8]))
-            .width(Fill)
-            .height(Fill)
-            .into()
+        scrollable(body.padding(iced::Padding {
+            top: 0.,
+            right: 24.,
+            bottom: 0.,
+            left: 8.,
+        }))
+        .width(Fill)
+        .height(Fill)
+        .into()
     }
     fn local_detail<'a>(
         &'a self,
@@ -922,7 +1002,7 @@ impl App {
                         _ => "Provider allowance windows have not been observed.",
                     };
                     body = body.push(text(missing).size(16)).push(text(if owner {
-                        if a.quota_status.is_empty() { "Crew’s detailed quota feed is not available. Local token burn does not establish remaining allowance." } else { "Crew is reporting this account’s quota status. Local token burn does not establish remaining allowance." }
+                        if a.quota_status.is_empty() { "The native quota check is unavailable. Local token burn does not establish remaining allowance." } else { "Trogdor checks the native provider directly. Local token burn does not establish remaining allowance." }
                     } else if a.harness == "claude" {
                         "Claude live subscription quota is not connected. A local token budget is a separate limit."
                     } else {
@@ -1082,22 +1162,29 @@ impl App {
             .size(11)
             .color(c.muted),
         );
-        scrollable(body.padding([0, 8]))
-            .width(Fill)
-            .height(Fill)
-            .into()
+        scrollable(body.padding(iced::Padding {
+            top: 0.,
+            right: 24.,
+            bottom: 0.,
+            left: 8.,
+        }))
+        .width(Fill)
+        .height(Fill)
+        .into()
     }
 }
 fn quota_state(a: &crew::Account) -> &'static str {
     match a.quota_status.as_str() {
         "fresh" => "Provider quota received; each window shows its observation age.",
         "stale" => "Latest quota refresh failed. Previous windows are retained as stale.",
-        "auth_required" => "Sign-in required in Crew for this account.",
-        "cli_missing" => "Provider CLI not found by Crew.",
-        "pending" => "Crew quota refresh is queued.",
-        "unsupported" => "This provider does not expose subscription quota through Crew.",
+        "auth_required" => "Sign in to this account using its native CLI.",
+        "cli_missing" => "Provider CLI is not installed or could not be found.",
+        "pending" => "Native quota refresh is queued.",
+        "unsupported" => "This provider does not expose a supported subscription quota protocol.",
         "not_applicable" => "No subscription quota applies to this account.",
-        _ => "Crew could not retrieve quota for this account. Usage history remains available.",
+        _ => {
+            "The provider did not return quota. Check its native sign-in; usage history remains available."
+        }
     }
 }
 
@@ -1114,6 +1201,36 @@ pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
         if stale { "last known" } else { "current" }
     )
 }
+pub(super) async fn read_observed(
+    observer: std::sync::Arc<std::sync::Mutex<crew::Observer>>,
+    locations: crew::Locations,
+    collector: std::sync::Arc<tokio::sync::Mutex<trogdor::quota::Collector>>,
+    live: bool,
+) -> Result<crew::Snapshot, String> {
+    let home = locations.home.clone();
+    let mut snapshot = tokio::task::spawn_blocking(move || {
+        observer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Account reader stopped."))
+            .and_then(|mut o| {
+                if live {
+                    o.read_independent(&locations, now_ms())
+                } else {
+                    o.read(&locations, now_ms())
+                }
+            })
+    })
+    .await
+    .map_err(|_| "Account reader stopped.".to_string())?
+    .map_err(|_| {
+        "Account data could not be read; previous observations are retained.".to_string()
+    })?;
+    if live {
+        collector.lock().await.refresh(&mut snapshot, &home).await;
+    }
+    Ok(snapshot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

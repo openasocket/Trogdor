@@ -195,6 +195,116 @@ fi
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    fn antigravity(f: &Fixture) {
+        let script = r##"#!/usr/bin/python3
+import os,sys,json
+assert sys.argv[1:]==['acp']
+assert os.environ.get('AGY_CLI_FORCE_FILE_TOKEN_STORAGE')=='1'
+assert 'CODEX_HOME' not in os.environ and 'CLAUDE_CONFIG_DIR' not in os.environ
+root=os.environ['HOME']
+def send(v): print(json.dumps(v),flush=True)
+for line in sys.stdin:
+ v=json.loads(line); method=v.get('method'); i=v.get('id')
+ if method=='initialize':
+  assert v['params']['clientCapabilities']['terminal']==False
+  send({'jsonrpc':'2.0','id':i,'result':{'protocolVersion':1}})
+ elif method=='session/new': send({'jsonrpc':'2.0','id':i,'result':{'sessionId':'fixture-session'}})
+ elif method=='session/prompt':
+  with open(root+'/received.txt','w') as out: out.write(v['params']['prompt'][0]['text'])
+  with open(root+'/calls.txt','a') as out: out.write('called\n')
+  send({'jsonrpc':'2.0','id':40,'method':'session/request_permission','params':{'sessionId':'fixture-session','toolCall':{'title':'unexpected write'},'options':[]}})
+  denied=json.loads(sys.stdin.readline()); assert denied['result']['outcome']['outcome']=='cancelled'
+  for update in [{'sessionUpdate':'tool_call','toolCallId':'one','title':'migration-already-done'}, {'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'antigravity '}},{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'completed α'}}]:
+   send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'fixture-session','update':update}})
+  if os.environ.get('TROGDOR_FIXTURE_FAIL')=='1': send({'jsonrpc':'2.0','id':i,'error':{'code':-1,'message':'fixture'}})
+  else: send({'jsonrpc':'2.0','id':i,'result':{'stopReason':'end_turn'}})
+"##;
+        let bin = f.bin.join("agy");
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+        for id in ["agy-one", "agy-two"] {
+            f.store.add(Provider::Antigravity, id, None).unwrap();
+            observe(&f.store, id, if id == "agy-one" { 60. } else { 10. });
+        }
+        f.store
+            .update_policy(|p| {
+                p.provider_order = vec![Provider::Antigravity, Provider::Codex, Provider::Claude];
+                Ok(())
+            })
+            .unwrap();
+    }
+    #[test]
+    fn antigravity_context_moves_between_accounts_codex_and_claude_without_replaying_work() {
+        let f = Fixture::new();
+        antigravity(&f);
+        success(
+            f.chat("Keep α and the migration constraint")
+                .output()
+                .unwrap(),
+        );
+        observe(&f.store, "agy-one", 99.);
+        success(
+            f.chat("Continue with another Antigravity account")
+                .output()
+                .unwrap(),
+        );
+        assert!(f.received("agy-two").contains("antigravity completed α"));
+        assert!(f.received("agy-two").contains("migration-already-done"));
+        observe(&f.store, "agy-two", 99.);
+        success(f.chat("Continue on Codex").output().unwrap());
+        assert!(
+            f.received("one")
+                .contains("Continue with another Antigravity account")
+        );
+        observe(&f.store, "one", 99.);
+        observe(&f.store, "two", 99.);
+        success(f.chat("Continue on Claude").output().unwrap());
+        observe(&f.store, "agy-one", 5.);
+        success(f.chat("Return to Antigravity").output().unwrap());
+        let prompt = f.received("agy-one");
+        assert!(prompt.contains("claude completed"));
+        assert!(prompt.contains("codex completed"));
+        let saved = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(saved.turns.len(), 5);
+        assert!(saved.pending.is_none());
+        assert_eq!(
+            saved.turns[4].handoff.as_ref().unwrap().from_provider,
+            Provider::Claude
+        );
+        assert!(
+            saved
+                .turns
+                .iter()
+                .skip(1)
+                .all(|t| t.handoff.as_ref().unwrap().status == HandoffStatus::Completed)
+        );
+    }
+    #[test]
+    fn interrupted_antigravity_preserves_partial_context_and_never_automatically_replays() {
+        let f = Fixture::new();
+        antigravity(&f);
+        assert!(
+            !f.chat("A mutation may finish before the error")
+                .env("TROGDOR_FIXTURE_FAIL", "1")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let saved = conversation::load(&f.store, "work").unwrap().unwrap();
+        let pending = saved.pending.unwrap();
+        assert_eq!(pending.provider, Provider::Antigravity);
+        assert!(
+            serde_json::to_string(&pending.activity)
+                .unwrap()
+                .contains("migration-already-done")
+        );
+        assert!(!f.chat("Do not replay").output().unwrap().status.success());
+        assert_eq!(
+            fs::read_to_string(f.store.root.join("profiles/agy-one/calls.txt")).unwrap(),
+            "called\n"
+        );
+    }
     #[test]
     fn account_and_provider_transitions_receive_previous_context_and_tool_activity() {
         let f = Fixture::new();

@@ -27,6 +27,15 @@ pub enum Commands {
         #[arg(long)]
         watch: bool,
     },
+    /// Read native logs and probe native quotas directly. Crew is optional registry metadata.
+    LocalStatus {
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Remove a private account from routing, retaining credentials and history.
+    Remove { account: String },
+    /// Restore a removed inventory key (private:provider:id, crew:provider:id, or openrouter).
+    Restore { key: String },
     /// Set an existing account's rolling 24-hour token budget.
     Budget { account: String, tokens: u64 },
     /// Discover Crew accounts and installed harnesses without reading credentials.
@@ -147,6 +156,20 @@ async fn execute(cli: Cli) -> Result<u8> {
         );
         return Ok(0);
     }
+    if let Commands::LocalStatus { watch } = &cli.command {
+        let locations = crate::crew::Locations::system()?;
+        let mut observer = crate::crew::Observer::default();
+        let mut collector = crate::quota::Collector::default();
+        loop {
+            let mut snapshot = observer.read_independent(&locations, now_ms())?;
+            collector.refresh(&mut snapshot, &locations.home).await;
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            if !watch {
+                return Ok(0);
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
     if let Commands::CrewStatus { crew_dir, watch } = &cli.command {
         let (home, config) = discovery::locations()?;
         let locations = crate::crew::Locations::new(home, crew_dir.clone().unwrap_or(config));
@@ -189,6 +212,16 @@ async fn execute(cli: Cli) -> Result<u8> {
         None => profiles::default_data_dir()?,
     })?;
     match cli.command {
+        Commands::LocalStatus { .. } => unreachable!(),
+        Commands::Remove { account } => {
+            let a = store.account(&account)?;
+            store.remove_account(&format!("private:{}:{}", a.provider, a.id))?;
+            println!("Removed from Trogdor. Credentials and history retained.");
+        }
+        Commands::Restore { key } => {
+            store.restore_account(&key)?;
+            println!("Account restored; managed profiles remain disabled.");
+        }
         Commands::CrewStatus { .. } | Commands::OpenrouterStatus => unreachable!(),
         Commands::Budget { account, tokens } => {
             store.set_budget(&account, tokens)?;
@@ -296,6 +329,9 @@ async fn execute(cli: Cli) -> Result<u8> {
                 }
                 Provider::Claude => {
                     command.args(["auth", "login"]);
+                }
+                Provider::Antigravity => {
+                    command.args(["acp", "--login"]);
                 }
             }
             let status = tokio::process::Command::from(command).status().await?;

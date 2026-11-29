@@ -43,7 +43,7 @@ pub(super) fn age(at: i64, now: i64) -> String {
 pub(super) fn reset(at: Option<i64>, now: i64) -> String {
     match at {
         None => "Reset not reported".into(),
-        Some(t) if t <= now => "Reset due · awaiting Crew".into(),
+        Some(t) if t <= now => "Reset due · awaiting refresh".into(),
         Some(t) => {
             let mins = (t - now) / 60_000;
             format!("Resets in {}h {}m", mins / 60, mins % 60)
@@ -123,7 +123,7 @@ impl App {
                     age(s.observed_at, now)
                 )
             })
-            .unwrap_or_else(|| "Connecting to Crew…".into())
+            .unwrap_or_else(|| "Reading local accounts…".into())
         };
         let header = row![
             image(self.wordmark.clone()).width(42).height(42),

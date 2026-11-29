@@ -41,6 +41,11 @@ struct Args {
     /// Explicit read-only cloud access through the real desktop task path during capture.
     #[arg(long, hide = true, requires = "capture", conflicts_with_all = ["capture_openrouter", "capture_home", "demo"])]
     capture_live_openrouter: bool,
+    /// Explicit read-only live quota proof; offline fixture captures never probe providers.
+    #[arg(long, requires="capture", conflicts_with_all=["demo","capture_home"])]
+    capture_live_quotas: bool,
+    #[arg(long, requires = "capture_account")]
+    capture_removal: bool,
     #[arg(long, hide = true, requires = "capture")]
     capture_account: Option<String>,
     #[arg(long, value_enum, hide = true, requires = "capture")]
@@ -116,6 +121,11 @@ enum Message {
     OpenRouterLoaded(trogdor::openrouter::Overview),
     OpenRouterModelSelected(accounts::ModelChoice),
     AccountTab(accounts::Detail),
+    RemoveAccount(String),
+    ConfirmRemoval,
+    CancelRemoval,
+    ShowRemoved(bool),
+    RestoreAccount(String),
     ModelFilter(String),
     ModelPage(usize),
     UseCrewRouting(bool),
@@ -197,6 +207,7 @@ struct App {
     music: MusicPreferences,
     player: Option<music::Player>,
     crew_locations: Option<trogdor::crew::Locations>,
+    quota_collector: std::sync::Arc<tokio::sync::Mutex<trogdor::quota::Collector>>,
     crew_observer: std::sync::Arc<std::sync::Mutex<trogdor::crew::Observer>>,
     crew_snapshot: Option<trogdor::crew::Snapshot>,
     crew_inventory: Option<trogdor::crew::Snapshot>,
@@ -209,6 +220,9 @@ struct App {
     openrouter_polling: bool,
     openrouter_polled: Option<Instant>,
     account_tab: accounts::Detail,
+    removal: Option<String>,
+    show_removed: bool,
+    removed_accounts: std::collections::BTreeSet<String>,
     model_filter: String,
     model_page: usize,
     usage_polling: bool,
@@ -395,6 +409,7 @@ impl App {
             },
             crew_locations,
             crew_observer: Default::default(),
+            quota_collector: Default::default(),
             crew_snapshot: None,
             crew_inventory: None,
             private_inventory: None,
@@ -410,6 +425,9 @@ impl App {
             openrouter_models: Default::default(),
             openrouter_polling: false,
             openrouter_polled: None,
+            removal: None,
+            show_removed: false,
+            removed_accounts: store.removed_accounts().unwrap_or_default(),
             account_tab: args.capture_account_detail.unwrap_or(
                 if args.capture_account.as_deref() == Some("openrouter") {
                     accounts::Detail::Models
@@ -542,13 +560,15 @@ impl App {
                 return Task::done(Message::CrewLoaded(epoch, Err("Crew’s configuration location is unavailable. Select an engine in Routing or Settings.".into())));
             };
             let observer = self.crew_observer.clone();
+            let collector = self.quota_collector.clone();
+            let live =
+                !self.args.demo && (self.args.capture.is_none() || self.args.capture_live_quotas);
             return Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move||observer.lock().map_err(|_|anyhow::anyhow!("Usage reader stopped.")).and_then(|mut o|o.read(&locations,now_ms()))).await.map_err(|_|"Usage reader could not finish.".to_string())?.map_err(|_|"Crew data could not be refreshed. Last observations are retained; retry shortly.".to_string())
-                },
+                accounts::read_observed(observer, locations, collector, live),
                 move |result| Message::CrewLoaded(epoch, result),
             );
         }
+
         let store = self.store.clone();
         Task::perform(
             async move {
@@ -630,6 +650,9 @@ impl App {
         }
         if let Some(account) = &self.args.capture_account {
             self.inspected = Some(account.clone());
+            if self.args.capture_removal {
+                self.removal = Some(account.clone());
+            }
             self.page = Page::Accounts;
         }
         match message {
@@ -654,6 +677,32 @@ impl App {
                 self.select_capture_model();
             }
             Message::OpenRouterModelSelected(choice) => self.openrouter_models.select(choice),
+            Message::RemoveAccount(key) => {
+                if !self.busy {
+                    self.removal = Some(key);
+                }
+            }
+            Message::CancelRemoval => self.removal = None,
+            Message::ShowRemoved(show) => {
+                self.show_removed = show;
+                self.inspected = None;
+                self.removal = None;
+            }
+            Message::ConfirmRemoval => {
+                if let Some(key) = self.removal.take() {
+                    self.inspected = None;
+                    return self.action(move |s| { s.remove_account(&key)?; Ok("Removed from Trogdor. Credentials and history are retained; restore it from Removed accounts.".into()) });
+                }
+            }
+            Message::RestoreAccount(key) => {
+                return self.action(move |s| {
+                    s.restore_account(&key)?;
+                    Ok(
+                        "Account restored. Managed accounts remain disabled until you enable them."
+                            .into(),
+                    )
+                });
+            }
             Message::AccountTab(tab) => {
                 self.account_tab = tab;
                 self.model_page = 0;
@@ -1296,7 +1345,18 @@ impl App {
                         self.error = Some(e);
                     }
                 }
-                return self.load();
+                self.removed_accounts = self
+                    .store
+                    .removed_accounts()
+                    .unwrap_or_else(|_| self.removed_accounts.clone());
+                let load = self.load();
+                let inventory = self.load_inventory();
+                let private = if self.routing_mode() == RoutingMode::Standalone {
+                    self.initial_private_usage()
+                } else {
+                    Task::none()
+                };
+                return Task::batch([load, inventory, private]);
             }
             Message::Refresh => {
                 let load = self.load();
@@ -1476,8 +1536,11 @@ impl App {
             }
             Message::Event(_) => {}
             Message::Capture => {
-                if self.polling || (self.args.capture_live_openrouter && self.openrouter_polling) {
-                    if self.started.elapsed() > Duration::from_secs(35) {
+                if self.polling
+                    || (self.args.capture_live_openrouter && self.openrouter_polling)
+                    || (self.args.capture_live_quotas && self.inventory_polling)
+                {
+                    if self.started.elapsed() > Duration::from_secs(65) {
                         eprintln!("Capture timed out waiting for observations.");
                         std::process::exit(2);
                     }
@@ -1487,6 +1550,23 @@ impl App {
                         },
                         |_| Message::Capture,
                     );
+                }
+                if self.args.capture_live_quotas {
+                    let accounts = self.crew_inventory.as_ref().map_or(0, |s| s.accounts.len());
+                    let fresh = self.crew_inventory.as_ref().map_or(0, |s| {
+                        s.accounts
+                            .iter()
+                            .filter(|a| {
+                                a.vendor_source == "Trogdor · native quota probe"
+                                    && a.limits.iter().any(|l| l.fresh(now_ms()))
+                            })
+                            .count()
+                    });
+                    println!("Trogdor live native quota task: accounts={accounts} fresh={fresh}");
+                    if fresh == 0 {
+                        eprintln!("No native quota observation arrived.");
+                        std::process::exit(2);
+                    }
                 }
                 if self.args.capture_live_openrouter {
                     println!(

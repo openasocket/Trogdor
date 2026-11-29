@@ -76,7 +76,7 @@ attempts can supply model history. The UI labels missing permissions, stale data
 credential source and the difference between available models and measured use.
 No inference requests or credential writes are made by this observer.
 
-Reads run every five seconds off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Updated Crew publishes detailed account observations in its existing ledger, including provider windows, usage, minute/day charts, models and cost analysis. Trogdor preserves the original quota and usage timestamps. Older Crew builds retain local-log fallback; [parity status](docs/crew-parity.md) describes deployment and provider limits. Trogdor does not launch competing vendor probes in compatibility mode.
+Reads run every five seconds off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity and cost analysis, and checks native quota protocols directly. Optional Crew export diagnostics remain available with `crew-status`; [parity status](docs/crew-parity.md) describes deployment and provider limits. Trogdor owns native quota collection in both routing modes; Crew is optional registry metadata, never a required telemetry service. Probes are bounded to four concurrent native adapters and refresh every 45 seconds. Use `trogdor local-status` to inspect this independent feed.
 
 ```sh
 target/debug/trogdor-desktop crew-status
@@ -115,7 +115,7 @@ target/debug/trogdor run codex -- exec "Explain this repository"
 
 Ordinary native launches must go through `trogdor run`; context-preserving turns use **Conversation** or `trogdor chat`. An ordinary `codex` / `claude` command continues to use its existing profile. Add a shell alias for `trogdor run codex --` if desired; the app does not rewrite your shell files or native config directories.
 
-Claude supports local token budgets in this preview:
+Claude and Antigravity use native provider quotas. A local token budget is optional:
 
 ```sh
 target/debug/trogdor add claude research --daily-token-limit 500000
@@ -126,7 +126,8 @@ target/debug/trogdor run claude -- "Review this change"
 | Adapter | Provider allowance | Local token monitoring | Automatic routing |
 |---|---|---|---|
 | Codex | Primary and secondary windows from native `app-server` | Session JSONL cumulative input/output deltas | Requires successful sign-in and a fresh quota response; any configured local budget must also be measurable |
-| Claude | Not implemented | Session JSONL, deduplicated message usage including cache | Requires successful sign-in, a configured rolling 24h token budget, and a complete local scan |
+| Claude | Native `get_usage` control request; reported hourly/weekly/model windows | Session JSONL, deduplicated message usage including cache | Fresh native quota; any optional local budget must also be measurable |
+| Antigravity | Native `/usage`; five-hour and weekly model-group limits | Native brain usage records | Fresh native quota across all reported model groups; managed turns use ACP |
 
 Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota probes make no inference requests.
 
@@ -142,7 +143,7 @@ target/debug/trogdor budget personal 600000
 ```
 
 Discovery checks Crew's CLI registry (`CREW_CONFIG_DIR`, otherwise the config
-root's `crew/ledger.db`), its desktop registry, and native/managed Codex and Claude
+root's `crew/ledger.db`), its desktop registry, and native/managed Codex, Claude and Antigravity
 directories. `--crew-dir PATH` selects an additional explicit CLI registry path.
 Other detected harnesses are labeled unsupported. Imports are idempotent by
 canonical source profile, preserve disabled state and cached quota, and retain
@@ -256,7 +257,7 @@ Capture renders an actual hidden Iced/wgpu window, audits the native layout for 
 
 ## Storage and verification
 
-Default storage uses the OS per-user application-data directory. `--data-dir PATH` on either binary selects another store. The layout is `state.sqlite3`, `monitor.lock`, `monitor.log`, and `profiles/ACCOUNT/`. On explicit import, Trogdor reads and copies only selected Codex `auth.json` or Claude `.credentials.json` files into private profiles. Discovery reads metadata only; snapshots and receipts never contain credential contents. Native config, hooks, plugins and shell templates are not imported. Conversation checkpoints contain private user text and reported tool activity in SQLite; copy/export them only when intended. Directories use private Unix permissions; Windows relies on the per-user directory ACL. Symlinks/reparse points are refused in storage paths, so use a physical local directory.
+Default storage uses the OS per-user application-data directory. `--data-dir PATH` on either binary selects another store. The layout is `state.sqlite3`, `monitor.lock`, `monitor.log`, and `profiles/ACCOUNT/`. On explicit import, Trogdor reads and copies only selected Codex `auth.json`, Claude `.credentials.json` or Antigravity file-token credentials into private profiles. Discovery reads metadata only; snapshots and receipts never contain credential contents. Native config, hooks, plugins and shell templates are not imported. Conversation checkpoints contain private user text and reported tool activity in SQLite; copy/export them only when intended. Directories use private Unix permissions; Windows relies on the per-user directory ACL. Symlinks/reparse points are refused in storage paths, so use a physical local directory.
 
 ```sh
 cargo fmt --check
@@ -267,3 +268,20 @@ cargo clippy --locked --all-targets --features desktop -- -D warnings
 Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retention, no-op previews, lease recovery, hostile paths, log parsers, detached monitor lifecycle, and fake CLI argument/exit behavior. See [architecture and Crew decisions](docs/architecture.md) and [verification evidence](docs/verification.md).
 
 Local validation is on macOS. The Linux/macOS/Windows CI matrix is configured but has not yet run remotely. Real provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and tray menus remain follow-up work. Managed turn handoffs are implemented; live provider continuity still needs validation.
+
+## Removing accounts and Antigravity handoffs
+
+Expand an account on **Accounts**, choose **Remove**, then **Remove from Trogdor**.
+Private profiles leave the routing pool immediately. Observed native/Crew accounts
+are hidden locally; no provider credential or Crew configuration is deleted.
+Running processes retain their profile, and saved conversations remain intact.
+**Removed** lists restoration actions. Restored private accounts stay disabled
+until explicitly enabled. CLI equivalents are `remove ACCOUNT` and
+`restore private:PROVIDER:ACCOUNT` (use `--standalone` with Crew installed).
+
+Antigravity is available in setup and the conversation provider picker. Approve it
+in the routing policy and each existing conversation before sharing context. Its
+native ACP adapter receives complete prior requests, responses and reported tool
+activity at turn boundaries. It uses an isolated HOME and file-token storage.
+Interrupted work requires review; arbitrary native/Crew sessions are not taken over.
+No Crew install or running process is required for these paths.

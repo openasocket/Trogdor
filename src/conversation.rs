@@ -1,4 +1,5 @@
 //! Portable, durable context at turn boundaries. Never replay ambiguous work.
+mod antigravity;
 use crate::{
     model::*,
     now_ms, profiles,
@@ -400,6 +401,9 @@ async fn execute(
     lease: &str,
     prompt: &str,
 ) -> Result<String> {
+    if account.provider == Provider::Antigravity {
+        return antigravity::execute(store, c, account, lease, prompt).await;
+    }
     let mut command = std::process::Command::new(profiles::executable(account.provider)?);
     profiles::configure(&mut command, &store.root, account)?;
     command
@@ -408,6 +412,7 @@ async fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     match account.provider {
+        Provider::Antigravity => unreachable!(),
         Provider::Codex => {
             command.args(["exec", "--json", "--sandbox", "workspace-write"]);
             for trust in project_trust_overrides(&c.workspace)? {
@@ -517,6 +522,7 @@ pub fn parse_event(provider: Provider, event: &Value) -> Result<ParsedEvent> {
         retain: false,
     };
     match provider {
+        Provider::Antigravity => bail!("Antigravity uses the ACP transport."),
         Provider::Codex => {
             ensure!(
                 !["error", "turn.failed"].contains(&kind),

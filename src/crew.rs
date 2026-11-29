@@ -1,4 +1,5 @@
-//! Crew observation only. This module never opens a writable database or runs a harness.
+//! Local inventory and transcript observation. Crew is optional read-only registry metadata.
+//! Native quota probes are owned by `quota`; this reader never runs a harness.
 use crate::{
     analytics::{Metrics, Sample},
     discovery, profiles,
@@ -403,7 +404,7 @@ impl Observer {
             let a = view.account;
             let h = a.provider.to_string();
             let key = format!("{h}:{}", a.id);
-            let root = store.root.join("profiles").join(&a.id);
+            let root = profiles::config_dir(&store.root.join("profiles").join(&a.id), a.provider);
             let logs = root.join(log_name(&h));
             if logs.is_dir() {
                 sources.push(Source {
@@ -468,6 +469,13 @@ impl Observer {
         Ok(result)
     }
     pub fn read(&mut self, l: &Locations, now: i64) -> Result<Snapshot> {
+        self.read_sources(l, now, true)
+    }
+    /// Trogdor owns collection. Crew is optional registry/attribution metadata only.
+    pub fn read_independent(&mut self, l: &Locations, now: i64) -> Result<Snapshot> {
+        self.read_sources(l, now, false)
+    }
+    fn read_sources(&mut self, l: &Locations, now: i64, published: bool) -> Result<Snapshot> {
         let started = Instant::now();
         let export = l.config.join("active-accounts/telemetry-cache.json");
         if self.vendor_path.as_ref() != Some(&export) {
@@ -565,7 +573,7 @@ impl Observer {
                         accounts.insert(a.key.clone(), a);
                     }
                 }
-                if telemetry::read(c, now, &mut self.telemetry_cache).is_err() {
+                if published && telemetry::read(c, now, &mut self.telemetry_cache).is_err() {
                     result.notices.push("Crew telemetry could not be read safely. Last observations keep their original timestamps.".into());
                 }
                 if table(c, "session_account_assignments") {
@@ -629,7 +637,7 @@ impl Observer {
             }
         }
         ensure!(
-            !failed_ledger || readable_ledgers > 0,
+            !published || !failed_ledger || readable_ledgers > 0,
             "Crew registry unavailable; keep the previous snapshot."
         );
         // Installed Crew may not have registered a native CLI yet. Observe its logs without importing auth.
@@ -726,7 +734,7 @@ impl Observer {
         if !scan.partial.is_empty() {
             result.notices.push("Some history is still indexing or could not be read. Totals show observed usage; quota and routing stay with Crew.".into());
         }
-        if export.exists() {
+        if published && export.exists() {
             match read_vendor_export(&export, now) {
                 Ok(rows) => for (key, plan, limits) in rows {
                     let at = limits.first().map_or(0, |l|l.observed_at);
@@ -739,7 +747,7 @@ impl Observer {
         self.vendor_cache
             .retain(|key, _| result.accounts.iter().any(|a| &a.key == key));
         for a in &mut result.accounts {
-            if let Some((plan, limits)) = self.vendor_cache.get(&a.key) {
+            if published && let Some((plan, limits)) = self.vendor_cache.get(&a.key) {
                 a.plan_type = plan.clone();
                 if limits.first().map_or(0, |l| l.observed_at)
                     >= a.limits.first().map_or(0, |l| l.observed_at)
@@ -749,7 +757,9 @@ impl Observer {
                 }
             }
         }
-        telemetry::apply(&mut result, &mut self.telemetry_cache);
+        if published {
+            telemetry::apply(&mut result, &mut self.telemetry_cache);
+        }
         result.scan_ms = started.elapsed().as_millis() as u64;
         Ok(result)
     }

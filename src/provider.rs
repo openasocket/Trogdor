@@ -1,16 +1,13 @@
 //! Provider observations adapted from Crew's registry. Credential contents stay in the native CLI.
 use crate::{model::*, profiles};
-use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 const MAX_LINE: usize = 256 * 1024;
 const MAX_SCAN: u64 = 16 * 1024 * 1024;
 
@@ -77,60 +74,6 @@ pub fn parse_codex_limits(result: &Value) -> Result<Vec<QuotaWindow>> {
     );
     Ok(windows)
 }
-async fn rpc_read(
-    reader: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
-    wanted: i64,
-) -> Result<Value> {
-    for _ in 0..64 {
-        let mut line = vec![];
-        let read = reader
-            .take((MAX_LINE + 1) as u64)
-            .read_until(b'\n', &mut line)
-            .await?;
-        ensure!(
-            read > 0 && read <= MAX_LINE && line.last() == Some(&b'\n'),
-            "Provider returned an incomplete or oversized response."
-        );
-        let value: Value =
-            serde_json::from_slice(&line).context("Provider returned invalid JSON.")?;
-        if value.get("id").and_then(Value::as_i64) == Some(wanted) {
-            ensure!(
-                value.get("error").is_none(),
-                "Provider rejected the quota request. Sign in again or update the CLI."
-            );
-            return value
-                .get("result")
-                .cloned()
-                .context("Provider response has no result.");
-        }
-    }
-    bail!("Provider did not answer the quota request.")
-}
-async fn codex_quota(data: &Path, account: &Account) -> Result<Vec<QuotaWindow>> {
-    let mut command = std::process::Command::new(profiles::executable(account.provider)?);
-    profiles::configure(&mut command, data, account)?;
-    command
-        .arg("app-server")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut command = tokio::process::Command::from(command);
-    command.kill_on_drop(true);
-    let mut child = command.spawn()?;
-    let mut input = child.stdin.take().context("Cannot open quota input.")?;
-    let mut output =
-        tokio::io::BufReader::new(child.stdout.take().context("Cannot open quota output.")?);
-    let result = tokio::time::timeout(Duration::from_secs(12), async {
-        let init = json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"trogdor","version":env!("CARGO_PKG_VERSION")}}});
-        input.write_all(format!("{init}\n").as_bytes()).await?;
-        rpc_read(&mut output, 1).await?;
-        input.write_all(b"{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n").await?;
-        parse_codex_limits(&rpc_read(&mut output, 2).await?)
-    }).await.context("Quota check timed out.");
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    result?
-}
 #[derive(Default, Debug)]
 pub struct Usage {
     pub tokens_24h: u64,
@@ -149,6 +92,31 @@ fn n(v: &Value, key: &str) -> u64 {
 }
 /// Bounded, no-symlink scan. A truncated scan never authorizes a local-budget route.
 pub fn scan_usage(root: &Path, provider: Provider, now: i64) -> Result<Usage> {
+    if provider == Provider::Antigravity {
+        let config = profiles::config_dir(root, provider);
+        let log = config.join("brain");
+        if !log.exists() {
+            return Ok(Usage {
+                complete: true,
+                ..Usage::default()
+            });
+        }
+        let scan = crate::usage::Scanner::default().scan(
+            &[crate::usage::Source {
+                root: log,
+                harness: "antigravity".into(),
+                accounts: vec![],
+            }],
+            now,
+        )?;
+        let metrics =
+            crate::analytics::Metrics::from_samples(scan.samples.iter().map(|(_, _, s)| s), now);
+        return Ok(Usage {
+            tokens_24h: metrics.tokens_24h,
+            tokens_5m: metrics.minute_burn.iter().rev().take(5).sum(),
+            complete: scan.partial.is_empty(),
+        });
+    }
     let mut result = Usage {
         complete: true,
         ..Usage::default()
@@ -156,6 +124,7 @@ pub fn scan_usage(root: &Path, provider: Provider, now: i64) -> Result<Usage> {
     let base = root.join(match provider {
         Provider::Codex => "sessions",
         Provider::Claude => "projects",
+        Provider::Antigravity => unreachable!(),
     });
     match fs::symlink_metadata(&base) {
         Ok(m) => {
@@ -251,6 +220,7 @@ pub fn scan_usage(root: &Path, provider: Provider, now: i64) -> Result<Usage> {
                 continue;
             };
             match provider {
+                Provider::Antigravity => unreachable!(),
                 Provider::Codex => {
                     let Some(usage) = v.pointer("/payload/info/total_token_usage") else {
                         continue;
@@ -383,13 +353,27 @@ pub async fn observe(data: PathBuf, account: Account, now: i64) -> Observation {
         quota_complete: false,
         note: None,
     };
-    if provider == Provider::Codex && account.authenticated {
-        match codex_quota(&data, &account).await {
-            Ok(windows) => { observation.windows = windows; observation.source = "provider_rate_limits".into(); observation.quota_complete = true; }
-            Err(_) => observation.note = Some("Quota check unavailable. Check sign-in and CLI installation; automatic routing will wait.".into()),
+    let credential = match provider {
+        Provider::Codex => "auth.json",
+        Provider::Claude => ".credentials.json",
+        Provider::Antigravity => ".gemini/antigravity-cli/antigravity-oauth-token",
+    };
+    let can_probe = account.authenticated
+        || fs::symlink_metadata(root.join(credential)).is_ok_and(|m| {
+            m.is_file() && !profiles::is_link(&m) && m.len() > 0 && m.len() <= 1024 * 1024
+        });
+    if can_probe {
+        let config = profiles::config_dir(&root, provider);
+        match crate::quota::probe(provider, &config, false).await {
+            Ok(probe) => {
+                observation.windows=probe.windows;
+                observation.source="provider_rate_limits".into();
+                observation.quota_complete = !observation.windows.is_empty();
+            }
+            Err(_) => observation.note=Some("Provider quota unavailable. Check sign-in and CLI installation; automatic routing will wait.".into()),
         }
     } else {
-        observation.note = Some(match provider { Provider::Codex => "Sign in to read the provider allowance.", Provider::Claude => "Local usage only. Set a daily token budget for automatic routing, or launch with an explicit account." }.into());
+        observation.note = Some("Sign in to read the provider allowance.".into());
     }
     if let Some(limit) = account.daily_token_limit.filter(|_| usage.complete) {
         observation.windows.push(QuotaWindow {
@@ -398,18 +382,8 @@ pub async fn observe(data: PathBuf, account: Account, now: i64) -> Observation {
             used_pct: (usage.tokens_24h as f64 / limit as f64 * 100.0).min(100.0),
             resets_at_ms: None,
         });
-        if provider == Provider::Claude {
-            observation.quota_complete = account.authenticated;
-            observation.note = Some(
-                if account.authenticated {
-                    "Routing uses your local token budget; provider quota is not available."
-                } else {
-                    "Sign in to enable routing with your local token budget."
-                }
-                .into(),
-            );
-        }
     }
+
     if !usage.complete {
         if account.daily_token_limit.is_some() {
             observation.quota_complete = false;

@@ -51,7 +51,8 @@ impl Store {
           CREATE TABLE IF NOT EXISTS leases(id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id), expires INTEGER NOT NULL);
           CREATE INDEX IF NOT EXISTS leases_expiry ON leases(expires);
           CREATE TABLE IF NOT EXISTS imports(source TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id));
-          CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, body TEXT NOT NULL);")?;
+          CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS removed_accounts(key TEXT PRIMARY KEY);")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS conversation_handoffs(id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, body TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS conversation_handoffs_recent ON conversation_handoffs(at_ms DESC, id DESC);")?;
         let has_auth: bool = conn.query_row(
@@ -90,7 +91,7 @@ impl Store {
         );
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let n: usize = tx.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+        let n: usize = tx.query_row("SELECT COUNT(*) FROM accounts WHERE NOT EXISTS (SELECT 1 FROM removed_accounts WHERE key='private:'||accounts.provider||':'||accounts.id)", [], |r| r.get(0))?;
         ensure!(n < 20, "This version supports up to 20 accounts.");
         let account = Account {
             id: id.into(),
@@ -610,7 +611,7 @@ impl Store {
 }
 fn read_accounts(conn: &Connection) -> Result<Vec<Account>> {
     let mut stmt = conn.prepare(
-        "SELECT id,provider,enabled,daily_limit,authenticated FROM accounts ORDER BY provider,id",
+        "SELECT id,provider,enabled,daily_limit,authenticated FROM accounts WHERE NOT EXISTS (SELECT 1 FROM removed_accounts WHERE key='private:'||accounts.provider||':'||accounts.id) ORDER BY provider,id",
     )?;
     stmt.query_map([], |r| {
         Ok((

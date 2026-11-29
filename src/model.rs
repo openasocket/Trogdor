@@ -95,19 +95,22 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 pub enum Provider {
     Codex,
     Claude,
+    Antigravity,
 }
 impl Provider {
-    pub const ALL: [Self; 2] = [Self::Codex, Self::Claude];
+    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
         }
     }
     pub fn config_env(self) -> &'static str {
         match self {
             Self::Codex => "CODEX_HOME",
             Self::Claude => "CLAUDE_CONFIG_DIR",
+            Self::Antigravity => "HOME",
         }
     }
 }
@@ -122,7 +125,8 @@ impl FromStr for Provider {
         match s {
             "codex" => Ok(Self::Codex),
             "claude" => Ok(Self::Claude),
-            _ => bail!("Choose codex or claude."),
+            "antigravity" => Ok(Self::Antigravity),
+            _ => bail!("Choose codex, claude or antigravity."),
         }
     }
 }
@@ -170,7 +174,7 @@ impl Default for Policy {
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.provider_order.len() <= 2
+            self.provider_order.len() <= Provider::ALL.len()
                 && self
                     .provider_order
                     .iter()

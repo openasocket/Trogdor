@@ -138,5 +138,16 @@ usage, vendor windows, original timestamps and analysis into account/provider
 views. Complete provider coverage uses exported account totals; partial coverage
 keeps local-log provider totals. Sources are never added twice. The fixed five-hour
 analysis fields avoid conflating model usage with a provider's quota window.
-Crew owns periodic publication and quota probes; Trogdor remains an observer in
-compatibility mode. See `crew-parity.md` for the contract and runtime activation.
+The desktop now collects native usage and quota itself, independent of Crew's
+publication. The older export path remains an explicit `crew-status` diagnostic.
+Crew compatibility selects routing ownership only. `quota::Collector` bounds native
+probes to four, pins concrete profile paths, caches for 45 seconds, and preserves
+original limit ages after failure. See `crew-parity.md` for current behavior.
+
+`removed_accounts` stores local tombstones. Removing a managed account atomically
+disables it, clears active selection and excludes it from future selection; profile
+files, leases and conversation records remain. Restoration never auto-enables it.
+Antigravity uses ACP in the existing durable conversation pipeline. The client
+advertises no filesystem/terminal capabilities, cancels unexpected permission
+requests, bounds all frames/context and checkpoints partial response/tool activity.
+A failed turn remains pending for explicit review; it is never retried automatically.

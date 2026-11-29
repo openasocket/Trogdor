@@ -283,3 +283,44 @@ async fn imported_claude_credentials_need_native_sign_in_confirmation() {
             .quota_complete
     );
 }
+
+#[test]
+fn antigravity_import_uses_private_home_and_only_copies_selected_file_credentials() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().canonicalize().unwrap().join("home");
+    let root = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&root).unwrap();
+    let credential = root.join("antigravity-oauth-token");
+    std::fs::write(&credential, r#"{"access_token":"fixture-only"}"#).unwrap();
+    std::fs::write(
+        root.join("settings.json"),
+        r#"{"untrusted":"not imported"}"#,
+    )
+    .unwrap();
+    let config = home.join(".config/crew");
+    let report = trogdor::discovery::scan(&home, &config).unwrap();
+    assert!(
+        report
+            .accounts
+            .iter()
+            .any(|a| a.key == "profile:antigravity:local")
+    );
+    let store =
+        trogdor::store::Store::open(d.path().canonicalize().unwrap().join("state")).unwrap();
+    trogdor::discovery::import(
+        &store,
+        &home,
+        &config,
+        "profile:antigravity:local",
+        Some("agy"),
+        None,
+    )
+    .unwrap();
+    let dest = store.root.join("profiles/agy/.gemini/antigravity-cli");
+    assert_eq!(
+        std::fs::read(dest.join("antigravity-oauth-token")).unwrap(),
+        std::fs::read(&credential).unwrap()
+    );
+    assert!(!dest.join("settings.json").exists());
+    assert!(!store.account("agy").unwrap().authenticated);
+}

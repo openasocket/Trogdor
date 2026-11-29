@@ -61,12 +61,26 @@ fn credential(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex => "auth.json",
         Provider::Claude => ".credentials.json",
+        Provider::Antigravity => ".gemini/antigravity-cli/antigravity-oauth-token",
     }
 }
 fn confined_root(home: &Path, root: &Path, provider: Provider) -> Result<PathBuf> {
     let canonical = root
         .canonicalize()
         .context("Profile directory is unavailable.")?;
+    if provider == Provider::Antigravity {
+        let managed = canonical.parent() == Some(home.join(".crew-homes").as_path())
+            && canonical
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("antigravity-"))
+                .is_some_and(|s| slug(s).is_ok());
+        ensure!(
+            canonical == home || managed,
+            "Antigravity profile left the expected account directories."
+        );
+        return Ok(canonical);
+    }
     let name = canonical
         .file_name()
         .and_then(|s| s.to_str())
@@ -111,7 +125,7 @@ pub fn scan(home: &Path, config: &Path) -> Result<Discovery> {
         });
     }
     // Detect known unsupported harnesses without running any discovered executable.
-    for name in ["gemini", "antigravity", "opencode", "grok", "pi", "aider"] {
+    for name in ["gemini", "opencode", "grok", "pi", "aider"] {
         let installed = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
             .filter(|p| p.is_absolute())
             .any(|p| {
@@ -211,7 +225,13 @@ pub fn scan(home: &Path, config: &Path) -> Result<Discovery> {
                     pct.is_finite() && (0.0..=100.0).contains(&pct) && reset.is_none_or(|t| t > 0),
                     "Invalid Crew quota state."
                 );
-                let relative = if id == "local" || id == format!("{provider}-local") {
+                let relative = if provider == Provider::Antigravity {
+                    if id == "local" || id == "antigravity-local" {
+                        ".".into()
+                    } else {
+                        format!(".crew-homes/antigravity-{id}")
+                    }
+                } else if id == "local" || id == format!("{provider}-local") {
                     format!(".{provider}")
                 } else {
                     format!(".{provider}-{id}")
@@ -300,6 +320,43 @@ pub fn scan(home: &Path, config: &Path) -> Result<Discovery> {
                 "Discovery exceeds 200 accounts. Use a smaller source directory."
             );
         }
+    }
+    let mut agy_roots = vec![("local".to_string(), home.clone())];
+    if let Ok(entries) = fs::read_dir(home.join(".crew-homes")) {
+        for entry in entries.take(201).flatten() {
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("antigravity-"))
+                .filter(|s| slug(s).is_ok())
+            {
+                agy_roots.push((id.to_string(), entry.path()));
+            }
+        }
+    }
+    for (id, path) in agy_roots {
+        let provider = Provider::Antigravity;
+        let Ok(root) = confined_root(&home, &path, provider) else {
+            continue;
+        };
+        if !present(&root, provider) || !roots.insert((provider, root.clone())) {
+            continue;
+        }
+        report.accounts.push(Candidate {
+            key: format!("profile:antigravity:{id}"),
+            suggested_name: format!("antigravity-{}", id.replace(['.', '_'], "-"))
+                .chars()
+                .take(48)
+                .collect(),
+            provider,
+            origin: "Native Antigravity profile".into(),
+            credentials_present: true,
+            health: "unverified".into(),
+            active_preference: false,
+            strategy: None,
+            root,
+            quota: None,
+        });
     }
     report.accounts.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(report)
@@ -397,7 +454,9 @@ pub fn import(
     profiles::private_dir(&staging)?;
     let mut guard = Staging(Some(staging.clone()));
     if let Some(bytes) = &bytes {
-        profiles::write_private_new(&staging.join(credential(source.provider)), bytes)?;
+        let auth = staging.join(credential(source.provider));
+        profiles::private_dir(auth.parent().unwrap())?;
+        profiles::write_private_new(&auth, bytes)?;
     }
     // Read source usage and sync the private staging files before holding SQLite's
     // global writer lock. A conservative baseline avoids resetting daily usage.
@@ -407,6 +466,7 @@ pub fn import(
         let log_name = match source.provider {
             Provider::Codex => "sessions",
             Provider::Claude => "projects",
+            Provider::Antigravity => ".gemini/antigravity-cli/brain",
         };
         let shared = home
             .canonicalize()?
@@ -448,7 +508,7 @@ pub fn import(
             credentials_copied: false,
         });
     }
-    let count: usize = tx.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+    let count: usize = tx.query_row("SELECT COUNT(*) FROM accounts WHERE NOT EXISTS (SELECT 1 FROM removed_accounts WHERE key='private:'||accounts.provider||':'||accounts.id)", [], |r| r.get(0))?;
     ensure!(count < 20, "Trogdor supports 20 accounts.");
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1)",
@@ -494,7 +554,7 @@ pub fn import(
         guard.0 = None;
     }
     // Codex's live quota probe validates copied credentials before routing.
-    // Claude has no equivalent quota probe: require native sign-in confirmation.
+    // Other copied credentials are unverified until their native quota probe succeeds.
     let authenticated =
         source.provider == Provider::Codex && bytes.is_some() && source.health != "auth_required";
     tx.execute("INSERT INTO accounts(id,provider,enabled,daily_limit,authenticated) VALUES(?1,?2,?3,?4,?5)",params![id,source.provider.as_str(),source.health != "disabled",budget.map(|n|n as i64),authenticated])?;

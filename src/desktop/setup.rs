@@ -164,7 +164,7 @@ impl Setup {
                 return self.work(store.clone(),move|s|{
                     profiles::executable(provider)?;
                     let budget=if budget.trim().is_empty(){None}else{Some(budget.trim().parse::<u64>().map_err(|_|anyhow::anyhow!("Enter a whole-number daily token budget."))?)};
-                    anyhow::ensure!(provider!=Provider::Claude || budget.is_some(),"Claude needs a daily token budget for automatic routing.");
+
                     s.add(provider,&name,budget)?; Ok(format!("Created {name}. Copy its sign-in command below, run it in your terminal, then return here. Add another account to rotate within this provider."))
                 });
             }
@@ -432,8 +432,7 @@ impl Setup {
                 .into()
             }
             1 => {
-                let valid = validate_id(&self.name).is_ok()
-                    && valid_budget(&self.budget, self.provider == Provider::Claude);
+                let valid = validate_id(&self.name).is_ok() && valid_budget(&self.budget, false);
                 let mut accounts = column![
                     text("Connect accounts").size(18),
                     text("One profile per account. Add another to rotate within a provider.")
@@ -445,17 +444,10 @@ impl Setup {
                         text_input("Account name (e.g. work)", &self.name)
                             .on_input(Message::Name)
                             .padding(12),
-                        text_input(
-                            if self.provider == Provider::Claude {
-                                "24h token budget (required)"
-                            } else {
-                                "24h token budget (optional)"
-                            },
-                            &self.budget
-                        )
-                        .on_input(Message::Budget)
-                        .padding(12)
-                        .width(245),
+                        text_input("24h token budget (optional)", &self.budget)
+                            .on_input(Message::Budget)
+                            .padding(12)
+                            .width(245),
                         button("Create")
                             .padding(12)
                             .style(primary)
@@ -511,7 +503,7 @@ impl Setup {
                     .is_ok_and(|n| n.is_finite() && (1.0..=100.0).contains(&n));
                 row![column![text("Choose your routing").size(18),text("Preferred provider").size(12).color(c.muted),
                     pick_list(Provider::ALL,Some(self.provider),Message::Provider).padding(12).width(Fill),
-                    checkbox(self.fallback).label("Allow Codex ↔ Claude context sharing").on_toggle(Message::Fallback),
+                    checkbox(self.fallback).label("Allow context sharing across Codex, Claude and Antigravity").on_toggle(Message::Fallback),
                     row![text("Switch at % used").size(14),text_input("90",&self.threshold).padding(12).on_input(Message::Threshold).width(90)].spacing(16).align_y(Alignment::Center),
                     text(if valid{"Leave headroom for the current turn to finish."}else{"Enter a threshold between 1 and 100."}).size(12).color(if valid{c.muted}else{c.negative})
                 ].spacing(16).width(Fill),
@@ -637,7 +629,7 @@ fn can_finish(
 }
 fn display_name(name: &str) -> String {
     let mut name = name.strip_prefix("crew-").unwrap_or(name);
-    for prefix in ["codex-", "claude-"] {
+    for prefix in ["codex-", "claude-", "antigravity-"] {
         while let Some(rest) = name.strip_prefix(prefix) {
             name = rest;
         }

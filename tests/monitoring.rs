@@ -532,3 +532,35 @@ fn exported_vendor_windows_keep_identity_and_do_not_become_fresh_after_reset() {
     assert!(denied.accounts.iter().all(|a| a.limits.is_empty()));
     assert!(!denied.notices.is_empty());
 }
+
+#[test]
+fn independent_observer_reads_and_updates_native_burn_with_no_crew_install() {
+    let t = temp();
+    let l = loc(&t);
+    let now = now_ms();
+    let path = l.home.join(".codex/sessions/native.jsonl");
+    write(&path, &codex(now - 1000, 100));
+    let mut observer = Observer::default();
+    let first = observer.read_independent(&l, now).unwrap();
+    assert_eq!(first.accounts.len(), 1);
+    assert_eq!(first.metrics.tokens_24h, 120);
+    assert!(!first.metrics.from_crew);
+    write(
+        &path,
+        &format!("{}{}", codex(now - 1000, 100), codex(now, 300)),
+    );
+    let next = observer.read_independent(&l, now + 1000).unwrap();
+    assert_eq!(next.metrics.tokens_24h, 320);
+    assert!(next.metrics.tokens_1m > 0);
+    assert!(!l.config.exists());
+    // A broken optional registry must not stop native monitoring either.
+    write(&l.config.join("ledger.db"), "not a database");
+    assert_eq!(
+        observer
+            .read_independent(&l, now + 2000)
+            .unwrap()
+            .metrics
+            .tokens_24h,
+        320
+    );
+}

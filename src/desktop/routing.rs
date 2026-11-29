@@ -243,7 +243,7 @@ impl App {
             text(if crew {
                 "Switching modes leaves existing Crew sessions with their current owner."
             } else {
-                "Codex / Claude · existing sessions stay pinned. Interrupted turns require review."
+                "Codex / Claude / Antigravity · existing sessions stay pinned. Interrupted turns require review."
             })
             .size(12)
             .color(c.muted),

@@ -37,6 +37,9 @@ pub async fn refresh(store: &Store) -> Result<()> {
         while let Some(result) = jobs.join_next().await {
             let (id, observation) = result?;
             store.observe(&id, &observation)?;
+            if observation.quota_complete && observation.source == "provider_rate_limits" {
+                store.mark_authenticated(&id)?;
+            }
         }
     }
     store.reconcile(now_ms())?;

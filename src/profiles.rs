@@ -102,17 +102,43 @@ pub fn configure(cmd: &mut Command, data: &Path, account: &Account) -> Result<()
     ] {
         cmd.env_remove(key);
     }
-    cmd.env(account.provider.config_env(), root);
+    scrub_environment(cmd);
+    cmd.env(account.provider.config_env(), &root);
+    if account.provider == Provider::Antigravity {
+        cmd.env("USERPROFILE", &root)
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+            .env("AGY_CONFIG_DIR", root.join(".gemini/config"));
+    }
     Ok(())
 }
 pub fn executable(provider: Provider) -> Result<PathBuf> {
+    let name = if provider == Provider::Antigravity {
+        "agy"
+    } else {
+        provider.as_str()
+    };
+    executable_named(name)
+}
+pub(crate) fn executable_named(name: &str) -> Result<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let names: Vec<String> = if cfg!(windows) {
-        vec![format!("{}.exe", provider.as_str())]
+        vec![format!("{name}.exe")]
     } else {
-        vec![provider.as_str().into()]
+        vec![name.into()]
     };
-    for dir in std::env::split_paths(&path) {
+    let mut dirs: Vec<_> = std::env::split_paths(&path).collect();
+    if let Some(home) = directories_next::BaseDirs::new() {
+        dirs.extend([
+            home.home_dir().join(".local/bin"),
+            home.home_dir().join(".grok/bin"),
+        ]);
+    }
+    #[cfg(unix)]
+    dirs.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    for dir in dirs {
         if !dir.is_absolute() {
             continue;
         }
@@ -132,7 +158,7 @@ pub fn executable(provider: Provider) -> Result<PathBuf> {
     }
     bail!(
         "{} is not installed or not on PATH. Install its native CLI (Windows requires a native .exe, not a .cmd shim), then try again.",
-        provider
+        name
     )
 }
 /// Open regular local data without following the final link or blocking on a FIFO.
@@ -184,4 +210,47 @@ pub fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Selectors and injected auth from the launcher cannot override the pinned profile.
+pub fn scrub_environment(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let Some(name) = key.to_str() else { continue };
+        let upper = name.to_ascii_uppercase();
+        if upper.ends_with("_API_KEY")
+            || upper.ends_with("_TOKEN")
+            || [
+                "OPENAI_",
+                "ANTHROPIC_",
+                "CLAUDE_CODE_",
+                "CODEX_",
+                "GEMINI_",
+                "AGY_",
+                "GOOGLE_",
+                "GROK_",
+                "COPILOT_",
+            ]
+            .iter()
+            .any(|p| upper.starts_with(p))
+            || [
+                "OPENAI_BASE_URL",
+                "CLAUDE_CONFIG_DIR",
+                "NODE_OPTIONS",
+                "NODE_PATH",
+                "LD_PRELOAD",
+                "DYLD_INSERT_LIBRARIES",
+                "DYLD_LIBRARY_PATH",
+            ]
+            .contains(&upper.as_str())
+        {
+            command.env_remove(key);
+        }
+    }
+}
+pub fn config_dir(root: &Path, provider: Provider) -> PathBuf {
+    if provider == Provider::Antigravity {
+        root.join(".gemini/antigravity-cli")
+    } else {
+        root.to_path_buf()
+    }
 }
