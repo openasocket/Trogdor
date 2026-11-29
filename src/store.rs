@@ -162,6 +162,7 @@ impl Store {
                 ensure!(raw.len() <= 4096, "Appearance preferences are too large.");
                 let preferences: DesktopPreferences =
                     serde_json::from_str(&raw).context("Desktop preferences could not be read.")?;
+                preferences.fire.validate()?;
                 ensure!(
                     preferences.music.volume <= 100,
                     "Music volume must be between 0 and 100."
@@ -171,6 +172,7 @@ impl Store {
         }
     }
     pub fn save_desktop_preferences(&self, preferences: &DesktopPreferences) -> Result<()> {
+        preferences.fire.validate()?;
         ensure!(
             preferences.music.volume <= 100,
             "Music volume must be between 0 and 100."
@@ -402,10 +404,57 @@ impl Store {
         reserve: bool,
         now: i64,
     ) -> Result<(Account, Option<String>)> {
-        self.select_inner(provider, explicit, reserve, false, now)
+        self.select_inner(provider, explicit, reserve, false, now, None)
     }
     pub fn preview(&self, provider: Provider, explicit: Option<&str>, now: i64) -> Result<Account> {
-        Ok(self.select_inner(provider, explicit, false, true, now)?.0)
+        Ok(self
+            .select_inner(provider, explicit, false, true, now, None)?
+            .0)
+    }
+    /// A reviewed preview cannot silently turn into a different reservation.
+    pub fn reserve_preview(
+        &self,
+        provider: Provider,
+        expected: &str,
+        policy: &Policy,
+        now: i64,
+    ) -> Result<(Account, Option<String>)> {
+        self.select_inner(
+            provider,
+            None,
+            true,
+            false,
+            now,
+            Some((Some(expected), policy)),
+        )
+    }
+    pub fn select_client(
+        &self,
+        provider: Provider,
+        explicit: Option<&str>,
+        client: ClientKind,
+        preview: bool,
+        now: i64,
+    ) -> Result<(Account, Option<String>)> {
+        let policy = self.policy()?;
+        ensure!(
+            policy
+                .client_rule(client, provider)
+                .targets
+                .contains(&provider),
+            RouteUnavailable(
+                "This client does not permit this native provider. Review its routing policy."
+                    .into()
+            )
+        );
+        self.select_inner(
+            provider,
+            explicit,
+            !preview,
+            preview,
+            now,
+            Some((None, &policy)),
+        )
     }
     fn select_inner(
         &self,
@@ -414,6 +463,7 @@ impl Store {
         reserve: bool,
         preview: bool,
         now: i64,
+        expected: Option<(Option<&str>, &Policy)>,
     ) -> Result<(Account, Option<String>)> {
         if let Some(id) = explicit {
             validate_id(id)?;
@@ -422,13 +472,21 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let policy = read_policy(&tx)?;
         ensure!(
+            expected.is_none_or(|(_, prior)| prior == &policy),
+            RouteUnavailable("Routing policy changed. Review the route again.".into())
+        );
+        ensure!(
+            policy.permits(provider),
+            RouteUnavailable("Provider is excluded by routing policy.".into())
+        );
+        ensure!(
             !policy.paused || explicit.is_some(),
             RouteUnavailable(
                 "Automatic routing is paused. Resume it or explicitly select an account.".into()
             )
         );
         tx.execute("DELETE FROM leases WHERE expires<=?1", [now])?;
-        if reserve {
+        if reserve || preview {
             let count: usize = tx.query_row("SELECT COUNT(*) FROM leases", [], |r| r.get(0))?;
             ensure!(
                 count < 20,
@@ -491,6 +549,12 @@ impl Store {
                 .then(a.0.id.cmp(&b.0.id))
         });
         let chosen = candidates.remove(0).0;
+        ensure!(
+            expected.is_none_or(|(id, _)| id.is_none_or(|id| id == chosen.id)),
+            RouteUnavailable(
+                "The proposed account changed. Review the route again before continuing.".into()
+            )
+        );
         if explicit.is_some() && !reserve && !preview {
             let o = read_observation(&tx, &chosen.id)?;
             ensure!(
@@ -592,6 +656,9 @@ impl Store {
             return Ok(());
         }
         for provider in Provider::ALL {
+            if !snapshot.policy.permits(provider) {
+                continue;
+            }
             if snapshot.accounts.iter().any(|a| {
                 a.account.provider == provider && a.active && a.readiness == Readiness::Ready
             }) {

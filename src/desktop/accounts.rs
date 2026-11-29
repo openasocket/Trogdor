@@ -161,12 +161,12 @@ pub(super) fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a
     chart.into()
 }
 /// A capacity share is not a time series. Missing values never become a zero-use graph.
-fn capacity_percent(used: Option<f64>, total: Option<f64>) -> Option<f64> {
+pub(super) fn capacity_percent(used: Option<f64>, total: Option<f64>) -> Option<f64> {
     let (used, total) = (used?, total?);
     (used.is_finite() && total.is_finite() && used >= 0. && total > 0.)
         .then(|| (used / total * 100.).clamp(0., 100.))
 }
-fn capacity_bar<'a>(
+pub(super) fn capacity_bar<'a>(
     used: Option<f64>,
     fresh: bool,
     height: f32,
@@ -482,6 +482,23 @@ impl App {
         });
         rows.retain(|a| !self.removed_accounts.contains(&a.key()));
         rows
+    }
+    pub(super) fn account_gauge(&self, account: Account<'_>, c: Colors) -> Element<'_, Message> {
+        let (percent, fresh) = match account {
+            Account::Local(_, a) => {
+                let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+                (
+                    limits.iter().map(|l| l.used_pct).reduce(f64::max),
+                    !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms())),
+                )
+            }
+            Account::Cloud => (
+                capacity_percent(self.openrouter.total_usage, self.openrouter.total_credits),
+                self.openrouter.credits_at > 0
+                    && now_ms().saturating_sub(self.openrouter.credits_at) < 120_000,
+            ),
+        };
+        capacity_bar(percent, fresh, 12., c)
     }
     pub(super) fn account_tiles(&self, c: Colors) -> Element<'_, Message> {
         if self.show_removed {

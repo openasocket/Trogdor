@@ -1,10 +1,6 @@
 //! Portable, durable context at turn boundaries. Never replay ambiguous work.
 mod antigravity;
-use crate::{
-    model::*,
-    now_ms, profiles,
-    store::{RouteUnavailable, Store},
-};
+use crate::{model::*, now_ms, profiles, store::Store};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use rusqlite::{OptionalExtension, params};
@@ -210,47 +206,33 @@ pub fn recover(store: &Store, id: &str, summary: &str) -> Result<()> {
     save(store, &c)
 }
 
-pub fn select_route(
-    store: &Store,
-    primary: Provider,
-    allowed: &[Provider],
-) -> Result<(Account, String)> {
-    let policy = store.policy()?;
-    ensure!(
-        policy.provider_order.is_empty() || policy.provider_order.contains(&primary),
-        "Requested provider is disabled in routing policy."
-    );
-    ensure!(
-        allowed.contains(&primary),
-        "This conversation has not approved the requested provider. Review its context and update its allowed providers explicitly."
-    );
-    let mut providers = vec![primary];
-    providers.extend(
-        policy
-            .provider_order
-            .into_iter()
-            .filter(|p| *p != primary && allowed.contains(p)),
-    );
-    for provider in providers {
-        if profiles::executable(provider).is_err() {
-            continue;
-        }
-        match store.select(provider, None, true, now_ms()) {
-            Ok((a, Some(lease))) => return Ok((a, lease)),
-            Ok(_) => bail!("Session reservation was not created."),
-            Err(e) if e.is::<RouteUnavailable>() => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    bail!(RouteUnavailable("No installed, enabled provider has fresh available capacity. Sign in, refresh quotas, or update the provider order in setup.".into()))
-}
-
 pub async fn turn(
     store: &Store,
     id: &str,
     workspace: &Path,
     primary: Provider,
     request: &str,
+) -> Result<Turn> {
+    turn_with_options(
+        store,
+        id,
+        workspace,
+        primary,
+        request,
+        ClientKind::Trogdor,
+        None,
+    )
+    .await
+}
+
+pub async fn turn_with_options(
+    store: &Store,
+    id: &str,
+    workspace: &Path,
+    primary: Provider,
+    request: &str,
+    client: ClientKind,
+    approval: Option<&str>,
 ) -> Result<Turn> {
     store.require_live()?;
     let _lock = lock(store, id)?;
@@ -297,7 +279,20 @@ pub async fn turn(
         "This conversation belongs to a different workspace. Use its original directory or a new conversation name."
     );
     let prompt = c.prompt(request)?;
-    let (account, lease) = select_route(store, primary, &c.allowed_providers)?;
+    let (plan, policy) = crate::routing::preview(store, client, primary, Some(&c), id)?;
+    ensure!(
+        approval.is_none_or(|a| a == plan.approval)
+            && (!plan.requires_approval || approval.is_some()),
+        "Transfer needs review: {} → {}. {} Preview the route and approve its exact destination before sending context.",
+        plan.from
+            .as_ref()
+            .map_or("new conversation".into(), |(p, a)| format!("{p} · {a}")),
+        format_args!("{} · {}", plan.provider, plan.account),
+        plan.explanation
+    );
+    let (account, lease) =
+        store.reserve_preview(plan.provider, &plan.account, &policy, now_ms())?;
+    let lease = lease.context("Session reservation was not created.")?;
     let handoff = c
         .turns
         .last()

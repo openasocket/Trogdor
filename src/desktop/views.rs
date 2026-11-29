@@ -339,6 +339,9 @@ impl App {
         panel(body, c).height(Fill).into()
     }
     fn routing_view<'a>(&'a self, s: &'a Snapshot, c: Colors) -> Element<'a, Message> {
+        if self.client_controls {
+            return self.client_policy_view(s, c);
+        }
         let valid = self
             .threshold
             .trim()
@@ -442,7 +445,8 @@ impl App {
         };
         row![panel(controls,c).height(Fill),panel(column![text("Provider order").size(20),text(order).size(18),
             text("Context only crosses providers you approved. Existing conversations keep their own sharing choices.").size(14).color(c.muted),
-            button("Configure providers").padding(12).style(secondary).on_press_maybe((!self.busy&&!self.args.demo).then_some(Message::ConfigureProviders)),
+            button("Providers & client policies").padding(12).style(primary).on_press(Message::RoutingClients(true)),
+            button("Configure provider order").padding(12).style(secondary).on_press_maybe((!self.busy&&!self.args.demo).then_some(Message::ConfigureProviders)),
             Space::new().height(Fill),self.routing_controls(true)
         ].spacing(14),c).width(310).height(Fill)].spacing(14).height(Fill).into()
     }
@@ -598,12 +602,17 @@ impl App {
                 .as_ref()
                 .is_some_and(|s| s.pending.is_some());
         let form = column![
-            text("Conversation").size(24),
+            row![
+                text("Conversation").size(22),
+                Space::new().width(Fill),
+                pick_list(ClientKind::ALL, Some(self.chat_client), Message::ChatClient)
+                    .padding(8)
+            ].spacing(8).align_y(Alignment::Center),
             row![
                 column![
                     text("Name").size(12).color(c.muted),
                     text_input("work", &self.chat_id)
-                        .padding(12)
+                        .padding(8)
                         .on_input(Message::ChatId)
                 ]
                 .spacing(6),
@@ -614,7 +623,7 @@ impl App {
                         Some(self.chat_provider),
                         Message::ChatProvider
                     )
-                    .padding(12)
+                    .padding(8)
                 ]
                 .spacing(6)
             ]
@@ -622,23 +631,22 @@ impl App {
             column![
                 text("Project directory").size(12).color(c.muted),
                 text_input("Workspace path", &self.chat_workspace)
-                    .padding(12)
+                    .padding(8)
                     .on_input(Message::ChatWorkspace)
             ]
             .spacing(6),
+            text(self.chat_plan.as_ref().map_or("External app: paste exported context below. The original session stays unchanged.".into(), |p| format!("Proposed: {} · {}\n{}",p.provider,p.account,p.explanation))).size(12).color(c.muted),
             text_editor(&self.chat_request)
                 .placeholder("What should we work on?")
                 .padding(12)
                 .height(Fill)
                 .on_action(Message::ChatInput),
-            text("Trogdor selects each turn’s account and carries saved requests, responses and tool activity.")
-                .size(12)
-                .color(c.muted),
             row![
-                button(if self.busy { "Working…" } else { "Send turn" })
+                button(if self.busy { "Working…" } else if self.chat_plan.is_some() { "Confirm & send" } else { "Review route" })
                     .padding(12)
                     .style(primary)
                     .on_press_maybe(can_send.then_some(Message::ChatSend)),
+                button("Cancel review").padding(12).style(secondary).on_press_maybe((!self.busy && self.chat_plan.is_some()).then_some(Message::CancelTransfer)),
                 button("Load history")
                     .padding(12)
                     .style(secondary)
@@ -646,7 +654,7 @@ impl App {
             ]
             .spacing(8)
         ]
-        .spacing(12);
+        .spacing(8);
         let mut history = column![text("Saved context").size(20)].spacing(12);
         if let Some(saved) = &self.chat_saved {
             let allowed = saved
@@ -714,15 +722,21 @@ impl App {
                     .snapshot
                     .as_ref()
                     .map(|s| {
+                        let source = saved
+                            .turns
+                            .last()
+                            .map_or(self.chat_provider, |t| t.provider);
                         s.policy
-                            .provider_order
+                            .client_rule(self.chat_client, source)
+                            .targets
                             .iter()
+                            .filter(|p| s.policy.permits(**p))
                             .map(ToString::to_string)
                             .collect::<Vec<_>>()
                             .join(", ")
                     })
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "codex".into());
+                    .unwrap_or_else(|| "no destinations".into());
                 button(text(format!("Allow: {requested}")).size(12))
                     .padding(12)
                     .style(secondary)

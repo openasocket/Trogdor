@@ -62,6 +62,33 @@ pub enum Commands {
         provider: Option<Provider>,
         #[arg(long)]
         prompt_file: PathBuf,
+        #[arg(long, default_value = "trogdor")]
+        client: ClientKind,
+        /// Exact approval value printed by route; rechecked before sending context.
+        #[arg(long)]
+        approve_route: Option<String>,
+    },
+    /// Preview an origin-specific route without changing the active account or reserving it.
+    Route {
+        provider: Provider,
+        #[arg(long, default_value = "trogdor")]
+        client: ClientKind,
+        #[arg(long)]
+        session: Option<String>,
+        /// Treat PROVIDER as the source and show its next permitted destination.
+        #[arg(long, conflicts_with = "session")]
+        next: bool,
+    },
+    /// Set destinations permitted from a source provider for a particular client.
+    ClientPolicy {
+        client: ClientKind,
+        source: Provider,
+        #[arg(long, value_delimiter = ',', conflicts_with = "block")]
+        destinations: Option<Vec<Provider>>,
+        #[arg(long)]
+        block: bool,
+        #[arg(long)]
+        confirm: Option<bool>,
     },
     /// Inspect saved context, or acknowledge interrupted work with a reviewed summary.
     Context {
@@ -102,6 +129,8 @@ pub enum Commands {
         /// Approved provider order for managed conversations, e.g. codex,claude.
         #[arg(long, value_delimiter = ',')]
         providers: Option<Vec<Provider>>,
+        #[arg(long, value_delimiter = ',')]
+        exclude: Option<Vec<Provider>>,
         #[arg(long)]
         threshold: Option<f64>,
         #[arg(long)]
@@ -124,6 +153,8 @@ pub enum Commands {
     /// Launch a native CLI with an isolated account. Failed commands are never replayed.
     Run {
         provider: Provider,
+        #[arg(long, default_value = "native-cli")]
+        client: ClientKind,
         #[arg(long)]
         account: Option<String>,
         #[arg(long)]
@@ -261,14 +292,40 @@ async fn execute(cli: Cli) -> Result<u8> {
             workspace,
             provider,
             prompt_file,
+            client,
+            approve_route,
         } => {
             let prompt = String::from_utf8(profiles::read_bounded(&prompt_file, 64 * 1024)?)
                 .context("Prompt must be UTF-8 text.")?;
             let provider = provider
                 .or(store.policy()?.provider_order.first().copied())
                 .unwrap_or(Provider::Codex);
-            let result =
-                conversation::turn(&store, &session, &workspace, provider, &prompt).await?;
+            let saved = conversation::load(&store, &session)?;
+            let (plan, _) =
+                crate::routing::preview(&store, client, provider, saved.as_ref(), &session)?;
+            eprintln!(
+                "[trogdor] Proposed {} · {}. {}",
+                plan.provider, plan.account, plan.explanation
+            );
+            if (plan.requires_approval || approve_route.is_some())
+                && approve_route.as_deref() != Some(plan.approval.as_str())
+            {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+                eprintln!(
+                    "[trogdor] No provider work started. Review this plan, then rerun chat with --approve-route followed by its exact approval value."
+                );
+                return Ok(75);
+            }
+            let result = conversation::turn_with_options(
+                &store,
+                &session,
+                &workspace,
+                provider,
+                &prompt,
+                client,
+                Some(&plan.approval),
+            )
+            .await?;
             if let Some(handoff) = &result.handoff {
                 eprintln!(
                     "[trogdor] handoff {} · {} -> {} · {} · {} prior turns · {}",
@@ -285,6 +342,56 @@ async fn execute(cli: Cli) -> Result<u8> {
                 result.provider, result.account
             );
             println!("{}", result.response);
+        }
+        Commands::Route {
+            provider,
+            client,
+            session,
+            next,
+        } => {
+            let saved = session
+                .as_ref()
+                .map(|id| conversation::load(&store, id))
+                .transpose()?
+                .flatten();
+            let (plan, _) = if next {
+                crate::routing::preview_next(&store, client, provider)?
+            } else {
+                crate::routing::preview(
+                    &store,
+                    client,
+                    provider,
+                    saved.as_ref(),
+                    session.as_deref().unwrap_or("preview"),
+                )?
+            };
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
+        Commands::ClientPolicy {
+            client,
+            source,
+            destinations,
+            block,
+            confirm,
+        } => {
+            let p = store.update_policy(|p| {
+                let mut rule = p.client_rule(client, source);
+                if let Some(targets) = destinations {
+                    rule.targets = targets;
+                }
+                if block {
+                    rule.targets.clear();
+                }
+                if let Some(value) = confirm {
+                    rule.confirm = value;
+                }
+                p.clients.entry(client).or_default().insert(source, rule);
+                Ok(())
+            })?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&p.client_rule(client, source))?
+            );
         }
         Commands::Context {
             session,
@@ -405,6 +512,7 @@ async fn execute(cli: Cli) -> Result<u8> {
         }
         Commands::Policy {
             providers,
+            exclude,
             threshold,
             window,
             strategy,
@@ -414,6 +522,9 @@ async fn execute(cli: Cli) -> Result<u8> {
             let p = store.update_policy(|p| {
                 if let Some(providers) = providers {
                     p.provider_order = providers;
+                }
+                if let Some(excluded) = exclude {
+                    p.excluded_providers = excluded;
                 }
                 if let Some(key) = window {
                     let value = threshold.context("A window override requires --threshold.")?;
@@ -449,12 +560,21 @@ async fn execute(cli: Cli) -> Result<u8> {
         }
         Commands::Run {
             provider,
+            client,
             account,
             dry_run,
             wait,
             args,
         } => {
             store.require_live()?;
+            anyhow::ensure!(
+                store
+                    .policy()?
+                    .client_rule(client, provider)
+                    .targets
+                    .contains(&provider),
+                "This client cannot launch the requested provider. Review its routing policy."
+            );
             if let Some(id) = &account {
                 anyhow::ensure!(
                     store.account(id)?.provider == provider,
@@ -469,13 +589,8 @@ async fn execute(cli: Cli) -> Result<u8> {
                 );
             }
             let (chosen, lease) = loop {
-                let selection = if dry_run {
-                    store
-                        .preview(provider, account.as_deref(), now_ms())
-                        .map(|a| (a, None))
-                } else {
-                    store.select(provider, account.as_deref(), true, now_ms())
-                };
+                let selection =
+                    store.select_client(provider, account.as_deref(), client, dry_run, now_ms());
                 match selection {
                     Ok(selected) => break selected,
                     Err(e) if wait && e.is::<crate::store::RouteUnavailable>() => {
@@ -501,6 +616,10 @@ async fn execute(cli: Cli) -> Result<u8> {
                 return Ok(0);
             }
             let lease = lease.context("No session reservation.")?;
+            eprintln!(
+                "[trogdor] Starting {provider} · {} for {client}. This native process stays pinned; use chat --client for reviewed context transfers.",
+                chosen.id
+            );
             let result = run_child(&store, &chosen, &lease, args).await;
             if store.release(&lease).is_err() {
                 eprintln!("[trogdor] Session cleanup delayed; reservation will expire.");

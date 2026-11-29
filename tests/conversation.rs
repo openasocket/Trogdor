@@ -156,6 +156,35 @@ fi
                 .arg(input);
             c
         }
+        fn approved_chat(&self, request: &str, provider: Option<&str>) -> Command {
+            let source = provider.map(str::to_owned).unwrap_or_else(|| {
+                self.store
+                    .policy()
+                    .unwrap()
+                    .provider_order
+                    .first()
+                    .copied()
+                    .unwrap_or(Provider::Codex)
+                    .to_string()
+            });
+            let output = self
+                .cli()
+                .args(["route", &source, "--session", "work"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let mut command = self.chat(request);
+            if let Some(provider) = provider {
+                command.args(["--provider", provider]);
+            }
+            command.args(["--approve-route", plan["approval"].as_str().unwrap()]);
+            command
+        }
         fn received(&self, id: &str) -> String {
             fs::read_to_string(
                 self.store
@@ -251,16 +280,24 @@ for line in sys.stdin:
         assert!(f.received("agy-two").contains("antigravity completed α"));
         assert!(f.received("agy-two").contains("migration-already-done"));
         observe(&f.store, "agy-two", 99.);
-        success(f.chat("Continue on Codex").output().unwrap());
+        success(f.approved_chat("Continue on Codex", None).output().unwrap());
         assert!(
             f.received("one")
                 .contains("Continue with another Antigravity account")
         );
         observe(&f.store, "one", 99.);
         observe(&f.store, "two", 99.);
-        success(f.chat("Continue on Claude").output().unwrap());
+        success(
+            f.approved_chat("Continue on Claude", None)
+                .output()
+                .unwrap(),
+        );
         observe(&f.store, "agy-one", 5.);
-        success(f.chat("Return to Antigravity").output().unwrap());
+        success(
+            f.approved_chat("Return to Antigravity", None)
+                .output()
+                .unwrap(),
+        );
         let prompt = f.received("agy-one");
         assert!(prompt.contains("claude completed"));
         assert!(prompt.contains("codex completed"));
@@ -326,7 +363,11 @@ for line in sys.stdin:
         assert!(next.contains("codex completed"));
         assert!(next.contains("already-done-once"));
         observe(&f.store, "two", 99.);
-        success(f.chat("Now continue on the fallback").output().unwrap());
+        success(
+            f.approved_chat("Now continue on the fallback", None)
+                .output()
+                .unwrap(),
+        );
         let fallback = f.received("other");
         assert!(fallback.contains("Second turn"));
         assert!(fallback.contains("already-done-once"));
@@ -570,14 +611,138 @@ for line in sys.stdin:
                 .unwrap(),
         );
         success(
-            f.chat("Switch provider")
-                .args(["--provider", "claude"])
+            f.approved_chat("Switch provider", Some("claude"))
                 .output()
                 .unwrap(),
         );
         let saved = conversation::load(&f.store, "work").unwrap().unwrap();
         assert_eq!(saved.turns.last().unwrap().provider, Provider::Claude);
         assert!(f.received("other").contains("Initially Codex only"));
+    }
+    #[test]
+    fn directed_client_routes_preview_without_inference_or_reservation() {
+        let f = Fixture::new();
+        success(
+            f.cli()
+                .args([
+                    "client-policy",
+                    "maestro",
+                    "claude",
+                    "--destinations",
+                    "codex",
+                ])
+                .output()
+                .unwrap(),
+        );
+        for (client, source, target, review) in [
+            ("maestro", "claude", "codex", true),
+            ("maestro", "codex", "codex", false),
+            ("native-cli", "claude", "claude", false),
+            ("native-desktop", "claude", "claude", false),
+        ] {
+            let output = f
+                .cli()
+                .args(["route", source, "--client", client, "--next"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(plan["provider"], target);
+            assert_eq!(plan["requires_approval"], review);
+        }
+        success(
+            f.cli()
+                .args(["client-policy", "maestro", "claude", "--block"])
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            !f.cli()
+                .args(["route", "claude", "--client", "maestro", "--next"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let snapshot = f.store.snapshot(now_ms()).unwrap();
+        assert!(
+            snapshot
+                .accounts
+                .iter()
+                .all(|a| a.sessions == 0 && !a.active)
+        );
+        assert!(!f.store.root.join("profiles/one/received.txt").exists());
+        assert!(!f.store.root.join("profiles/other/received.txt").exists());
+    }
+    #[test]
+    fn cross_provider_review_is_exact_revocable_and_never_starts_unapproved_work() {
+        let f = Fixture::new();
+        let unapproved = f
+            .chat("Must not run")
+            .args(["--approve-route", "outdated-account"])
+            .output()
+            .unwrap();
+        assert_eq!(unapproved.status.code(), Some(75));
+        assert!(!f.store.root.join("profiles/one/received.txt").exists());
+        f.store
+            .update_policy(|p| {
+                p.provider_order = vec![Provider::Codex, Provider::Claude];
+                Ok(())
+            })
+            .unwrap();
+        success(f.chat("Remember this context").output().unwrap());
+        observe(&f.store, "one", 99.);
+        observe(&f.store, "two", 99.);
+        let output = f.chat("Transfer this work").output().unwrap();
+        assert_eq!(output.status.code(), Some(75));
+        let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(plan["provider"], "claude");
+        assert_eq!(plan["requires_approval"], true);
+        let before = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(before.turns.len(), 1);
+        assert!(before.pending.is_none());
+        assert!(!f.store.root.join("profiles/other/received.txt").exists());
+        assert!(
+            !f.chat("Transfer this work")
+                .args(["--approve-route", "wrong"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let approved = f.approved_chat("Transfer this work", None);
+        f.store
+            .update_policy(|p| {
+                p.excluded_providers.push(Provider::Claude);
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            !{
+                let mut cmd = approved;
+                cmd.output().unwrap()
+            }
+            .status
+            .success()
+        );
+        f.store
+            .update_policy(|p| {
+                p.excluded_providers.clear();
+                Ok(())
+            })
+            .unwrap();
+        success(
+            f.approved_chat("Transfer this work", None)
+                .output()
+                .unwrap(),
+        );
+        assert!(f.received("other").contains("Remember this context"));
+        let saved = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(saved.turns.len(), 2);
     }
     #[test]
     fn oversized_rows_are_errors_and_storage_cannot_be_the_workspace() {

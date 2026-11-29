@@ -4,6 +4,7 @@ mod appearance;
 mod flame;
 mod icon;
 mod layout;
+mod menu;
 mod monitoring;
 mod music;
 mod providers;
@@ -46,6 +47,12 @@ struct Args {
     capture_live_quotas: bool,
     #[arg(long, requires = "capture_account")]
     capture_removal: bool,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_menu: bool,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_client_policy: bool,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_route_review: bool,
     #[arg(long, hide = true, requires = "capture")]
     capture_account: Option<String>,
     #[arg(long, value_enum, hide = true, requires = "capture")]
@@ -132,6 +139,10 @@ enum Message {
     RoutingChanged(Result<std::sync::Arc<routing::Transition>, String>),
     CrewAvailability(trogdor::crew::Availability),
     MusicEnabled(bool),
+    SettingsMusic(bool),
+    FireThreshold(usize, String),
+    SaveFire,
+    MenuBar(bool),
     MusicTrack(MusicTrack),
     MusicVolume(u8),
     CrewLoaded(u64, Result<trogdor::crew::Snapshot, String>),
@@ -161,6 +172,16 @@ enum Message {
     SaveBudget,
     OpenSetup,
     ConfigureProviders,
+    RoutingClients(bool),
+    RuleClient(ClientKind),
+    RuleSource(Provider),
+    ProviderIncluded(Provider, bool),
+    RuleTarget(Provider, bool),
+    RuleConfirm(bool),
+    ChatClient(ClientKind),
+    ChatPreview,
+    ChatPlanned(Result<trogdor::routing::RoutePlan, String>),
+    CancelTransfer,
     Setup(setup::Message),
     OpenChat,
     ChatId(String),
@@ -176,6 +197,8 @@ enum Message {
     Poll,
     Frame,
     Icon,
+    MenuTick,
+    NextRoutes(u64, Result<menu::NextRoutes, String>),
     Loaded(u64, Result<Snapshot, String>),
     Finished(Result<String, String>),
     Refresh,
@@ -205,6 +228,10 @@ struct App {
     mode_epoch: u64,
     monitor_starting: bool,
     music: MusicPreferences,
+    fire: FirePreferences,
+    fire_draft: [String; 4],
+    settings_music: bool,
+    menu_bar_enabled: bool,
     player: Option<music::Player>,
     crew_locations: Option<trogdor::crew::Locations>,
     quota_collector: std::sync::Arc<tokio::sync::Mutex<trogdor::quota::Collector>>,
@@ -233,6 +260,9 @@ struct App {
     usage_account: String,
     usage_detail: monitoring::Detail,
     dock_heat: Option<u8>,
+    next_routes: Option<menu::NextRoutes>,
+    routes_polling: bool,
+    route_warning_keys: std::collections::BTreeSet<String>,
     page: Page,
     theme: DesktopTheme,
     preferences_saving: bool,
@@ -249,6 +279,11 @@ struct App {
     chat_id: String,
     chat_workspace: String,
     chat_provider: Provider,
+    chat_client: ClientKind,
+    chat_plan: Option<trogdor::routing::RoutePlan>,
+    client_controls: bool,
+    rule_client: ClientKind,
+    rule_source: Provider,
     chat_request: text_editor::Content,
     chat_saved: Option<conversation::Conversation>,
     chat_review: bool,
@@ -402,6 +437,10 @@ impl App {
             mode_epoch: 0,
             monitor_starting: !capture && !args.demo,
             music: preferences.music,
+            fire: preferences.fire,
+            fire_draft: preferences.fire.thresholds.map(|n| n.to_string()),
+            settings_music: false,
+            menu_bar_enabled: preferences.menu_bar,
             player: if capture {
                 None
             } else {
@@ -445,6 +484,9 @@ impl App {
             usage_account: "All accounts".into(),
             usage_detail: monitoring::Detail::Usage,
             dock_heat: None,
+            next_routes: None,
+            routes_polling: false,
+            route_warning_keys: Default::default(),
             page: Page::Accounts,
             theme: args.theme.unwrap_or(preferences.theme),
             preferences_saving: false,
@@ -459,6 +501,11 @@ impl App {
             setup_checked: false,
             wordmark: icon::mark(),
             chat_provider: Provider::Codex,
+            chat_client: ClientKind::Trogdor,
+            chat_plan: None,
+            client_controls: args.capture_client_policy,
+            rule_client: ClientKind::Trogdor,
+            rule_source: Provider::Claude,
             chat_id: "work".into(),
             chat_workspace: std::env::current_dir()
                 .unwrap_or_default()
@@ -492,6 +539,7 @@ impl App {
             player.update(app.music);
         }
         let load = app.load();
+        let routes = app.load_routes();
         let capture = if capture {
             Task::perform(
                 async {
@@ -546,6 +594,7 @@ impl App {
                 inventory,
                 cloud,
                 private_usage,
+                routes,
             ]),
         )
     }
@@ -614,6 +663,8 @@ impl App {
                     | Message::Poll
                     | Message::Frame
                     | Message::Icon
+                    | Message::MenuTick
+                    | Message::NextRoutes(_, _)
                     | Message::Event(_)
                     | Message::Navigate(_)
                     | Message::AppearanceSaved(_)
@@ -752,6 +803,8 @@ impl App {
                         self.usage_detail = monitoring::Detail::Usage;
                         self.setup_checked = true;
                         self.dock_heat = None;
+                        self.next_routes = None;
+                        self.routes_polling = false;
                         return self.update(Message::Poll);
                     }
                     Ok(_) => {}
@@ -759,6 +812,24 @@ impl App {
                         self.error = Some(error); /* Keep mutations locked until restart. */
                     }
                 }
+            }
+            Message::SettingsMusic(v) => self.settings_music = v,
+            Message::FireThreshold(i, value) => {
+                if i < 4 {
+                    self.fire_draft[i] = value;
+                }
+            }
+            Message::SaveFire => match self.fire_values() {
+                Ok(fire) => {
+                    self.fire = fire;
+                    self.dock_heat = None;
+                    return self.music_changed();
+                }
+                Err(e) => self.error = Some(e),
+            },
+            Message::MenuBar(v) => {
+                self.menu_bar_enabled = v;
+                return self.music_changed();
             }
             Message::MusicEnabled(enabled) => {
                 self.music.enabled = enabled;
@@ -1001,6 +1072,116 @@ impl App {
                     });
                 }
             }
+            Message::RoutingClients(v) => self.client_controls = v,
+            Message::RuleClient(v) => self.rule_client = v,
+            Message::RuleSource(v) => self.rule_source = v,
+            Message::ProviderIncluded(provider, included) => {
+                if self.routing_mode() != RoutingMode::Standalone {
+                    return Task::none();
+                }
+                return self.action(move |s| {
+                    s.update_policy(|p| {
+                        p.excluded_providers.retain(|x| *x != provider);
+                        if !included {
+                            p.excluded_providers.push(provider);
+                        } else if !p.provider_order.is_empty()
+                            && !p.provider_order.contains(&provider)
+                        {
+                            p.provider_order.push(provider);
+                        }
+                        Ok(())
+                    })?;
+                    s.reconcile(now_ms())?;
+                    Ok(
+                        "Provider routing permission saved. Running processes keep their profiles."
+                            .into(),
+                    )
+                });
+            }
+            Message::RuleTarget(target, enabled) => {
+                let (client, source) = (self.rule_client, self.rule_source);
+                if self.routing_mode() != RoutingMode::Standalone {
+                    return Task::none();
+                }
+                return self.action(move |s| {
+                    s.update_policy(|p| {
+                        let mut rule = p.client_rule(client, source);
+                        rule.targets.retain(|x| *x != target);
+                        if enabled {
+                            rule.targets.push(target);
+                        }
+                        p.clients.entry(client).or_default().insert(source, rule);
+                        Ok(())
+                    })?;
+                    Ok(
+                        "Client destinations saved. Cross-provider transfers require review."
+                            .into(),
+                    )
+                });
+            }
+            Message::RuleConfirm(confirm) => {
+                let (client, source) = (self.rule_client, self.rule_source);
+                if self.routing_mode() != RoutingMode::Standalone {
+                    return Task::none();
+                }
+                return self.action(move |s| {
+                    s.update_policy(|p| {
+                        let mut rule = p.client_rule(client, source);
+                        rule.confirm = confirm;
+                        p.clients.entry(client).or_default().insert(source, rule);
+                        Ok(())
+                    })?;
+                    Ok("Account-change review preference saved.".into())
+                });
+            }
+            Message::ChatClient(client) => {
+                if !self.busy {
+                    self.chat_client = client;
+                    self.chat_plan = None;
+                }
+            }
+            Message::CancelTransfer => self.chat_plan = None,
+            Message::ChatPreview => {
+                if self.busy || self.args.demo || self.routing_mode() != RoutingMode::Standalone {
+                    return Task::none();
+                }
+                self.busy = true;
+                self.chat_plan = None;
+                let (store, id, client, provider) = (
+                    self.store.clone(),
+                    self.chat_id.clone(),
+                    self.chat_client,
+                    self.chat_provider,
+                );
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let c = conversation::load(&store, &id)?;
+                            if c.as_ref().is_some_and(|c| c.pending.is_some()) {
+                                anyhow::bail!(
+                                    "Review the interrupted turn before transferring context."
+                                );
+                            }
+                            trogdor::routing::preview(&store, client, provider, c.as_ref(), &id)
+                                .map(|(plan, _)| plan)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::ChatPlanned,
+                );
+            }
+            Message::ChatPlanned(result) => {
+                self.busy = false;
+                match result {
+                    Ok(plan) => {
+                        self.chat_plan = Some(plan);
+                        self.error = None;
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
             Message::ConfigureProviders => {
                 if !self.busy && !self.args.demo && !self.setup.as_ref().is_some_and(|s| s.busy) {
                     let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
@@ -1076,17 +1257,20 @@ impl App {
             }
             Message::ChatId(v) => {
                 if !self.busy {
+                    self.chat_plan = None;
                     self.chat_id = v;
                     self.chat_saved = None;
                 }
             }
             Message::ChatWorkspace(v) => {
                 if !self.busy {
+                    self.chat_plan = None;
                     self.chat_workspace = v;
                 }
             }
             Message::ChatProvider(v) => {
                 if !self.busy {
+                    self.chat_plan = None;
                     self.chat_provider = v;
                 }
             }
@@ -1094,8 +1278,13 @@ impl App {
                 if self.busy || self.args.demo {
                     return Task::none();
                 }
+                let Some(plan) = self.chat_plan.take() else {
+                    return self.update(Message::ChatPreview);
+                };
                 self.busy = true;
                 self.error = None;
+                let client = self.chat_client;
+                let approval = plan.approval;
                 let (s, id, workspace, request) = (
                     self.store.clone(),
                     self.chat_id.clone(),
@@ -1105,9 +1294,17 @@ impl App {
                 let provider = self.chat_provider;
                 return Task::perform(
                     async move {
-                        conversation::turn(&s, &id, &workspace, provider, &request)
-                            .await
-                            .map_err(|e| e.to_string())
+                        conversation::turn_with_options(
+                            &s,
+                            &id,
+                            &workspace,
+                            provider,
+                            &request,
+                            client,
+                            Some(&approval),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
                     },
                     Message::ChatDone,
                 );
@@ -1165,6 +1362,9 @@ impl App {
                             (s.turns.len() + usize::from(s.pending.is_some())).saturating_sub(1)
                         });
                         self.chat_saved = saved;
+                        if self.args.capture_route_review {
+                            return self.update(Message::ChatPreview);
+                        }
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -1176,8 +1376,16 @@ impl App {
             }
             Message::ChatApprove => {
                 self.pending = Some(Pending::ChatUpdate);
-                let id = self.chat_id.clone();
-                return self.action(move|s|{let p=s.policy()?;let allowed=if p.provider_order.is_empty(){vec![Provider::Codex]}else{p.provider_order};conversation::approve_providers(&s,&id,allowed)?;Ok("Conversation approved for the providers shown in routing policy. Review saved context to refresh this view.".into())});
+                let (id, client, primary) =
+                    (self.chat_id.clone(), self.chat_client, self.chat_provider);
+                return self.action(move |s| {
+                    let p=s.policy()?;
+                    let saved=conversation::load(&s,&id)?;
+                    let source=saved.as_ref().and_then(|c|c.turns.last()).map_or(primary,|t|t.provider);
+                    let allowed=p.client_rule(client,source).targets.into_iter().filter(|provider|p.permits(*provider)).collect();
+                    conversation::approve_providers(&s,&id,allowed)?;
+                    Ok("Conversation destinations approved for this client's policy. Review the exact route before transferring context.".into())
+                });
             }
             Message::ChatCopy => {
                 if let Some(saved) = &self.chat_saved {
@@ -1192,6 +1400,7 @@ impl App {
                     return availability;
                 }
                 let load = self.load();
+                let routes = self.load_routes();
                 let inventory = self.load_inventory();
                 let cloud = self.load_openrouter();
                 if self.routing_mode() == RoutingMode::Standalone
@@ -1216,14 +1425,32 @@ impl App {
                         },
                         move |result| Message::StandaloneUsage(epoch, result),
                     );
-                    return Task::batch([load, task, availability, inventory, cloud]);
+                    return Task::batch([load, task, availability, inventory, cloud, routes]);
                 }
-                return Task::batch([load, availability, inventory, cloud]);
+                return Task::batch([load, availability, inventory, cloud, routes]);
             }
+            Message::NextRoutes(epoch, result) => {
+                self.routes_polling = false;
+                if epoch == self.mode_epoch && self.routing_mode() == RoutingMode::Standalone {
+                    if let Ok(routes) = &result {
+                        if let Some((_, message)) = routes
+                            .warnings
+                            .iter()
+                            .find(|(key, _)| !self.route_warning_keys.contains(key))
+                        {
+                            self.notice = Some(message.clone());
+                        }
+                        self.route_warning_keys =
+                            routes.warnings.iter().map(|(key, _)| key.clone()).collect();
+                    }
+                    self.next_routes = result.ok();
+                }
+            }
+            Message::MenuTick => return self.menu_tick(),
             Message::Frame => self.elapsed = self.started.elapsed().as_secs_f32(),
             Message::Icon => {
                 if self.args.capture.is_none() {
-                    let heat = (self.live_burn() / 6250.).clamp(0., 4.) as u8;
+                    let heat = (self.fire.intensity(self.live_burn()) * 4.) as u8;
                     if self.dock_heat == Some(heat) {
                         return Task::none();
                     }
@@ -1539,6 +1766,8 @@ impl App {
                 if self.polling
                     || (self.args.capture_live_openrouter && self.openrouter_polling)
                     || (self.args.capture_live_quotas && self.inventory_polling)
+                    || (self.args.capture_menu && self.routes_polling)
+                    || (self.args.capture_route_review && self.busy)
                 {
                     if self.started.elapsed() > Duration::from_secs(65) {
                         eprintln!("Capture timed out waiting for observations.");
@@ -1549,6 +1778,15 @@ impl App {
                             tokio::time::sleep(Duration::from_millis(500)).await;
                         },
                         |_| Message::Capture,
+                    );
+                }
+                #[cfg(target_os = "macos")]
+                if self.args.capture_menu {
+                    let entries = self.menu_entries();
+                    menu::native::verify(&entries);
+                    println!(
+                        "Menu projection: {}",
+                        serde_json::to_string(&entries).unwrap()
                     );
                 }
                 if self.args.capture_live_quotas {
@@ -1635,6 +1873,8 @@ impl App {
         ];
         if self.args.capture.is_none() {
             subscriptions.push(iced::time::every(Duration::from_secs(5)).map(|_| Message::Icon));
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(500)).map(|_| Message::MenuTick));
         }
         if self.motion
             && self.focused
@@ -1673,6 +1913,8 @@ impl App {
             theme: self.theme,
             motion: self.motion,
             music: self.music,
+            fire: self.fire,
+            menu_bar: self.menu_bar_enabled,
         };
         Task::perform(
             async move {

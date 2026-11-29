@@ -111,3 +111,38 @@ fn music_preferences_migrate_and_remain_separate_from_routing() {
     assert!(store.save_desktop_preferences(&preferences).is_err());
     assert_eq!(store.desktop_preferences().unwrap().music.volume, 37);
 }
+
+#[test]
+fn fire_stage_validation_migration_and_saved_intensity() {
+    use trogdor::model::FirePreferences;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut prefs = store.desktop_preferences().unwrap();
+    assert!(prefs.menu_bar);
+    assert_eq!(prefs.fire.intensity(25_000.), 1.);
+    prefs.fire = FirePreferences {
+        thresholds: [100, 500, 1000, 2000],
+    };
+    prefs.menu_bar = false;
+    store.save_desktop_preferences(&prefs).unwrap();
+    let saved = Store::open(dir.path())
+        .unwrap()
+        .desktop_preferences()
+        .unwrap();
+    assert_eq!(saved.fire, prefs.fire);
+    assert!(!saved.menu_bar);
+    assert_eq!(saved.fire.intensity(0.), 0.);
+    assert_eq!(saved.fire.intensity(f64::NAN), 0.);
+    assert_eq!(saved.fire.intensity(100.), 0.25);
+    assert_eq!(saved.fire.intensity(2000.), 1.);
+    for invalid in [
+        [0, 1, 2, 3],
+        [10, 10, 20, 30],
+        [30, 20, 10, 40],
+        [1, 2, 3, 10_000_001],
+    ] {
+        prefs.fire.thresholds = invalid;
+        assert!(store.save_desktop_preferences(&prefs).is_err());
+    }
+    assert_eq!(store.desktop_preferences().unwrap().fire, saved.fire);
+}

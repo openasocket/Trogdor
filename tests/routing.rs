@@ -371,3 +371,81 @@ fn profile_and_database_symlinks_rejected() {
     symlink(s.root.join("state.sqlite3"), dir.join("state.sqlite3")).unwrap();
     assert!(Store::open(dir).is_err());
 }
+
+#[test]
+fn client_rules_and_global_exclusions_are_enforced_at_reservation() {
+    let (_dir, s) = setup();
+    s.observe("first", &observation(20., 30.)).unwrap();
+    s.observe("second", &observation(30., 40.)).unwrap();
+    let policy = s.policy().unwrap();
+    for client in [
+        ClientKind::Maestro,
+        ClientKind::NativeCli,
+        ClientKind::NativeDesktop,
+    ] {
+        assert_eq!(
+            policy.client_rule(client, Provider::Codex).targets,
+            vec![Provider::Codex]
+        );
+    }
+    let before = serde_json::to_value(s.snapshot(NOW).unwrap()).unwrap();
+    let candidate = s.preview(Provider::Codex, None, NOW).unwrap();
+    assert_eq!(
+        before,
+        serde_json::to_value(s.snapshot(NOW).unwrap()).unwrap()
+    );
+    s.update_policy(|p| {
+        p.clients.entry(ClientKind::NativeCli).or_default().insert(
+            Provider::Codex,
+            ClientRule {
+                targets: vec![],
+                confirm: true,
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        s.select_client(Provider::Codex, None, ClientKind::NativeCli, false, NOW)
+            .is_err()
+    );
+    assert!(
+        s.reserve_preview(Provider::Codex, &candidate.id, &policy, NOW)
+            .is_err()
+    );
+    let policy = s.policy().unwrap();
+    s.set_enabled(&candidate.id, false).unwrap();
+    assert!(
+        s.reserve_preview(Provider::Codex, &candidate.id, &policy, NOW)
+            .is_err()
+    );
+    assert!(
+        s.snapshot(NOW)
+            .unwrap()
+            .accounts
+            .iter()
+            .all(|a| a.sessions == 0)
+    );
+    s.update_policy(|p| {
+        p.excluded_providers = Provider::ALL.to_vec();
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.preview(Provider::Codex, None, NOW).is_err());
+    assert!(
+        s.select(Provider::Codex, Some("second"), true, NOW)
+            .is_err()
+    );
+    let before = serde_json::to_value(s.snapshot(NOW).unwrap()).unwrap();
+    s.reconcile(NOW).unwrap();
+    assert_eq!(
+        before,
+        serde_json::to_value(s.snapshot(NOW).unwrap()).unwrap()
+    );
+    let reopened = Store::open(&s.root).unwrap();
+    assert!(
+        Provider::ALL
+            .iter()
+            .all(|p| !reopened.policy().unwrap().permits(*p))
+    );
+}

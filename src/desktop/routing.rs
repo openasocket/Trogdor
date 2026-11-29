@@ -127,9 +127,7 @@ impl App {
                     Some(s) if !s.service_running() => "monitor stopped",
                     Some(s)
                         if !s.accounts.iter().any(|a| {
-                            a.readiness == Readiness::Ready
-                                && (s.policy.provider_order.is_empty()
-                                    || s.policy.provider_order.contains(&a.account.provider))
+                            a.readiness == Readiness::Ready && s.policy.permits(a.account.provider)
                         }) =>
                     {
                         "waiting for eligible capacity"
@@ -328,6 +326,85 @@ impl App {
             },
             Message::CrewAvailability,
         )
+    }
+}
+
+impl App {
+    pub(super) fn client_policy_view(
+        &self,
+        s: &Snapshot,
+        c: appearance::Colors,
+    ) -> Element<'_, Message> {
+        use appearance::{panel, primary, secondary};
+        use iced::widget::{checkbox, pick_list, row};
+        let mut providers = column![
+            text("Allowed providers").size(22),
+            text("Applies to all Trogdor-managed launches and turns.")
+                .size(12)
+                .color(c.muted)
+        ]
+        .spacing(14);
+        for provider in Provider::ALL {
+            providers = providers.push(
+                checkbox(s.policy.permits(provider))
+                    .label(appearance::provider_name(provider.as_str()))
+                    .on_toggle_maybe(
+                        (!self.busy).then_some(move |v| Message::ProviderIncluded(provider, v)),
+                    ),
+            );
+        }
+        providers = providers.push(text("Other provider types remain visible in monitoring. Managed routing adapters currently support Claude, Codex and Antigravity.").size(12).color(c.muted));
+        let rule = s.policy.client_rule(self.rule_client, self.rule_source);
+        let mut rules = column![
+            text("Routing by client").size(22),
+            row![
+                pick_list(ClientKind::ALL, Some(self.rule_client), Message::RuleClient)
+                    .padding(10)
+                    .width(Fill),
+                pick_list(Provider::ALL, Some(self.rule_source), Message::RuleSource)
+                    .padding(10)
+                    .width(Fill)
+            ]
+            .spacing(10),
+            text("This source provider may send the next managed turn to:").size(12),
+        ]
+        .spacing(12);
+        for provider in Provider::ALL {
+            rules = rules.push(
+                checkbox(rule.targets.contains(&provider))
+                    .label(format!(
+                        "{}{}",
+                        appearance::provider_name(provider.as_str()),
+                        if s.policy.permits(provider) {
+                            ""
+                        } else {
+                            " · globally excluded"
+                        }
+                    ))
+                    .on_toggle_maybe(
+                        (!self.busy).then_some(move |v| Message::RuleTarget(provider, v)),
+                    ),
+            );
+        }
+        rules = rules.push(checkbox(rule.confirm).label("Review same-provider account changes").on_toggle_maybe((!self.busy).then_some(Message::RuleConfirm)))
+            .push(text("Cross-provider context transfers always require explicit review. No destinations means routing is blocked for this source/client.").size(12).color(c.muted))
+            .push(text("Native apps stay pinned. Export/copy their context and choose Review transfer in Trogdor to continue here. Maestro integrations must launch through Trogdor with --client maestro; existing agents are not intercepted.").size(12).color(c.muted))
+            .push(button("Review transfer in Trogdor").padding(10).style(primary).on_press_maybe((!self.busy).then_some(Message::OpenChat)));
+        column![
+            button("← Limits & strategy")
+                .padding(10)
+                .style(secondary)
+                .on_press(Message::RoutingClients(false)),
+            row![
+                panel(providers, c).width(280).height(Fill),
+                panel(rules, c).width(Fill).height(Fill)
+            ]
+            .spacing(14)
+            .height(Fill)
+        ]
+        .spacing(10)
+        .height(Fill)
+        .into()
     }
 }
 

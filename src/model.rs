@@ -42,6 +42,10 @@ pub struct DesktopPreferences {
     pub motion: bool,
     #[serde(default)]
     pub music: MusicPreferences,
+    #[serde(default)]
+    pub fire: FirePreferences,
+    #[serde(default = "enabled")]
+    pub menu_bar: bool,
 }
 impl Default for DesktopPreferences {
     fn default() -> Self {
@@ -49,7 +53,50 @@ impl Default for DesktopPreferences {
             theme: DesktopTheme::default(),
             motion: true,
             music: MusicPreferences::default(),
+            fire: FirePreferences::default(),
+            menu_bar: true,
         }
+    }
+}
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirePreferences {
+    /// Observed tokens/minute at 25%, 50%, 75% and full intensity.
+    pub thresholds: [u32; 4],
+}
+impl Default for FirePreferences {
+    fn default() -> Self {
+        Self {
+            thresholds: [6250, 12500, 18750, 25000],
+        }
+    }
+}
+impl FirePreferences {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.thresholds[0] > 0
+                && self.thresholds[3] <= 10_000_000
+                && self.thresholds.windows(2).all(|p| p[0] < p[1]),
+            "Fire thresholds must increase, from 1 to 10,000,000 tokens/minute."
+        );
+        Ok(())
+    }
+    pub fn intensity(&self, velocity: f64) -> f32 {
+        if !velocity.is_finite() || velocity <= 0. {
+            return 0.;
+        }
+        let mut previous = 0.;
+        for (i, end) in self.thresholds.iter().enumerate() {
+            let end = f64::from(*end);
+            if velocity < end {
+                return ((i as f64 + (velocity - previous) / (end - previous)) / 4.) as f32;
+            }
+            previous = end;
+        }
+        1.
     }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,11 +195,15 @@ impl fmt::Display for Strategy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Policy {
     /// Approved provider order for managed turns; empty keeps the requested provider.
     #[serde(default)]
     pub provider_order: Vec<Provider>,
+    #[serde(default)]
+    pub excluded_providers: Vec<Provider>,
+    #[serde(default)]
+    pub clients: BTreeMap<ClientKind, BTreeMap<Provider, ClientRule>>,
     pub threshold_pct: f64,
     pub window_thresholds: BTreeMap<String, f64>,
     pub stale_after_secs: u64,
@@ -163,6 +214,8 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             provider_order: vec![],
+            excluded_providers: vec![],
+            clients: BTreeMap::new(),
             threshold_pct: 90.0,
             window_thresholds: BTreeMap::new(),
             stale_after_secs: 180,
@@ -172,7 +225,52 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    pub fn permits(&self, provider: Provider) -> bool {
+        !self.excluded_providers.contains(&provider)
+            && (self.provider_order.is_empty() || self.provider_order.contains(&provider))
+    }
+    pub fn client_rule(&self, client: ClientKind, source: Provider) -> ClientRule {
+        self.clients
+            .get(&client)
+            .and_then(|rules| rules.get(&source))
+            .cloned()
+            .unwrap_or_else(|| ClientRule {
+                targets: if client == ClientKind::Trogdor && !self.provider_order.is_empty() {
+                    std::iter::once(source)
+                        .chain(self.provider_order.iter().copied().filter(|p| *p != source))
+                        .collect()
+                } else {
+                    vec![source]
+                },
+                confirm: client != ClientKind::Trogdor,
+            })
+    }
     pub fn validate(&self) -> Result<()> {
+        let unique = |items: &[Provider]| {
+            items.len() <= Provider::ALL.len()
+                && items
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == items.len()
+        };
+        ensure!(
+            unique(&self.excluded_providers),
+            "Choose each excluded provider once."
+        );
+        ensure!(
+            self.clients.len() <= ClientKind::ALL.len(),
+            "Too many client policies."
+        );
+        for rules in self.clients.values() {
+            ensure!(
+                rules.len() <= Provider::ALL.len(),
+                "Too many source providers."
+            );
+            for rule in rules.values() {
+                ensure!(unique(&rule.targets), "Choose each destination once.");
+            }
+        }
         ensure!(
             self.provider_order.len() <= Provider::ALL.len()
                 && self
@@ -210,6 +308,51 @@ impl Policy {
             .copied()
             .unwrap_or(self.threshold_pct)
     }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientKind {
+    #[default]
+    Trogdor,
+    Maestro,
+    NativeCli,
+    NativeDesktop,
+}
+impl ClientKind {
+    pub const ALL: [Self; 4] = [
+        Self::Trogdor,
+        Self::Maestro,
+        Self::NativeCli,
+        Self::NativeDesktop,
+    ];
+}
+impl fmt::Display for ClientKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Trogdor => "Trogdor",
+            Self::Maestro => "Maestro",
+            Self::NativeCli => "Native CLI",
+            Self::NativeDesktop => "Native desktop",
+        })
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientRule {
+    pub targets: Vec<Provider>,
+    pub confirm: bool,
 }
 fn valid_pct(p: f64) -> bool {
     p.is_finite() && (0.0..=100.0).contains(&p)

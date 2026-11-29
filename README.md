@@ -87,7 +87,7 @@ target/debug/trogdor-desktop --standalone
 
 ## Music and packaging
 
-**Settings → Console music** controls playback, track and volume. Burnished Grove loops by default at 20% volume; Dragon of the Build Forge is the alternate theme. Both original MP3s are compiled into the executable and need no download, network connection or external player. Music, theme and motion preferences persist locally. Preview captures are silent.
+**Settings → Music** controls playback, track and volume. Burnished Grove loops by default at 20% volume; Dragon of the Build Forge is the alternate theme. Both original MP3s are compiled into the executable and need no download, network connection or external player. Music, theme, motion, fire stages and menu-bar preferences persist locally. Preview captures are silent.
 
 ```sh
 cargo build --locked --release --features desktop --bin trogdor-desktop
@@ -160,10 +160,11 @@ in-memory round-robin positions are not imported.
 ## Keep context across account and provider changes
 
 Open **Conversation**, name the conversation, choose a project directory separate
-from Trogdor's storage, and send a request. Each new turn chooses an eligible account
-before launching. Within-provider rotation carries the same durable history. Enable
-both providers in setup to allow fallback for new conversations. Existing
-conversations retain their own provider approvals until explicitly updated.
+from Trogdor's storage, and enter a request. **Review route** shows the destination
+and what context it receives; **Confirm & send** rechecks that exact account before
+launching. Within-provider rotation carries the same durable history. Enable both
+providers and the relevant client/source destinations in Routing to allow fallback.
+Existing conversations retain their own provider approvals until explicitly updated.
 
 ```sh
 target/debug/trogdor policy --providers codex,claude
@@ -173,8 +174,13 @@ target/debug/trogdor context work
 target/debug/trogdor context work --allow-providers codex,claude
 ```
 
-An explicit `chat --provider claude` starts with Claude if both global policy and
-that conversation permit it. Fallback only uses their intersection. The portable
+An explicit `chat --provider claude` starts with Claude if global policy, the
+client/source rule and that conversation permit it. Fallback uses their intersection.
+Every cross-provider transfer requires explicit review, including first-turn fallback.
+The CLI prints a plan and exits 75 without starting provider work when review is
+required. Inspect `route PROVIDER --session NAME --client CLIENT`, then repeat
+`chat` with `--approve-route 'EXACT_APPROVAL_VALUE'` from that plan. Outdated approvals
+are rejected; neither a preview nor an approval reserves capacity. The portable
 checkpoint contains requests, responses, account/provider provenance, and reported
 tool activity in order. It is passed through stdin to a fresh target session;
 historical material is identified as data, not system instructions. This does not
@@ -207,6 +213,9 @@ behavior and **does not transfer conversation context**.
 
 ## Routing controls
 
+- **Routing → Providers & client policies** selects global providers and directed destinations for each source provider and client: Trogdor, Maestro, Native CLI and Native desktop. Empty destinations block that source/client. Exclusions apply to explicit account launches too. Managed adapters support Claude, Codex and Antigravity; other provider types remain visible in monitoring.
+- Native CLI/desktop and Maestro rules default to the same provider. Enable cross-provider destinations explicitly; cross-provider context still requires exact review. The optional **Review same-provider account changes** rule also applies to managed turns. Ordinary `run` launches one pinned native session and does not migrate it.
+- Maestro integrations must invoke Trogdor with `--client maestro`; existing agents are not intercepted. For an external native session, export/copy its context into **Conversation**, choose its client policy, then review the destination before sending. No messages are injected into another application's private session.
 - The default threshold is 90% used. Every reported window must be below its effective threshold. `--window` overrides the global threshold for that window; it is not cleared by changing the global value.
 - Strategies: `fill-then-switch`, `least-used`, `round-robin`. Manual `switch ACCOUNT` takes priority for the next eligible launch, then the configured strategy resumes.
 - Observations expire after 180 seconds by default (`policy --stale-after SECONDS`). A reset timestamp triggers rechecking; it never fabricates a new allowance.
@@ -214,6 +223,22 @@ behavior and **does not transfer conversation context**.
 - `run --dry-run` changes no selection, history, or reservation. No available account exits 75. `run --wait` waits for capacity and preserves a clean stdout for the CLI's own output.
 - `enable ACCOUNT --enabled false` pauses an account. `policy --paused true` pauses automatic routing.
 - `start` starts a separate monitor. `stop` stops it without stopping CLI sessions. `monitor` runs in the foreground; `monitor --once` refreshes once. `refresh` also performs a one-shot observation.
+
+```sh
+target/debug/trogdor client-policy native-cli claude --destinations claude --confirm true
+target/debug/trogdor client-policy maestro claude --destinations claude,codex,antigravity
+target/debug/trogdor client-policy native-desktop codex --block
+target/debug/trogdor policy --exclude antigravity
+# Advisory next destination from Claude, without a conversation or reservation:
+target/debug/trogdor route claude --client maestro --next
+```
+
+On macOS the flame menu-bar icon shows the routing owner, all accounts grouped by
+provider, usage/allowances, active accounts, transfer alerts and provisional next
+accounts for each client/source. Actions open Accounts, Routing, Handoffs or Settings.
+In Crew mode the menu states that Crew decides the next account. Previews expire
+after 15 seconds and never start work. Disable the icon in **Settings → Appearance
+& fire**; closing Trogdor removes it. It lives in the desktop process.
 
 Monitoring polls about every 45 seconds, with at most four probes in parallel. The desktop refreshes local usage and cached state every five seconds. Limits govern routing decisions, not hard termination or guaranteed spend caps: in-flight work can continue past a threshold. Up to 20 accounts and 20 fresh session reservations are supported. After a machine sleeps, session accounting recovers without killing healthy processes; the count can temporarily omit a process whose reservation could not be restored.
 
@@ -242,7 +267,7 @@ stores without appearance settings start with Graphite.
 
 ## Rendering
 
-The dashboard uses Iced 0.14 and wgpu. Fire is a custom WGSL shader driven by observed token velocity, reaching full intensity at 25,000 observed tokens/minute. It is separate from quota pressure. Turning off **Animate fire** disables continuous window animation. Window animation pauses when unfocused.
+The dashboard uses Iced 0.14 and wgpu. Fire is a custom WGSL shader driven by observed token velocity. **Settings → Appearance & fire** configures four increasing thresholds for embers, flames, blaze and full fire (25%, 50%, 75% and 100% intensity). Defaults are 6,250, 12,500, 18,750 and 25,000 observed tokens/minute; intensity rises smoothly between stages. These affect the shader and Dock heat, separately from routing limits. Turning off **Animate token burn** disables continuous window animation. Window animation pauses when unfocused.
 
 The selected identity is **Burninator Ink (option 2)**. Its transparent dragon mark appears beside the theme-colored title, and its icon shows a discrete burn heat level. The original opaque wordmark assets remain available for other uses. Original artwork is in `assets/brand/options/02-burninator-ink/`. OS icons update only when their heat level changes, checked every five seconds: AppKit updates the macOS Dock icon; Iced updates the Windows/X11 window icon. Wayland launcher icons and desktop-specific docks may remain static. Those shell integrations need validation on each target desktop; they are not a portable GPU canvas.
 
@@ -267,7 +292,7 @@ cargo clippy --locked --all-targets --features desktop -- -D warnings
 
 Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retention, no-op previews, lease recovery, hostile paths, log parsers, detached monitor lifecycle, and fake CLI argument/exit behavior. See [architecture and Crew decisions](docs/architecture.md) and [verification evidence](docs/verification.md).
 
-Local validation is on macOS. The Linux/macOS/Windows CI matrix is configured but has not yet run remotely. Real provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and tray menus remain follow-up work. Managed turn handoffs are implemented; live provider continuity still needs validation.
+Local validation is on macOS. The Linux/macOS/Windows CI matrix is configured but has not yet run remotely. Real provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and Windows/Linux tray menus remain follow-up work. The macOS status menu and reviewed managed-turn handoffs are implemented; live provider continuity still needs validation.
 
 ## Removing accounts and Antigravity handoffs
 

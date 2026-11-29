@@ -95,13 +95,13 @@ impl App {
                     .size(12)
                     .color(pc.muted)
                 ]
-                .spacing(5);
+                .spacing(4);
                 if id == "openrouter" {
                     card = card
                         .push(
                             text(format!("{} credit", dollars(self.openrouter.balance()))).size(14),
                         )
-                        .push(self.provider_cloud_chart(25., pc))
+                        .push(self.provider_cloud_chart(16., pc))
                         .push(
                             text(if self.openrouter.configured {
                                 format!(
@@ -145,22 +145,45 @@ impl App {
                         .size(12),
                     );
                     if let Some((_, _, p)) = source {
-                        card = card.push(bars(&p.metrics.daily_burn, 25., pc, "days"));
+                        card = card.push(bars(&p.metrics.daily_burn, 16., pc, "days"));
                     } else {
-                        card = card.push(Space::new().height(25));
+                        card = card.push(Space::new().height(16));
                     }
                     card = card.push(text(coverage(&accounts, now_ms())).size(11).color(pc.muted));
-                    if sources.len() > 1 {
-                        card = card.push(
-                            text("Separate source histories · expand")
-                                .size(10)
-                                .color(pc.muted),
-                        );
-                    }
                 }
+                let limits: Vec<_> = accounts
+                    .iter()
+                    .filter_map(|a| match a {
+                        Account::Local(_, a) => Some(a),
+                        _ => None,
+                    })
+                    .flat_map(|a| a.limits.iter().filter(|l| !l.local_budget))
+                    .collect();
+                let peak = limits.iter().map(|l| l.used_pct).reduce(f64::max);
+                card = card.push(
+                    text(if id == "openrouter" {
+                        "Account credits spent".into()
+                    } else {
+                        peak.map_or("Peak window · unavailable".into(), |p| {
+                            format!("Peak reported window · {p:.0}% used")
+                        })
+                    })
+                    .size(11)
+                    .color(pc.muted),
+                );
+                card = card.push(if id == "openrouter" {
+                    self.account_gauge(Account::Cloud, pc)
+                } else {
+                    accounts::capacity_bar(
+                        peak,
+                        !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms())),
+                        12.,
+                        pc,
+                    )
+                });
                 line = line.push(
                     button(card)
-                        .padding(12)
+                        .padding(10)
                         .width(Length::FillPortion(1))
                         .height(Fill)
                         .style(move |_, s| provider_button(pc, s))
@@ -321,16 +344,20 @@ impl App {
             };
             rows = rows.push(
                 button(
-                    row![
-                        text(appearance::compact(&account.label(), 45))
-                            .size(14)
-                            .width(Fill),
-                        text(account.owner()).size(11).color(c.muted),
-                        text(summary).size(12),
-                        text("View →").size(12).color(c.accent)
+                    column![
+                        row![
+                            text(appearance::compact(&account.label(), 45))
+                                .size(14)
+                                .width(Fill),
+                            text(account.owner()).size(11).color(c.muted),
+                            text(summary).size(12),
+                            text("View →").size(12).color(c.accent)
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                        self.account_gauge(account, c)
                     ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
+                    .spacing(8),
                 )
                 .padding(12)
                 .width(Fill)

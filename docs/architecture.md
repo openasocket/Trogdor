@@ -151,3 +151,30 @@ Antigravity uses ACP in the existing durable conversation pipeline. The client
 advertises no filesystem/terminal capabilities, cancels unexpected permission
 requests, bounds all frames/context and checkpoints partial response/tool activity.
 A failed turn remains pending for explicit review; it is never retried automatically.
+
+## Client policies, route review and native status menu
+
+`Policy` intersects global provider inclusion with a directed destination list per
+client/source provider. Trogdor inherits the existing provider order; Maestro and
+native clients default to same-provider only. An explicit empty list blocks routing.
+The shared `routing` module evaluates installed adapters, fresh capacity and saved
+conversation approvals. All cross-provider transfers require review; same-provider
+account changes can require it too. Previews do not mutate selection or reserve work.
+
+Execution locks the conversation and rechecks the exact source, turn count and target
+approval. The reservation transaction then checks the policy version by value and
+the chosen account again. Global exclusions also apply to explicit launches and
+background reconciliation. Existing process profile paths and failed-turn recovery
+remain unchanged. `run --client` identifies a launcher; `chat --client` identifies a
+managed context flow. This is an integration contract, not automatic interception
+of external Maestro/native sessions.
+
+The macOS menu uses a retained AppKit status item, menu and action target on the
+main thread. Callbacks queue navigation only. A worker computes advisory routes from
+the same evaluator every five seconds; previews expire at 15 seconds. Menu rebuilds
+pause while AppKit tracks an open menu. Disabling the preference releases the item.
+No daemon, second app or Dock icon is added. Crew mode never predicts Crew's target.
+
+Fire preferences are separate from routing policy: four validated, increasing
+token/minute thresholds map continuously to shader and Dock intensity. Old saved
+preferences receive the previous 25,000-token/minute full-fire default.

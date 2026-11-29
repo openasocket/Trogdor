@@ -167,3 +167,19 @@ removed from selection transactionally; their credentials, live leases and
 conversation history remain. Antigravity joins the managed provider enum, discovery,
 private profile setup, native quota validation and durable ACP context handoffs.
 Unknown limits never authorize routing, even if a local budget is configured.
+
+## All-provider visuals and client-aware routing
+
+The shared account allowance cards and provider quota gauges render every observed
+provider type: Claude, Codex, Antigravity, Gemini, Grok, OpenCode, Pi, Copilot and
+OpenRouter. Windows retain their provider labels, freshness and reset timestamps;
+OpenRouter credits and key budgets remain distinct dollar measurements. Missing
+limits stay unavailable. Generic visualization support does not imply that every
+provider publishes every allowance or that it has a managed routing adapter.
+
+Managed adapters currently cover Claude, Codex and Antigravity. Global exclusions
+and directed client/source rules govern those adapters. Native clients remain pinned;
+user-initiated managed transfers require exported/pasted context and exact route
+review. Maestro can use the same contract through `--client maestro`. The macOS menu
+shows all monitored types while labeling Trogdor/Crew ownership and provisional
+per-client next routes. Crew's running sessions and configuration are not changed.

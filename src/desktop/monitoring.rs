@@ -428,7 +428,7 @@ impl App {
                         shader(flame::Flame {
                             time: self.elapsed,
                             intensity: if s.fresh(now_ms()) && m.fresh(now_ms()) {
-                                (m.velocity / 25000.).clamp(0., 1.) as f32
+                                self.fire.intensity(m.velocity)
                             } else {
                                 0.
                             }
