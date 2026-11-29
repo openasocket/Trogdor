@@ -1466,12 +1466,15 @@ impl App {
             };
             let pace_card = container(
                 stack![
-                    shader(flame::Flame::hearth(
-                        fire_time,
-                        fire_intensity,
-                        self.theme,
-                        !self.motion || self.args.capture.is_some(),
-                    ))
+                    shader(
+                        flame::Flame::hearth(
+                            fire_time,
+                            fire_intensity,
+                            self.theme,
+                            !self.motion || self.args.capture.is_some(),
+                        )
+                        .with_capture_stick(self.args.capture_stick),
+                    )
                     .width(Fill)
                     .height(122),
                     pace_overlay,

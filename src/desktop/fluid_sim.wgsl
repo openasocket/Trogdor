@@ -31,6 +31,18 @@ struct SimParams {
     jet_radius: f32,    // normalized nozzle radius for mode=1
     shockwave: f32,     // 0..1 ignition burst impulse
     curl_noise: f32,    // turbulent micro-vorticity injection strength
+
+    // Bytes 80..96: Swept invisible-stick capsule endpoints in sim UV [0..1]x[0..1] (y=0 floor, y=1 top)
+    stick_x: f32,
+    stick_y: f32,
+    prev_stick_x: f32,
+    prev_stick_y: f32,
+
+    // Bytes 96..112: Stick velocity (cells/sec, +y UP), isotropic radius (sim-Y UV), active weight
+    stick_vx: f32,
+    stick_vy: f32,
+    stick_radius: f32,
+    stick_active: f32,
 }
 
 @group(0) @binding(0) var<uniform> p: SimParams;
@@ -232,6 +244,74 @@ fn emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ny0 = fbm2(np - vec2f(eps_n, 0.0));
         let curl_v = vec2f((nx1 - nx0) / (2.0 * eps_n), -(ny1 - ny0) / (2.0 * eps_n));
         vel = vel + curl_v * (p.curl_noise * smoothstep(0.06, 0.55, temp) * dt);
+    }
+
+    // 5. Interactive "invisible stick" swept capsule parting, momentum wake, and twin-vortex shear.
+    //    Runs solely in Pass 1 so curl -> vorticity confinement -> Jacobi pressure projection keeps
+    //    flow incompressible and rolls organic eddies with zero phantom ignition in cold air (INV-STICK-04).
+    if (p.stick_active > 0.001) {
+        let a = vec2f(p.prev_stick_x * aspect, p.prev_stick_y);
+        let b = vec2f(p.stick_x * aspect, p.stick_y);
+        let q = vec2f(uv.x * aspect, uv.y);
+        let ab = b - a;
+        let ab_len2 = dot(ab, ab);
+        let h = select(0.0, clamp(dot(q - a, ab) / max(ab_len2, 1e-8), 0.0, 1.0), ab_len2 > 1e-8);
+        let diff = q - (a + ab * h);
+        let dist = length(diff);
+        let r_eff = clamp(p.stick_radius, 0.015, 0.18);
+
+        if (dist < r_eff * 2.6) {
+            let act = clamp(p.stick_active, 0.0, 1.0);
+            let n_hat = select(vec2f(1.0, 0.0), diff / max(dist, 1e-5), dist > 1e-5);
+            let v_stick = vec2f(p.stick_vx, p.stick_vy);
+            let stick_spd = length(v_stick);
+            let move_w = smoothstep(12.0, 90.0, stick_spd);
+            let move_dir = select(vec2f(0.0, 1.0), v_stick / max(stick_spd, 1e-4), stick_spd > 1e-4);
+            let move_perp = vec2f(-move_dir.y, move_dir.x);
+
+            let core = 1.0 - smoothstep(0.0, r_eff, dist);
+            let shell = exp(-(dist * dist) / max(r_eff * r_eff * 0.95, 1e-6));
+            let d_norm = dist / r_eff;
+            let shear_ring = smoothstep(0.35, 1.05, d_norm) * (1.0 - smoothstep(1.25, 2.50, d_norm));
+
+            // 5a. Bluff-body flow parting: redirect incoming flame tangentially around both flanks of the stick.
+            let v_rel = vel - v_stick;
+            let vn = dot(v_rel, n_hat);
+            if (vn < 0.0) {
+                let deflect_w = shell * act * 0.88;
+                vel = vel - n_hat * (vn * deflect_w);
+                let t_raw = v_rel - n_hat * vn;
+                let t_len = length(t_raw);
+                let perp_n = vec2f(-n_hat.y, n_hat.x);
+                let tie = select(diff.y, diff.x, abs(n_hat.y) >= abs(n_hat.x));
+                let split_side = select(-1.0, 1.0, tie >= 0.0);
+                let t_hat = select(perp_n * split_side, t_raw / max(t_len, 1e-4), t_len > 2.0);
+                vel = vel + t_hat * ((-vn) * 0.72 * deflect_w);
+            }
+            let part_push = (32.0 + 0.16 * length(vel)) * core * (1.0 - 0.5 * move_w) * act;
+            vel = vel + n_hat * (part_push * dt * 10.0);
+
+            // 5b. Moving wake: viscous drag along sweep vector + opposing twin-vortex shear on the flanks.
+            let wake_blend = clamp(shell * (0.28 + 0.54 * move_w) * act, 0.0, 0.80);
+            vel = mix(vel, v_stick * 0.92, wake_blend * move_w);
+
+            let lat = dot(diff, move_perp) / max(r_eff, 1e-4);
+            let lat_sign = select(-1.0, 1.0, lat >= 0.0);
+            let shear_mag = min(stick_spd, 340.0) * 0.52 * move_w * shear_ring * act;
+            let vortex_dir = normalize(-move_dir * 0.65 + move_perp * (lat_sign * 0.75));
+            vel = vel + vortex_dir * (shear_mag * dt * 14.0);
+
+            // 5c. Core thermal parting (carves clean dark cleft when held still, fades when dragging)
+            //     + subtle oxygen-fanning glow strictly on existing hot gas (zero soot, zero phantom ignition).
+            let core_cool = core * (1.0 - 0.55 * move_w) * act;
+            temp = temp * (1.0 - 0.48 * core_cool);
+            fuel = fuel * (1.0 - 0.62 * core_cool);
+
+            let whip = smoothstep(130.0, 350.0, stick_spd) * shear_ring * act;
+            if (whip > 0.01 && temp > 0.14) {
+                temp = min(temp + whip * smoothstep(0.14, 0.55, temp) * 0.22, 1.40);
+            }
+        }
     }
 
     // Gentle velocity damping & clamping to prevent CFL blowup (safe in fp16).

@@ -3,7 +3,10 @@
 //! GPU-textured high-res hero Trogdor with dynamic firelight rim lighting,
 //! 22-token charring swarm widget, and editorial HUD overlay.
 use super::appearance::{Colors, primary, secondary};
-use super::fluid::{FluidSim, SimConfig, StepInput};
+use super::fluid::{
+    CaptureStick, FluidSim, SimConfig, StepInput, StickInput, StickTracker, capture_stick_input,
+    cursor_to_sim_uv,
+};
 use super::{Message, icon};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Point, Rectangle, Shadow, Size, Vector,
@@ -708,6 +711,8 @@ struct BurninationShader {
     theme: DesktopTheme,
     generation: u64,
     frozen: bool,
+    cursor_uv: Option<(f32, f32, f32)>,
+    capture_stick: Option<CaptureStick>,
 }
 
 #[repr(C)]
@@ -747,7 +752,7 @@ fn theme_mode(theme: DesktopTheme) -> f32 {
     }
 }
 
-fn splash_step_input(t: f32, width: f32, height: f32) -> StepInput {
+fn splash_step_input(t: f32, width: f32, height: f32, stick: StickInput) -> StepInput {
     let ch = choreography(t, width, height);
     let dir_x = -ch.aim_rad.cos();
     // Screen +y is DOWN while fluid sim +y is UP: negate sin(aim_rad)!
@@ -764,14 +769,27 @@ fn splash_step_input(t: f32, width: f32, height: f32) -> StepInput {
         jet_speed,
         jet_radius: 0.025,
         shockwave: ch.shockwave,
+        stick,
     }
 }
 
 impl<M> shader::Program<M> for BurninationShader {
     type State = ();
     type Primitive = Self;
-    fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> Self {
-        *self
+    fn draw(&self, _: &(), cursor: mouse::Cursor, bounds: Rectangle) -> Self {
+        let mut out = *self;
+        if !self.frozen
+            && let Some(pos) = cursor.position_in(bounds)
+            && let Some((u, v, w)) =
+                cursor_to_sim_uv(pos.x, pos.y, bounds.width, bounds.height, true)
+        {
+            // Keep HUD lockup (top-left) and Dismiss/Disable dock (bottom-right) calm on hover.
+            let over_hud = (u < 0.34 && v > 0.84) || (u > 0.70 && v < 0.16);
+            if !over_hud {
+                out.cursor_uv = Some((u, v, w));
+            }
+        }
+        out
     }
 }
 
@@ -784,7 +802,8 @@ struct ShaderPipeline {
     draw_active: bool,
     last_gen: Option<u64>,
     last_time: Option<f32>,
-    frozen_latch: Option<(u64, u32)>,
+    frozen_latch: Option<(u64, u32, Option<CaptureStick>)>,
+    stick: StickTracker,
 }
 
 impl shader::Pipeline for ShaderPipeline {
@@ -966,6 +985,7 @@ impl shader::Pipeline for ShaderPipeline {
             last_gen: None,
             last_time: None,
             frozen_latch: None,
+            stick: StickTracker::default(),
         }
     }
 }
@@ -987,12 +1007,14 @@ impl shader::Primitive for BurninationShader {
             && self.time.is_finite();
         pipeline.draw_active = valid;
         if !valid {
+            pipeline.stick.reset();
             return;
         }
 
         // Reset fluid grid cleanly whenever a new splash generation starts (INV-FIRE-06).
         if pipeline.last_gen != Some(self.generation) {
             pipeline.sim.clear(device, queue);
+            pipeline.stick.reset();
             pipeline.last_gen = Some(self.generation);
             pipeline.last_time = None;
             pipeline.frozen_latch = None;
@@ -1000,7 +1022,8 @@ impl shader::Primitive for BurninationShader {
 
         if self.frozen {
             // Deterministic headless-capture pre-warm stepping real sweeping choreography!
-            let key = (self.generation, self.time.to_bits());
+            pipeline.stick.reset();
+            let key = (self.generation, self.time.to_bits(), self.capture_stick);
             if pipeline.frozen_latch != Some(key) {
                 pipeline.sim.clear(device, queue);
                 let start_t = (self.time - 1.35).max(0.45);
@@ -1010,10 +1033,23 @@ impl shader::Primitive for BurninationShader {
                     let dt_span = (self.time - start_t) / steps as f32;
                     for k in 0..steps {
                         let st = start_t + (k as f32 + 1.0) * dt_span;
+                        let stick = self
+                            .capture_stick
+                            .map(|mode| {
+                                capture_stick_input(
+                                    mode,
+                                    true,
+                                    k,
+                                    steps,
+                                    SPLASH_FIXED_DT,
+                                    pipeline.sim.config,
+                                )
+                            })
+                            .unwrap_or_default();
                         pipeline.sim.step(
                             device,
                             queue,
-                            splash_step_input(st, bounds.width, bounds.height),
+                            splash_step_input(st, bounds.width, bounds.height, stick),
                         );
                     }
                 }
@@ -1022,6 +1058,14 @@ impl shader::Primitive for BurninationShader {
             }
         } else {
             pipeline.frozen_latch = None;
+            let bounds_px = (
+                bounds.width.clamp(0.0, 16384.0).round() as u32,
+                bounds.height.clamp(0.0, 16384.0).round() as u32,
+            );
+            pipeline.stick.sync_surface(self.generation, bounds_px);
+            if self.cursor_uv.is_none() {
+                pipeline.stick.reset();
+            }
             let prev = pipeline.last_time.unwrap_or(self.time);
             let raw_dt = (self.time - prev).max(0.0);
             if pipeline.last_time.is_none() || raw_dt > 0.002 {
@@ -1030,18 +1074,28 @@ impl shader::Primitive for BurninationShader {
                 } else {
                     ((raw_dt / SPLASH_FIXED_DT).round() as u32).clamp(1, 2)
                 };
+                let seg = pipeline.stick.begin_frame(self.cursor_uv, raw_dt);
                 for k in 0..steps {
                     let st = if steps == 1 {
                         self.time
                     } else {
                         prev + (k as f32 + 1.0) * (raw_dt / steps as f32)
                     };
+                    let stick = StickTracker::substep_input(
+                        seg,
+                        k,
+                        steps,
+                        SPLASH_FIXED_DT,
+                        pipeline.sim.config,
+                        0.048,
+                    );
                     pipeline.sim.step(
                         device,
                         queue,
-                        splash_step_input(st, bounds.width, bounds.height),
+                        splash_step_input(st, bounds.width, bounds.height, stick),
                     );
                 }
+                pipeline.stick.commit(self.cursor_uv);
                 pipeline.last_time = Some(self.time);
             }
         }
@@ -1778,6 +1832,7 @@ pub fn overlay_view<'a>(
     elapsed: f32,
     theme: DesktopTheme,
     c: Colors,
+    capture_stick: Option<CaptureStick>,
 ) -> Element<'a, Message> {
     let tagline = TAGLINES[splash.tagline_idx % TAGLINES.len()];
     let pal = palette(theme);
@@ -1969,6 +2024,8 @@ pub fn overlay_view<'a>(
                 theme,
                 generation: splash.generation,
                 frozen: matches!(splash.mode, Mode::CaptureFrozen(_)),
+                cursor_uv: None,
+                capture_stick,
             })
             .width(Fill)
             .height(Fill),

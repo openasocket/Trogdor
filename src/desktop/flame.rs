@@ -1,11 +1,16 @@
 //! Real-time 2D GPU Navier-Stokes + Vorticity Confinement + MacCormack + Planckian Blackbody
 //! hearth fire renderer (`wgpu` compute + premultiplied alpha fragment composite).
-use super::fluid::{FluidSim, SimConfig, StepInput};
+use super::fluid::{
+    CaptureStick, FluidSim, SimConfig, StepInput, StickTracker, capture_stick_input,
+    cursor_to_sim_uv,
+};
 use iced::{Rectangle, mouse, wgpu, widget::shader};
 use trogdor::model::DesktopTheme;
 
 const FIXED_DT: f32 = 1.0 / 60.0;
 const WARMUP_STEPS: u32 = 56;
+const SURFACE_USAGE_HEARTH: u64 = 0;
+const SURFACE_SETTINGS_STRIP: u64 = 1;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Flame {
@@ -16,8 +21,14 @@ pub struct Flame {
     /// the left 50% KPI clear zone on wide Usage cards.
     pub full_stage: bool,
     /// When true (headless capture or reduced-motion static frame), runs a deterministic
-    /// fixed-dt warmup latched by `(time, intensity)` instead of continuous live stepping.
+    /// fixed-dt warmup latched by `(time, intensity, capture_stick)` instead of continuous stepping.
     pub frozen: bool,
+    /// Distinct surface ID so switching Usage <-> Settings resets pointer stick history cleanly.
+    pub surface_id: u64,
+    /// Mapped cursor position in sim UV `[0..1]x[0..1]` + entry feather weight, populated in `draw()`.
+    pub cursor_uv: Option<(f32, f32, f32)>,
+    /// Optional deterministic capture-only stick fixture (`--capture-stick`).
+    pub capture_stick: Option<CaptureStick>,
 }
 
 impl Flame {
@@ -28,7 +39,28 @@ impl Flame {
             theme,
             full_stage: false,
             frozen,
+            surface_id: SURFACE_USAGE_HEARTH,
+            cursor_uv: None,
+            capture_stick: None,
         }
+    }
+
+    pub fn settings_hearth(time: f32, intensity: f32, theme: DesktopTheme, frozen: bool) -> Self {
+        Self {
+            time,
+            intensity,
+            theme,
+            full_stage: false,
+            frozen,
+            surface_id: SURFACE_SETTINGS_STRIP,
+            cursor_uv: None,
+            capture_stick: None,
+        }
+    }
+
+    pub fn with_capture_stick(mut self, stick: Option<CaptureStick>) -> Self {
+        self.capture_stick = stick;
+        self
     }
 
     #[cfg(test)]
@@ -39,6 +71,9 @@ impl Flame {
             theme,
             full_stage: true,
             frozen,
+            surface_id: SURFACE_SETTINGS_STRIP,
+            cursor_uv: None,
+            capture_stick: None,
         }
     }
 }
@@ -125,8 +160,21 @@ impl Flame {
 impl<Message> shader::Program<Message> for Flame {
     type State = ();
     type Primitive = Self;
-    fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> Self {
-        *self
+    fn draw(&self, _: &(), cursor: mouse::Cursor, bounds: Rectangle) -> Self {
+        let mut out = *self;
+        if !self.frozen
+            && let Some(pos) = cursor.position_in(bounds)
+            && let Some((u, v, w)) =
+                cursor_to_sim_uv(pos.x, pos.y, bounds.width, bounds.height, self.full_stage)
+        {
+            // Keep the vertically-centered right-hand `↺ Live` pill on the 62px Settings preview strip calm on hover.
+            let over_settings_live_pill =
+                self.surface_id == SURFACE_SETTINGS_STRIP && u > 0.64 && v > 0.30;
+            if !over_settings_live_pill {
+                out.cursor_uv = Some((u, v, w));
+            }
+        }
+        out
     }
 }
 
@@ -139,7 +187,8 @@ pub struct Pipeline {
     draw_active: bool,
     warmed: bool,
     last_time: Option<f32>,
-    frozen_latch: Option<(u32, u32)>,
+    frozen_latch: Option<(u32, u32, Option<CaptureStick>)>,
+    stick: StickTracker,
 }
 
 impl shader::Pipeline for Pipeline {
@@ -249,6 +298,7 @@ impl shader::Pipeline for Pipeline {
             warmed: false,
             last_time: None,
             frozen_latch: None,
+            stick: StickTracker::default(),
         }
     }
 }
@@ -265,6 +315,7 @@ impl shader::Primitive for Flame {
     ) {
         pipeline.draw_active = self.should_draw(*bounds);
         if !pipeline.draw_active {
+            pipeline.stick.reset();
             if pipeline.warmed {
                 pipeline.sim.clear(device, queue);
                 pipeline.warmed = false;
@@ -277,16 +328,32 @@ impl shader::Primitive for Flame {
         let u = self.uniform(*bounds, viewport.scale_factor(), pipeline.is_srgb);
 
         if self.frozen {
-            // Deterministic headless-capture / reduced-motion pre-warm latched by (time, intensity).
-            let key = (u.time.to_bits(), u.intensity.to_bits());
+            // Deterministic headless-capture / reduced-motion pre-warm latched by (time, intensity, capture_stick).
+            pipeline.stick.reset();
+            let key = (u.time.to_bits(), u.intensity.to_bits(), self.capture_stick);
             if pipeline.frozen_latch != Some(key) {
                 pipeline.sim.clear(device, queue);
                 let start_t = (u.time - WARMUP_STEPS as f32 * FIXED_DT).max(0.0);
                 for k in 0..WARMUP_STEPS {
                     let st = start_t + (k as f32 + 1.0) * FIXED_DT;
-                    pipeline
-                        .sim
-                        .step(device, queue, StepInput::hearth(FIXED_DT, st, u.intensity));
+                    let stick = self
+                        .capture_stick
+                        .map(|mode| {
+                            capture_stick_input(
+                                mode,
+                                false,
+                                k,
+                                WARMUP_STEPS,
+                                FIXED_DT,
+                                pipeline.sim.config,
+                            )
+                        })
+                        .unwrap_or_default();
+                    pipeline.sim.step(
+                        device,
+                        queue,
+                        StepInput::hearth_with_stick(FIXED_DT, st, u.intensity, stick),
+                    );
                 }
                 pipeline.frozen_latch = Some(key);
                 pipeline.warmed = true;
@@ -294,6 +361,19 @@ impl shader::Primitive for Flame {
             }
         } else {
             pipeline.frozen_latch = None;
+            let bounds_px = (
+                bounds.width.clamp(0.0, 16384.0).round() as u32,
+                bounds.height.clamp(0.0, 16384.0).round() as u32,
+            );
+            pipeline.stick.sync_surface(self.surface_id, bounds_px);
+            if self.cursor_uv.is_none() {
+                pipeline.stick.reset();
+            }
+            let stick_radius = if self.surface_id == SURFACE_SETTINGS_STRIP {
+                0.074
+            } else {
+                0.064
+            };
             if !pipeline.warmed {
                 // First active live frame: pre-warm so flames appear fully developed immediately!
                 let start_t = (u.time - 36.0 * FIXED_DT).max(0.0);
@@ -305,6 +385,7 @@ impl shader::Primitive for Flame {
                 }
                 pipeline.warmed = true;
                 pipeline.last_time = Some(u.time);
+                pipeline.stick.commit(self.cursor_uv);
             } else {
                 // Step only when simulation time actually advances (capped at 2 substeps — INV-FIRE-02).
                 let prev = pipeline.last_time.unwrap_or(u.time);
@@ -319,14 +400,24 @@ impl shader::Primitive for Flame {
                     } else {
                         ((raw_dt / FIXED_DT).round() as u32).clamp(1, 2)
                     };
+                    let seg = pipeline.stick.begin_frame(self.cursor_uv, raw_dt);
                     for k in 0..steps {
                         let st = prev + (k as f32 + 1.0) * FIXED_DT;
+                        let stick = StickTracker::substep_input(
+                            seg,
+                            k,
+                            steps,
+                            FIXED_DT,
+                            pipeline.sim.config,
+                            stick_radius,
+                        );
                         pipeline.sim.step(
                             device,
                             queue,
-                            StepInput::hearth(FIXED_DT, st, u.intensity),
+                            StepInput::hearth_with_stick(FIXED_DT, st, u.intensity, stick),
                         );
                     }
+                    pipeline.stick.commit(self.cursor_uv);
                     pipeline.last_time = Some(u.time);
                 }
             }
@@ -393,5 +484,25 @@ mod tests {
             iced::Point::ORIGIN,
             iced::Size::new(0.0, 52.0),
         )));
+    }
+
+    #[test]
+    fn flame_draw_maps_live_cursor_and_ignores_frozen_or_kpi_half() {
+        let bounds = Rectangle::new(iced::Point::ORIGIN, iced::Size::new(320.0, 122.0));
+        let live = Flame::hearth(2.0, 0.8, DesktopTheme::Graphite, false);
+        let over_kpi = mouse::Cursor::Available(iced::Point::new(60.0, 61.0));
+        let over_fire = mouse::Cursor::Available(iced::Point::new(260.0, 61.0));
+        assert_eq!(
+            <Flame as shader::Program<()>>::draw(&live, &(), over_kpi, bounds).cursor_uv,
+            None
+        );
+        let mapped = <Flame as shader::Program<()>>::draw(&live, &(), over_fire, bounds).cursor_uv;
+        assert!(mapped.is_some());
+
+        let frozen = Flame::hearth(2.0, 0.8, DesktopTheme::Graphite, true);
+        assert_eq!(
+            <Flame as shader::Program<()>>::draw(&frozen, &(), over_fire, bounds).cursor_uv,
+            None
+        );
     }
 }

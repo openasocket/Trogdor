@@ -673,12 +673,15 @@ impl App {
         };
         let fire_preview = container(
             stack![
-                shader(flame::Flame::hearth(
-                    preview_time,
-                    preview_intensity,
-                    self.theme,
-                    !self.motion || self.args.capture.is_some(),
-                ))
+                shader(
+                    flame::Flame::settings_hearth(
+                        preview_time,
+                        preview_intensity,
+                        self.theme,
+                        !self.motion || self.args.capture.is_some(),
+                    )
+                    .with_capture_stick(self.args.capture_stick),
+                )
                 .width(Fill)
                 .height(62),
                 container(

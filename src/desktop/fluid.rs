@@ -36,6 +36,280 @@ pub struct SimParams {
     pub jet_radius: f32,
     pub shockwave: f32,
     pub curl_noise: f32,
+
+    // Bytes 80..96: Swept invisible-stick capsule endpoints in sim UV [0..1]x[0..1] (y=0 floor, y=1 top)
+    pub stick_x: f32,
+    pub stick_y: f32,
+    pub prev_stick_x: f32,
+    pub prev_stick_y: f32,
+
+    // Bytes 96..112: Stick velocity (sim cells/sec, +y UP), radius (sim-Y UV), active weight [0..1]
+    pub stick_vx: f32,
+    pub stick_vy: f32,
+    pub stick_radius: f32,
+    pub stick_active: f32,
+}
+
+/// Interactive "invisible stick" capsule parameters for one fluid substep.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StickInput {
+    pub x: f32,
+    pub y: f32,
+    pub prev_x: f32,
+    pub prev_y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+    pub active: f32,
+}
+
+/// Deterministic capture-only stick fixture mode for GPU proof renders (`--capture-stick`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, clap::ValueEnum)]
+pub enum CaptureStick {
+    /// Stationary invisible stick held inside the flames (V-parting cleft + twin shoulder curls).
+    Part,
+    /// Continuous diagonal sweep through the flames (wake momentum + swirling vortex eddies).
+    Sweep,
+}
+
+/// Maps widget-local cursor coordinates `(local_x, local_y)` into fluid simulation UV `[0..1]x[0..1]`
+/// (`sim_v = 0` is floor, `sim_v = 1` is ceiling), matching `flame.wgsl`'s `auto_wide` stage and
+/// `burnination.wgsl`'s full viewport identically (INV-STICK-01).
+///
+/// Returns `None` when the cursor is outside the active fire stage (e.g. left 50% KPI clear zone).
+/// Also returns a smooth entry feather weight `[0..1]` near the left boundary of wide cards.
+pub fn cursor_to_sim_uv(
+    local_x: f32,
+    local_y: f32,
+    width: f32,
+    height: f32,
+    full_stage: bool,
+) -> Option<(f32, f32, f32)> {
+    if !local_x.is_finite()
+        || !local_y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width < 1.0
+        || height < 1.0
+    {
+        return None;
+    }
+    let uv_x = local_x / width;
+    let uv_y = local_y / height;
+    if !(0.0..=1.0).contains(&uv_x) || !(0.0..=1.0).contains(&uv_y) {
+        return None;
+    }
+    let (x_min, x_max, auto_wide) = if full_stage {
+        (0.0, 1.0, 0.0)
+    } else {
+        let aspect = (width / height).clamp(0.1, 16.0);
+        let t = ((aspect - 1.75) / 0.50).clamp(0.0, 1.0);
+        let aw = t * t * (3.0 - 2.0 * t); // exact WGSL smoothstep(1.75, 2.25, aspect)
+        (0.50 * aw, 1.0 - 0.01 * aw, aw)
+    };
+    if uv_x < x_min || uv_x > x_max {
+        return None;
+    }
+    let sim_u = ((uv_x - x_min) / (x_max - x_min).max(0.12)).clamp(0.0, 1.0);
+    let sim_v = (1.0 - uv_y).clamp(0.0, 1.0);
+    // Feather stick entry smoothly across the left KPI boundary on wide cards so gliding in never pops.
+    let edge_t = (sim_u / 0.07).clamp(0.0, 1.0);
+    let left_feather = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+    let weight = 1.0 - auto_wide * (1.0 - left_feather);
+    Some((sim_u, sim_v, weight.clamp(0.0, 1.0)))
+}
+
+/// Deterministic scripted `StickInput` for headless GPU capture proof (INV-STICK-05).
+pub fn capture_stick_input(
+    mode: CaptureStick,
+    is_flamethrower: bool,
+    step_idx: u32,
+    total_steps: u32,
+    dt: f32,
+    config: SimConfig,
+) -> StickInput {
+    let dt_safe = dt.clamp(0.002, 0.033);
+    let radius = if is_flamethrower { 0.048 } else { 0.068 };
+    match mode {
+        CaptureStick::Part => {
+            let active_window = 22u32.min(total_steps);
+            let start = total_steps.saturating_sub(active_window);
+            if step_idx < start {
+                return StickInput::default();
+            }
+            let (x, y) = if is_flamethrower {
+                (0.54, 0.50)
+            } else {
+                (0.50, 0.34)
+            };
+            StickInput {
+                x,
+                y,
+                prev_x: x,
+                prev_y: y,
+                vx: 0.0,
+                vy: 0.0,
+                radius,
+                active: 1.0,
+            }
+        }
+        CaptureStick::Sweep => {
+            let active_window = 14u32.min(total_steps).max(2);
+            let start = total_steps.saturating_sub(active_window);
+            if step_idx < start {
+                return StickInput::default();
+            }
+            let local = (step_idx - start) as f32;
+            let denom = (active_window.saturating_sub(1)).max(1) as f32;
+            let t0 = ((local - 1.0).max(0.0) / denom).clamp(0.0, 1.0);
+            let t1 = (local / denom).clamp(0.0, 1.0);
+            let ((x0, y0), (x1, y1)) = if is_flamethrower {
+                ((0.52, 0.24), (0.52, 0.78))
+            } else {
+                ((0.24, 0.28), (0.78, 0.54))
+            };
+            let prev_x = x0 + (x1 - x0) * t0;
+            let prev_y = y0 + (y1 - y0) * t0;
+            let x = x0 + (x1 - x0) * t1;
+            let y = y0 + (y1 - y0) * t1;
+            let raw_vx = ((x - prev_x) * config.width as f32) / dt_safe;
+            let raw_vy = ((y - prev_y) * config.height as f32) / dt_safe;
+            let (vx, vy) = clamp_stick_vel(raw_vx, raw_vy);
+            StickInput {
+                x,
+                y,
+                prev_x,
+                prev_y,
+                vx,
+                vy,
+                radius,
+                active: 1.0,
+            }
+        }
+    }
+}
+
+fn clamp_stick_vel(vx: f32, vy: f32) -> (f32, f32) {
+    if !vx.is_finite() || !vy.is_finite() {
+        return (0.0, 0.0);
+    }
+    const MAX_STICK_SPEED: f32 = 420.0;
+    let spd = vx.hypot(vy);
+    if spd > MAX_STICK_SPEED {
+        let s = MAX_STICK_SPEED / spd;
+        (vx * s, vy * s)
+    } else {
+        (vx, vy)
+    }
+}
+
+/// Interpolatable start/end endpoints + entry weight for one stepping frame.
+#[derive(Debug, Clone, Copy)]
+pub struct StickSegment {
+    pub start: (f32, f32),
+    pub end: (f32, f32),
+    pub weight: f32,
+}
+
+/// CPU-side stick motion tracker with teleport, page-switch, resize, and multi-substep guards
+/// (INV-STICK-02). Owned by GPU shader pipelines (`flame::Pipeline` and `burnination::ShaderPipeline`).
+#[derive(Debug, Default)]
+pub struct StickTracker {
+    surface_id: Option<u64>,
+    bounds_px: (u32, u32),
+    prev_uv: Option<(f32, f32)>,
+}
+
+impl StickTracker {
+    pub fn reset(&mut self) {
+        self.prev_uv = None;
+    }
+
+    /// Synchronize active surface & viewport dimensions. Resets tracked previous position if the
+    /// user switched surfaces/generations or resized by more than 8px.
+    pub fn sync_surface(&mut self, surface_id: u64, bounds_px: (u32, u32)) {
+        let resized = self.bounds_px.0.abs_diff(bounds_px.0) > 8
+            || self.bounds_px.1.abs_diff(bounds_px.1) > 8;
+        if self.surface_id != Some(surface_id) || resized {
+            self.prev_uv = None;
+            self.surface_id = Some(surface_id);
+            self.bounds_px = bounds_px;
+        }
+    }
+
+    /// Begin a stepping frame (called ONLY when `steps >= 1` will execute, so 120Hz non-stepping
+    /// redraws never swallow pointer displacement!). Returns the start/end endpoints to interpolate
+    /// across `steps` substeps. Call `commit()` right after the substep loop.
+    pub fn begin_frame(
+        &mut self,
+        curr: Option<(f32, f32, f32)>,
+        raw_dt: f32,
+    ) -> Option<StickSegment> {
+        let Some((cx, cy, weight)) = curr else {
+            self.prev_uv = None;
+            return None;
+        };
+        if !cx.is_finite() || !cy.is_finite() || !weight.is_finite() || weight <= 0.001 {
+            self.prev_uv = None;
+            return None;
+        }
+        let start = match self.prev_uv {
+            Some((px, py)) if raw_dt <= 0.25 && (cx - px).hypot(cy - py) <= 0.35 => (px, py),
+            _ => (cx, cy), // First enter, long pause, or teleport -> stationary tip (zero spike!)
+        };
+        Some(StickSegment {
+            start,
+            end: (cx, cy),
+            weight: weight.clamp(0.0, 1.0),
+        })
+    }
+
+    /// Build the interpolated `StickInput` for substep `k` of `steps`.
+    pub fn substep_input(
+        segment: Option<StickSegment>,
+        k: u32,
+        steps: u32,
+        dt: f32,
+        config: SimConfig,
+        radius: f32,
+    ) -> StickInput {
+        let Some(StickSegment {
+            start: (sx, sy),
+            end: (ex, ey),
+            weight,
+        }) = segment
+        else {
+            return StickInput::default();
+        };
+        let n = steps.max(1) as f32;
+        let t0 = (k as f32) / n;
+        let t1 = ((k + 1) as f32) / n;
+        let prev_x = sx + (ex - sx) * t0;
+        let prev_y = sy + (ey - sy) * t0;
+        let x = sx + (ex - sx) * t1;
+        let y = sy + (ey - sy) * t1;
+        let dt_safe = dt.clamp(0.002, 0.033);
+        let (vx, vy) = clamp_stick_vel(
+            ((x - prev_x) * config.width as f32) / dt_safe,
+            ((y - prev_y) * config.height as f32) / dt_safe,
+        );
+        StickInput {
+            x,
+            y,
+            prev_x,
+            prev_y,
+            vx,
+            vy,
+            radius: radius.clamp(0.015, 0.18),
+            active: weight.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Commit the cursor endpoint after the simulation substeps finish.
+    pub fn commit(&mut self, curr: Option<(f32, f32, f32)>) {
+        self.prev_uv = curr
+            .and_then(|(x, y, w)| (x.is_finite() && y.is_finite() && w > 0.001).then_some((x, y)));
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -92,10 +366,15 @@ pub struct StepInput {
     pub jet_speed: f32,
     pub jet_radius: f32,
     pub shockwave: f32,
+    pub stick: StickInput,
 }
 
 impl StepInput {
     pub fn hearth(dt: f32, time: f32, intensity: f32) -> Self {
+        Self::hearth_with_stick(dt, time, intensity, StickInput::default())
+    }
+
+    pub fn hearth_with_stick(dt: f32, time: f32, intensity: f32, stick: StickInput) -> Self {
         Self {
             dt,
             time,
@@ -107,6 +386,7 @@ impl StepInput {
             jet_speed: 0.0,
             jet_radius: 0.0,
             shockwave: 0.0,
+            stick,
         }
     }
 }
@@ -528,6 +808,15 @@ impl FluidSim {
         } else {
             (0.0, 1.0)
         };
+        let s = input.stick;
+        let stick_coords_valid =
+            s.x.is_finite() && s.y.is_finite() && s.prev_x.is_finite() && s.prev_y.is_finite();
+        let (svx, svy) = clamp_stick_vel(s.vx, s.vy);
+        let stick_active = if stick_coords_valid && s.active.is_finite() {
+            s.active.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         SimParams {
             width: self.config.width,
             height: self.config.height,
@@ -549,6 +838,14 @@ impl FluidSim {
             jet_radius: safe(input.jet_radius, 0.03).clamp(0.005, 0.25),
             shockwave: safe(input.shockwave, 0.0).clamp(0.0, 1.0),
             curl_noise: self.config.curl_noise,
+            stick_x: safe(s.x, 0.5).clamp(0.0, 1.0),
+            stick_y: safe(s.y, 0.5).clamp(0.0, 1.0),
+            prev_stick_x: safe(s.prev_x, 0.5).clamp(0.0, 1.0),
+            prev_stick_y: safe(s.prev_y, 0.5).clamp(0.0, 1.0),
+            stick_vx: svx,
+            stick_vy: svy,
+            stick_radius: safe(s.radius, 0.068).clamp(0.015, 0.18),
+            stick_active,
         }
     }
 
@@ -611,7 +908,7 @@ mod tests {
 
     #[test]
     fn sim_params_layout_and_grid_vram_stay_bounded() {
-        assert_eq!(std::mem::size_of::<SimParams>(), 80);
+        assert_eq!(std::mem::size_of::<SimParams>(), 112);
         let hearth_bytes = SimConfig::HEARTH.width as u64 * SimConfig::HEARTH.height as u64 * 48;
         let flame_bytes =
             SimConfig::FLAMETHROWER.width as u64 * SimConfig::FLAMETHROWER.height as u64 * 48;
@@ -620,5 +917,111 @@ mod tests {
         assert_eq!(SimConfig::HEARTH.height % 8, 0);
         assert_eq!(SimConfig::FLAMETHROWER.width % 8, 0);
         assert_eq!(SimConfig::FLAMETHROWER.height % 8, 0);
+    }
+
+    #[test]
+    fn cursor_to_sim_uv_respects_auto_wide_kpi_clear_zone_and_y_flip() {
+        // Wide Usage pace card (320 x 122 => aspect 2.62 => auto_wide = 1.0, x_min = 0.50, x_max = 0.99).
+        assert_eq!(cursor_to_sim_uv(80.0, 61.0, 320.0, 122.0, false), None);
+        assert_eq!(cursor_to_sim_uv(159.0, 61.0, 320.0, 122.0, false), None);
+        assert_eq!(cursor_to_sim_uv(f32::NAN, 61.0, 320.0, 122.0, false), None);
+        // Right half maps linearly into [0..1], with y flipped (top=0 -> sim_v=1, bottom=122 -> sim_v=0).
+        let (u, v, w) = cursor_to_sim_uv(240.0, 30.5, 320.0, 122.0, false).unwrap();
+        assert!((u - ((0.75 - 0.50) / 0.49)).abs() < 1e-4);
+        assert!((v - 0.75).abs() < 1e-4);
+        assert_eq!(w, 1.0);
+        // Just inside the left fire edge: feathered gently instead of popping.
+        let (u_edge, _, w_edge) = cursor_to_sim_uv(162.0, 61.0, 320.0, 122.0, false).unwrap();
+        assert!(u_edge < 0.05);
+        assert!(w_edge > 0.0 && w_edge < 0.6);
+
+        // Full stage (Burnination splash): entire viewport maps directly.
+        let (fu, fv, fw) = cursor_to_sim_uv(220.0, 540.0, 1100.0, 720.0, true).unwrap();
+        assert!((fu - 0.2).abs() < 1e-4);
+        assert!((fv - 0.25).abs() < 1e-4);
+        assert_eq!(fw, 1.0);
+    }
+
+    #[test]
+    fn stick_tracker_guards_first_enter_teleport_surface_switch_and_multistep() {
+        let mut tracker = StickTracker::default();
+        tracker.sync_surface(0, (320, 122));
+
+        // 1. First enter emits stationary tip (zero velocity spike).
+        let seg1 = tracker.begin_frame(Some((0.40, 0.35, 1.0)), 1.0 / 60.0);
+        let s1 = StickTracker::substep_input(seg1, 0, 1, 1.0 / 60.0, SimConfig::HEARTH, 0.068);
+        assert_eq!(s1.vx, 0.0);
+        assert_eq!(s1.vy, 0.0);
+        assert_eq!(s1.active, 1.0);
+        tracker.commit(Some((0.40, 0.35, 1.0)));
+
+        // 2. Smooth rightward + upward sweep across 2 substeps interpolates cleanly and caps velocity <= 420.
+        let seg2 = tracker.begin_frame(Some((0.55, 0.45, 1.0)), 2.0 / 60.0);
+        let sub0 = StickTracker::substep_input(seg2, 0, 2, 1.0 / 60.0, SimConfig::HEARTH, 0.068);
+        let sub1 = StickTracker::substep_input(seg2, 1, 2, 1.0 / 60.0, SimConfig::HEARTH, 0.068);
+        assert!((sub0.x - sub1.prev_x).abs() < 1e-5);
+        assert!(sub0.vx > 0.0 && sub0.vy > 0.0);
+        assert!(sub0.vx.hypot(sub0.vy) <= 420.001);
+        tracker.commit(Some((0.55, 0.45, 1.0)));
+
+        // 3. Teleport > 0.35 UV resets to stationary (zero explosion spike!).
+        let seg_jump = tracker.begin_frame(Some((0.95, 0.85, 1.0)), 1.0 / 60.0);
+        let sj = StickTracker::substep_input(seg_jump, 0, 1, 1.0 / 60.0, SimConfig::HEARTH, 0.068);
+        assert_eq!(sj.vx, 0.0);
+        assert_eq!(sj.vy, 0.0);
+        tracker.commit(Some((0.95, 0.85, 1.0)));
+
+        // 4. Switching surface resets prev_uv cleanly.
+        tracker.sync_surface(1, (420, 62));
+        let seg_sw = tracker.begin_frame(Some((0.90, 0.80, 1.0)), 1.0 / 60.0);
+        let ssw = StickTracker::substep_input(seg_sw, 0, 1, 1.0 / 60.0, SimConfig::HEARTH, 0.072);
+        assert_eq!(ssw.vx, 0.0);
+        assert_eq!(ssw.vy, 0.0);
+        tracker.commit(Some((0.90, 0.80, 1.0)));
+
+        // 5. Same-surface resize > 8px resets prev_uv cleanly.
+        tracker.sync_surface(1, (440, 62));
+        let seg_rsz = tracker.begin_frame(Some((0.86, 0.78, 1.0)), 1.0 / 60.0);
+        let srsz = StickTracker::substep_input(seg_rsz, 0, 1, 1.0 / 60.0, SimConfig::HEARTH, 0.072);
+        assert_eq!(srsz.vx, 0.0);
+        assert_eq!(srsz.vy, 0.0);
+        tracker.commit(Some((0.86, 0.78, 1.0)));
+
+        // 6. Long pause (> 0.25s) resets to stationary tip.
+        let seg_pause = tracker.begin_frame(Some((0.80, 0.72, 1.0)), 0.40);
+        let sp = StickTracker::substep_input(seg_pause, 0, 1, 1.0 / 60.0, SimConfig::HEARTH, 0.072);
+        assert_eq!(sp.vx, 0.0);
+        assert_eq!(sp.vy, 0.0);
+        tracker.commit(Some((0.80, 0.72, 1.0)));
+
+        // 7. Cursor exit (None) clears prev_uv so re-entry never bridges across the exit.
+        assert!(tracker.begin_frame(None, 1.0 / 60.0).is_none());
+        let seg_re = tracker.begin_frame(Some((0.75, 0.70, 1.0)), 1.0 / 60.0);
+        let sre = StickTracker::substep_input(seg_re, 0, 1, 1.0 / 60.0, SimConfig::HEARTH, 0.072);
+        assert_eq!(sre.vx, 0.0);
+        assert_eq!(sre.vy, 0.0);
+    }
+
+    #[test]
+    fn capture_stick_fixtures_stay_bounded_and_finite() {
+        for mode in [CaptureStick::Part, CaptureStick::Sweep] {
+            for is_flamethrower in [false, true] {
+                let cfg = if is_flamethrower {
+                    SimConfig::FLAMETHROWER
+                } else {
+                    SimConfig::HEARTH
+                };
+                let mut any_active = false;
+                for k in 0..56 {
+                    let s = capture_stick_input(mode, is_flamethrower, k, 56, 1.0 / 60.0, cfg);
+                    assert!(s.x.is_finite() && s.y.is_finite());
+                    assert!(s.vx.hypot(s.vy) <= 420.001);
+                    if s.active > 0.5 {
+                        any_active = true;
+                    }
+                }
+                assert!(any_active);
+            }
+        }
     }
 }

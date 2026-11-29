@@ -89,6 +89,8 @@ struct Args {
     capture_timeframe: Option<String>,
     #[arg(long, requires = "capture", hide = true)]
     capture_fire_stage: Option<usize>,
+    #[arg(long, value_enum, requires = "capture", hide = true)]
+    capture_stick: Option<fluid::CaptureStick>,
     #[arg(long, requires = "capture", hide = true)]
     capture_handoff_dest: Option<String>,
     #[arg(long, value_enum)]
@@ -3117,7 +3119,8 @@ impl App {
     ) -> Element<'a, Message> {
         if let Some(splash) = self.burnination.active() {
             let elapsed = self.burnination.elapsed_secs(Instant::now());
-            let overlay = burnination::overlay_view(splash, elapsed, self.theme, c);
+            let overlay =
+                burnination::overlay_view(splash, elapsed, self.theme, c, self.args.capture_stick);
             iced::widget::stack![base, overlay]
                 .width(iced::Fill)
                 .height(iced::Fill)
