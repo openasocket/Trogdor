@@ -1,3 +1,5 @@
+pub mod conversation;
+pub mod discovery;
 pub mod model;
 pub mod profiles;
 pub mod provider;

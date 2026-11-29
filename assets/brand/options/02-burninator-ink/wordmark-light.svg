@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <title>Trogdor — Burninator Ink Wordmark (Light)</title>
+  <rect width="1200" height="320" fill="#F4EDE2"/>
+  <rect x="24" y="24" width="1152" height="272" rx="14" fill="none" stroke="#D5CBB9" stroke-width="2" stroke-dasharray="10 6"/>
+  <circle cx="174" cy="160" r="106" fill="#171412" stroke="#0E0C0A" stroke-width="4"/>
+  <g id="trogdor-burninator-ink" transform="translate(72.00,58.00) scale(0.4000)">
+  <g id="flame" transform="translate(170,136) scale(0.962, 0.979) translate(-170,-136)">
+    <path fill="#CC6D3D" stroke="#0E0C0A" stroke-width="6" stroke-linejoin="round" d="M 172 112 C 136 82, 98 72, 66 94 C 92 102, 88 114, 38 116 C 68 134, 62 150, 32 162 C 80 172, 112 182, 142 162 C 124 184, 98 192, 76 190 C 118 206, 152 184, 172 154 Z"/>
+    <path fill="#E84B23" d="M 172 118 C 140 100, 112 96, 90 110 C 108 118, 96 128, 60 130 C 88 142, 82 154, 60 160 C 104 166, 136 162, 168 146 Z"/>
+    <path fill="#F7C948" d="M 170 126 C 148 116, 130 116, 114 126 C 126 132, 114 138, 94 140 C 120 148, 146 146, 168 138 Z"/>
+  </g>
+  <g id="tiny-wings">
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="7.5" stroke-linejoin="round" d="M 296 236 C 330 206, 364 210, 370 230 C 352 234, 346 244, 352 254 C 332 250, 322 258, 320 268 L 292 254 Z"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="7.5" stroke-linejoin="round" d="M 304 256 C 342 244, 376 252, 378 274 C 358 274, 348 284, 352 294 C 332 288, 320 294, 314 302 L 292 278 Z"/>
+  </g>
+  <g id="consummate-vs">
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="7.5" stroke-linejoin="round" d="M 244 88 L 268 48 L 278 92 L 318 72 L 302 120 L 344 124 L 306 158 Z"/>
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="7.5" stroke-linejoin="round" d="M 208 232 L 160 226 L 188 264 L 144 286 L 180 310 L 152 348 L 194 358 L 178 404 L 228 394 Z"/>
+  </g>
+  <g id="s-body">
+    <path fill="none" stroke="#0E0C0A" stroke-width="64" stroke-linecap="round" stroke-linejoin="round" d="M 210 122 C 284 100, 316 144, 280 206 C 244 264, 174 282, 196 354 C 216 422, 340 442, 392 362"/>
+    <path fill="none" stroke="#63B85B" stroke-width="50" stroke-linecap="round" stroke-linejoin="round" d="M 210 122 C 284 100, 316 144, 280 206 C 244 264, 174 282, 196 354 C 216 422, 340 442, 392 362"/>
+    <path fill="none" stroke="#A3D977" stroke-width="11" stroke-linecap="round" d="M 246 126 C 282 132, 286 164, 264 202 C 238 244, 188 278, 206 346 C 224 402, 312 422, 366 378"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="7.5" stroke-linejoin="round" d="M 362 368 L 424 324 L 414 396 L 392 372 Z"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="7.5" stroke-linejoin="round" d="M 158 92 C 192 82, 230 84, 246 106 C 252 122, 244 146, 226 160 C 204 168, 176 164, 162 150 L 196 142 L 160 126 Z"/>
+    <polygon fill="#F4EDE2" points="164,126 174,134 182,125 190,134 198,126"/>
+    <polygon fill="#F4EDE2" points="168,149 176,141 184,149"/>
+    <path fill="#F4EDE2" stroke="#0E0C0A" stroke-width="4" d="M 194 102 L 222 98 C 222 112, 204 118, 194 102 Z"/>
+    <circle cx="208" cy="106" r="4.5" fill="#0E0C0A"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="7" stroke-linecap="round" d="M 190 96 L 226 90"/>
+  </g>
+  <g id="beefy-arm">
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="7.5" stroke-linejoin="round" d="M 284 162 C 314 156, 336 162, 352 146 C 372 134, 396 146, 402 170 C 414 154, 422 126, 414 102 C 404 96, 388 98, 380 86 C 376 72, 392 58, 418 60 C 444 62, 460 80, 452 106 C 464 142, 452 192, 420 212 C 392 230, 356 226, 324 210 L 278 200 Z"/>
+    <path fill="#A3D977" d="M 336 160 C 354 146, 382 146, 390 164 C 370 162, 352 166, 336 160 Z"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="5" stroke-linecap="round" d="M 342 182 C 360 174, 376 178, 386 188"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="5" stroke-linecap="round" d="M 402 170 C 408 184, 404 196, 394 204"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="4.5" stroke-linecap="round" d="M 392 72 L 392 90 M 408 70 L 408 90 M 424 72 L 424 90"/>
+  </g>
+</g>
+  <g id="wordmark-trogdor" transform="translate(328.00,108.00) scale(1.0400)">
+  <path transform="translate(5.00,5)" fill="#CC6D3D" fill-rule="evenodd" d="M -2 0 L 68 0 L 65 20 L 43 20 L 43 100 L 23 100 L 23 20 L 1 20 Z"/>
+  <path transform="translate(86.00,5)" fill="#CC6D3D" fill-rule="evenodd" d="M 0 0 L 52 0 C 63 0 67 9 67 22 L 67 38 C 67 50 60 56 48 58 L 69 100 L 47 100 L 29 60 L 19 60 L 19 100 L 0 100 Z M 19 17 L 19 44 L 44 44 C 48 44 49 41 49 34 L 49 26 C 49 20 48 17 44 17 Z"/>
+  <path transform="translate(169.00,5)" fill="#CC6D3D" fill-rule="evenodd" d="M 15 0 L 55 0 C 66 0 70 9 70 22 L 70 78 C 70 91 66 100 55 100 L 15 100 C 4 100 0 91 0 78 L 0 22 C 0 9 4 0 15 0 Z M 19 18 L 19 82 L 51 82 L 51 18 Z"/>
+  <path transform="translate(254.00,5)" fill="#CC6D3D" fill-rule="evenodd" d="M 15 0 L 56 0 C 65 0 70 8 70 22 L 70 34 L 50 34 L 50 18 L 19 18 L 19 82 L 51 82 L 51 61 L 36 61 L 36 45 L 70 45 L 70 80 C 70 92 64 100 55 100 L 15 100 C 4 100 0 91 0 78 L 0 22 C 0 9 4 0 15 0 Z"/>
+  <path transform="translate(339.00,5)" fill="#CC6D3D" fill-rule="evenodd" d="M 0 0 L 50 0 C 63 0 68 10 68 24 L 68 76 C 68 90 63 100 50 100 L 0 100 Z M 19 18 L 19 82 L 44 82 C 48 82 50 78 50 72 L 50 28 C 50 22 48 18 44 18 Z"/>
+  <path transform="translate(422.00,5)" fill="#CC6D3D" fill-rule="evenodd" d="M 15 0 L 55 0 C 66 0 70 9 70 22 L 70 78 C 70 91 66 100 55 100 L 15 100 C 4 100 0 91 0 78 L 0 22 C 0 9 4 0 15 0 Z M 19 18 L 19 82 L 51 82 L 51 18 Z"/>
+  <path transform="translate(507.00,5)" fill="#CC6D3D" fill-rule="evenodd" d="M 0 0 L 52 0 C 63 0 67 9 67 22 L 67 38 C 67 50 60 56 48 58 L 69 100 L 47 100 L 29 60 L 19 60 L 19 100 L 0 100 Z M 19 17 L 19 44 L 44 44 C 48 44 49 41 49 34 L 49 26 C 49 20 48 17 44 17 Z"/>
+  <path transform="translate(0.00,0)" fill="#171412" stroke="#0E0C0A" stroke-width="3" stroke-linejoin="round" fill-rule="evenodd" d="M -2 0 L 68 0 L 65 20 L 43 20 L 43 100 L 23 100 L 23 20 L 1 20 Z"/>
+  <path transform="translate(81.00,0)" fill="#171412" stroke="#0E0C0A" stroke-width="3" stroke-linejoin="round" fill-rule="evenodd" d="M 0 0 L 52 0 C 63 0 67 9 67 22 L 67 38 C 67 50 60 56 48 58 L 69 100 L 47 100 L 29 60 L 19 60 L 19 100 L 0 100 Z M 19 17 L 19 44 L 44 44 C 48 44 49 41 49 34 L 49 26 C 49 20 48 17 44 17 Z"/>
+  <path transform="translate(164.00,0)" fill="#171412" stroke="#0E0C0A" stroke-width="3" stroke-linejoin="round" fill-rule="evenodd" d="M 15 0 L 55 0 C 66 0 70 9 70 22 L 70 78 C 70 91 66 100 55 100 L 15 100 C 4 100 0 91 0 78 L 0 22 C 0 9 4 0 15 0 Z M 19 18 L 19 82 L 51 82 L 51 18 Z"/>
+  <path transform="translate(249.00,0)" fill="#171412" stroke="#0E0C0A" stroke-width="3" stroke-linejoin="round" fill-rule="evenodd" d="M 15 0 L 56 0 C 65 0 70 8 70 22 L 70 34 L 50 34 L 50 18 L 19 18 L 19 82 L 51 82 L 51 61 L 36 61 L 36 45 L 70 45 L 70 80 C 70 92 64 100 55 100 L 15 100 C 4 100 0 91 0 78 L 0 22 C 0 9 4 0 15 0 Z"/>
+  <path transform="translate(334.00,0)" fill="#171412" stroke="#0E0C0A" stroke-width="3" stroke-linejoin="round" fill-rule="evenodd" d="M 0 0 L 50 0 C 63 0 68 10 68 24 L 68 76 C 68 90 63 100 50 100 L 0 100 Z M 19 18 L 19 82 L 44 82 C 48 82 50 78 50 72 L 50 28 C 50 22 48 18 44 18 Z"/>
+  <path transform="translate(417.00,0)" fill="#171412" stroke="#0E0C0A" stroke-width="3" stroke-linejoin="round" fill-rule="evenodd" d="M 15 0 L 55 0 C 66 0 70 9 70 22 L 70 78 C 70 91 66 100 55 100 L 15 100 C 4 100 0 91 0 78 L 0 22 C 0 9 4 0 15 0 Z M 19 18 L 19 82 L 51 82 L 51 18 Z"/>
+  <path transform="translate(502.00,0)" fill="#171412" stroke="#0E0C0A" stroke-width="3" stroke-linejoin="round" fill-rule="evenodd" d="M 0 0 L 52 0 C 63 0 67 9 67 22 L 67 38 C 67 50 60 56 48 58 L 69 100 L 47 100 L 29 60 L 19 60 L 19 100 L 0 100 Z M 19 17 L 19 44 L 44 44 C 48 44 49 41 49 34 L 49 26 C 49 20 48 17 44 17 Z"/>
+</g>
+</svg>

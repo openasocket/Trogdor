@@ -15,7 +15,7 @@ One Rust package deliberately keeps the first version small. The library contain
 
 ## Relationship to Crew
 
-Analysis used the sibling Crew checkout at commit `8c00659`, principally `crates/crew-core/src/harness/registry.rs` and the orchestration layer. Crew couples account pool management, telemetry, profile provisioning, shell aliases, and some stop/resume behavior to a much broader agent system. Trogdor implements the narrower account-management path independently; it does not import personas, prompts, agent orchestration, native-profile repointing, or broad credential migrations.
+Analysis used the sibling Crew checkout at commit `8c00659`, principally `crates/crew-core/src/harness/registry.rs` and the orchestration layer. Crew couples account pool management, telemetry, profile provisioning, shell aliases, and some stop/resume behavior to a much broader agent system. Trogdor implements the narrower account-management path independently; it does not import personas, prompts, agent orchestration, native-profile repointing, or broad credential migrations. The explicit account importer now reads CLI/desktop account registries and copies selected auth files into isolated profiles.
 
 The reviewed Crew code used a fixed 95% selection threshold and a summary that could prioritize the primary allowance. Trogdor evaluates every reported window against configurable global/window thresholds. A process receives its concrete profile directory at spawn time, so selecting a different account never changes credentials underneath a running process.
 
@@ -40,7 +40,7 @@ Actual Maestro `ask` consultations, not role-play:
 
 ## Invariants and tradeoffs
 
-- Account names are validated path components. Profile environment overrides and inherited provider API credentials are scrubbed before native invocation. Credential files are not copied or inspected.
+- Account names are validated path components. Profile environment overrides and inherited provider API credentials are scrubbed before native invocation. Discovery never reads credential contents. Explicit import copies only allowlisted native auth files; no executable configuration is migrated.
 - A successful native login marks the profile as authenticated. It does not assert an eternally valid credential; provider probe failures still block Codex automatic routing.
 - All known windows bind, including local budgets. Incomplete observations retain last-known windows and cannot auto-route. A later fresh complete response replaces the retained state.
 - UTC observation time, provider reset time, and policy freshness determine eligibility. Out-of-order observations cannot overwrite newer ones.
@@ -51,3 +51,35 @@ Actual Maestro `ask` consultations, not role-play:
 - Native provider output is untrusted parser input. Provider errors are summarized without exposing raw protocol or credential payloads.
 
 No repository docs/code convention conflict existed in the initial empty repository. Differences from Crew are intentional product decisions, not promises that every Crew adapter was ported.
+
+## Import and managed context boundaries
+
+`discovery -> bounded metadata -> user selection -> private staging -> SQLite import`
+uses canonical provider/profile identity for deduplication. Credential staging and
+bounded usage scans run before the writer transaction. Source alias targets must
+be expected provider directories inside the home directory. Crew ledger sidecars,
+auth symlinks, malformed credentials and destination collisions fail closed. A
+promoted directory carries an ownership receipt so a retry can recover an interrupted
+DB commit; failed unpromoted staging is removed. Native settings are never executed.
+
+`conversation -> approved providers -> transactional account reservation -> pending
+checkpoint -> native JSON stream -> durable completed turn` is separate from the
+opaque interactive `run` path. Per-conversation file locks prevent simultaneous
+turns and recovery. Global policy cannot silently broaden an existing conversation's
+provider approvals. An explicit provider is tried first; only approved fallback
+providers can receive history. Workspace and credential store cannot overlap.
+
+Context is portable historical data, including reported tool calls/results, rather
+than a native session-file rewrite. Checkpoints precede execution and follow retained
+activity. Storage limits leave room for a reviewed recovery summary. Oversized stored
+rows are errors, never missing conversations. Checkpoint writes use a blocking worker;
+lease-heartbeat failure does not kill an active harness. Completed state must be saved
+before another turn starts. Codex project trust is forced untrusted for the managed
+path; Claude does not load user/project settings or configured MCP servers there.
+
+Native protocol references: [Codex exec event schema](https://github.com/openai/codex/blob/main/sdk/typescript/src/events.ts),
+[Claude programmatic CLI](https://code.claude.com/docs/en/headless), and
+[Codex project trust configuration](https://learn.chatgpt.com/docs/config-file/config-reference).
+Installed `codex exec --help` and `claude --help` were also inspected. Process fixtures
+exercise these interfaces without claiming live-model continuity or identical native
+permission behavior across harnesses.

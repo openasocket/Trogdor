@@ -22,7 +22,7 @@ fs2 = "0.4"
 directories-next = "2"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-iced = { version = "=0.14.0", optional = true, default-features = false, features = ["wgpu", "tokio", "advanced", "x11", "wayland"] }
+iced = { version = "=0.14.0", optional = true, default-features = false, features = ["wgpu", "tokio", "advanced", "image-without-codecs", "x11", "wayland"] }
 bytemuck = { version = "1", features = ["derive"], optional = true }
 png = { version = "0.18", optional = true }
 

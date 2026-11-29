@@ -38,6 +38,20 @@ fn setup() -> (tempfile::TempDir, Store) {
     (dir, s)
 }
 #[test]
+fn tightening_a_budget_keeps_known_limits_and_invalidates_automatic_routing() {
+    let (_dir, s) = setup();
+    let mut o = observation(20., 30.);
+    o.tokens_24h = 1000;
+    s.observe("first", &o).unwrap();
+    s.set_budget("first", 500).unwrap();
+    assert_eq!(s.account("first").unwrap().daily_token_limit, Some(500));
+    assert!(s.select(Provider::Codex, Some("first"), true, NOW).is_err());
+    s.set_budget("first", 10000).unwrap();
+    assert!(s.preview(Provider::Codex, None, NOW).is_err());
+    assert!(s.set_budget("first", 0).is_err());
+    assert_eq!(s.account("first").unwrap().daily_token_limit, Some(10000));
+}
+#[test]
 fn concurrent_policy_edits_preserve_unrelated_windows() {
     let (_dir, store) = setup();
     let barrier = Arc::new(Barrier::new(8));
@@ -70,6 +84,87 @@ fn concurrent_policy_edits_preserve_unrelated_windows() {
             Some(&(70.0 + i as f64))
         );
     }
+}
+
+#[test]
+fn late_refresh_recomputes_daily_pressure_against_current_budget() {
+    let (_d, s) = setup();
+    s.set_budget("first", 1_000_000).unwrap();
+    let mut old = observation(10., 10.);
+    old.tokens_24h = 50_000;
+    old.windows.push(QuotaWindow {
+        key: "local-daily".into(),
+        label: "Old budget".into(),
+        used_pct: 5.,
+        resets_at_ms: None,
+    });
+    s.observe("first", &old).unwrap();
+    s.set_budget("first", 10_000).unwrap();
+    old.observed_at_ms = NOW + 1000;
+    s.observe("first", &old).unwrap();
+    assert!(
+        s.select(Provider::Codex, Some("first"), true, NOW + 1000)
+            .is_err()
+    );
+    let snapshot = s.snapshot(NOW + 1000).unwrap();
+    let a = snapshot
+        .accounts
+        .iter()
+        .find(|a| a.account.id == "first")
+        .unwrap();
+    assert_eq!(a.readiness, Readiness::Limited);
+    assert_eq!(
+        a.observation
+            .as_ref()
+            .unwrap()
+            .windows
+            .iter()
+            .find(|w| w.key == "local-daily")
+            .unwrap()
+            .used_pct,
+        100.
+    );
+}
+#[test]
+fn local_refresh_cannot_clear_unexpired_imported_provider_limit() {
+    let (_d, s) = setup();
+    s.add(Provider::Claude, "imported", Some(100_000)).unwrap();
+    let mut cached = Observation::unknown(NOW, "Imported cooldown");
+    cached.windows.push(QuotaWindow {
+        key: "crew-cached".into(),
+        label: "Crew cached allowance".into(),
+        used_pct: 100.,
+        resets_at_ms: Some(NOW + 60_000),
+    });
+    s.observe("imported", &cached).unwrap();
+    let fresh = Observation {
+        observed_at_ms: NOW + 1000,
+        source: "local_session_logs".into(),
+        windows: vec![],
+        tokens_24h: 0,
+        tokens_per_minute: 0.,
+        usage_complete: true,
+        quota_complete: true,
+        note: None,
+    };
+    s.observe("imported", &fresh).unwrap();
+    assert!(
+        s.select(Provider::Claude, Some("imported"), true, NOW + 1000)
+            .is_err()
+    );
+}
+#[test]
+fn ordinary_add_does_not_adopt_an_orphaned_import_directory() {
+    let (_d, s) = setup();
+    let root = s.root.join("profiles/orphan");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("auth.json"), b"fixture credential").unwrap();
+    assert!(s.add(Provider::Claude, "orphan", None).is_err());
+    assert!(s.account("orphan").is_err());
+    assert_eq!(
+        std::fs::read(root.join("auth.json")).unwrap(),
+        b"fixture credential"
+    );
 }
 #[test]
 fn invalid_policy_edit_rolls_back_every_field() {

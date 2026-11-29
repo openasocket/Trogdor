@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+  <title>Trogdor — Burninator Ink Calm-to-Burning Icon States</title>
+  <defs>
+    <clipPath id="s2c"><rect x="76" y="42" width="280" height="280" rx="64"/></clipPath>
+    <clipPath id="s2w"><rect x="460" y="42" width="280" height="280" rx="64"/></clipPath>
+    <clipPath id="s2b"><rect x="844" y="42" width="280" height="280" rx="64"/></clipPath>
+  </defs>
+  <rect width="1200" height="420" rx="24" fill="#171412"/>
+  <g id="state-calm">
+    <rect x="76" y="42" width="280" height="280" rx="64" fill="#1E1A17"/>
+    <g clip-path="url(#s2c)"><g id="trogdor-burninator-ink" transform="translate(82.00,48.00) scale(0.5200)">
+  <g id="flame-pilot">
+    <path fill="#CC6D3D" stroke="#0E0C0A" stroke-width="5" d="M 168 126 C 150 122, 142 130, 150 138 C 158 140, 166 136, 168 132 Z"/>
+  </g>
+  <g id="tiny-wings">
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 296 236 C 330 206, 364 210, 370 230 C 352 234, 346 244, 352 254 C 332 250, 322 258, 320 268 L 292 254 Z"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 304 256 C 342 244, 376 252, 378 274 C 358 274, 348 284, 352 294 C 332 288, 320 294, 314 302 L 292 278 Z"/>
+  </g>
+  <g id="consummate-vs">
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 244 88 L 268 48 L 278 92 L 318 72 L 302 120 L 344 124 L 306 158 Z"/>
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 208 232 L 160 226 L 188 264 L 144 286 L 180 310 L 152 348 L 194 358 L 178 404 L 228 394 Z"/>
+  </g>
+  <g id="s-body">
+    <path fill="none" stroke="#0E0C0A" stroke-width="70" stroke-linecap="round" stroke-linejoin="round" d="M 210 122 C 284 100, 316 144, 280 206 C 244 264, 174 282, 196 354 C 216 422, 340 442, 392 362"/>
+    <path fill="none" stroke="#63B85B" stroke-width="54" stroke-linecap="round" stroke-linejoin="round" d="M 210 122 C 284 100, 316 144, 280 206 C 244 264, 174 282, 196 354 C 216 422, 340 442, 392 362"/>
+    <path fill="none" stroke="#A3D977" stroke-width="11" stroke-linecap="round" d="M 246 126 C 282 132, 286 164, 264 202 C 238 244, 188 278, 206 346 C 224 402, 312 422, 366 378"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 362 368 L 424 324 L 414 396 L 392 372 Z"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 158 92 C 192 82, 230 84, 246 106 C 252 122, 244 146, 226 160 C 204 168, 176 164, 162 150 L 196 142 L 160 126 Z"/>
+    <polygon fill="#F4EDE2" points="164,126 174,134 182,125 190,134 198,126"/>
+    <polygon fill="#F4EDE2" points="168,149 176,141 184,149"/>
+    <path fill="#F4EDE2" stroke="#0E0C0A" stroke-width="4" d="M 194 102 L 222 98 C 222 112, 204 118, 194 102 Z"/>
+    <circle cx="208" cy="106" r="4.5" fill="#0E0C0A"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="7" stroke-linecap="round" d="M 190 96 L 226 90"/>
+  </g>
+  <g id="beefy-arm">
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 284 162 C 314 156, 336 162, 352 146 C 372 134, 396 146, 402 170 C 414 154, 422 126, 414 102 C 404 96, 388 98, 380 86 C 376 72, 392 58, 418 60 C 444 62, 460 80, 452 106 C 464 142, 452 192, 420 212 C 392 230, 356 226, 324 210 L 278 200 Z"/>
+    <path fill="#A3D977" d="M 336 160 C 354 146, 382 146, 390 164 C 370 162, 352 166, 336 160 Z"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="5" stroke-linecap="round" d="M 342 182 C 360 174, 376 178, 386 188"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="5" stroke-linecap="round" d="M 402 170 C 408 184, 404 196, 394 204"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="4.5" stroke-linecap="round" d="M 392 72 L 392 90 M 408 70 L 408 90 M 424 72 L 424 90"/>
+  </g>
+</g></g>
+    <rect x="76" y="42" width="280" height="280" rx="64" fill="none" stroke="#363029" stroke-width="3"/>
+    <rect x="76" y="346" width="280" height="36" rx="8" fill="#1E1A17"/>
+    <circle cx="100" cy="364" r="6" fill="#A3D977"/>
+    <text x="116" y="369" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#F4EDE2" letter-spacing="0.06em">CALM · 0 TOK/MIN</text>
+  </g>
+  <g id="state-warm">
+    <rect x="460" y="42" width="280" height="280" rx="64" fill="#211A15"/>
+    <g clip-path="url(#s2w)"><g id="trogdor-burninator-ink" transform="translate(466.00,48.00) scale(0.5200)">
+  <g id="flame" transform="translate(170,136) scale(0.588, 0.769) translate(-170,-136)">
+    <path fill="#CC6D3D" stroke="#0E0C0A" stroke-width="6" stroke-linejoin="round" d="M 172 112 C 136 82, 98 72, 66 94 C 92 102, 88 114, 38 116 C 68 134, 62 150, 32 162 C 80 172, 112 182, 142 162 C 124 184, 98 192, 76 190 C 118 206, 152 184, 172 154 Z"/>
+    <path fill="#E84B23" d="M 172 118 C 140 100, 112 96, 90 110 C 108 118, 96 128, 60 130 C 88 142, 82 154, 60 160 C 104 166, 136 162, 168 146 Z"/>
+    <path fill="#F7C948" d="M 170 126 C 148 116, 130 116, 114 126 C 126 132, 114 138, 94 140 C 120 148, 146 146, 168 138 Z"/>
+  </g>
+  <g id="tiny-wings">
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 296 236 C 330 206, 364 210, 370 230 C 352 234, 346 244, 352 254 C 332 250, 322 258, 320 268 L 292 254 Z"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 304 256 C 342 244, 376 252, 378 274 C 358 274, 348 284, 352 294 C 332 288, 320 294, 314 302 L 292 278 Z"/>
+  </g>
+  <g id="consummate-vs">
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 244 88 L 268 48 L 278 92 L 318 72 L 302 120 L 344 124 L 306 158 Z"/>
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 208 232 L 160 226 L 188 264 L 144 286 L 180 310 L 152 348 L 194 358 L 178 404 L 228 394 Z"/>
+  </g>
+  <g id="s-body">
+    <path fill="none" stroke="#0E0C0A" stroke-width="70" stroke-linecap="round" stroke-linejoin="round" d="M 210 122 C 284 100, 316 144, 280 206 C 244 264, 174 282, 196 354 C 216 422, 340 442, 392 362"/>
+    <path fill="none" stroke="#63B85B" stroke-width="54" stroke-linecap="round" stroke-linejoin="round" d="M 210 122 C 284 100, 316 144, 280 206 C 244 264, 174 282, 196 354 C 216 422, 340 442, 392 362"/>
+    <path fill="none" stroke="#A3D977" stroke-width="11" stroke-linecap="round" d="M 246 126 C 282 132, 286 164, 264 202 C 238 244, 188 278, 206 346 C 224 402, 312 422, 366 378"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 362 368 L 424 324 L 414 396 L 392 372 Z"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 158 92 C 192 82, 230 84, 246 106 C 252 122, 244 146, 226 160 C 204 168, 176 164, 162 150 L 196 142 L 160 126 Z"/>
+    <polygon fill="#F4EDE2" points="164,126 174,134 182,125 190,134 198,126"/>
+    <polygon fill="#F4EDE2" points="168,149 176,141 184,149"/>
+    <path fill="#F4EDE2" stroke="#0E0C0A" stroke-width="4" d="M 194 102 L 222 98 C 222 112, 204 118, 194 102 Z"/>
+    <circle cx="208" cy="106" r="4.5" fill="#0E0C0A"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="7" stroke-linecap="round" d="M 190 96 L 226 90"/>
+  </g>
+  <g id="beefy-arm">
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 284 162 C 314 156, 336 162, 352 146 C 372 134, 396 146, 402 170 C 414 154, 422 126, 414 102 C 404 96, 388 98, 380 86 C 376 72, 392 58, 418 60 C 444 62, 460 80, 452 106 C 464 142, 452 192, 420 212 C 392 230, 356 226, 324 210 L 278 200 Z"/>
+    <path fill="#A3D977" d="M 336 160 C 354 146, 382 146, 390 164 C 370 162, 352 166, 336 160 Z"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="5" stroke-linecap="round" d="M 342 182 C 360 174, 376 178, 386 188"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="5" stroke-linecap="round" d="M 402 170 C 408 184, 404 196, 394 204"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="4.5" stroke-linecap="round" d="M 392 72 L 392 90 M 408 70 L 408 90 M 424 72 L 424 90"/>
+  </g>
+</g></g>
+    <rect x="460" y="42" width="280" height="280" rx="64" fill="none" stroke="#CC6D3D" stroke-width="3"/>
+    <rect x="460" y="346" width="280" height="36" rx="8" fill="#211A15"/>
+    <circle cx="484" cy="364" r="6" fill="#CC6D3D"/>
+    <text x="500" y="369" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#F4EDE2" letter-spacing="0.06em">WARM · 10K TOK/MIN</text>
+  </g>
+  <g id="state-burninating">
+    <rect x="844" y="42" width="280" height="280" rx="64" fill="#281812"/>
+    <g clip-path="url(#s2b)"><g id="trogdor-burninator-ink" transform="translate(850.00,48.00) scale(0.5200)">
+  <g id="flame" transform="translate(170,136) scale(1.000, 1.000) translate(-170,-136)">
+    <path fill="#CC6D3D" stroke="#0E0C0A" stroke-width="6" stroke-linejoin="round" d="M 172 112 C 136 82, 98 72, 66 94 C 92 102, 88 114, 38 116 C 68 134, 62 150, 32 162 C 80 172, 112 182, 142 162 C 124 184, 98 192, 76 190 C 118 206, 152 184, 172 154 Z"/>
+    <path fill="#E84B23" d="M 172 118 C 140 100, 112 96, 90 110 C 108 118, 96 128, 60 130 C 88 142, 82 154, 60 160 C 104 166, 136 162, 168 146 Z"/>
+    <path fill="#F7C948" d="M 170 126 C 148 116, 130 116, 114 126 C 126 132, 114 138, 94 140 C 120 148, 146 146, 168 138 Z"/>
+  </g>
+  <g id="tiny-wings">
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 296 236 C 330 206, 364 210, 370 230 C 352 234, 346 244, 352 254 C 332 250, 322 258, 320 268 L 292 254 Z"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 304 256 C 342 244, 376 252, 378 274 C 358 274, 348 284, 352 294 C 332 288, 320 294, 314 302 L 292 278 Z"/>
+  </g>
+  <g id="consummate-vs">
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 244 88 L 268 48 L 278 92 L 318 72 L 302 120 L 344 124 L 306 158 Z"/>
+    <path fill="#A3D977" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 208 232 L 160 226 L 188 264 L 144 286 L 180 310 L 152 348 L 194 358 L 178 404 L 228 394 Z"/>
+  </g>
+  <g id="s-body">
+    <path fill="none" stroke="#0E0C0A" stroke-width="70" stroke-linecap="round" stroke-linejoin="round" d="M 210 122 C 284 100, 316 144, 280 206 C 244 264, 174 282, 196 354 C 216 422, 340 442, 392 362"/>
+    <path fill="none" stroke="#63B85B" stroke-width="54" stroke-linecap="round" stroke-linejoin="round" d="M 210 122 C 284 100, 316 144, 280 206 C 244 264, 174 282, 196 354 C 216 422, 340 442, 392 362"/>
+    <path fill="none" stroke="#A3D977" stroke-width="11" stroke-linecap="round" d="M 246 126 C 282 132, 286 164, 264 202 C 238 244, 188 278, 206 346 C 224 402, 312 422, 366 378"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 362 368 L 424 324 L 414 396 L 392 372 Z"/>
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 158 92 C 192 82, 230 84, 246 106 C 252 122, 244 146, 226 160 C 204 168, 176 164, 162 150 L 196 142 L 160 126 Z"/>
+    <polygon fill="#F4EDE2" points="164,126 174,134 182,125 190,134 198,126"/>
+    <polygon fill="#F4EDE2" points="168,149 176,141 184,149"/>
+    <path fill="#F4EDE2" stroke="#0E0C0A" stroke-width="4" d="M 194 102 L 222 98 C 222 112, 204 118, 194 102 Z"/>
+    <circle cx="208" cy="106" r="4.5" fill="#0E0C0A"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="7" stroke-linecap="round" d="M 190 96 L 226 90"/>
+  </g>
+  <g id="beefy-arm">
+    <path fill="#63B85B" stroke="#0E0C0A" stroke-width="10" stroke-linejoin="round" d="M 284 162 C 314 156, 336 162, 352 146 C 372 134, 396 146, 402 170 C 414 154, 422 126, 414 102 C 404 96, 388 98, 380 86 C 376 72, 392 58, 418 60 C 444 62, 460 80, 452 106 C 464 142, 452 192, 420 212 C 392 230, 356 226, 324 210 L 278 200 Z"/>
+    <path fill="#A3D977" d="M 336 160 C 354 146, 382 146, 390 164 C 370 162, 352 166, 336 160 Z"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="5" stroke-linecap="round" d="M 342 182 C 360 174, 376 178, 386 188"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="5" stroke-linecap="round" d="M 402 170 C 408 184, 404 196, 394 204"/>
+    <path fill="none" stroke="#0E0C0A" stroke-width="4.5" stroke-linecap="round" d="M 392 72 L 392 90 M 408 70 L 408 90 M 424 72 L 424 90"/>
+  </g>
+</g></g>
+    <rect x="844" y="42" width="280" height="280" rx="64" fill="none" stroke="#E84B23" stroke-width="4"/>
+    <rect x="844" y="346" width="280" height="36" rx="8" fill="#281812" stroke="#E84B23" stroke-width="1"/>
+    <circle cx="868" cy="364" r="6" fill="#E84B23"/>
+    <text x="884" y="369" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#F7C948" letter-spacing="0.06em">BURN · 25K+ TOK/MIN</text>
+  </g>
+  <path fill="#6A5F55" d="M 402 170 L 420 182 L 402 194 Z"/>
+  <path fill="#E84B23" d="M 786 170 L 804 182 L 786 194 Z"/>
+</svg>

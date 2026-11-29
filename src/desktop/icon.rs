@@ -1,36 +1,81 @@
-//! The OS accepts bitmaps, not a GPU surface. Keep this tiny animation at 4 fps.
+//! Burninator Ink, with a bounded burn glow behind the character at 4 fps.
+use std::{io::Cursor, sync::OnceLock};
+
+pub fn decode(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut reader = png::Decoder::new(Cursor::new(bytes))
+        .read_info()
+        .expect("validated embedded brand PNG");
+    let mut out = vec![0; reader.output_buffer_size().expect("bounded brand asset")];
+    let info = reader
+        .next_frame(&mut out)
+        .expect("validated embedded brand pixels");
+    out.truncate(info.buffer_size());
+    if info.color_type == png::ColorType::Rgb {
+        out = out
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
+    } else {
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+    }
+    (info.width, info.height, out)
+}
+pub fn wordmark() -> iced::widget::image::Handle {
+    let (w, h, pixels) = decode(include_bytes!(
+        "../../assets/brand/options/02-burninator-ink/wordmark-dark.png"
+    ));
+    iced::widget::image::Handle::from_rgba(w, h, pixels)
+}
 pub fn pixels(time: f32, intensity: f32) -> Vec<u8> {
-    let mut out = vec![0; 128 * 128 * 4];
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        let (w, h, source) = decode(include_bytes!(
+            "../../assets/brand/options/02-burninator-ink/icon-1024.png"
+        ));
+        assert_eq!((w, h), (1024, 1024));
+        let mut out = vec![0; 128 * 128 * 4];
+        for y in 0..128 {
+            for x in 0..128 {
+                let mut sum = [0u32; 4];
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        let i = ((y * 8 + dy) * 1024 + x * 8 + dx) * 4;
+                        let a = source[i + 3] as u32;
+                        for c in 0..3 {
+                            sum[c] += source[i + c] as u32 * a;
+                        }
+                        sum[3] += a;
+                    }
+                }
+                let i = (y * 128 + x) * 4;
+                for c in 0..3 {
+                    out[i + c] = sum[c].checked_div(sum[3]).unwrap_or(0) as u8;
+                }
+                out[i + 3] = (sum[3] / 64) as u8;
+            }
+        }
+        out
+    });
+    let mut out = base.clone();
+    let intensity = intensity.clamp(0., 1.);
     for y in 0..128 {
         for x in 0..128 {
-            let u = x as f32 / 127.;
-            let v = y as f32 / 127.;
             let i = (y * 128 + x) * 4;
-            let corner = ((u - 0.5).abs() - 0.34)
-                .max(0.)
-                .hypot(((v - 0.5).abs() - 0.34).max(0.));
-            if corner > 0.15 {
+            // Preserve the dragon's green silhouette and transparent icon corners.
+            if base[i + 3] == 0 || base[i + 1] as f32 > base[i] as f32 * 1.15 {
                 continue;
             }
-            let h = 1. - v;
+            let u = x as f32 / 127.;
+            let h = 1. - y as f32 / 127.;
             let sway = (h * 11. - time * 3.).sin() * 0.07 * h;
-            let edge = (1. - ((u - 0.5 + sway) * 2.).powi(2)) * (0.3 + 0.65 * intensity) - h;
-            let noise =
-                (u * 23. + h * 8. + time * 2.).sin() * 0.07 + (u * 41. - time * 4.).sin() * 0.04;
-            let flame = edge + noise;
-            let rgb = if flame > 0. && intensity > 0.02 {
-                let hot = (flame * 2.).clamp(0., 1.);
-                [255., 50. + 190. * hot, 10. + 110. * hot]
-            } else {
-                [29., 26., 23.]
-            };
-            let mark = (y > 32 && y < 46 && x > 32 && x < 96)
-                || ((46..94).contains(&y) && x > 57 && x < 71);
-            out[i..i + 4].copy_from_slice(&if mark {
-                [242, 236, 228, 255]
-            } else {
-                [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, 255]
-            });
+            let flame = (1. - ((u - 0.5 + sway) * 2.).powi(2)) * (0.2 + 0.7 * intensity) - h
+                + (u * 23. + h * 8. + time * 2.).sin() * 0.05;
+            let mix = (flame * 2.).clamp(0., 1.) * intensity * 0.72;
+            for (c, hot) in [255., 100., 20.].into_iter().enumerate() {
+                out[i + c] = (base[i + c] as f32 * (1. - mix) + hot * mix) as u8;
+            }
         }
     }
     out
@@ -60,5 +105,19 @@ pub fn dock(rgba: &[u8]) {
         unsafe {
             NSApplication::sharedApplication(main).setApplicationIconImage(Some(&image));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn selected_brand_renders_rgb_wordmark_and_transparent_rgba_icon() {
+        let _ = super::wordmark();
+        let calm = super::pixels(0., 0.);
+        let burning = super::pixels(1., 1.);
+        assert_eq!(calm.len(), 128 * 128 * 4);
+        assert_eq!(calm[3], 0);
+        assert_eq!(burning[3], 0);
+        assert_ne!(calm, burning);
     }
 }

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, process::Stdio, time::Duration};
-use trogdor::{model::*, now_ms, profiles, service, store::Store};
+use trogdor::{conversation, discovery, model::*, now_ms, profiles, service, store::Store};
 #[derive(Parser)]
 #[command(
     version,
@@ -15,6 +15,42 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Set an existing account's rolling 24-hour token budget.
+    Budget { account: String, tokens: u64 },
+    /// Discover Crew accounts and installed harnesses without reading credentials.
+    Discover {
+        #[arg(long)]
+        crew_dir: Option<PathBuf>,
+    },
+    /// Import a discovery key into a private profile (source remains unchanged).
+    Import {
+        key: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        crew_dir: Option<PathBuf>,
+        #[arg(long)]
+        daily_token_limit: Option<u64>,
+    },
+    /// Continue a durable conversation; reroutes only before starting a turn.
+    Chat {
+        session: String,
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        provider: Option<Provider>,
+        #[arg(long)]
+        prompt_file: PathBuf,
+    },
+    /// Inspect saved context, or acknowledge interrupted work with a reviewed summary.
+    Context {
+        session: String,
+        #[arg(long)]
+        recover_from: Option<PathBuf>,
+        /// Explicitly approve providers for this conversation's saved context.
+        #[arg(long, value_delimiter = ',', conflicts_with = "recover_from")]
+        allow_providers: Option<Vec<Provider>>,
+    },
     /// Create an isolated profile. Your existing CLI profile is unchanged.
     Add {
         provider: Provider,
@@ -42,6 +78,9 @@ enum Commands {
     Refresh,
     /// Configure routing. WINDOW is five-hour, weekly, or local-daily.
     Policy {
+        /// Approved provider order for managed conversations, e.g. codex,claude.
+        #[arg(long, value_delimiter = ',')]
+        providers: Option<Vec<Provider>>,
         #[arg(long)]
         threshold: Option<f64>,
         #[arg(long)]
@@ -91,6 +130,79 @@ async fn execute(cli: Cli) -> Result<u8> {
         None => profiles::default_data_dir()?,
     })?;
     match cli.command {
+        Commands::Budget { account, tokens } => {
+            store.set_budget(&account, tokens)?;
+            println!("Daily budget saved. Refresh before automatic routing.");
+        }
+        Commands::Discover { crew_dir } => {
+            let (home, default) = discovery::locations()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&discovery::scan(
+                    &home,
+                    &crew_dir.unwrap_or(default)
+                )?)?
+            );
+        }
+        Commands::Import {
+            key,
+            name,
+            crew_dir,
+            daily_token_limit,
+        } => {
+            let (home, default) = discovery::locations()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&discovery::import(
+                    &store,
+                    &home,
+                    &crew_dir.unwrap_or(default),
+                    &key,
+                    name.as_deref(),
+                    daily_token_limit
+                )?)?
+            );
+        }
+        Commands::Chat {
+            session,
+            workspace,
+            provider,
+            prompt_file,
+        } => {
+            let prompt = String::from_utf8(profiles::read_bounded(&prompt_file, 64 * 1024)?)
+                .context("Prompt must be UTF-8 text.")?;
+            let provider = provider
+                .or(store.policy()?.provider_order.first().copied())
+                .unwrap_or(Provider::Codex);
+            let result =
+                conversation::turn(&store, &session, &workspace, provider, &prompt).await?;
+            eprintln!(
+                "[trogdor] {} · {} · context checkpoint saved",
+                result.provider, result.account
+            );
+            println!("{}", result.response);
+        }
+        Commands::Context {
+            session,
+            recover_from,
+            allow_providers,
+        } => {
+            if let Some(providers) = allow_providers {
+                conversation::approve_providers(&store, &session, providers)?;
+                println!(
+                    "Conversation provider approval saved. Global routing policy still applies."
+                );
+            } else if let Some(path) = recover_from {
+                let summary = String::from_utf8(profiles::read_bounded(&path, 64 * 1024)?)
+                    .context("Recovery summary must be UTF-8 text.")?;
+                conversation::recover(&store, &session, &summary)?;
+                println!("Recovery recorded. The interrupted request was not replayed.");
+            } else {
+                let saved =
+                    conversation::load(&store, &session)?.context("Conversation not found.")?;
+                println!("{}", serde_json::to_string_pretty(&saved)?);
+            }
+        }
         Commands::Add {
             provider,
             name,
@@ -185,6 +297,7 @@ async fn execute(cli: Cli) -> Result<u8> {
             println!("Account observations refreshed.");
         }
         Commands::Policy {
+            providers,
             threshold,
             window,
             strategy,
@@ -192,6 +305,9 @@ async fn execute(cli: Cli) -> Result<u8> {
             paused,
         } => {
             let p = store.update_policy(|p| {
+                if let Some(providers) = providers {
+                    p.provider_order = providers;
+                }
                 if let Some(key) = window {
                     let value = threshold.context("A window override requires --threshold.")?;
                     p.window_thresholds.insert(key, value);

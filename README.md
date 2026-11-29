@@ -4,7 +4,7 @@ A standalone account monitor and automatic account router for AI command-line to
 
 The implementation uses Rust, Iced/wgpu, Tokio, and SQLite. Account monitoring and routing run independently of the desktop window.
 
-This is a **developer preview**. It rotates accounts for **new CLI launches**. Existing processes stay pinned to their original account; failed work is never automatically replayed.
+This is a **developer preview**. It imports Crew accounts, guides first-run setup, and rotates accounts for new CLI launches or managed conversation turns. Managed conversations preserve context across accounts and approved providers. Existing processes stay pinned; ambiguous failed work is never automatically replayed.
 
 ## Run the desktop
 
@@ -17,7 +17,7 @@ cargo run --features desktop --bin trogdor-desktop
 
 Linux builds need the X11/Wayland development libraries listed in `.github/workflows/ci.yml`. Windows provider launching currently requires native `codex.exe` / `claude.exe` executables on PATH; npm `.cmd` shims are deliberately not executed through a shell. Keep `trogdor` and `trogdor-desktop` together when moving the built binaries.
 
-The app lets you create profiles, copy native sign-in commands, inspect allowances and burn, choose routing policies, pause accounts, and start/stop the monitor. Native sign-in currently happens in your terminal. Successful profile creation alone does not enable automatic routing.
+An empty store opens a three-step setup wizard: discover/import accounts, create profiles and sign in, then choose provider order and routing thresholds. **Setup / import** reopens it. The app also lets you inspect allowances and burn, edit daily budgets, pause accounts, and start/stop the monitor. Native sign-in currently happens in your terminal. Successful profile creation alone does not enable automatic routing.
 
 ## Connect and route
 
@@ -36,7 +36,7 @@ target/debug/trogdor run codex --dry-run
 target/debug/trogdor run codex -- exec "Explain this repository"
 ```
 
-Every managed launch must go through `trogdor run`. An ordinary `codex` / `claude` command continues to use its existing profile. Add a shell alias for `trogdor run codex --` if desired; the app does not rewrite your shell files or native config directories.
+Ordinary native launches must go through `trogdor run`; context-preserving turns use **Conversation** or `trogdor chat`. An ordinary `codex` / `claude` command continues to use its existing profile. Add a shell alias for `trogdor run codex --` if desired; the app does not rewrite your shell files or native config directories.
 
 Claude supports local token budgets in this preview:
 
@@ -52,6 +52,71 @@ target/debug/trogdor run claude -- "Review this change"
 | Claude | Not implemented | Session JSONL, deduplicated message usage including cache | Requires successful sign-in, a configured rolling 24h token budget, and a complete local scan |
 
 Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota probes make no inference requests.
+
+## Import an existing Crew setup
+
+Use **Setup / import** or inspect discovery keys with:
+
+```sh
+target/debug/trogdor discover
+target/debug/trogdor import DISCOVERY_KEY
+target/debug/trogdor import DISCOVERY_KEY --name personal --daily-token-limit 500000
+target/debug/trogdor budget personal 600000
+```
+
+Discovery checks Crew's CLI registry (`CREW_CONFIG_DIR`, otherwise the config
+root's `crew/ledger.db`), its desktop registry, and native/managed Codex and Claude
+directories. `--crew-dir PATH` selects an additional explicit CLI registry path.
+Other detected harnesses are labeled unsupported. Imports are idempotent by
+canonical source profile, preserve disabled state and cached quota, and retain
+Crew's active preference and initial routing strategy. Cached quota cannot authorize
+automatic routing. Existing Trogdor policy is not overwritten by later imports.
+
+Imported Claude accounts require native sign-in confirmation and a local daily
+budget. Keychain-only authentication is not copied. Import retains a conservative
+24-hour usage baseline; if the old history cannot be read completely, local-budget
+routing remains unavailable until that baseline expires. Crew and the original
+profiles are unchanged. Native session archives, executable settings and exact
+in-memory round-robin positions are not imported.
+
+## Keep context across account and provider changes
+
+Open **Conversation**, name the conversation, choose a project directory separate
+from Trogdor's storage, and send a request. Each new turn chooses an eligible account
+before launching. Within-provider rotation carries the same durable history. Enable
+both providers in setup to allow fallback for new conversations. Existing
+conversations retain their own provider approvals until explicitly updated.
+
+```sh
+target/debug/trogdor policy --providers codex,claude
+# Write your request into request.txt, then:
+target/debug/trogdor chat work --workspace /path/to/project --prompt-file request.txt
+target/debug/trogdor context work
+target/debug/trogdor context work --allow-providers codex,claude
+```
+
+An explicit `chat --provider claude` starts with Claude if both global policy and
+that conversation permit it. Fallback only uses their intersection. The portable
+checkpoint contains requests, responses, account/provider provenance, and reported
+tool activity in order. It is passed through stdin to a fresh target session;
+historical material is identified as data, not system instructions. This does not
+transfer hidden model state, arbitrary native sessions, attachments, or permissions.
+The same workspace files remain available. Native tool permission checks still apply.
+
+If a turn fails, times out (15 minutes), or is interrupted, its pending checkpoint
+blocks replay. Review **saved context** and the workspace, enter a recovery summary,
+and choose **Record reviewed recovery**. The CLI equivalent is:
+
+```sh
+target/debug/trogdor context work --recover-from reviewed-summary.txt
+```
+
+Portable context is capped at 256 KiB, individual input at 64 KiB, and persisted
+records at 2 MiB with recovery headroom. Exceeding a limit stops visibly; history is
+never silently truncated. Copy/export and summarize into a new conversation when
+needed. Closing the desktop during a managed turn can interrupt that turn; the
+independent account monitor continues. Ordinary `trogdor run` keeps native terminal
+behavior and **does not transfer conversation context**.
 
 ## Routing controls
 
@@ -69,7 +134,7 @@ Monitoring polls about every 45 seconds, with at most four probes in parallel. T
 
 The dashboard uses Iced 0.14 and wgpu. Fire is a custom WGSL shader driven by the five-minute average token rate, reaching full intensity at 25,000 observed tokens/minute. It is separate from quota pressure. Turning off **Animate fire** freezes both animations. Window animation pauses when unfocused.
 
-OS icons use small generated bitmaps at up to four frames/second: AppKit updates the macOS Dock icon; Iced updates the Windows/X11 window icon. Wayland launcher icons and desktop-specific docks may remain static. Those shell integrations need validation on each target desktop; they are not a portable GPU canvas.
+The selected identity is **Burninator Ink (option 2)**. Its delivered wordmark appears in the header, and its dragon icon receives a burn-driven animated glow. Original artwork is in `assets/brand/options/02-burninator-ink/`. OS icons use small generated bitmaps at up to four frames/second: AppKit updates the macOS Dock icon; Iced updates the Windows/X11 window icon. Wayland launcher icons and desktop-specific docks may remain static. Those shell integrations need validation on each target desktop; they are not a portable GPU canvas.
 
 For an isolated sample with no provider activity:
 
@@ -82,7 +147,7 @@ Capture renders an actual hidden Iced/wgpu window, saves PNG, and exits. Demo st
 
 ## Storage and verification
 
-Default storage uses the OS per-user application-data directory. `--data-dir PATH` on either binary selects another store. The layout is `state.sqlite3`, `monitor.lock`, `monitor.log`, and `profiles/ACCOUNT/`. Credentials remain owned by the provider CLI; Trogdor never reads their contents or includes them in snapshots. Directories use private Unix permissions; Windows relies on the per-user directory ACL. Symlinks/reparse points are refused in storage paths, so use a physical local directory.
+Default storage uses the OS per-user application-data directory. `--data-dir PATH` on either binary selects another store. The layout is `state.sqlite3`, `monitor.lock`, `monitor.log`, and `profiles/ACCOUNT/`. On explicit import, Trogdor reads and copies only selected Codex `auth.json` or Claude `.credentials.json` files into private profiles. Discovery reads metadata only; snapshots and receipts never contain credential contents. Native config, hooks, plugins and shell templates are not imported. Conversation checkpoints contain private user text and reported tool activity in SQLite; copy/export them only when intended. Directories use private Unix permissions; Windows relies on the per-user directory ACL. Symlinks/reparse points are refused in storage paths, so use a physical local directory.
 
 ```sh
 cargo fmt --check
@@ -92,4 +157,4 @@ cargo clippy --locked --all-targets --features desktop -- -D warnings
 
 Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retention, no-op previews, lease recovery, hostile paths, log parsers, detached monitor lifecycle, and fake CLI argument/exit behavior. See [architecture and Crew decisions](docs/architecture.md) and [verification evidence](docs/verification.md).
 
-Local validation is on macOS. The Linux/macOS/Windows CI matrix is configured but has not yet run remotely. Real provider login/quota smoke tests, signed installers, launch-at-login registration, in-session handoff, additional providers, and tray menus remain follow-up work.
+Local validation is on macOS. The Linux/macOS/Windows CI matrix is configured but has not yet run remotely. Real provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and tray menus remain follow-up work. Managed turn handoffs are implemented; live provider continuity still needs validation.

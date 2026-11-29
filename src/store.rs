@@ -49,7 +49,9 @@ impl Store {
           CREATE TABLE IF NOT EXISTS service(id INTEGER PRIMARY KEY CHECK(id=1), seen INTEGER);
           CREATE TABLE IF NOT EXISTS metadata(name TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS leases(id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id), expires INTEGER NOT NULL);
-          CREATE INDEX IF NOT EXISTS leases_expiry ON leases(expires);")?;
+          CREATE INDEX IF NOT EXISTS leases_expiry ON leases(expires);
+          CREATE TABLE IF NOT EXISTS imports(source TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id));
+          CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, body TEXT NOT NULL);")?;
         let has_auth: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='authenticated')",
             [],
@@ -67,7 +69,7 @@ impl Store {
         )?;
         Ok(store)
     }
-    fn connect(&self) -> Result<Connection> {
+    pub(crate) fn connect(&self) -> Result<Connection> {
         for name in ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"] {
             if let Ok(m) = fs::symlink_metadata(self.root.join(name)) {
                 ensure!(!profiles::is_link(&m), "Unsafe link in Trogdor storage.");
@@ -95,6 +97,11 @@ impl Store {
             daily_token_limit: daily_limit,
             authenticated: false,
         };
+        ensure!(
+            fs::symlink_metadata(self.root.join("profiles").join(id))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "A profile folder already uses that name. Retry its import or choose another name; existing credentials were not adopted."
+        );
         tx.execute(
             "INSERT INTO accounts(id,provider,enabled,daily_limit) VALUES(?1,?2,1,?3)",
             params![id, provider.as_str(), daily_limit.map(|n| n as i64)],
@@ -179,22 +186,81 @@ impl Store {
         );
         Ok(())
     }
+    pub fn set_budget(&self, id: &str, limit: u64) -> Result<()> {
+        validate_id(id)?;
+        ensure!(
+            (1..=1_000_000_000_000).contains(&limit),
+            "Daily token budget must be between 1 and one trillion."
+        );
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            tx.execute(
+                "UPDATE accounts SET daily_limit=?1 WHERE id=?2",
+                params![limit as i64, id]
+            )? == 1,
+            "Account not found."
+        );
+        if let Some(mut o) = read_observation(&tx, id)? {
+            o.quota_complete = false;
+            o.observed_at_ms = o.observed_at_ms.max(crate::now_ms());
+            if o.usage_complete {
+                o.windows.retain(|w| w.key != "local-daily");
+                o.windows.push(QuotaWindow {
+                    key: "local-daily".into(),
+                    label: "Your rolling 24h token budget".into(),
+                    used_pct: (o.tokens_24h as f64 / limit as f64 * 100.).min(100.),
+                    resets_at_ms: None,
+                });
+            }
+            o.note = Some("Daily budget changed. Refresh before automatic routing.".into());
+            o.validate()?;
+            tx.execute(
+                "UPDATE observations SET body=?1 WHERE account_id=?2",
+                params![serde_json::to_string(&o)?, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn observe(&self, id: &str, observation: &Observation) -> Result<()> {
         validate_id(id)?;
         observation.validate()?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut merged = observation.clone();
+        let limit: Option<i64> =
+            tx.query_row("SELECT daily_limit FROM accounts WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?;
+        if let Some(limit) = limit {
+            if merged.usage_complete {
+                merged.windows.retain(|w| w.key != "local-daily");
+                merged.windows.push(QuotaWindow {
+                    key: "local-daily".into(),
+                    label: "Your rolling 24h token budget".into(),
+                    used_pct: (merged.tokens_24h as f64 / limit as f64 * 100.).min(100.),
+                    resets_at_ms: None,
+                });
+            } else {
+                merged.quota_complete = false;
+            }
+        }
         if let Some(previous) = read_observation(&tx, id)? {
             // Concurrent refresh completion must never move observation time backward.
             if previous.observed_at_ms > observation.observed_at_ms {
                 return Ok(());
             }
-            if !observation.quota_complete {
-                for window in previous.windows {
-                    if !merged.windows.iter().any(|w| w.key == window.key) {
-                        merged.windows.push(window);
-                    }
+            for window in previous.windows {
+                let unexpired_import = window.key == "crew-cached"
+                    && observation.source != "provider_rate_limits"
+                    && window
+                        .resets_at_ms
+                        .is_none_or(|r| r > observation.observed_at_ms);
+                if (!merged.quota_complete || unexpired_import)
+                    && !merged.windows.iter().any(|w| w.key == window.key)
+                {
+                    merged.windows.push(window);
                 }
             }
         }

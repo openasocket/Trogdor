@@ -82,9 +82,16 @@ pub fn configure(cmd: &mut Command, data: &Path, account: &Account) -> Result<()
     for key in [
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
+        "CODEX_API_KEY",
+        "OPENAI_ORG_ID",
+        "OPENAI_PROJECT_ID",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
@@ -149,4 +156,32 @@ pub fn read_file(path: &Path) -> Result<fs::File> {
         "Usage must be a regular file."
     );
     Ok(file)
+}
+
+pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    read_file(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= limit,
+        "File exceeds the supported size. Nothing was truncated."
+    );
+    Ok(bytes)
+}
+
+pub fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }

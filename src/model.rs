@@ -60,6 +60,9 @@ impl fmt::Display for Strategy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
+    /// Approved provider order for managed turns; empty keeps the requested provider.
+    #[serde(default)]
+    pub provider_order: Vec<Provider>,
     pub threshold_pct: f64,
     pub window_thresholds: BTreeMap<String, f64>,
     pub stale_after_secs: u64,
@@ -69,6 +72,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            provider_order: vec![],
             threshold_pct: 90.0,
             window_thresholds: BTreeMap::new(),
             stale_after_secs: 180,
@@ -79,6 +83,16 @@ impl Default for Policy {
 }
 impl Policy {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.provider_order.len() <= 2
+                && self
+                    .provider_order
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == self.provider_order.len(),
+            "Choose each supported provider at most once."
+        );
         ensure!(
             valid_pct(self.threshold_pct) && self.threshold_pct >= 1.0,
             "Switch threshold must be between 1 and 100 percent."

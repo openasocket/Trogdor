@@ -1,0 +1,406 @@
+use trogdor::{
+    conversation::{self, Conversation, Turn},
+    model::*,
+};
+#[test]
+fn portable_context_keeps_roles_activity_and_unicode_without_silent_truncation() {
+    let c = Conversation {
+        id: "work".into(),
+        allowed_providers: vec![Provider::Codex],
+        workspace: ".".into(),
+        pending: None,
+        turns: vec![Turn {
+            request: "Keep α and 🔥 intact".into(),
+            response: "Done; do not repeat migration".into(),
+            provider: Provider::Codex,
+            account: "one".into(),
+            activity: vec![serde_json::json!({"tool":"migration","result":"completed"})],
+        }],
+    };
+    let prompt = c.prompt("Continue here").unwrap();
+    for text in [
+        "α",
+        "🔥",
+        "migration",
+        "completed",
+        "current_request",
+        "Continue here",
+    ] {
+        assert!(prompt.contains(text));
+    }
+    let mut huge = c.clone();
+    huge.turns[0].response = "x".repeat(conversation::MAX_CONTEXT);
+    assert!(
+        huge.prompt("next")
+            .unwrap_err()
+            .to_string()
+            .contains("nothing was truncated")
+    );
+    assert!(c.prompt("nul\0text").is_err());
+}
+#[test]
+fn malformed_and_failed_native_events_fail_closed() {
+    for (p, v) in [
+        (Provider::Codex, serde_json::json!({"type":"turn.failed"})),
+        (
+            Provider::Codex,
+            serde_json::json!({"type":"item.completed","item":{"type":"agent_message"}}),
+        ),
+        (
+            Provider::Claude,
+            serde_json::json!({"type":"result","is_error":true,"subtype":"success","result":"partial"}),
+        ),
+        (
+            Provider::Claude,
+            serde_json::json!({"type":"result","is_error":false,"subtype":"error_max_turns","result":"partial"}),
+        ),
+    ] {
+        assert!(conversation::parse_event(p, &v).is_err());
+    }
+}
+
+#[test]
+fn managed_codex_trust_covers_workspace_and_enclosing_repository() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::create_dir(root.join("nested")).unwrap();
+    let overrides = conversation::project_trust_overrides(&root.join("nested")).unwrap();
+    assert!(overrides.len() >= 2);
+    assert!(
+        overrides
+            .iter()
+            .all(|v| v.ends_with("trust_level=\"untrusted\""))
+    );
+    assert!(overrides.iter().any(|v| v.contains("nested")));
+    #[cfg(windows)]
+    assert!(overrides.iter().all(|v| !v.contains("\\\\?")));
+}
+
+#[cfg(unix)]
+mod process {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+    };
+    use trogdor::{now_ms, store::Store};
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        bin: PathBuf,
+        workspace: PathBuf,
+        store: Store,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let bin = root.join("bin");
+            let workspace = root.join("project");
+            fs::create_dir(&bin).unwrap();
+            fs::create_dir(&workspace).unwrap();
+            let script = r##"#!/bin/sh
+config="${CODEX_HOME:-$CLAUDE_CONFIG_DIR}"
+/bin/cat > "$config/received.txt"
+printf 'called\n' >> "$config/calls.txt"
+if [ "$TROGDOR_FIXTURE_SLOW" = '1' ]; then /bin/sleep 2; fi
+if [ -n "$CODEX_HOME" ]; then
+  printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","command":"migration","aggregated_output":"already-done-once","exit_code":0}}'
+  if [ "$TROGDOR_FIXTURE_FAIL" = '1' ]; then printf '%s\n' '{"type":"turn.failed","error":{"message":"fixture"}}'; exit 1; fi
+  printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"codex completed"}}' '{"type":"turn.completed","usage":{}}'
+else
+  printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"claude completed"}]}}' '{"type":"result","subtype":"success","is_error":false,"result":"claude completed"}'
+fi
+"##;
+            for name in ["codex", "claude"] {
+                let p = bin.join(name);
+                fs::write(&p, script).unwrap();
+                fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let store = Store::open(root.join("state")).unwrap();
+            for (p, id, pct) in [
+                (Provider::Codex, "one", 60.),
+                (Provider::Codex, "two", 20.),
+                (Provider::Claude, "other", 10.),
+            ] {
+                store.add(p, id, None).unwrap();
+                observe(&store, id, pct);
+            }
+            Self {
+                _temp: temp,
+                root,
+                bin,
+                workspace,
+                store,
+            }
+        }
+        fn cli(&self) -> Command {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_trogdor"));
+            c.arg("--data-dir")
+                .arg(&self.store.root)
+                .env("PATH", &self.bin);
+            c
+        }
+        fn chat(&self, request: &str) -> Command {
+            let input = self.root.join("prompt.txt");
+            fs::write(&input, request).unwrap();
+            let mut c = self.cli();
+            c.args(["chat", "work", "--workspace"])
+                .arg(&self.workspace)
+                .arg("--prompt-file")
+                .arg(input);
+            c
+        }
+        fn received(&self, id: &str) -> String {
+            fs::read_to_string(
+                self.store
+                    .root
+                    .join("profiles")
+                    .join(id)
+                    .join("received.txt"),
+            )
+            .unwrap()
+        }
+    }
+    fn observe(s: &Store, id: &str, pct: f64) {
+        s.observe(
+            id,
+            &Observation {
+                observed_at_ms: now_ms(),
+                source: "fixture".into(),
+                windows: vec![QuotaWindow {
+                    key: "weekly".into(),
+                    label: "Weekly".into(),
+                    used_pct: pct,
+                    resets_at_ms: None,
+                }],
+                tokens_24h: 0,
+                tokens_per_minute: 0.,
+                usage_complete: true,
+                quota_complete: true,
+                note: None,
+            },
+        )
+        .unwrap();
+    }
+    fn success(out: std::process::Output) {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    #[test]
+    fn account_and_provider_transitions_receive_previous_context_and_tool_activity() {
+        let f = Fixture::new();
+        f.store
+            .update_policy(|p| {
+                p.provider_order = vec![Provider::Codex, Provider::Claude];
+                Ok(())
+            })
+            .unwrap();
+        success(
+            f.chat("Remember the constraint: never rerun the migration")
+                .output()
+                .unwrap(),
+        );
+        observe(&f.store, "one", 99.);
+        success(f.chat("Second turn").output().unwrap());
+        let next = f.received("two");
+        assert!(next.contains("never rerun the migration"));
+        assert!(next.contains("codex completed"));
+        assert!(next.contains("already-done-once"));
+        observe(&f.store, "two", 99.);
+        success(f.chat("Now continue on the fallback").output().unwrap());
+        let fallback = f.received("other");
+        assert!(fallback.contains("Second turn"));
+        assert!(fallback.contains("already-done-once"));
+        let saved = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(saved.turns.len(), 3);
+        assert_eq!(saved.turns[2].provider, Provider::Claude);
+        assert!(saved.pending.is_none());
+    }
+    #[test]
+    fn provider_fallback_is_never_implicit() {
+        let f = Fixture::new();
+        observe(&f.store, "one", 99.);
+        observe(&f.store, "two", 99.);
+        let out = f.chat("Do not send this elsewhere").output().unwrap();
+        assert!(!out.status.success());
+        assert!(!f.store.root.join("profiles/other/received.txt").exists());
+        assert!(conversation::load(&f.store, "work").unwrap().is_none());
+    }
+    #[test]
+    fn default_chat_provider_uses_the_configured_preference() {
+        let f = Fixture::new();
+        f.store
+            .update_policy(|p| {
+                p.provider_order = vec![Provider::Claude];
+                Ok(())
+            })
+            .unwrap();
+        success(
+            f.chat("Start with my configured provider")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            conversation::load(&f.store, "work").unwrap().unwrap().turns[0].provider,
+            Provider::Claude
+        );
+    }
+    #[test]
+    fn explicit_provider_wins_and_existing_context_requires_new_provider_approval() {
+        let f = Fixture::new();
+        success(f.chat("Initially Codex only").output().unwrap());
+        f.store
+            .update_policy(|p| {
+                p.provider_order = vec![Provider::Codex, Provider::Claude];
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            !f.chat("Switch provider")
+                .args(["--provider", "claude"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        success(
+            f.cli()
+                .args(["context", "work", "--allow-providers", "codex,claude"])
+                .output()
+                .unwrap(),
+        );
+        success(
+            f.chat("Switch provider")
+                .args(["--provider", "claude"])
+                .output()
+                .unwrap(),
+        );
+        let saved = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(saved.turns.last().unwrap().provider, Provider::Claude);
+        assert!(f.received("other").contains("Initially Codex only"));
+    }
+    #[test]
+    fn oversized_rows_are_errors_and_storage_cannot_be_the_workspace() {
+        let f = Fixture::new();
+        let db = rusqlite::Connection::open(f.store.root.join("state.sqlite3")).unwrap();
+        let huge = "x".repeat(2 * 1024 * 1024 + 1);
+        db.execute("INSERT INTO conversations VALUES('work',?1)", [&huge])
+            .unwrap();
+        assert!(
+            conversation::load(&f.store, "work")
+                .unwrap_err()
+                .to_string()
+                .contains("not replaced")
+        );
+        assert!(
+            !f.chat("Cannot reset context")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let length: usize = db
+            .query_row(
+                "SELECT length(body) FROM conversations WHERE id='work'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(length, huge.len());
+        let input = f.root.join("workspace-request.txt");
+        fs::write(&input, "Do not modify account storage").unwrap();
+        assert!(
+            !f.cli()
+                .args(["chat", "other-work", "--workspace"])
+                .arg(&f.store.root)
+                .arg("--prompt-file")
+                .arg(input)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!f.store.root.join("profiles/one/calls.txt").exists());
+    }
+    #[test]
+    fn ambiguous_failures_remain_pending_and_are_not_replayed() {
+        let f = Fixture::new();
+        let out = f
+            .chat("Possibly performed work")
+            .env("TROGDOR_FIXTURE_FAIL", "1")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let checkpoint = conversation::load(&f.store, "work").unwrap().unwrap();
+        assert_eq!(checkpoint.pending.as_ref().unwrap().activity.len(), 1);
+        assert!(!f.chat("Try again").output().unwrap().status.success());
+        let calls = fs::read_to_string(f.store.root.join("profiles/one/calls.txt")).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        let summary = f.root.join("recovery.txt");
+        fs::write(
+            &summary,
+            "Checked files: migration completed. Continue with verification only.",
+        )
+        .unwrap();
+        success(
+            f.cli()
+                .args(["context", "work", "--recover-from"])
+                .arg(summary)
+                .output()
+                .unwrap(),
+        );
+        observe(&f.store, "one", 99.);
+        success(f.chat("Verify only").output().unwrap());
+        assert!(
+            f.received("two")
+                .contains("migration completed. Continue with verification only")
+        );
+    }
+    #[test]
+    fn concurrent_turn_and_wrong_workspace_cannot_replace_context() {
+        let f = Fixture::new();
+        let mut first = f
+            .chat("First request")
+            .env("TROGDOR_FIXTURE_SLOW", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            if conversation::load(&f.store, "work").unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!f.chat("Racing request").output().unwrap().status.success());
+        assert!(first.wait().unwrap().success());
+        let input = f.root.join("elsewhere.txt");
+        fs::write(&input, "Wrong workspace").unwrap();
+        assert!(
+            !f.cli()
+                .args(["chat", "work", "--workspace"])
+                .arg(Path::new(&f.root))
+                .arg("--prompt-file")
+                .arg(input)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            conversation::load(&f.store, "work")
+                .unwrap()
+                .unwrap()
+                .turns
+                .len(),
+            1
+        );
+    }
+}

@@ -327,6 +327,31 @@ fn valid_tokens(usage: &Value, fields: &[&str], required: bool) -> bool {
         })
         && fields.iter().any(|key| usage.get(key).is_some())
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ImportUsage {
+    pub expires_at_ms: i64,
+    pub tokens: u64,
+    pub complete: bool,
+}
+
+pub fn apply_import_usage(root: &Path, usage: &mut Usage, now: i64) {
+    let path = root.join("imported-usage.json");
+    if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return;
+    }
+    let baseline = profiles::read_bounded(&path, 4096)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<ImportUsage>(&b).ok());
+    match baseline {
+        Some(b) if b.expires_at_ms > 0 && b.expires_at_ms <= now + 86_405_000 => {
+            if now < b.expires_at_ms {
+                usage.tokens_24h = usage.tokens_24h.saturating_add(b.tokens);
+                usage.complete &= b.complete;
+            }
+        }
+        _ => usage.complete = false,
+    }
+}
 pub async fn observe(data: PathBuf, account: Account, now: i64) -> Observation {
     let root = match profiles::profile_dir(&data, &account) {
         Ok(p) => p,
@@ -339,11 +364,15 @@ pub async fn observe(data: PathBuf, account: Account, now: i64) -> Observation {
     };
     let scan_root = root.clone();
     let provider = account.provider;
-    let usage = tokio::task::spawn_blocking(move || scan_usage(&scan_root, provider, now))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let usage = tokio::task::spawn_blocking(move || {
+        let mut usage = scan_usage(&scan_root, provider, now)?;
+        apply_import_usage(&scan_root, &mut usage, now);
+        Ok::<_, anyhow::Error>(usage)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default();
     let mut observation = Observation {
         observed_at_ms: now,
         source: "local_session_logs".into(),
