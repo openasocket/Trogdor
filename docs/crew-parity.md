@@ -12,14 +12,15 @@ Baseline inspected: Crew `2cbfad48468216edfc395ff179aea8cf85e865ad`, principally
 |---|---|---|
 | Desktop lifecycle | One desktop executable; monitor and music are threads; singleton per store; Dock updates only when heat changes | Lock/lifecycle tests, native hidden captures; visible Dock interaction is still a manual check |
 | Crew ownership | Detect Crew by default; saved UI switch selects Crew compatibility or private Trogdor routing. Crew mode blocks private routing/import/login mutations | Durable preference, failed-save rollback, stale-read and busy-action regressions; CLI still requires explicit `--standalone` |
-| Account pool | Merge CLI and desktop accounts by harness/profile; newest duplicate wins; include all eight harness types | Two-registry fixture; malformed-row isolation |
+| Account pool | One searchable grid across Crew and private Trogdor accounts; six tiles/page, inline expanded detail; OpenRouter cloud account shown first | Ownership stays distinct even when profile IDs match; routing mode does not hide the other inventory |
 | Routing state | Read active aliases, health, strategy, live runs and handoffs | No active alias is guessed when evidence is missing |
 | Original usage sources | Codex, Claude, Grok, Antigravity, Gemini; private/native/approved shared paths | Five-schema fixture and real local-source reads |
 | Attribution | Each physical log counted once; shared Claude uses private history/session assignments; ambiguous ownership remains provider-level | Shared-source rotation and ambiguous-owner regression |
 | Analysis | 1m/1h/5h/24h previous-period comparisons; 7d totals/buckets; 5m tok/s and 15m tok/min active-span averages | Rolling-window, future-clock, cache and duplicate-stream tests |
-| Economics | Input/output/cache/reasoning, cache-hit and savings, top four models, session/turn counts, API-equivalent estimates | Crew pricing-rule snapshot dated 2026-11-28; unpriced models reported, not billed at a fabricated rate |
-| Visualizations | Per-provider/account charts, ranked velocity bars, minute burn, daily burn, quota/reset inspector, source coverage | 20-account/eight-provider native captures in Graphite, Paper and Midnight at 980×640 |
+| Economics | Input/output/cache/reasoning, cache-hit and savings, all observed models (paged per account; dashboard shows four), session/turn counts, API-equivalent estimates | Crew pricing-rule snapshot dated 2026-11-28; unpriced models reported, not billed at a fabricated rate |
+| Visualizations | Per-provider/account charts, ranked velocity bars, minute burn, daily burn, expandable tiles, limits, models, source coverage | 20-account/eight-provider native captures in Graphite, Paper and Midnight at 980×640 |
 | Provider quota | Crew cached aggregate plus account-owned Codex log windows; optional detailed export consumed with original timestamps | Claude/Grok/Antigravity live window parity awaits Crew export; no competing provider probes |
+| OpenRouter | Read existing Crew/environment credentials in process; key spend, credits, limits, catalog, minute spend differences, optional model history | Real key/credit/catalog GETs succeeded; this key received HTTP 403 for management analytics. No inference, key writes or shell subprocesses |
 | Other providers | OpenCode/Pi/Copilot account and ledger summaries remain visible | Live token/quota adapters absent in the inspected Crew collector, not fabricated here |
 | Music | Both supplied MP3s compiled into the executable; enable, track and volume saved; looping Grove defaults to 20% | Full decode/loop tests plus silent real-device start/switch/stop test |
 
@@ -75,3 +76,45 @@ polls and no child processes. Release warm reads were 62–97 ms between invento
 rescans; a measured inventory rescan took 1,022 ms. Work runs off the UI thread.
 No live sign-in, credential import or paid model inference was performed.
 Linux/Windows runtime and notarized distribution remain unverified.
+
+## Unified accounts and OpenRouter
+
+Accounts is the initial desktop page in both modes. Crew/private accounts have
+separate stable identity prefixes; both remain visible when the routing toggle
+changes. Tiles show provider, owner, recorded use, pace and seven-day burn. Expansion
+stays on the same page with Usage, Limits, Models and Details tabs. Search and
+pagination bound the visible collection. Crew mode ON/OFF is always in the header;
+the existing saved transition/rollback mechanism still owns engine changes.
+
+OpenRouter uses the same environment variable and OS credential service as Crew
+(`OPENROUTER_API_KEY`, `ai.crew.inference` / `openrouter`). It recognizes the narrow
+native Keychain-reference form used in shell configuration without executing the
+shell. When that reference is inaccessible, it tries Crew's ordered literal-file
+fallback, labels the actual source and explains the fallback. Invalid inherited
+environment credentials block fallback. `CREW_DISABLE_SHELL_ENV_FALLBACK` is honored.
+No keys, response labels, user/workspace IDs or key hashes are serialized or logged.
+A process-random, memory-only credential tag discards retained account data when the
+resolved credential changes. Periodic Keychain reads cannot raise authentication UI.
+
+Every minute the app issues read-only HTTPS GETs to fixed OpenRouter endpoints.
+Redirects, proxies and transport retries are disabled; each response is bounded to
+8 MiB, the catalog to 4,096 entries and activity to 20,000 rows. One refresh runs at
+a time; the five-second local inventory poll never starts inference. Failed sections
+retain their own observation timestamps. No cloud cache is written to disk.
+
+- [Current-key metadata](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key): lifetime/daily/weekly/monthly key usage, limits, tier and expiry.
+- [Credits](https://openrouter.ai/docs/api/api-reference/credits/get-remaining-credits): account-level balance, kept separate from a key's budget.
+- `/models/user`, falling back to `/models`: searchable model availability and per-million input/output pricing. A public fallback is labeled; availability is never counted as measured use.
+- [Activity](https://openrouter.ai/docs/api/api-reference/analytics/get-user-activity-grouped-by-endpoint): optional management-key analytics; seven completed UTC days, across account keys, explicitly separate from current-key spend.
+
+Where management analytics is unavailable, existing Crew `usage_attempts` metadata
+provides recorded model use when present. Records are read from private DB/WAL copies,
+deduplicated by operation/attempt and bounded to 20,000 recent attempts. Unknown and
+estimated costs are excluded from provider-reported charges; missing tokens are
+labeled unreported. Neither source can reconstruct unpublished historical requests.
+Current-key spend differences build in memory after two successful minute refreshes.
+Gaps over 150 seconds, counter decreases and backwards clocks break the series;
+there is no invented burn rate across an outage.
+
+`cargo run --bin trogdor -- openrouter-status` prints sanitized account/activity JSON
+for diagnosis, without opening a private store or touching Crew configuration.

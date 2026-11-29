@@ -1,0 +1,929 @@
+use super::*;
+use appearance::{Colors, compact, hint, page_range, panel, primary, secondary};
+use iced::{
+    Alignment, Fill, Length,
+    widget::{
+        Space, button, column, container, pick_list, progress_bar, row, scrollable, text,
+        text_input, tooltip,
+    },
+};
+use monitoring::{age, amount, bars, rate, reset};
+use trogdor::{crew, openrouter};
+const PER_PAGE: usize = 6;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum Detail {
+    Usage,
+    Limits,
+    Models,
+    Routing,
+}
+#[derive(Clone, Copy)]
+enum Account<'a> {
+    Local(bool, &'a crew::Account),
+    Cloud,
+}
+impl Account<'_> {
+    fn key(self) -> String {
+        match self {
+            Self::Local(crew, a) => format!("{}:{}", if crew { "crew" } else { "private" }, a.key),
+            Self::Cloud => "openrouter".into(),
+        }
+    }
+    fn provider(self) -> String {
+        match self {
+            Self::Local(_, a) => a.harness.clone(),
+            Self::Cloud => "openrouter".into(),
+        }
+    }
+    fn label(self) -> String {
+        match self {
+            Self::Local(_, a) => a.label.clone(),
+            Self::Cloud => "OpenRouter".into(),
+        }
+    }
+    fn owner(self) -> &'static str {
+        match self {
+            Self::Local(true, _) => "Crew",
+            Self::Local(false, _) => "Trogdor",
+            Self::Cloud => "Shared API credential",
+        }
+    }
+}
+fn dollars(n: Option<f64>) -> String {
+    n.map_or("Not reported".into(), |n| format!("${n:.4}"))
+}
+fn stat<'a>(label: &str, value: String, c: Colors) -> Element<'a, Message> {
+    column![
+        text(label.to_string()).size(11).color(c.muted),
+        text(value).size(20)
+    ]
+    .spacing(4)
+    .width(Fill)
+    .into()
+}
+fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a, Message> {
+    let peak = values.iter().copied().fold(0.001, f64::max);
+    let mut chart = row![].spacing(8).height(height);
+    for (i, value) in values.iter().copied().enumerate() {
+        let h = (f64::from(height) * value / peak).max(1.) as f32;
+        let bar = container(Space::new().height(h))
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(if value > 0. { c.accent } else { c.line }.into()),
+                ..Default::default()
+            });
+        chart = chart.push(tooltip(
+            column![Space::new().height(Fill), bar]
+                .height(height)
+                .width(Length::FillPortion(1)),
+            text(format!("Interval {} · ${value:.4} recorded", i + 1)).size(12),
+            tooltip::Position::Top,
+        ));
+    }
+    chart.into()
+}
+impl App {
+    pub(super) fn initial_private_usage(&mut self) -> Task<Message> {
+        if self.usage_polling {
+            return Task::none();
+        }
+        self.usage_polling = true;
+        let observer = self.private_observer.clone();
+        let store = self.store.clone();
+        let epoch = self.mode_epoch;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    observer
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Account reader stopped."))
+                        .and_then(|mut o| o.standalone(&store, now_ms()))
+                })
+                .await
+                .map_err(|_| "Account reader could not finish.".to_string())?
+                .map_err(|_| "Private usage could not be read.".to_string())
+            },
+            move |s| Message::StandaloneUsage(epoch, s),
+        )
+    }
+
+    pub(super) fn load_openrouter(&mut self) -> Task<Message> {
+        if self.args.capture.is_some()
+            || self.args.demo
+            || self.openrouter_polling
+            || self
+                .openrouter_polled
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return Task::none();
+        }
+        let Some(l) = self.crew_candidate.as_ref() else {
+            return Task::none();
+        };
+        self.openrouter_polling = true;
+        self.openrouter_polled = Some(Instant::now());
+        Task::perform(
+            openrouter::refresh(l.home.clone(), self.openrouter.clone()),
+            Message::OpenRouterLoaded,
+        )
+    }
+    pub(super) fn load_inventory(&mut self) -> Task<Message> {
+        if self.inventory_polling {
+            return Task::none();
+        }
+        self.inventory_polling = true;
+        let read_crew = self.routing_mode() == RoutingMode::Standalone;
+        let observer = if read_crew {
+            self.crew_observer.clone()
+        } else {
+            self.private_observer.clone()
+        };
+        let locations = self.crew_candidate.clone();
+        let store = self.store.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                let now=now_ms();
+                let activity=locations.as_ref().map_or_else(Default::default, |l| openrouter::activity(l,now));
+                let result=observer.lock().map_err(|_|anyhow::anyhow!("Account reader stopped.")).and_then(|mut o| {
+                    if read_crew { locations.as_ref().map_or_else(||Ok(Default::default()), |l|o.read(l,now)) } else { o.standalone(&store,now) }
+                }).map_err(|_|"Some configured accounts could not be refreshed. Previous observations are retained.".into());
+                (read_crew,result,activity)
+            }).await.unwrap_or_else(|_|(read_crew,Err("Account reader could not finish.".into()),Default::default()))
+            },
+            |(crew, s, a)| Message::InventoryLoaded(crew, s, a),
+        )
+    }
+    fn all_accounts(&self) -> Vec<Account<'_>> {
+        let mut rows = Vec::new();
+        for (owner, snapshot) in [
+            (true, &self.crew_inventory),
+            (false, &self.private_inventory),
+        ] {
+            if let Some(s) = snapshot {
+                rows.extend(s.accounts.iter().map(|a| Account::Local(owner, a)));
+            }
+        }
+        // Keep the cloud account visible through loading, missing-access and partial-data states.
+        rows.push(Account::Cloud);
+        rows.sort_by_key(|a| {
+            (
+                if matches!(a, Account::Cloud) { 0 } else { 1 },
+                a.provider(),
+                a.label().to_lowercase(),
+                a.key(),
+            )
+        });
+        rows
+    }
+    pub(super) fn account_tiles(&self, c: Colors) -> Element<'_, Message> {
+        let all = self.all_accounts();
+        let mut providers = vec!["All providers".to_string()];
+        providers.extend(
+            all.iter()
+                .map(|a| a.provider())
+                .collect::<std::collections::BTreeSet<_>>(),
+        );
+        let filter = self.account_filter.to_lowercase();
+        let rows: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|a| {
+                (self.usage_provider == "All providers" || a.provider() == self.usage_provider)
+                    && format!("{} {} {} {}", a.key(), a.label(), a.provider(), a.owner())
+                        .to_lowercase()
+                        .contains(&filter)
+            })
+            .collect();
+        let range = page_range(self.account_page, rows.len(), PER_PAGE);
+        let page = range.start / PER_PAGE;
+        let header = row![
+            column![
+                text("All accounts").size(22),
+                text(format!("{} accounts · Crew + Trogdor", all.len()))
+                    .size(11)
+                    .color(c.muted)
+            ]
+            .spacing(3)
+            .width(230),
+            text_input("Find any account…", &self.account_filter)
+                .on_input(Message::Filter)
+                .padding(10),
+            pick_list(
+                providers,
+                Some(self.usage_provider.clone()),
+                Message::UsageProvider
+            )
+            .width(155)
+            .padding(10),
+            button(if self.openrouter_polling || self.inventory_polling {
+                "Reading…"
+            } else {
+                "Refresh"
+            })
+            .padding(10)
+            .style(secondary)
+            .on_press_maybe(
+                (!self.inventory_polling && !self.openrouter_polling).then_some(Message::Refresh)
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let mut body = column![header].spacing(12).height(Fill);
+        let selected = rows.iter().copied().find(|a| {
+            self.inspected.as_deref() == Some(&a.key())
+                || matches!(a,Account::Local(false,v) if self.inspected.as_deref()==Some(&v.id))
+        });
+        if let Some(a) = selected {
+            let title = row![
+                column![
+                    hint(compact(&a.label(), 64), a.label(), c),
+                    text(format!("{} · {}", a.provider(), a.owner()))
+                        .size(11)
+                        .color(c.muted)
+                ]
+                .spacing(4)
+                .width(Fill),
+                button("Collapse account")
+                    .padding(10)
+                    .style(secondary)
+                    .on_press(Message::CloseInspector)
+            ]
+            .align_y(Alignment::Center)
+            .spacing(12);
+            let mut tabs = row![].spacing(6);
+            for (detail, label) in [
+                (Detail::Usage, "Usage & burn"),
+                (Detail::Limits, "Limits & balance"),
+                (Detail::Models, "Models"),
+                (Detail::Routing, "Details & controls"),
+            ] {
+                let active = detail == self.account_tab;
+                tabs = tabs.push(
+                    button(label)
+                        .padding([10, 14])
+                        .style(move |t, s| {
+                            if active {
+                                primary(t, s)
+                            } else {
+                                secondary(t, s)
+                            }
+                        })
+                        .on_press(Message::AccountTab(detail)),
+                );
+            }
+            let detail = match a {
+                Account::Cloud => self.cloud_detail(c),
+                Account::Local(owner, a) => self.local_detail(owner, a, c),
+            };
+            body = body
+                .push(panel(column![title, tabs, detail].spacing(12).height(Fill), c).height(Fill));
+        } else {
+            if rows.is_empty() {
+                body = body.push(
+                    panel(
+                        column![
+                            text("No matching accounts").size(22),
+                            text("Clear the search or select All providers.").size(14)
+                        ]
+                        .spacing(12),
+                        c,
+                    )
+                    .height(Fill),
+                );
+            }
+            for chunk in rows[range.clone()].chunks(3) {
+                let mut line = row![].spacing(12).height(158);
+                for &a in chunk {
+                    line = line.push(self.account_tile(a, c));
+                }
+                for _ in chunk.len()..3 {
+                    line = line.push(Space::new().width(Length::FillPortion(1)));
+                }
+                body = body.push(line);
+            }
+            body = body.push(Space::new().height(Fill));
+        }
+        body.push(super::views::pager_for_monitor(
+            page,
+            rows.len(),
+            PER_PAGE,
+            Message::AccountsPage,
+            c,
+        ))
+        .into()
+    }
+    fn account_tile<'a>(&'a self, a: Account<'a>, c: Colors) -> Element<'a, Message> {
+        let mut content = column![
+            text(compact(&a.label(), 30)).size(17),
+            text(format!("{} · {}", a.provider(), a.owner()))
+                .size(11)
+                .color(c.muted)
+        ]
+        .spacing(5);
+        match a {
+            Account::Local(owner, a) => {
+                let fresh = if owner {
+                    &self.crew_inventory
+                } else {
+                    &self.private_inventory
+                }
+                .as_ref()
+                .is_some_and(|s| s.fresh(now_ms()));
+                let observed = a.metrics.last_activity.is_some();
+                content = content
+                    .push(row![
+                        text(if observed {
+                            format!("{} tokens / 24h", amount(a.metrics.tokens_24h))
+                        } else {
+                            "Usage not reported".into()
+                        })
+                        .size(13)
+                        .width(Fill),
+                        text(if observed && fresh {
+                            format!("{} /min", rate(a.metrics.velocity))
+                        } else {
+                            "—".into()
+                        })
+                        .size(12)
+                        .color(c.accent)
+                    ])
+                    .push(bars(&a.metrics.daily_burn, 30., c, "days"))
+                    .push(
+                        text(format!(
+                            "{} · {}",
+                            compact(&a.health, 24),
+                            if !fresh {
+                                "stale observation"
+                            } else if a.active {
+                                "active · 7d burn"
+                            } else {
+                                "7d burn · expand"
+                            }
+                        ))
+                        .size(10)
+                        .color(c.muted),
+                    );
+            }
+            Account::Cloud => {
+                content = content.push(row![
+                    text(format!("{} today", dollars(self.openrouter.daily)))
+                        .size(13)
+                        .width(Fill),
+                    text(format!("{} models", self.openrouter.models.len()))
+                        .size(12)
+                        .color(c.accent)
+                ]);
+                if !self.openrouter.spend_deltas().is_empty() {
+                    content = content.push(usd_bars(&self.openrouter.spend_deltas(), 30., c));
+                } else if self
+                    .openrouter
+                    .api_activity
+                    .as_ref()
+                    .unwrap_or(&self.openrouter_activity)
+                    .last_activity
+                    .is_some()
+                {
+                    content = content.push(bars_for_cloud_tile(
+                        &self
+                            .openrouter
+                            .api_activity
+                            .as_ref()
+                            .unwrap_or(&self.openrouter_activity)
+                            .daily_usd,
+                        c,
+                    ));
+                } else {
+                    content = content.push(
+                        container(
+                            text("Recorded model burn not yet available")
+                                .size(10)
+                                .color(c.muted),
+                        )
+                        .height(30)
+                        .center_y(30),
+                    );
+                }
+                content = content.push(
+                    text(if self.openrouter_polling {
+                        "Reading OpenRouter…".into()
+                    } else if self.openrouter.fresh(now_ms()) {
+                        format!(
+                            "Key spend · updated {}",
+                            age(self.openrouter.observed_at, now_ms())
+                        )
+                    } else if self.openrouter.configured {
+                        "Configured · needs attention".into()
+                    } else {
+                        "Connect through Crew or OPENROUTER_API_KEY".into()
+                    })
+                    .size(10)
+                    .color(c.muted),
+                );
+            }
+        }
+        button(content)
+            .padding(14)
+            .width(Length::FillPortion(1))
+            .height(Fill)
+            .style(secondary)
+            .on_press(Message::Inspect(a.key()))
+            .into()
+    }
+    fn cloud_detail(&self, c: Colors) -> Element<'_, Message> {
+        let o = &self.openrouter;
+        let activity = o.api_activity.as_ref().unwrap_or(&self.openrouter_activity);
+        let mut body = column![].spacing(12);
+        match self.account_tab {
+            Detail::Usage => {
+                body = body.push(
+                    row![
+                        stat("Key spend today", dollars(o.daily), c),
+                        stat("This week", dollars(o.weekly), c),
+                        stat("This month", dollars(o.monthly), c),
+                        stat("Key lifetime", dollars(o.usage), c)
+                    ]
+                    .spacing(12),
+                );
+                let deltas = o.spend_deltas();
+                body =
+                    body.push(text("Live key burn · USD between one-minute observations").size(14));
+                if deltas.is_empty() {
+                    body = body.push(text("Collecting observations. The first live burn interval appears after the next successful refresh.").size(12).color(c.muted));
+                } else {
+                    body = body.push(usd_bars(&deltas, 36., c));
+                }
+                body = body
+                    .push(
+                        text(if o.api_activity.is_some() {
+                            "OpenRouter model burn · last 7 completed UTC days"
+                        } else {
+                            "Crew-recorded model burn · last seven UTC days"
+                        })
+                        .size(14),
+                    )
+                    .push(usd_bars(
+                        &self
+                            .openrouter
+                            .api_activity
+                            .as_ref()
+                            .unwrap_or(&self.openrouter_activity)
+                            .daily_usd,
+                        48.,
+                        c,
+                    ));
+                body=body.push(text(if o.api_activity.is_some() {"Account-wide activity across keys. History excludes today; key spend above refreshes every minute."} else {"Crew-recorded requests only. Dollar spend is not a token count. Unrecorded requests and other API keys are not attributed here."}).size(12).color(c.muted));
+                if activity.models.is_empty() {
+                    body=body.push(text(if o.api_activity.is_some() {"No model activity reported for the last seven completed days."} else {"No OpenRouter model attempts are published in the readable Crew ledger. Account spend above can still be available."}).size(13));
+                }
+                body = body.push(
+                    text(format!(
+                        "Model history observed {}",
+                        age(activity.observed_at, now_ms())
+                    ))
+                    .size(11)
+                    .color(c.muted),
+                );
+                let activity_range = page_range(self.model_page, activity.models.len(), 4);
+                for m in activity
+                    .models
+                    .iter()
+                    .skip(activity_range.start)
+                    .take(activity_range.len())
+                {
+                    body = body.push(
+                        row![
+                            hint(compact(&m.model, 50), &m.model, c),
+                            Space::new().width(Fill),
+                            text(format!(
+                                "{} requests · {} · {}",
+                                m.requests,
+                                if m.token_requests > 0 {
+                                    format!(
+                                        "{} in / {} out ({}/{} measured)",
+                                        amount(m.input),
+                                        amount(m.output),
+                                        m.token_requests,
+                                        m.requests
+                                    )
+                                } else {
+                                    "tokens unreported".into()
+                                },
+                                if m.priced_requests > 0 {
+                                    format!(
+                                        "${:.4} ({}/{} priced)",
+                                        m.usd, m.priced_requests, m.requests
+                                    )
+                                } else {
+                                    "cost unreported".into()
+                                }
+                            ))
+                            .size(12)
+                        ]
+                        .spacing(10),
+                    );
+                }
+                if activity.models.len() > 4 {
+                    body = body.push(super::views::pager_for_monitor(
+                        activity_range.start / 4,
+                        activity.models.len(),
+                        4,
+                        Message::ModelPage,
+                        c,
+                    ));
+                }
+                if activity.models.iter().any(|m| m.estimated_requests > 0) {
+                    body = body.push(
+                        text(
+                            "Estimated attempts are excluded from provider-reported charge totals.",
+                        )
+                        .size(12)
+                        .color(c.muted),
+                    );
+                }
+            }
+            Detail::Limits => {
+                body = body.push(
+                    row![
+                        stat("Account balance", dollars(o.balance()), c),
+                        stat("Key budget left", dollars(o.remaining), c),
+                        stat("Key limit", dollars(o.limit), c)
+                    ]
+                    .spacing(12),
+                );
+                body = body.push(
+                    row![
+                        stat("Total credits", dollars(o.total_credits), c),
+                        stat("Account total spend", dollars(o.total_usage), c),
+                        stat("BYOK lifetime usage", dollars(o.byok), c)
+                    ]
+                    .spacing(12),
+                );
+                body = body.push(
+                    text(format!(
+                        "Account balance observed {} · key limits observed {}",
+                        age(o.credits_at, now_ms()),
+                        age(o.observed_at, now_ms())
+                    ))
+                    .size(12)
+                    .color(c.muted),
+                );
+                body = body.push(
+                    text(format!(
+                        "Tier: {} · expires: {}",
+                        o.free_tier.map_or("Not reported", |free| if free {
+                            "Free tier"
+                        } else {
+                            "Paid tier"
+                        }),
+                        o.expires.as_deref().unwrap_or("Not reported / no expiry")
+                    ))
+                    .size(13),
+                );
+            }
+            Detail::Models => {
+                let filter = self.model_filter.to_lowercase();
+                let models: Vec<_> = o
+                    .models
+                    .iter()
+                    .filter(|m| {
+                        format!("{} {}", m.id, m.name)
+                            .to_lowercase()
+                            .contains(&filter)
+                    })
+                    .collect();
+                let range = page_range(self.model_page, models.len(), 4);
+                let search = row![
+                    text_input("Find a model…", &self.model_filter)
+                        .on_input(Message::ModelFilter)
+                        .padding(10),
+                    text(format!(
+                        "{} models · {}",
+                        models.len(),
+                        age(o.catalog_at, now_ms())
+                    ))
+                    .size(12)
+                    .width(210)
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center);
+                let mut rows = column![].spacing(12);
+                for m in models.iter().skip(range.start).take(range.len()) {
+                    rows = rows.push(
+                        row![
+                            column![
+                                hint(compact(&m.name, 44), &m.name, c),
+                                hint(compact(&m.id, 60), &m.id, Colors { ink: c.muted, ..c })
+                            ]
+                            .spacing(3)
+                            .width(Fill),
+                            text(format!("{} context", m.context.map_or("—".into(), amount)))
+                                .size(12)
+                                .width(130),
+                            text(format!(
+                                "{} in / {} out",
+                                dollars(m.input_usd_per_million),
+                                dollars(m.output_usd_per_million)
+                            ))
+                            .size(12)
+                            .width(260)
+                        ]
+                        .spacing(12),
+                    );
+                }
+                if models.is_empty() {
+                    rows = rows.push(
+                        text(if o.models.is_empty() {
+                            "Catalog unavailable. Open Details for the connection status."
+                        } else {
+                            "No models match this filter."
+                        })
+                        .size(13),
+                    );
+                }
+                let caption = if o.catalog_at > 0 && now_ms() - o.catalog_at < 120_000 {
+                    "Available catalog · USD per million tokens · usage is shown separately"
+                } else {
+                    "Catalog stale or unavailable · refresh to retry · USD per million tokens"
+                };
+                return column![
+                    search,
+                    text(caption).size(12).color(c.muted),
+                    scrollable(rows).width(Fill).height(Fill),
+                    super::views::pager_for_monitor(
+                        range.start / 4,
+                        models.len(),
+                        4,
+                        Message::ModelPage,
+                        c
+                    )
+                ]
+                .spacing(10)
+                .height(Fill)
+                .into();
+            }
+            Detail::Routing => {
+                body=body.push(text("OpenRouter · shared cloud API account").size(20))
+                    .push(text(format!("Credential source: {}",if o.source.is_empty(){"Not resolved"}else{&o.source})).size(14))
+                    .push(text("Uses Crew’s configured key for read-only account metadata. Routing, key storage and existing Crew sessions are unchanged.").size(13))
+                    .push(text("Metadata refreshes every minute. Local Crew usage is checked every five seconds. No inference requests are issued by this monitor.").size(13))
+                    .push(text(format!("Key observed {} · catalog {} · recorded usage {}",age(o.observed_at,now_ms()),age(o.catalog_at,now_ms()),age(self.openrouter_activity.observed_at,now_ms()))).size(12).color(c.muted));
+            }
+        }
+        for notice in o
+            .notices
+            .iter()
+            .chain(self.openrouter_activity.notices.iter())
+        {
+            body = body.push(text(notice).size(12).color(c.muted));
+        }
+        if !o.fresh(now_ms()) {
+            body=body.push(text(if self.openrouter_polling {"Refreshing OpenRouter metadata…"}else{"OpenRouter key information is missing or stale. Refresh retries after the one-minute cooldown."}).size(12).color(c.accent));
+        }
+        scrollable(body.padding([0, 8]))
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+    fn local_detail<'a>(
+        &'a self,
+        owner: bool,
+        a: &'a crew::Account,
+        c: Colors,
+    ) -> Element<'a, Message> {
+        let m = &a.metrics;
+        let mut body = column![].spacing(12);
+        match self.account_tab {
+            Detail::Usage => {
+                let known = m.last_activity.is_some();
+                let value = |n| {
+                    if known {
+                        amount(n)
+                    } else {
+                        "Not reported".into()
+                    }
+                };
+                body=body.push(row![stat("Last 5 hours",value(m.tokens_5h),c),stat("Last 24 hours",value(m.tokens_24h),c),stat("Last 7 days",value(m.tokens_7d),c),stat("Tokens / minute",if known {rate(m.velocity)} else {"—".into()},c)].spacing(12))
+                    .push(row![column![text("Last hour · tokens per minute").size(12),bars(&m.minute_burn,50.,c,"minutes")].spacing(6).width(Fill),column![text("Seven-day token burn").size(12),bars(&m.daily_burn,50.,c,"days")].spacing(6).width(Fill)].spacing(24))
+                    .push(text(format!("5h input {} · output {} · cached {} · reasoning {} · {} turns · {} sessions",amount(m.composition_5h.input),amount(m.composition_5h.output),amount(m.composition_5h.cache_read),amount(m.composition_5h.reasoning),m.turns_5h,m.sessions_5h)).size(12))
+                    .push(text(format!("7d API-value estimate ${:.4} · cache savings (5h) ${:.4}. Estimates are not provider bills.",m.estimated_api_7d,m.cache_savings_5h)).size(12).color(c.muted));
+            }
+            Detail::Limits => {
+                body = body.push(
+                    text(format!(
+                        "Plan: {} · {}",
+                        a.plan_type.as_deref().unwrap_or("Not reported"),
+                        a.vendor_source
+                    ))
+                    .size(14),
+                );
+                if a.limits.is_empty() {
+                    body = body.push(
+                        text(a.cached_quota.map_or(
+                            "Provider allowance is not published in this source.".into(),
+                            |p| {
+                                format!(
+                                    "Cached aggregate: {p:.1}% used · {}",
+                                    reset(a.reset_at, now_ms())
+                                )
+                            },
+                        ))
+                        .size(14),
+                    );
+                }
+                for limit in &a.limits {
+                    body = body.push(
+                        column![
+                            row![
+                                text(&limit.label).size(14).width(Fill),
+                                text(format!("{:.1}% used", limit.used_pct)).size(14)
+                            ],
+                            progress_bar(0.0..=100., limit.used_pct as f32).girth(5),
+                            text(format!(
+                                "{} · observed {}",
+                                reset(limit.reset_at, now_ms()),
+                                age(limit.observed_at, now_ms())
+                            ))
+                            .size(11)
+                            .color(c.muted)
+                        ]
+                        .spacing(6),
+                    );
+                }
+            }
+            Detail::Models => {
+                let filter = self.model_filter.to_lowercase();
+                let models: Vec<_> = m
+                    .top_models
+                    .iter()
+                    .filter(|m| m.model.to_lowercase().contains(&filter))
+                    .collect();
+                let range = page_range(self.model_page, models.len(), 4);
+                body = body
+                    .push(text("Models in recorded seven-day usage").size(18))
+                    .push(
+                        text_input("Find a model…", &self.model_filter)
+                            .on_input(Message::ModelFilter)
+                            .padding(10),
+                    );
+                for model in models.iter().skip(range.start).take(range.len()) {
+                    body = body.push(
+                        row![
+                            container(hint(compact(&model.model, 65), &model.model, c)).width(Fill),
+                            text(format!(
+                                "{} tokens · {} turns",
+                                amount(model.tokens),
+                                model.turns
+                            ))
+                            .size(14)
+                        ]
+                        .spacing(12),
+                    );
+                }
+                if models.is_empty() {
+                    body = body.push(text("No attributed model usage matches this view.").size(13));
+                }
+                body = body
+                    .push(super::views::pager_for_monitor(
+                        range.start / 4,
+                        models.len(),
+                        4,
+                        Message::ModelPage,
+                        c,
+                    ))
+                    .push(
+                        text("Observed models, not an availability catalog.")
+                            .size(12)
+                            .color(c.muted),
+                    );
+            }
+            Detail::Routing => {
+                if !owner
+                    && self.routing_mode() == RoutingMode::Standalone
+                    && let Some(view) = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.accounts.iter().find(|v| v.account.id == a.id))
+                {
+                    return row![
+                        panel(
+                            column![
+                                text("Trogdor-managed account").size(20),
+                                text(format!("{} · {}", a.id, a.harness)).size(14),
+                                text(format!(
+                                    "Strategy: {} · {} live sessions",
+                                    a.strategy, a.active_sessions
+                                ))
+                                .size(13),
+                                text(&a.coverage).size(12).color(c.muted)
+                            ]
+                            .spacing(12),
+                            c
+                        )
+                        .height(Fill),
+                        self.account_detail(view, c)
+                    ]
+                    .spacing(12)
+                    .height(Fill)
+                    .into();
+                }
+                body=body.push(text(format!("{} owns this account",if owner{"Crew"}else{"Trogdor"})).size(20))
+                    .push(text(format!("ID: {} · provider: {} · status: {}",a.id,a.harness,a.health)).size(14))
+                    .push(text(format!("Strategy: {} · {} live sessions · {}",a.strategy,a.active_sessions,if a.active{"Active account"}else{"Inactive account"})).size(13))
+                    .push(text(format!("Crew recorded tokens: {} · API-value estimate: {} · verified value: {:.2}",amount(a.crew_tokens),dollars(a.estimated_api_usd),a.verified_value)).size(12))
+                    .push(text(if owner{"Manage this account in Crew. Trogdor observes without changing its credentials, routing or sessions."}else{"Switch Crew mode off to manage this private Trogdor account."}).size(13));
+            }
+        }
+        body = body.push(
+            text(format!(
+                "{} · account updated {} · last activity {}",
+                a.coverage,
+                age(a.updated_at, now_ms()),
+                a.metrics
+                    .last_activity
+                    .map_or("not reported".into(), |t| age(t, now_ms()))
+            ))
+            .size(11)
+            .color(c.muted),
+        );
+        scrollable(body.padding([0, 8]))
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+}
+fn bars_for_cloud_tile<'a>(values: &[f64], c: Colors) -> Element<'a, Message> {
+    // Dollar bars keep their own unit and precision; never feed currency through token charts.
+    usd_bars(values, 30., c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inventory_keeps_both_owners_and_selection_survives_background_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("private")).unwrap();
+        let mut args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        args.capture = Some(dir.path().join("capture.png"));
+        args.capture_home = Some(dir.path().into());
+        let mut app = App::new(store, args).0;
+        let account = crew::Account {
+            key: "codex:work".into(),
+            id: "work".into(),
+            label: "Work".into(),
+            harness: "codex".into(),
+            ..Default::default()
+        };
+        let snapshot = crew::Snapshot {
+            accounts: vec![account],
+            ..Default::default()
+        };
+        let _ = app.update(Message::InventoryLoaded(
+            true,
+            Ok(snapshot.clone()),
+            Default::default(),
+        ));
+        let _ = app.update(Message::StandaloneUsage(
+            app.mode_epoch,
+            Ok(snapshot.clone()),
+        ));
+        let keys = app
+            .all_accounts()
+            .iter()
+            .map(|a| a.key())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            vec!["openrouter", "crew:codex:work", "private:codex:work"]
+        );
+        let _ = app.update(Message::Inspect("crew:codex:work".into()));
+        assert_eq!(app.inspected.as_deref(), Some("crew:codex:work"));
+        let _ = app.update(Message::InventoryLoaded(
+            true,
+            Ok(snapshot.clone()),
+            Default::default(),
+        ));
+        assert_eq!(app.inspected.as_deref(), Some("crew:codex:work"));
+        let _ = app.update(Message::Inspect("crew:codex:work".into()));
+        assert!(app.inspected.is_none());
+        app.account_page = 2;
+        let _ = app.update(Message::Filter("openrouter".into()));
+        assert_eq!(app.account_page, 0);
+        // Routing ownership is independent of observed account inventory.
+        app.mode = RoutingMode::Crew;
+        assert_eq!(
+            app.all_accounts()
+                .iter()
+                .map(|a| a.key())
+                .collect::<Vec<_>>(),
+            keys
+        );
+        let _ = app.update(Message::InventoryLoaded(
+            false,
+            Err("temporarily unreadable".into()),
+            Default::default(),
+        ));
+        assert_eq!(app.private_inventory.as_ref().unwrap().accounts.len(), 1);
+    }
+}

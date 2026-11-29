@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod accounts;
 mod appearance;
 mod flame;
 mod icon;
@@ -32,6 +33,14 @@ struct Args {
     crew_dir: Option<PathBuf>,
     #[arg(long, hide = true, requires = "capture")]
     capture_home: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_openrouter: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_account: Option<String>,
+    #[arg(long, value_enum, hide = true, requires = "capture")]
+    capture_account_detail: Option<accounts::Detail>,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_account_page: Option<usize>,
     #[arg(long, value_enum, hide = true, requires = "capture")]
     capture_crew_status: Option<CaptureCrewStatus>,
     #[arg(long, value_enum, hide = true, requires = "capture")]
@@ -83,6 +92,15 @@ enum Page {
 }
 #[derive(Debug, Clone)]
 enum Message {
+    InventoryLoaded(
+        bool,
+        Result<trogdor::crew::Snapshot, String>,
+        trogdor::openrouter::Activity,
+    ),
+    OpenRouterLoaded(trogdor::openrouter::Overview),
+    AccountTab(accounts::Detail),
+    ModelFilter(String),
+    ModelPage(usize),
     UseCrewRouting(bool),
     RoutingChanged(Result<std::sync::Arc<routing::Transition>, String>),
     CrewAvailability(trogdor::crew::Availability),
@@ -95,7 +113,6 @@ enum Message {
     UsageProvider(String),
     UsageAccount(String),
     UsageDetail(monitoring::Detail),
-    LimitsPage(usize),
     Navigate(Page),
     Appearance(DesktopTheme),
     AppearanceSaved(Result<(), String>),
@@ -132,7 +149,6 @@ enum Message {
     Icon,
     Loaded(u64, Result<Snapshot, String>),
     Finished(Result<String, String>),
-    AddForm,
     Refresh,
     Start,
     Stop,
@@ -164,13 +180,23 @@ struct App {
     crew_locations: Option<trogdor::crew::Locations>,
     crew_observer: std::sync::Arc<std::sync::Mutex<trogdor::crew::Observer>>,
     crew_snapshot: Option<trogdor::crew::Snapshot>,
+    crew_inventory: Option<trogdor::crew::Snapshot>,
+    private_inventory: Option<trogdor::crew::Snapshot>,
+    private_observer: std::sync::Arc<std::sync::Mutex<trogdor::crew::Observer>>,
+    inventory_polling: bool,
+    openrouter: trogdor::openrouter::Overview,
+    openrouter_activity: trogdor::openrouter::Activity,
+    openrouter_polling: bool,
+    openrouter_polled: Option<Instant>,
+    account_tab: accounts::Detail,
+    model_filter: String,
+    model_page: usize,
     usage_polling: bool,
     embedded: Option<service::Embedded>,
     usage_provider: String,
     usage_account: String,
     usage_detail: monitoring::Detail,
     dock_heat: Option<u8>,
-    limits_page: usize,
     page: Page,
     theme: DesktopTheme,
     preferences_saving: bool,
@@ -347,18 +373,35 @@ impl App {
             crew_locations,
             crew_observer: Default::default(),
             crew_snapshot: None,
+            crew_inventory: None,
+            private_inventory: None,
+            private_observer: Default::default(),
+            inventory_polling: false,
+            openrouter: args
+                .capture_openrouter
+                .as_ref()
+                .and_then(|p| trogdor::profiles::read_bounded(p, 8 * 1024 * 1024).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default(),
+            openrouter_activity: Default::default(),
+            openrouter_polling: false,
+            openrouter_polled: None,
+            account_tab: args
+                .capture_account_detail
+                .unwrap_or(accounts::Detail::Usage),
+            model_filter: String::new(),
+            model_page: 0,
             usage_polling: false,
             embedded,
             usage_provider: "All providers".into(),
             usage_account: "All accounts".into(),
             usage_detail: monitoring::Detail::Usage,
             dock_heat: None,
-            limits_page: 0,
             page: Page::Accounts,
             theme: args.theme.unwrap_or(preferences.theme),
             preferences_saving: false,
             preferences_dirty: false,
-            account_page: 0,
+            account_page: args.capture_account_page.unwrap_or(0),
             event_page: 0,
             account_filter: String::new(),
             inspected: None,
@@ -393,9 +436,7 @@ impl App {
             elapsed: 2.5,
             args,
         };
-        if app.routing_mode() == RoutingMode::Crew {
-            app.page = Page::Usage;
-        }
+
         if let Some(player) = &app.player {
             player.update(app.music);
         }
@@ -430,6 +471,13 @@ impl App {
             Task::none()
         };
         let availability = app.check_crew();
+        let inventory = app.load_inventory();
+        let private_usage = if app.routing_mode() == RoutingMode::Standalone {
+            app.initial_private_usage()
+        } else {
+            Task::none()
+        };
+        let cloud = app.load_openrouter();
         let switch = app
             .args
             .capture_routing_switch
@@ -438,7 +486,16 @@ impl App {
             });
         (
             app,
-            Task::batch([load, capture, monitor, availability, switch]),
+            Task::batch([
+                load,
+                capture,
+                monitor,
+                availability,
+                switch,
+                inventory,
+                cloud,
+                private_usage,
+            ]),
         )
     }
     fn load(&mut self) -> Task<Message> {
@@ -494,7 +551,9 @@ impl App {
         if self.routing_target.is_some()
             && !matches!(
                 &message,
-                Message::RoutingChanged(_)
+                Message::InventoryLoaded(_, _, _)
+                    | Message::OpenRouterLoaded(_)
+                    | Message::RoutingChanged(_)
                     | Message::CrewAvailability(_)
                     | Message::CrewLoaded(_, _)
                     | Message::Loaded(_, _)
@@ -517,7 +576,6 @@ impl App {
                 &message,
                 Message::Start
                     | Message::Stop
-                    | Message::AddForm
                     | Message::OpenSetup
                     | Message::ConfigureProviders
                     | Message::Setup(_)
@@ -537,7 +595,38 @@ impl App {
             self.error=Some("Crew owns account routing. Manage accounts in Crew; Trogdor observes this setup without changing it.".into());
             return Task::none();
         }
+        if let Some(account) = &self.args.capture_account {
+            self.inspected = Some(account.clone());
+            self.page = Page::Accounts;
+        }
         match message {
+            Message::InventoryLoaded(crew, result, activity) => {
+                self.inventory_polling = false;
+                self.openrouter_activity = activity;
+                match result {
+                    Ok(s) => {
+                        if crew {
+                            self.crew_inventory = Some(s);
+                        } else {
+                            self.private_inventory = Some(s);
+                        }
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::OpenRouterLoaded(s) => {
+                self.openrouter_polling = false;
+                self.openrouter = s;
+            }
+            Message::AccountTab(tab) => {
+                self.account_tab = tab;
+                self.model_page = 0;
+            }
+            Message::ModelFilter(value) => {
+                self.model_filter = value;
+                self.model_page = 0;
+            }
+            Message::ModelPage(page) => self.model_page = page,
             Message::UseCrewRouting(enabled) => return self.change_routing(enabled),
             Message::CrewAvailability(availability) => {
                 self.availability_polling = false;
@@ -564,7 +653,7 @@ impl App {
                             .then(|| format!("{} mode is active and saved.", outcome.mode));
                         self.snapshot = None;
                         self.crew_snapshot = None;
-                        self.crew_observer = Default::default();
+
                         self.polling = false;
                         self.usage_polling = false;
                         self.inspected = None;
@@ -573,7 +662,6 @@ impl App {
                         self.usage_provider = "All providers".into();
                         self.usage_account = "All accounts".into();
                         self.usage_detail = monitoring::Detail::Usage;
-                        self.limits_page = 0;
                         self.setup_checked = true;
                         self.dock_heat = None;
                         return self.update(Message::Poll);
@@ -613,6 +701,7 @@ impl App {
             }
             Message::UsageProvider(p) => {
                 self.usage_provider = p;
+                self.budget_edit = None;
                 self.usage_account = "All accounts".into();
                 self.account_page = 0;
                 self.inspected = None;
@@ -622,7 +711,6 @@ impl App {
                 self.page = Page::Usage;
             }
             Message::UsageDetail(d) => self.usage_detail = d,
-            Message::LimitsPage(p) => self.limits_page = p,
             Message::StandaloneUsage(epoch, result) => {
                 if epoch != self.mode_epoch
                     || self.routing_mode() == RoutingMode::Crew
@@ -632,7 +720,10 @@ impl App {
                 }
                 self.usage_polling = false;
                 match result {
-                    Ok(s) => self.crew_snapshot = Some(s),
+                    Ok(s) => {
+                        self.private_inventory = Some(s.clone());
+                        self.crew_snapshot = Some(s);
+                    }
                     Err(e) => self.error = Some(e),
                 }
             }
@@ -646,6 +737,7 @@ impl App {
                 self.polling = false;
                 match result {
                     Ok(s) => {
+                        self.crew_inventory = Some(s.clone());
                         self.crew_snapshot = Some(s);
                         if let Some(preview) = self.args.capture_view.take() {
                             self.page = match preview {
@@ -663,7 +755,7 @@ impl App {
                                     .crew_snapshot
                                     .as_ref()
                                     .and_then(|s| s.accounts.first())
-                                    .map(|a| a.key.clone());
+                                    .map(|a| format!("crew:{}", a.key));
                             }
                         }
                     }
@@ -671,6 +763,9 @@ impl App {
                 }
             }
             Message::Navigate(page) => {
+                if page != Page::Accounts && self.usage_provider == "openrouter" {
+                    self.usage_provider = "All providers".into();
+                }
                 if !self.setup.as_ref().is_some_and(|s| s.busy) {
                     self.page = page;
                     self.setup = None;
@@ -694,10 +789,16 @@ impl App {
                     ));
                 }
             }
-            Message::AccountsPage(page) => self.account_page = page,
+            Message::AccountsPage(page) => {
+                self.account_page = page;
+                self.inspected = None;
+                self.budget_edit = None;
+            }
             Message::EventsPage(page) => self.event_page = page,
             Message::Filter(value) => {
                 self.account_filter = value;
+                self.inspected = None;
+                self.budget_edit = None;
                 self.account_page = 0;
             }
             Message::CloseInspector => {
@@ -721,6 +822,9 @@ impl App {
                 self.error = None;
             }
             Message::Inspect(id) => {
+                self.account_tab = accounts::Detail::Usage;
+                self.model_page = 0;
+                self.model_filter.clear();
                 self.inspected = if self.inspected.as_deref() == Some(id.as_str()) {
                     None
                 } else {
@@ -941,12 +1045,14 @@ impl App {
                     return availability;
                 }
                 let load = self.load();
+                let inventory = self.load_inventory();
+                let cloud = self.load_openrouter();
                 if self.routing_mode() == RoutingMode::Standalone
                     && !self.args.demo
                     && !self.usage_polling
                 {
                     self.usage_polling = true;
-                    let observer = self.crew_observer.clone();
+                    let observer = self.private_observer.clone();
                     let store = self.store.clone();
                     let epoch = self.mode_epoch;
                     let task = Task::perform(
@@ -963,9 +1069,9 @@ impl App {
                         },
                         move |result| Message::StandaloneUsage(epoch, result),
                     );
-                    return Task::batch([load, task, availability]);
+                    return Task::batch([load, task, availability, inventory, cloud]);
                 }
-                return Task::batch([load, availability]);
+                return Task::batch([load, availability, inventory, cloud]);
             }
             Message::Frame => self.elapsed = self.started.elapsed().as_secs_f32(),
             Message::Icon => {
@@ -1022,7 +1128,9 @@ impl App {
                         self.snapshot = Some(s);
                         if let Some(preview) = preview {
                             match preview {
-                                CaptureView::Dashboard => self.page = Page::Accounts,
+                                CaptureView::Dashboard | CaptureView::Accounts => {
+                                    self.page = Page::Accounts
+                                }
                                 CaptureView::Usage => self.page = Page::Usage,
                                 CaptureView::Settings => self.page = Page::Settings,
                                 CaptureView::Inspector | CaptureView::BudgetEditor => {
@@ -1048,20 +1156,16 @@ impl App {
                                     self.page = Page::Conversation;
                                     return self.update(Message::ChatReview);
                                 }
-                                CaptureView::Accounts | CaptureView::Routing => {
+                                CaptureView::Routing => {
                                     let mut setup = setup::Setup::new(
                                         self.snapshot.as_ref().map(|s| &s.policy),
                                     );
-                                    setup.step = if matches!(preview, CaptureView::Accounts) {
-                                        1
-                                    } else {
-                                        2
-                                    };
+                                    setup.step = 2;
                                     self.setup = Some(setup);
                                 }
                             }
                         } else if first_empty {
-                            return self.update(Message::OpenSetup);
+                            self.page = Page::Accounts;
                         }
                     }
                     Err(e) => self.error = Some(e),
@@ -1095,24 +1199,27 @@ impl App {
                 }
                 return self.load();
             }
-            Message::AddForm => {
-                if !self.busy && !self.setup.as_ref().is_some_and(|s| s.busy) && !self.args.demo {
-                    let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
-                    setup.step = 1;
-                    self.setup = Some(setup);
-                }
-            }
             Message::Refresh => {
-                if self.routing_mode() == RoutingMode::Crew {
-                    return self.load();
+                let load = self.load();
+                let inventory = self.load_inventory();
+                let cloud = self.load_openrouter();
+                let private = if self.routing_mode() == RoutingMode::Standalone {
+                    self.initial_private_usage()
+                } else {
+                    Task::none()
+                };
+                if self.routing_mode() == RoutingMode::Crew
+                    || self.args.demo
+                    || self.busy
+                    || self.args.capture.is_some()
+                {
+                    return Task::batch([load, inventory, cloud, private]);
                 }
-                if self.args.demo || self.busy {
-                    return Task::none();
-                }
+                // Preserve explicit private quota refresh; Crew mode never reaches this branch.
                 self.busy = true;
                 self.error = None;
                 let s = self.store.clone();
-                return Task::perform(
+                let refresh = Task::perform(
                     async move {
                         service::refresh(&s)
                             .await
@@ -1121,6 +1228,7 @@ impl App {
                     },
                     Message::Finished,
                 );
+                return Task::batch([load, inventory, cloud, private, refresh]);
             }
             Message::Start => {
                 if !self.args.demo && self.embedded.is_none() {
@@ -1324,8 +1432,8 @@ impl App {
         }
         if self.motion
             && self.focused
-            && ((self.page == Page::Usage && self.usage_detail != monitoring::Detail::Routing)
-                || (self.page == Page::Accounts && self.routing_mode() == RoutingMode::Standalone))
+            && self.page == Page::Usage
+            && self.usage_detail != monitoring::Detail::Routing
             && self.setup.is_none()
             && self.inspected.is_none()
             && self.args.capture.is_none()

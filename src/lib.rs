@@ -4,6 +4,7 @@ pub mod conversation;
 pub mod crew;
 pub mod discovery;
 pub mod model;
+pub mod openrouter;
 pub mod profiles;
 pub mod provider;
 pub mod service;

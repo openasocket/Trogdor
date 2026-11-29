@@ -1,10 +1,10 @@
 use super::*;
-use appearance::{Colors, PAGE_SIZE, compact, hint, page_range, panel, primary, secondary};
+use appearance::{Colors, compact, hint, page_range, panel, primary, secondary};
 use iced::{
     Alignment, Fill, Font,
     widget::{
-        Space, button, checkbox, column, container, image, pick_list, progress_bar, row,
-        scrollable, shader, text, text_editor, text_input,
+        Space, button, column, container, image, pick_list, progress_bar, row, scrollable, text,
+        text_editor, text_input,
     },
 };
 
@@ -37,7 +37,7 @@ impl App {
             text(status)
                 .size(12)
                 .color(if running { c.positive } else { c.muted }),
-            text("Theme").size(12).color(c.muted),
+            self.crew_mode_toggle(),
             pick_list(DesktopTheme::ALL, Some(self.theme), Message::Appearance)
                 .width(132)
                 .padding(11),
@@ -99,6 +99,8 @@ impl App {
             setup.view(self.snapshot.as_ref(), c).map(Message::Setup)
         } else if self.page == Page::Settings {
             self.settings_view()
+        } else if self.page == Page::Accounts {
+            self.account_tiles(c)
         } else if let Some(s) = &self.snapshot {
             match self.page {
                 Page::Settings => self.settings_view(),
@@ -106,7 +108,7 @@ impl App {
                     || panel(text("Reading local usage…"), c).height(Fill).into(),
                     |usage| self.usage_view(usage, c),
                 ),
-                Page::Accounts => self.accounts_view(s, c),
+                Page::Accounts => self.account_tiles(c),
                 Page::Conversation => self.conversation_view(c),
                 Page::Routing => self.routing_view(s, c),
                 Page::Activity => self.activity_view(s, c),
@@ -180,229 +182,11 @@ impl App {
         .id("viewport")
         .into()
     }
-    fn accounts_view<'a>(&'a self, s: &'a Snapshot, c: Colors) -> Element<'a, Message> {
-        let filter = self.account_filter.to_lowercase();
-        let accounts: Vec<_> = s
-            .accounts
-            .iter()
-            .filter(|a| {
-                format!("{} {} {}", a.account.id, a.account.provider, a.readiness)
-                    .to_lowercase()
-                    .contains(&filter)
-            })
-            .collect();
-        let range = page_range(self.account_page, accounts.len(), PAGE_SIZE);
-        let page = range.start / PAGE_SIZE;
-        let ready = s
-            .accounts
-            .iter()
-            .filter(|a| a.readiness == Readiness::Ready)
-            .count();
-        let mut list = column![
-            row![
-                text("Accounts").size(24),
-                Space::new().width(Fill),
-                text(format!("{ready}/{} ready", s.accounts.len()))
-                    .size(13)
-                    .color(c.muted)
-            ]
-            .align_y(Alignment::Center),
-            row![
-                text_input("Find an account or provider…", &self.account_filter)
-                    .on_input(Message::Filter)
-                    .padding(12),
-                button("Refresh")
-                    .padding(12)
-                    .style(secondary)
-                    .on_press_maybe((!self.busy && !self.args.demo).then_some(Message::Refresh)),
-                button("Add account")
-                    .padding(12)
-                    .style(primary)
-                    .on_press_maybe((!self.busy && !self.args.demo).then_some(Message::AddForm))
-            ]
-            .spacing(8),
-            row![
-                text("ACCOUNT").size(11).width(Fill),
-                text("PROVIDER").size(11).width(62),
-                text("STATUS").size(11).width(100),
-                text("USED").size(11).width(70)
-            ]
-            .spacing(12)
-        ]
-        .spacing(6);
-        if accounts.is_empty() {
-            list = list.push(
-                container(
-                    column![
-                        text(if s.accounts.is_empty() {
-                            "Bring your accounts together"
-                        } else {
-                            "No matching accounts"
-                        })
-                        .size(21),
-                        text(if s.accounts.is_empty() {
-                            "Import an existing Crew setup or connect your first account."
-                        } else {
-                            "Try an account name, provider, or status."
-                        })
-                        .size(14)
-                        .color(c.muted),
-                        button(if s.accounts.is_empty() {
-                            "Set up accounts"
-                        } else {
-                            "Clear search"
-                        })
-                        .padding(12)
-                        .on_press_maybe((!self.args.demo).then_some(if s.accounts.is_empty() {
-                            Message::OpenSetup
-                        } else {
-                            Message::Filter(String::new())
-                        }))
-                    ]
-                    .spacing(14),
-                )
-                .center_y(Fill)
-                .height(Fill),
-            );
-        } else {
-            for a in accounts[range.clone()].iter() {
-                let color = state_color(&a.readiness, c);
-                let used = a
-                    .observation
-                    .as_ref()
-                    .and_then(|o| o.windows.iter().map(|w| w.used_pct).reduce(f64::max));
-                let status = if a.active && a.readiness == Readiness::Ready {
-                    "Next up"
-                } else {
-                    state_label(&a.readiness)
-                };
-                let selected = self.inspected.as_deref() == Some(a.account.id.as_str());
-                list = list.push(
-                    button(
-                        row![
-                            container(hint(compact(&a.account.id, 26), &a.account.id, c))
-                                .width(Fill),
-                            text(a.account.provider.to_string())
-                                .size(12)
-                                .color(c.muted)
-                                .width(62),
-                            text(status).size(12).color(color).width(100),
-                            text(used.map_or("—".into(), |n| format!("{n:.0}%")))
-                                .size(13)
-                                .font(Font::MONOSPACE)
-                                .width(70)
-                        ]
-                        .spacing(12)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([12, 10])
-                    .width(Fill)
-                    .height(46)
-                    .on_press(Message::Inspect(a.account.id.clone()))
-                    .style(move |_, status| button::Style {
-                        background: Some(
-                            if selected || matches!(status, button::Status::Hovered) {
-                                c.raised
-                            } else {
-                                c.surface
-                            }
-                            .into(),
-                        ),
-                        text_color: c.ink,
-                        border: iced::Border {
-                            radius: 6.into(),
-                            width: if selected { 1. } else { 0. },
-                            color: c.accent,
-                        },
-                        ..Default::default()
-                    }),
-                );
-            }
-            list = list.push(Space::new().height(Fill));
-        }
-        list = list.push(pager(
-            page,
-            accounts.len(),
-            PAGE_SIZE,
-            Message::AccountsPage,
-            c,
-        ));
-        let inspector = match self
-            .inspected
-            .as_ref()
-            .and_then(|id| s.accounts.iter().find(|a| &a.account.id == id))
-        {
-            Some(a) => self.account_detail(a, c),
-            None => {
-                let fire: Element<'_, Message> = if s.burn() > 0. {
-                    shader(flame::Flame {
-                        time: self.elapsed,
-                        intensity: (s.burn() / 25000.).min(1.) as f32,
-                    })
-                    .width(Fill)
-                    .height(90)
-                    .into()
-                } else {
-                    container(text("No recent token activity").size(12).color(c.muted))
-                        .center_x(Fill)
-                        .center_y(90)
-                        .into()
-                };
-                panel(
-                    column![
-                        text(if s.policy.paused {
-                            "Routing paused"
-                        } else if ready == 0 {
-                            "Waiting for capacity"
-                        } else {
-                            "Ready for the next turn"
-                        })
-                        .size(20),
-                        text("Select an account to see its allowances and actions.")
-                            .size(13)
-                            .color(c.muted),
-                        Space::new().height(Fill),
-                        text("TOKEN BURN / MIN").size(11).color(c.muted),
-                        text(format!("{:.1}k", s.burn() / 1000.))
-                            .size(36)
-                            .font(Font::MONOSPACE),
-                        container(fire).style(|_| container::Style {
-                            background: Some(iced::Color::from_rgb8(17, 21, 27).into()),
-                            border: iced::Border {
-                                radius: 8.into(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }),
-                        text("5-minute average · local usage")
-                            .size(11)
-                            .color(c.muted),
-                        checkbox(self.motion)
-                            .label("Animate fire")
-                            .on_toggle(Message::Motion),
-                        text(format!(
-                            "{} running sessions",
-                            s.accounts.iter().map(|a| a.sessions).sum::<usize>()
-                        ))
-                        .size(12)
-                        .color(c.muted)
-                    ]
-                    .spacing(12),
-                    c,
-                )
-                .height(Fill)
-                .into()
-            }
-        };
-        row![
-            panel(list, c).height(Fill),
-            container(inspector).width(316).height(Fill)
-        ]
-        .spacing(14)
-        .height(Fill)
-        .into()
-    }
-    fn account_detail<'a>(&'a self, a: &'a AccountView, c: Colors) -> Element<'a, Message> {
+    pub(super) fn account_detail<'a>(
+        &'a self,
+        a: &'a AccountView,
+        c: Colors,
+    ) -> Element<'a, Message> {
         let mut body = column![
             row![
                 container(hint(compact(&a.account.id, 24), &a.account.id, c)).width(Fill),

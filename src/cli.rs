@@ -18,6 +18,8 @@ pub struct Cli {
 }
 #[derive(Subcommand, Clone)]
 pub enum Commands {
+    /// Read OpenRouter key spend, balance and model catalog; never performs inference.
+    OpenrouterStatus,
     /// Read Crew account and live usage metadata without invoking providers or changing Crew.
     CrewStatus {
         #[arg(long)]
@@ -133,6 +135,18 @@ pub async fn run(cli: Cli) -> std::process::ExitCode {
     }
 }
 async fn execute(cli: Cli) -> Result<u8> {
+    if matches!(cli.command, Commands::OpenrouterStatus) {
+        let locations = crate::crew::Locations::system()?;
+        let account = crate::openrouter::refresh(locations.home.clone(), Default::default()).await;
+        let activity = crate::openrouter::activity(&locations, now_ms());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"account": account, "activity": activity})
+            )?
+        );
+        return Ok(0);
+    }
     if let Commands::CrewStatus { crew_dir, watch } = &cli.command {
         let (home, config) = discovery::locations()?;
         let locations = crate::crew::Locations::new(home, crew_dir.clone().unwrap_or(config));
@@ -175,7 +189,7 @@ async fn execute(cli: Cli) -> Result<u8> {
         None => profiles::default_data_dir()?,
     })?;
     match cli.command {
-        Commands::CrewStatus { .. } => unreachable!(),
+        Commands::CrewStatus { .. } | Commands::OpenrouterStatus => unreachable!(),
         Commands::Budget { account, tokens } => {
             store.set_budget(&account, tokens)?;
             println!("Daily budget saved. Refresh before automatic routing.");

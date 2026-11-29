@@ -12,10 +12,9 @@ use trogdor::{analytics::Metrics, crew};
 pub enum Detail {
     #[default]
     Usage,
-    Limits,
     Routing,
 }
-fn amount(n: u64) -> String {
+pub(super) fn amount(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.2}m", n as f64 / 1_000_000.)
     } else if n >= 1000 {
@@ -24,10 +23,10 @@ fn amount(n: u64) -> String {
         n.to_string()
     }
 }
-fn rate(n: f64) -> String {
+pub(super) fn rate(n: f64) -> String {
     amount(n.max(0.).round() as u64)
 }
-fn age(at: i64, now: i64) -> String {
+pub(super) fn age(at: i64, now: i64) -> String {
     if at <= 0 {
         "Not observed".into()
     } else {
@@ -41,7 +40,7 @@ fn age(at: i64, now: i64) -> String {
         }
     }
 }
-fn reset(at: Option<i64>, now: i64) -> String {
+pub(super) fn reset(at: Option<i64>, now: i64) -> String {
     match at {
         None => "Reset not reported".into(),
         Some(t) if t <= now => "Reset due · awaiting Crew".into(),
@@ -75,7 +74,7 @@ fn metric<'a>(label: &str, value: String, caption: String, c: Colors) -> Element
     .width(Fill)
     .into()
 }
-fn bars<'a>(values: &[u64], height: f32, c: Colors, unit: &str) -> Element<'a, Message> {
+pub(super) fn bars<'a>(values: &[u64], height: f32, c: Colors, unit: &str) -> Element<'a, Message> {
     let max = values.iter().copied().max().unwrap_or(0).max(1);
     let mut chart = row![]
         .spacing(if values.len() > 10 { 2 } else { 8 })
@@ -114,7 +113,7 @@ impl App {
         let c = appearance::colors(self.theme);
         let now = now_ms();
         let snap = self.crew_snapshot.as_ref();
-        let status = if self.polling {
+        let _status = if self.polling {
             "Reading sources…".into()
         } else {
             snap.map(|s| {
@@ -134,7 +133,7 @@ impl App {
             ]
             .spacing(0),
             Space::new().width(Fill),
-            text(status).size(12).color(c.muted),
+            self.crew_mode_toggle(),
             pick_list(DesktopTheme::ALL, Some(self.theme), Message::Appearance)
                 .width(132)
                 .padding(11),
@@ -172,17 +171,21 @@ impl App {
         if let Some(s) = snap {
             providers.extend(s.providers.iter().map(|p| p.harness.clone()));
         }
-        nav = nav.push(Space::new().width(Fill)).push(
-            pick_list(
-                providers,
-                Some(self.usage_provider.clone()),
-                Message::UsageProvider,
-            )
-            .width(170)
-            .padding(11),
-        );
+        if self.page != Page::Accounts {
+            nav = nav.push(Space::new().width(Fill)).push(
+                pick_list(
+                    providers,
+                    Some(self.usage_provider.clone()),
+                    Message::UsageProvider,
+                )
+                .width(170)
+                .padding(11),
+            );
+        }
         let content = if self.page == Page::Settings {
             self.settings_view()
+        } else if self.page == Page::Accounts {
+            self.account_tiles(c)
         } else if self.page == Page::Routing {
             self.crew_routing(snap, c)
         } else {
@@ -190,7 +193,7 @@ impl App {
                 Some(s) => match self.page {
                     Page::Settings => self.settings_view(),
                     Page::Usage => self.usage_view(s, c),
-                    Page::Accounts => self.crew_accounts(s, c),
+                    Page::Accounts => self.account_tiles(c),
                     Page::Routing | Page::Conversation => self.crew_routing(Some(s), c),
                     Page::Activity => self.crew_activity(s, c),
                 },
@@ -469,7 +472,7 @@ impl App {
             if m.top_models.is_empty() {
                 detail = detail.push(text("No model usage reported").size(12).color(c.muted));
             } else {
-                for model in &m.top_models {
+                for model in m.top_models.iter().take(4) {
                     detail = detail.push(
                         row![
                             hint(compact(&model.model, 23), &model.model, c),
@@ -525,309 +528,6 @@ impl App {
             .color(c.muted),
         )
         .into()
-    }
-    fn crew_accounts<'a>(&'a self, s: &'a crew::Snapshot, c: Colors) -> Element<'a, Message> {
-        let mut rows: Vec<_> = s
-            .accounts
-            .iter()
-            .filter(|a| self.usage_provider == "All providers" || a.harness == self.usage_provider)
-            .collect();
-        rows.sort_by(|a, b| {
-            b.metrics
-                .velocity
-                .total_cmp(&a.metrics.velocity)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        let peak = rows
-            .iter()
-            .map(|a| a.metrics.velocity)
-            .fold(1.0_f64, f64::max);
-        let range = page_range(self.account_page, rows.len(), 4);
-        let page = range.start / 4;
-        let mut list = column![
-            row![
-                text("Accounts").size(22),
-                Space::new().width(Fill),
-                text(format!("{} observed", rows.len()))
-                    .size(12)
-                    .color(c.muted)
-            ],
-            row![
-                text("ACCOUNT / SOURCE").size(10).width(Fill),
-                text("VELOCITY").size(10).width(80),
-                text("24H USE").size(10).width(65)
-            ]
-            .spacing(8)
-        ]
-        .spacing(8);
-        for a in rows.iter().skip(range.start).take(range.len()) {
-            let active = self.inspected.as_deref() == Some(&a.key);
-            let row = row![
-                column![
-                    hint(compact(&a.label, 32), format!("{} · {}", a.label, a.id), c),
-                    text(format!("{} · {}", a.harness, a.coverage))
-                        .size(10)
-                        .color(c.muted)
-                ]
-                .spacing(4)
-                .width(Fill),
-                column![
-                    text(if s.fresh(now_ms()) && a.metrics.last_activity.is_some() {
-                        rate(a.metrics.velocity)
-                    } else {
-                        "—".into()
-                    })
-                    .size(16)
-                    .font(Font::MONOSPACE),
-                    text("tok/min").size(10).color(c.muted)
-                ]
-                .width(80),
-                column![
-                    text(if a.metrics.last_activity.is_some() {
-                        amount(a.metrics.tokens_24h)
-                    } else {
-                        "—".into()
-                    })
-                    .size(14),
-                    text(if a.active { "Crew active" } else { &a.health })
-                        .size(9)
-                        .color(c.muted)
-                ]
-                .width(65)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-            list = list.push(
-                button(
-                    column![
-                        row,
-                        progress_bar(0.0..=peak as f32, a.metrics.velocity as f32).girth(4)
-                    ]
-                    .spacing(6),
-                )
-                .padding(10)
-                .width(Fill)
-                .height(70)
-                .style(move |t, s| {
-                    if active {
-                        primary(t, s)
-                    } else {
-                        secondary(t, s)
-                    }
-                })
-                .on_press(Message::Inspect(a.key.clone())),
-            );
-        }
-        if rows.is_empty() {
-            list = list.push(
-                text(
-                    "No accounts reported for this provider. Configure them in Crew, then refresh.",
-                )
-                .color(c.muted),
-            );
-        }
-        list = list
-            .push(Space::new().height(Fill))
-            .push(super::views::pager_for_monitor(
-                page,
-                rows.len(),
-                4,
-                Message::AccountsPage,
-                c,
-            ));
-        let inspector = if let Some(a) = s
-            .accounts
-            .iter()
-            .find(|a| Some(a.key.as_str()) == self.inspected.as_deref())
-        {
-            self.crew_inspector(a, c)
-        } else {
-            let mut col = column![
-                text("Provider activity").size(20),
-                text("Select an account for limits, reset times and routing details.")
-                    .size(12)
-                    .color(c.muted)
-            ]
-            .spacing(8);
-            let mut providers: Vec<_> = s
-                .providers
-                .iter()
-                .filter(|p| {
-                    self.usage_provider == "All providers" || p.harness == self.usage_provider
-                })
-                .collect();
-            providers.sort_by(|a, b| b.metrics.velocity.total_cmp(&a.metrics.velocity));
-            let peak = providers
-                .iter()
-                .map(|p| p.metrics.velocity)
-                .fold(1.0_f64, f64::max);
-            for p in providers.into_iter().take(8) {
-                col = col.push(
-                    column![
-                        row![
-                            text(&p.harness).width(Fill).size(13),
-                            text(if s.fresh(now_ms()) && p.metrics.last_activity.is_some() {
-                                format!("{} /min", rate(p.metrics.velocity))
-                            } else {
-                                "—".into()
-                            })
-                            .size(13)
-                        ]
-                        .spacing(8),
-                        progress_bar(0.0..=peak as f32, p.metrics.velocity as f32).girth(4)
-                    ]
-                    .spacing(4),
-                );
-            }
-            col = col.push(Space::new().height(Fill)).push(
-                text(
-                    "Crew remains the only routing engine. No accounts or credentials were copied.",
-                )
-                .size(12)
-                .color(c.muted),
-            );
-            panel(col, c).width(316).height(Fill).into()
-        };
-        row![panel(list, c).height(Fill), inspector]
-            .spacing(14)
-            .height(Fill)
-            .into()
-    }
-    fn crew_inspector<'a>(&'a self, a: &'a crew::Account, c: Colors) -> Element<'a, Message> {
-        let mut tabs = row![].spacing(4);
-        for (d, label) in [
-            (Detail::Usage, "Usage"),
-            (Detail::Limits, "Limits"),
-            (Detail::Routing, "Details"),
-        ] {
-            let active = d == self.usage_detail;
-            tabs = tabs.push(
-                button(label)
-                    .padding([10, 12])
-                    .style(move |t, s| {
-                        if active {
-                            primary(t, s)
-                        } else {
-                            secondary(t, s)
-                        }
-                    })
-                    .on_press(Message::UsageDetail(d)),
-            );
-        }
-        let mut col = column![
-            hint(compact(&a.label, 26), &a.label, c),
-            text(format!("{} · {}", a.harness, a.health))
-                .size(12)
-                .color(c.muted),
-            tabs
-        ]
-        .spacing(12);
-        match self.usage_detail {
-            Detail::Usage => {
-                let m = &a.metrics;
-                col = col
-                    .push(row![
-                        metric("Pace", rate(m.velocity), "tokens / minute".into(), c),
-                        metric(
-                            "24h use",
-                            amount(m.tokens_24h),
-                            change(m.tokens_24h, m.previous_24h),
-                            c
-                        )
-                    ])
-                    .push(text("Seven-day burn").size(12))
-                    .push(bars(&m.daily_burn, 50., c, "days"))
-                    .push(
-                        button("Explore account trends")
-                            .padding(12)
-                            .width(Fill)
-                            .style(secondary)
-                            .on_press(Message::UsageAccount(a.key.clone())),
-                    );
-            }
-            Detail::Limits => {
-                if let Some(plan) = &a.plan_type {
-                    col = col.push(text(format!("Plan · {plan}")).size(12));
-                }
-                if !a.vendor_source.is_empty() {
-                    col = col.push(text(&a.vendor_source).size(11).color(c.muted));
-                }
-                if a.limits.is_empty() {
-                    col = col
-                        .push(
-                            text("Full provider windows are not published in Crew’s ledger.")
-                                .size(13),
-                        )
-                        .push(text("Crew-reported aggregate").size(12).color(c.muted));
-                    if let Some(p) = a.cached_quota {
-                        col = col
-                            .push(text(format!("{p:.1}% used · cached")).size(24))
-                            .push(progress_bar(0.0..=100., p as f32).girth(7))
-                            .push(text(reset(a.reset_at, now_ms())).size(12));
-                    } else {
-                        col = col.push(text("Allowance unavailable").size(20));
-                    }
-                } else {
-                    let range = page_range(self.limits_page, a.limits.len(), 2);
-                    for limit in a.limits.iter().skip(range.start).take(range.len()) {
-                        col = col
-                            .push(
-                                text(format!("{} · {:.1}%", limit.label, limit.used_pct)).size(13),
-                            )
-                            .push(progress_bar(0.0..=100., limit.used_pct as f32).girth(7))
-                            .push(
-                                text(format!(
-                                    "{} · {}observed {}",
-                                    reset(limit.reset_at, now_ms()),
-                                    if now_ms() - limit.observed_at > 45_000 {
-                                        "stale · "
-                                    } else {
-                                        ""
-                                    },
-                                    age(limit.observed_at, now_ms())
-                                ))
-                                .size(10)
-                                .color(c.muted),
-                            );
-                    }
-                }
-                if a.limits.len() > 2 {
-                    let page = self.limits_page.min(a.limits.len().div_ceil(2) - 1);
-                    col = col.push(
-                        row![
-                            button("Previous")
-                                .padding(10)
-                                .style(secondary)
-                                .on_press_maybe(
-                                    (page > 0)
-                                        .then_some(Message::LimitsPage(page.saturating_sub(1)))
-                                ),
-                            text(format!("{} / {}", page + 1, a.limits.len().div_ceil(2))).size(12),
-                            button("Next").padding(10).style(secondary).on_press_maybe(
-                                ((page + 1) * 2 < a.limits.len())
-                                    .then_some(Message::LimitsPage(page + 1))
-                            )
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    );
-                }
-                col=col.push(text("Token runway: unavailable without a published capacity. Quota percentage is not a token budget.").size(12).color(c.muted));
-            }
-            Detail::Routing => {
-                col=col.push(text(format!("Crew owns routing · {} live sessions",a.active_sessions)).size(17)).push(text(format!("Strategy: {}",a.strategy.replace('_'," "))).size(13)).push(text(if a.active{"Active account alias"}else{"No active alias confirmed"}).size(12)).push(text(format!("Crew recorded {} tokens",amount(a.crew_tokens))).size(13)).push(text(format!("Crew API-value estimate: {}",a.estimated_api_usd.map_or("Not reported".into(),|v|format!("${v:.2}")))).size(12)).push(text("Estimate from Crew, not a bill. Source period and model pricing follow Crew’s collector.").size(11).color(c.muted));
-            }
-        }
-        col = col.push(Space::new().height(Fill)).push(
-            text(format!(
-                "{} · Crew updated {}",
-                a.coverage,
-                age(a.updated_at, now_ms())
-            ))
-            .size(11)
-            .color(c.muted),
-        );
-        panel(col, c).width(316).height(Fill).into()
     }
     fn crew_routing<'a>(
         &'a self,

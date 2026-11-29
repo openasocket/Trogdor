@@ -163,7 +163,7 @@ impl Metrics {
         m.sessions_5h = sessions.len();
         m.top_models = models.into_values().collect();
         m.top_models.sort_by_key(|x| std::cmp::Reverse(x.tokens));
-        m.top_models.truncate(4);
+
         m
     }
     pub fn cache_hit(&self) -> Option<f64> {

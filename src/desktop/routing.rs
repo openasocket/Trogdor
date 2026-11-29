@@ -1,7 +1,7 @@
 use super::*;
 use iced::{
     Fill,
-    widget::{checkbox, column, text},
+    widget::{column, text, toggler},
 };
 use std::sync::{Arc, Mutex};
 use trogdor::crew::{Availability, Locations};
@@ -137,13 +137,28 @@ impl App {
             || self.budget_edit.is_some()
             || self.args.demo
     }
-    pub(super) fn routing_controls(&self, compact: bool) -> Element<'_, Message> {
-        let c = appearance::colors(self.theme);
+    pub(super) fn crew_mode_toggle(&self) -> Element<'_, Message> {
         let crew = self.routing_mode() == RoutingMode::Crew;
-        let mut toggle = checkbox(crew).label("Use Crew routing for Trogdor");
+        let mut toggle = toggler(crew)
+            .label(if self.routing_target.is_some() {
+                "Changing mode…"
+            } else if crew {
+                "Crew mode ON"
+            } else {
+                "Crew mode OFF"
+            })
+            .size(22)
+            .text_size(12)
+            .spacing(8);
         if !self.routing_locked() && (crew || self.crew_availability.detected) {
             toggle = toggle.on_toggle(Message::UseCrewRouting);
         }
+        toggle.into()
+    }
+    pub(super) fn routing_controls(&self, compact: bool) -> Element<'_, Message> {
+        let c = appearance::colors(self.theme);
+        let crew = self.routing_mode() == RoutingMode::Crew;
+        let toggle = self.crew_mode_toggle();
         let mut controls = column![
             text("Routing engine").size(20),
             text(self.routing_header()).size(15).color(c.accent),

@@ -162,7 +162,6 @@ pub fn hint<'a, M: 'a>(
     )
     .into()
 }
-pub const PAGE_SIZE: usize = 5;
 pub fn page_range(page: usize, len: usize, size: usize) -> std::ops::Range<usize> {
     let page = page.min(len.saturating_sub(1) / size);
     let start = page * size;

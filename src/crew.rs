@@ -242,13 +242,13 @@ fn no_links(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-struct PrivateLedger {
-    connection: Connection,
+pub(crate) struct PrivateLedger {
+    pub(crate) connection: Connection,
     _directory: tempfile::TempDir,
 }
 /// SQLite may write its shared-memory sidecar even for READ_ONLY connections. Work on a
 /// stable private copy of db + WAL instead; never open the source with SQLite.
-fn connect(path: &Path) -> Result<PrivateLedger> {
+pub(crate) fn connect(path: &Path) -> Result<PrivateLedger> {
     no_links(path)?;
     let wal = PathBuf::from(format!("{}-wal", path.display()));
     for suffix in ["-wal", "-shm", "-journal"] {

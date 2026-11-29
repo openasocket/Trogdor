@@ -4,7 +4,7 @@ A desktop usage monitor for AI command-line accounts, with optional standalone r
 
 The desktop uses one Rust/Iced process for its window, monitoring and bundled music. Closing it stops its monitor and soundtrack. Native CLI sessions remain separate processes.
 
-This is a **developer preview**. On first launch, detected Crew is the default routing owner. **Use Crew routing for Trogdor** in Routing or Settings switches between Crew compatibility and Trogdor standalone, and saves the choice. Standalone mode enables private account setup, imports and routing for new CLI launches or managed conversation turns. Managed conversations preserve context across accounts and approved providers. Existing processes stay pinned; ambiguous failed work is never automatically replayed.
+This is a **developer preview**. On first launch, detected Crew is the default routing owner. **Crew mode ON/OFF** in the header, Routing or Settings switches between Crew compatibility and Trogdor standalone, and saves the choice. Standalone mode enables private account setup, imports and routing for new CLI launches or managed conversation turns. Managed conversations preserve context across accounts and approved providers. Existing processes stay pinned; ambiguous failed work is never automatically replayed.
 
 ## Run the desktop
 
@@ -17,7 +17,7 @@ cargo run --features desktop --bin trogdor-desktop
 
 Linux builds need the X11/Wayland development libraries listed in `.github/workflows/ci.yml`. Windows provider launching currently requires native `codex.exe` / `claude.exe` executables on PATH; npm `.cmd` shims are deliberately not executed through a shell. The desktop executable also accepts CLI subcommands; no sibling executable is required. The separate `trogdor` CLI remains available for terminal-only installations.
 
-In standalone mode, an empty store opens a three-step setup wizard: discover/import accounts, create profiles and sign in, then choose provider order and routing thresholds. **Setup / import** reopens it. The app also lets you inspect allowances and burn, edit daily budgets, pause accounts, and start/stop the monitor. Native sign-in currently happens in your terminal. Successful profile creation alone does not enable automatic routing.
+The app opens on Accounts. In standalone mode, **Setup / import** opens a three-step wizard: discover/import accounts, create profiles and sign in, then choose provider order and routing thresholds. The app also lets you inspect allowances and burn, edit daily budgets, pause accounts, and start/stop the monitor. Native sign-in currently happens in your terminal. Successful profile creation alone does not enable automatic routing.
 
 ## Crew compatibility and live usage
 
@@ -39,13 +39,23 @@ CLI mutations still require `--standalone` on Crew systems, independent of the U
 
 Crew detection checks its config/desktop ledgers and registry metadata before starting any private monitor. Trogdor reads private snapshots of both ledgers and the original Codex, Claude, Grok, Antigravity and Gemini usage files. Known Crew shared-log links are resolved within approved roots. Accounts for all eight Crew harness types remain visible; OpenCode, Pi and Copilot currently have ledger-only coverage, matching Crew’s collector.
 
-**Usage** provides account/provider filters, a 60-minute burn chart, seven daily buckets, prior-period comparisons, token composition, cache hit/savings, model totals and clearly labeled API-equivalent estimates. **Accounts** ranks usage with velocity bars and exposes per-account trends, quota freshness, reset times and Crew state. **Routing** and **Handoffs** observe Crew’s existing decisions. Shared usage without confirmed ownership stays at provider level, counted once.
+**Usage** provides account/provider filters, a 60-minute burn chart, seven daily buckets, prior-period comparisons, token composition, cache hit/savings, model totals and clearly labeled API-equivalent estimates. **Accounts** puts Crew and private Trogdor accounts on one searchable, paged grid. Each tile has basic usage and a small graph; clicking it expands Usage, Limits, Models and Details on the same page. Both inventories remain visible in either routing mode. **Routing** and **Handoffs** observe Crew’s existing decisions. Shared usage without confirmed ownership stays at provider level, counted once.
+
+**OpenRouter** appears first in Accounts. Trogdor reads the existing Crew/environment
+credential for current-key spend, account credit balance, limits and a searchable
+model catalog with prices and context lengths. Metadata refreshes every minute;
+live spend intervals appear after two successful observations. Historical model
+analytics requires OpenRouter management access; otherwise only published Crew
+attempts can supply model history. The UI labels missing permissions, stale data,
+credential source and the difference between available models and measured use.
+No inference requests or credential writes are made by this observer.
 
 Reads run every five seconds off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. The ledger provides aggregate quota; detailed vendor windows are available from account-owned Codex logs or an optional Crew telemetry export. The current Crew build does not publish that export; [parity status](docs/crew-parity.md) describes the remaining integration. Trogdor does not launch competing vendor probes in compatibility mode.
 
 ```sh
 target/debug/trogdor-desktop crew-status
 target/debug/trogdor-desktop crew-status --watch
+target/debug/trogdor-desktop openrouter-status
 target/debug/trogdor-desktop --standalone
 ```
 
