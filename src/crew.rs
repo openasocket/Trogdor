@@ -270,10 +270,10 @@ impl Snapshot {
             self.providers
                 .iter()
                 .filter(|p| p.metrics.fresh(now))
-                .map(|p| p.metrics.velocity)
+                .map(|p| crate::analytics::finite_non_neg(p.metrics.velocity))
                 .sum()
         } else if self.fresh(now) && self.metrics.fresh(now) {
-            self.metrics.velocity
+            crate::analytics::finite_non_neg(self.metrics.velocity)
         } else {
             0.
         }

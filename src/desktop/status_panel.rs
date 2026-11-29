@@ -39,6 +39,17 @@ enum Paint {
         line: Color,
         percent: Option<f64>,
     },
+    StackedBar {
+        segments: Vec<(Color, f64)>,
+        track: Color,
+        line: Color,
+    },
+    RankBar {
+        ink: Color,
+        track: Color,
+        line: Color,
+        ratio: Option<f64>,
+    },
 }
 #[derive(Clone)]
 enum Focus {
@@ -53,6 +64,7 @@ struct Panel {
     root: Retained<NSView>,
     scroll: Retained<NSScrollView>,
     buttons: Vec<Retained<NSButton>>,
+    button_keys: BTreeMap<isize, String>,
     model: Dashboard,
     page: usize,
     height: f64,
@@ -80,7 +92,13 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 }
 fn clean(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control() || *c == '\n')
+        .filter(|c| {
+            (!c.is_control() || *c == '\n')
+                && !matches!(
+                    *c,
+                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+                )
+        })
         .take(1024)
         .collect()
 }
@@ -125,18 +143,80 @@ extern "C" fn draw(view: *mut AnyObject, _: Sel, _: NSRect) {
                 let bounds = (&*(address as *const NSView)).bounds();
                 let w = bounds.size.width;
                 let h = bounds.size.height;
+                if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+                    return;
+                }
                 match paint {
                     Paint::Surface(c, radius) => fill(bounds, *c, *radius),
                     Paint::Gauge { ink, line, percent } => {
                         fill(bounds, *line, 4.);
                         if let Some(p) = percent {
                             if *p > 0. {
-                                fill(rect(0., 0., w * p / 100., h), *ink, 4.);
+                                fill(rect(0., 0., (w * p / 100.).min(w), h), *ink, 4.);
                             }
                         } else {
                             // Unknown is a dashed track, never a numeric zero/full gauge.
                             for x in (0..w as usize).step_by(12) {
                                 fill(rect(x as f64, h / 2. - 1., 6., 2.), *ink, 0.);
+                            }
+                        }
+                    }
+                    Paint::StackedBar {
+                        segments,
+                        track,
+                        line,
+                    } => {
+                        fill(bounds, *track, h / 2.);
+                        let valid: Vec<(Color, f64)> = segments
+                            .iter()
+                            .copied()
+                            .filter(|(_, s)| s.is_finite() && *s > 0.)
+                            .collect();
+                        let max_s = valid.iter().map(|(_, s)| *s).fold(0., f64::max);
+                        let scaled_sum: f64 = if max_s > 0. {
+                            valid.iter().map(|(_, s)| *s / max_s).sum()
+                        } else {
+                            0.
+                        };
+                        if !scaled_sum.is_finite() || scaled_sum <= 0. {
+                            for x in (4..w as usize).step_by(12) {
+                                fill(rect(x as f64, h / 2. - 1., 6., 2.), *line, 0.);
+                            }
+                        } else {
+                            let gap = if valid.len() > 1 { 2. } else { 0. };
+                            let usable = (w - gap * (valid.len().saturating_sub(1)) as f64).max(1.);
+                            let mut x = 0.;
+                            for (i, (col, share)) in valid.iter().enumerate() {
+                                let ratio = (*share / max_s) / scaled_sum;
+                                let seg_w = if i + 1 == valid.len() {
+                                    (w - x).max(0.)
+                                } else {
+                                    (usable * ratio).max(6.).min((w - x).max(0.))
+                                };
+                                if seg_w > 0. {
+                                    fill(rect(x, 0., seg_w, h), *col, (h * 0.4).min(seg_w / 2.));
+                                    x += seg_w + gap;
+                                }
+                            }
+                        }
+                    }
+                    Paint::RankBar {
+                        ink,
+                        track,
+                        line,
+                        ratio,
+                    } => {
+                        fill(bounds, *track, h / 2.);
+                        if let Some(r) = ratio.filter(|v| v.is_finite() && *v >= 0.) {
+                            let fw = (w * r.clamp(0., 1.))
+                                .max(if r > 0. { 4. } else { 0. })
+                                .min(w);
+                            if fw > 0. {
+                                fill(rect(0., 0., fw, h), *ink, (h / 2.).min(fw / 2.));
+                            }
+                        } else {
+                            for x in (4..w as usize).step_by(12) {
+                                fill(rect(x as f64, h / 2. - 1., 6., 2.), *line, 0.);
                             }
                         }
                     }
@@ -204,7 +284,7 @@ fn view(frame: NSRect, paint: Option<Paint>, main: MainThreadMarker) -> Retained
         v
     }
 }
-fn label(
+fn make_label(
     parent: &NSView,
     text: &str,
     frame: NSRect,
@@ -212,7 +292,7 @@ fn label(
     bold: bool,
     ink: Color,
     main: MainThreadMarker,
-) {
+) -> Retained<NSTextField> {
     unsafe {
         let text = NSString::from_str(&clean(text));
         let field = NSTextField::labelWithString(&text, main);
@@ -232,7 +312,32 @@ fn label(
         });
         field.setToolTip(Some(&text));
         parent.addSubview(&field);
+        field
     }
+}
+fn label(
+    parent: &NSView,
+    text: &str,
+    frame: NSRect,
+    size: f64,
+    bold: bool,
+    ink: Color,
+    main: MainThreadMarker,
+) {
+    let _ = make_label(parent, text, frame, size, bold, ink, main);
+}
+fn label_right(
+    parent: &NSView,
+    text: &str,
+    frame: NSRect,
+    size: f64,
+    bold: bool,
+    ink: Color,
+    main: MainThreadMarker,
+) {
+    let field = make_label(parent, text, frame, size, bold, ink, main);
+    // AppKit NSTextAlignmentRight = 2.
+    let _: () = unsafe { msg_send![&*field, setAlignment: 2isize] };
 }
 fn button(
     parent: &NSView,
@@ -388,10 +493,18 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
         c.muted,
         main,
     );
+    let next_lines = panel.model.next.lines().count().clamp(1, 3) as f64;
+    let next_h = if next_lines <= 1. {
+        20.
+    } else if next_lines <= 2. {
+        36.
+    } else {
+        54.
+    };
     label(
         &root,
         &panel.model.next,
-        rect(20., 121., 440., 60.),
+        rect(20., 121., 440., next_h),
         12.,
         false,
         c.ink,
@@ -405,9 +518,13 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
         &panel.target,
         main,
     )];
-    let scroll = unsafe {
-        NSScrollView::initWithFrame(main.alloc(), rect(12., 186., 456., panel.height - 276.))
-    };
+    let mut button_keys = BTreeMap::new();
+    let paged = panel.model.accounts.len() > PAGE_SIZE;
+    let footer_h = if paged { 90. } else { 54. };
+    let scroll_y = 121. + next_h + 8.;
+    let scroll_h = (panel.height - scroll_y - footer_h).max(40.);
+    let scroll =
+        unsafe { NSScrollView::initWithFrame(main.alloc(), rect(12., scroll_y, 456., scroll_h)) };
     unsafe {
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(false);
@@ -415,6 +532,188 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     }
     let document = view(rect(0., 0., 438., 0.), None, main);
     let mut y = 6.;
+    if panel.page == 0 && !panel.model.accounts.is_empty() {
+        let burn = &panel.model.burn_breakdown;
+        let acct_rows = burn.accounts.len().min(6);
+        let burn_height = 108.
+            + if burn.providers.is_empty() { 0. } else { 22. }
+            + if acct_rows == 0 {
+                26.
+            } else {
+                20. + acct_rows as f64 * 24.
+            };
+        let burn_card = view(
+            rect(6., y, 424., burn_height),
+            Some(Paint::Surface(c.surface, 10.)),
+            main,
+        );
+        label(
+            &burn_card,
+            "AGGREGATE TOKEN BURN",
+            rect(12., 10., 230., 15.),
+            10.,
+            true,
+            c.muted,
+            main,
+        );
+        label_right(
+            &burn_card,
+            &burn.status_pill,
+            rect(246., 10., 166., 15.),
+            10.,
+            true,
+            if burn.mode == crate::projections::BurnAttributionMode::LivePace {
+                c.accent
+            } else {
+                c.muted
+            },
+            main,
+        );
+        label(
+            &burn_card,
+            &burn.headline,
+            rect(12., 26., 400., 24.),
+            17.,
+            true,
+            c.ink,
+            main,
+        );
+        label(
+            &burn_card,
+            &burn.provider_heading,
+            rect(12., 54., 400., 15.),
+            10.,
+            true,
+            c.muted,
+            main,
+        );
+        let segs: Vec<(Color, f64)> = burn
+            .providers
+            .iter()
+            .map(|p| (appearance::provider_colors(&p.provider, c).accent, p.share))
+            .collect();
+        let prov_desc = if burn.providers.is_empty() {
+            "No provider token burn observed".into()
+        } else {
+            burn.providers
+                .iter()
+                .map(|p| format!("{} {:.0}%", p.label, p.share * 100.))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        graphic(
+            &burn_card,
+            rect(12., 72., 400., 10.),
+            Paint::StackedBar {
+                segments: segs,
+                track: c.raised,
+                line: c.line,
+            },
+            &prov_desc,
+            main,
+        );
+        let mut by = 88.;
+        if !burn.providers.is_empty() {
+            let shown = burn.providers.len().min(4);
+            let col_w = 400. / shown as f64;
+            for (i, p) in burn.providers.iter().take(shown).enumerate() {
+                let pc = appearance::provider_colors(&p.provider, c).accent;
+                let px = 12. + i as f64 * col_w;
+                let dot = view(
+                    rect(px, by + 3., 8., 8.),
+                    Some(Paint::Surface(pc, 2.5)),
+                    main,
+                );
+                unsafe {
+                    burn_card.addSubview(&dot);
+                }
+                label(
+                    &burn_card,
+                    &format!("{} {:.0}%", p.label, p.share * 100.),
+                    rect(px + 12., by, (col_w - 14.).max(20.), 16.),
+                    10.,
+                    false,
+                    c.ink,
+                    main,
+                );
+            }
+            by += 22.;
+        }
+        label(
+            &burn_card,
+            &burn.account_heading,
+            rect(12., by, 400., 15.),
+            10.,
+            true,
+            c.muted,
+            main,
+        );
+        by += 18.;
+        if burn.accounts.is_empty() {
+            label(
+                &burn_card,
+                "No token burn recorded across monitored accounts yet.",
+                rect(12., by, 400., 18.),
+                11.,
+                false,
+                c.muted,
+                main,
+            );
+        } else {
+            for row in burn.accounts.iter().take(6) {
+                let pc = appearance::provider_colors(&row.provider, c).accent;
+                let dot = view(
+                    rect(12., by + 6., 7., 7.),
+                    Some(Paint::Surface(if row.live { pc } else { c.muted }, 3.5)),
+                    main,
+                );
+                unsafe {
+                    burn_card.addSubview(&dot);
+                }
+                label(
+                    &burn_card,
+                    &appearance::compact(&row.label, 18),
+                    rect(24., by + 1., 122., 18.),
+                    11.,
+                    row.live,
+                    c.ink,
+                    main,
+                );
+                graphic(
+                    &burn_card,
+                    rect(150., by + 6., 162., 7.),
+                    Paint::RankBar {
+                        ink: pc,
+                        track: c.raised,
+                        line: c.line,
+                        ratio: Some(row.bar_ratio),
+                    },
+                    &format!(
+                        "{} ({}) · {} ({:.0}%)",
+                        row.label,
+                        appearance::provider_name(&row.provider),
+                        row.rate_label,
+                        row.share * 100.
+                    ),
+                    main,
+                );
+                label_right(
+                    &burn_card,
+                    &format!("{} · {:.0}%", row.rate_label, row.share * 100.),
+                    rect(316., by + 1., 96., 18.),
+                    10.,
+                    row.live,
+                    if row.live { c.ink } else { c.muted },
+                    main,
+                );
+                by += 24.;
+            }
+        }
+        unsafe {
+            document.addSubview(&burn_card);
+        }
+        y += burn_height + 10.;
+    }
     for (index, a) in panel
         .model
         .accounts
@@ -425,7 +724,7 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     {
         let colors = appearance::provider_colors(&a.provider, c);
         let rows = a.gauges.len().min(4).div_ceil(2);
-        let height = 186. + rows as f64 * 58.;
+        let height = 196. + rows as f64 * 58.;
         let card = view(
             rect(6., y, 424., height),
             Some(Paint::Surface(colors.surface, 10.)),
@@ -446,7 +745,13 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
                 "{} · {}{}",
                 appearance::provider_name(&a.provider),
                 a.owner,
-                if a.active { " · ACTIVE" } else { "" }
+                if a.burning {
+                    format!(" · BURNING {}", a.live_rate)
+                } else if a.active {
+                    " · ACTIVE".into()
+                } else {
+                    String::new()
+                }
             ),
             rect(12., 34., 400., 18.),
             11.,
@@ -566,8 +871,8 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
                 } else {
                     "Last known · refresh needed"
                 },
-                rect(x, gy + 45., 196., 13.),
-                9.,
+                rect(x, gy + 45., 196., 14.),
+                10.,
                 false,
                 colors.muted,
                 main,
@@ -578,11 +883,13 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
         } else {
             "Open account details".into()
         };
+        let tag = 100 + index as isize;
+        button_keys.insert(tag, a.key.clone());
         buttons.push(button(
             &card,
             &title,
-            rect(10., height - 30., 404., 25.),
-            100 + index as isize,
+            rect(10., height - 33., 404., 25.),
+            tag,
             &panel.target,
             main,
         ));
@@ -635,39 +942,41 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
         ));
         scroll.reflectScrolledClipView(&clip);
     }
-    let previous = button(
-        &root,
-        "Previous",
-        rect(16., panel.height - 84., 90., 30.),
-        6,
-        &panel.target,
-        main,
-    );
-    let next = button(
-        &root,
-        "Next",
-        rect(374., panel.height - 84., 90., 30.),
-        7,
-        &panel.target,
-        main,
-    );
-    previous.setEnabled(panel.page > 0);
-    next.setEnabled(end < panel.model.accounts.len());
-    buttons.extend([previous, next]);
-    label(
-        &root,
-        &format!(
-            "Accounts {}–{} of {}",
-            if end == 0 { 0 } else { start + 1 },
-            end,
-            panel.model.accounts.len()
-        ),
-        rect(130., panel.height - 78., 240., 22.),
-        12.,
-        false,
-        c.muted,
-        main,
-    );
+    if paged {
+        let previous = button(
+            &root,
+            "Previous",
+            rect(16., panel.height - 84., 90., 30.),
+            6,
+            &panel.target,
+            main,
+        );
+        let next = button(
+            &root,
+            "Next",
+            rect(374., panel.height - 84., 90., 30.),
+            7,
+            &panel.target,
+            main,
+        );
+        previous.setEnabled(panel.page > 0);
+        next.setEnabled(end < panel.model.accounts.len());
+        buttons.extend([previous, next]);
+        label(
+            &root,
+            &format!(
+                "Accounts {}–{} of {}",
+                if end == 0 { 0 } else { start + 1 },
+                end,
+                panel.model.accounts.len()
+            ),
+            rect(130., panel.height - 78., 240., 22.),
+            12.,
+            false,
+            c.muted,
+            main,
+        );
+    }
     for (i, (title, tag)) in [
         ("All accounts", 1),
         ("Routing", 2),
@@ -711,8 +1020,12 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     panel.root = root;
     panel.scroll = scroll;
     panel.buttons = buttons;
+    panel.button_keys = button_keys;
 }
 extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    if sender.is_null() {
+        return;
+    }
     let address = sender as usize;
     let _ = std::panic::catch_unwind(|| {
         let sender = address as *mut AnyObject;
@@ -766,10 +1079,17 @@ extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
                 4 => Some(Action::Settings),
                 5 => Some(Action::Refresh),
                 n if n >= 100 => panel
-                    .model
-                    .accounts
-                    .get((n - 100) as usize)
-                    .map(|a| Action::Account(a.key.clone())),
+                    .button_keys
+                    .get(&n)
+                    .cloned()
+                    .or_else(|| {
+                        panel
+                            .model
+                            .accounts
+                            .get((n - 100) as usize)
+                            .map(|a| a.key.clone())
+                    })
+                    .map(Action::Account),
                 _ => None,
             };
             if let Some(action) = action {
@@ -802,6 +1122,13 @@ fn target() -> Retained<AnyObject> {
     });
     unsafe { msg_send_id![*class, new] }
 }
+pub(super) fn disable() {
+    if MainThreadMarker::new().is_some() {
+        PANEL.with(|state| {
+            state.borrow_mut().take();
+        });
+    }
+}
 pub(super) fn update(enabled: bool, model: &Dashboard, hidden: bool) {
     let Some(main) = MainThreadMarker::new() else {
         return;
@@ -814,12 +1141,16 @@ pub(super) fn update(enabled: bool, model: &Dashboard, hidden: bool) {
         }
         if let Some(panel) = state.as_mut() {
             if panel.model != *model {
-                // Keys, not display indices, survive an account insertion/removal.
-                let anchor = panel
-                    .model
-                    .accounts
-                    .get(panel.page * PAGE_SIZE)
-                    .map(|a| a.key.clone());
+                // Keep page 0 pinned so live burn sorting never hides the Aggregate Burn card.
+                let anchor = (panel.page > 0)
+                    .then(|| {
+                        panel
+                            .model
+                            .accounts
+                            .get(panel.page * PAGE_SIZE)
+                            .map(|a| a.key.clone())
+                    })
+                    .flatten();
                 panel.pending_focus = focused_control(panel);
                 panel.model = model.clone();
                 if let Some(i) = anchor.and_then(|k| model.accounts.iter().position(|a| a.key == k))
@@ -862,6 +1193,7 @@ pub(super) fn update(enabled: bool, model: &Dashboard, hidden: bool) {
                 root: view(rect(0., 0., WIDTH, height), None, main),
                 scroll: NSScrollView::new(main),
                 buttons: vec![],
+                button_keys: BTreeMap::new(),
                 model: model.clone(),
                 page: 0,
                 height,
@@ -989,6 +1321,8 @@ pub(crate) fn verify(model: &Dashboard, path: &Path) {
         }
         p.model.accounts.clear();
         p.model.sections.clear();
+        p.model.burn_breakdown.providers.clear();
+        p.model.burn_breakdown.accounts.clear();
         p.model.summary = "No accounts connected".into();
         p.model.next = "Open Accounts to connect a provider.".into();
         p.height = 560.;

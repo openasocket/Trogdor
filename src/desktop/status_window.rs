@@ -5,16 +5,23 @@ use appearance::{
     Colors, compact, page_range, panel, primary, provider_colors, provider_name, secondary,
 };
 use iced::{
-    Alignment, Element, Fill, Length,
+    Alignment, Border, Color, Element, Fill, Font, Length,
     widget::{Space, button, column, container, image, row, scrollable, text},
 };
 use menu::{AccountCard, Action, Dashboard, Entry};
+use projections::BurnBreakdown;
 
 const PAGE_SIZE: usize = 8;
 
 fn clean(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control() || *c == '\n')
+        .filter(|c| {
+            (!c.is_control() || *c == '\n')
+                && !matches!(
+                    *c,
+                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+                )
+        })
         .take(1024)
         .collect()
 }
@@ -86,49 +93,147 @@ fn section_lines(entry: &Entry, indent: usize, lines: &mut Vec<(String, bool)>) 
     }
 }
 
-fn gauge_bar<'a>(percent: Option<f64>, fresh: bool, c: Colors) -> Element<'a, Message> {
-    if percent.is_some() {
-        return accounts::capacity_bar(percent, fresh, 8., c);
-    }
-    // Unknown or uncapped capacity renders a dashed track, never a numeric 0% or 100% bar.
-    let mut dashes = row![].spacing(4).height(8.).align_y(Alignment::Center);
-    for _ in 0..8 {
-        dashes = dashes.push(
-            container(Space::new().height(2.))
-                .width(Length::FillPortion(1))
-                .height(2.)
-                .style(move |_| container::Style {
-                    background: Some(c.muted.into()),
-                    ..Default::default()
-                }),
-        );
-    }
-    container(dashes)
-        .padding([0, 4])
-        .width(Fill)
-        .height(8.)
-        .center_y(8.)
+fn dot<'a>(color: Color, size: f32) -> Element<'a, Message> {
+    container(Space::new().width(size).height(size))
+        .width(size)
+        .height(size)
         .style(move |_| container::Style {
-            background: Some(c.raised.into()),
-            border: iced::Border {
-                width: 1.,
-                color: c.line,
-                radius: 4.into(),
+            background: Some(color.into()),
+            border: Border {
+                radius: (size * 0.45).into(),
+                ..Default::default()
             },
             ..Default::default()
         })
         .into()
 }
 
+fn aggregate_burn_card<'a>(burn: &BurnBreakdown, c: Colors) -> Element<'a, Message> {
+    let provider_segments: Vec<(Color, f32)> = burn
+        .providers
+        .iter()
+        .map(|p| (provider_colors(&p.provider, c).accent, p.share as f32))
+        .collect();
+
+    let mut body = column![
+        row![
+            text("AGGREGATE TOKEN BURN").size(10).color(c.muted),
+            Space::new().width(Fill),
+            text(clean(&burn.status_pill)).size(10).color(
+                if burn.mode == projections::BurnAttributionMode::LivePace {
+                    c.accent
+                } else {
+                    c.muted
+                },
+            ),
+        ]
+        .align_y(Alignment::Center),
+        text(compact(&clean(&burn.headline), 42))
+            .size(18)
+            .font(Font::MONOSPACE),
+        text(clean(&burn.provider_heading)).size(10).color(c.muted),
+        charts::stacked_bar(&provider_segments, 10., c),
+    ]
+    .spacing(5);
+
+    if !burn.providers.is_empty() {
+        let mut legend = row![].spacing(10).align_y(Alignment::Center);
+        for p in burn.providers.iter().take(4) {
+            let pc = provider_colors(&p.provider, c).accent;
+            legend = legend.push(
+                row![
+                    dot(pc, 7.),
+                    text(format!(
+                        "{} {:.0}%",
+                        compact(&clean(&p.label), 14),
+                        p.share * 100.0
+                    ))
+                    .size(10)
+                    .font(Font::MONOSPACE),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            );
+        }
+        if burn.providers.len() > 4 {
+            legend = legend.push(
+                text(format!("+{}", burn.providers.len() - 4))
+                    .size(10)
+                    .color(c.muted),
+            );
+        }
+        body = body.push(legend);
+    }
+
+    body = body.push(text(clean(&burn.account_heading)).size(10).color(c.muted));
+
+    if burn.accounts.is_empty() {
+        body = body.push(
+            text("No token burn recorded across monitored accounts yet.")
+                .size(11)
+                .color(c.muted),
+        );
+    } else {
+        for item in burn.accounts.iter().take(6) {
+            let pc = provider_colors(&item.provider, c).accent;
+            let row_content = row![
+                dot(if item.live { pc } else { c.muted }, 7.),
+                text(compact(&clean(&item.label), 16)).size(11).width(114),
+                charts::rank_bar(item.bar_ratio as f32, pc, true, 6., c),
+                text(format!(
+                    "{} · {:.0}%",
+                    clean(&item.rate_label),
+                    item.share * 100.0
+                ))
+                .size(10)
+                .font(Font::MONOSPACE)
+                .color(if item.live { c.ink } else { c.muted })
+                .width(96)
+                .align_x(Alignment::End),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            if let Some(key) = &item.key {
+                body = body.push(
+                    button(row_content)
+                        .padding([2, 4])
+                        .width(Fill)
+                        .style(button::text)
+                        .on_press(Message::TrayAction(Action::Account(key.clone()))),
+                );
+            } else {
+                body = body.push(container(row_content).padding([2, 4]).width(Fill));
+            }
+        }
+    }
+
+    panel(body, c).into()
+}
+
+fn gauge_bar<'a>(percent: Option<f64>, fresh: bool, c: Colors) -> Element<'a, Message> {
+    if percent.is_some() {
+        return accounts::capacity_bar(percent, fresh, 8., c);
+    }
+    charts::dashed_track(8., c)
+}
+
 fn account_card<'a>(card: &AccountCard, base: Colors) -> Element<'a, Message> {
     let c = provider_colors(&card.provider, base);
+    let badge = if card.burning {
+        format!(" · BURNING {}", clean(&card.live_rate))
+    } else if card.active {
+        " · ACTIVE".into()
+    } else {
+        String::new()
+    };
     let mut body = column![
         text(compact(&clean(&card.name), 44)).size(15),
         text(format!(
             "{} · {}{}",
-            provider_name(&card.provider),
+            compact(&clean(provider_name(&card.provider)), 20),
             card.owner,
-            if card.active { " · ACTIVE" } else { "" }
+            badge
         ))
         .size(11)
         .color(c.accent),
@@ -152,9 +257,19 @@ fn account_card<'a>(card: &AccountCard, base: Colors) -> Element<'a, Message> {
                 .filter(|p| p.is_finite() && (0.0..=100.0).contains(p));
             let status = if pct.is_none() {
                 if g.value == "No key cap" {
-                    "Uncapped"
+                    if g.fresh {
+                        "Uncapped"
+                    } else {
+                        "Last known · uncapped"
+                    }
                 } else {
                     "No reported capacity"
+                }
+            } else if card.provider == "openrouter" {
+                if g.fresh {
+                    "Spent share · current"
+                } else {
+                    "Spent share · last known"
                 }
             } else if g.fresh {
                 "Current"
@@ -168,7 +283,7 @@ fn account_card<'a>(card: &AccountCard, base: Colors) -> Element<'a, Message> {
                         .size(12)
                         .color(if g.fresh { c.ink } else { c.muted }),
                     gauge_bar(pct, g.fresh, c),
-                    text(status).size(9).color(c.muted),
+                    text(status).size(10).color(c.muted),
                 ]
                 .spacing(2)
                 .width(Length::FillPortion(1)),
@@ -186,11 +301,16 @@ fn account_card<'a>(card: &AccountCard, base: Colors) -> Element<'a, Message> {
         "Open account details".into()
     };
     body = body.push(
-        button(text(action_label).size(12))
-            .padding([6, 10])
-            .width(Fill)
-            .style(secondary)
-            .on_press(Message::TrayAction(Action::Account(card.key.clone()))),
+        button(
+            text(action_label)
+                .size(12)
+                .width(Fill)
+                .align_x(Alignment::Center),
+        )
+        .padding([6, 10])
+        .width(Fill)
+        .style(secondary)
+        .on_press(Message::TrayAction(Action::Account(card.key.clone()))),
     );
     panel(body, c).into()
 }
@@ -225,6 +345,9 @@ impl App {
         .align_y(Alignment::Center);
 
         let mut list = column![].spacing(10);
+        if page == 0 && !model.accounts.is_empty() {
+            list = list.push(aggregate_burn_card(&model.burn_breakdown, c));
+        }
         for card in &model.accounts[range.clone()] {
             list = list.push(account_card(card, c));
         }
@@ -274,26 +397,46 @@ impl App {
         .align_y(Alignment::Center);
 
         let nav = row![
-            button("Accounts")
-                .padding([8, 10])
-                .width(Length::FillPortion(1))
-                .style(primary)
-                .on_press(Message::TrayAction(Action::Accounts)),
-            button("Routing")
-                .padding([8, 10])
-                .width(Length::FillPortion(1))
-                .style(secondary)
-                .on_press(Message::TrayAction(Action::Routing)),
-            button("Handoffs")
-                .padding([8, 10])
-                .width(Length::FillPortion(1))
-                .style(secondary)
-                .on_press(Message::TrayAction(Action::Handoffs)),
-            button("Settings")
-                .padding([8, 10])
-                .width(Length::FillPortion(1))
-                .style(secondary)
-                .on_press(Message::TrayAction(Action::Settings)),
+            button(
+                text("Accounts")
+                    .size(13)
+                    .width(Fill)
+                    .align_x(Alignment::Center)
+            )
+            .padding([8, 10])
+            .width(Length::FillPortion(1))
+            .style(primary)
+            .on_press(Message::TrayAction(Action::Accounts)),
+            button(
+                text("Routing")
+                    .size(13)
+                    .width(Fill)
+                    .align_x(Alignment::Center)
+            )
+            .padding([8, 10])
+            .width(Length::FillPortion(1))
+            .style(secondary)
+            .on_press(Message::TrayAction(Action::Routing)),
+            button(
+                text("Handoffs")
+                    .size(13)
+                    .width(Fill)
+                    .align_x(Alignment::Center)
+            )
+            .padding([8, 10])
+            .width(Length::FillPortion(1))
+            .style(secondary)
+            .on_press(Message::TrayAction(Action::Handoffs)),
+            button(
+                text("Settings")
+                    .size(13)
+                    .width(Fill)
+                    .align_x(Alignment::Center)
+            )
+            .padding([8, 10])
+            .width(Length::FillPortion(1))
+            .style(secondary)
+            .on_press(Message::TrayAction(Action::Settings)),
         ]
         .spacing(6);
 

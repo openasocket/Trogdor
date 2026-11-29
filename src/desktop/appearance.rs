@@ -4,7 +4,7 @@ use iced::{
 };
 use trogdor::model::DesktopTheme;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Colors {
     pub background: Color,
     pub surface: Color,
@@ -211,8 +211,28 @@ pub fn primary(theme: &Theme, status: button::Status) -> button::Style {
         style
     }
 }
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        )
+}
+pub fn sanitize_display(value: &str, limit: usize) -> String {
+    value
+        .chars()
+        .filter(|&c| !is_unsafe_char(c))
+        .take(limit)
+        .collect()
+}
 pub fn compact(value: &str, limit: usize) -> String {
-    let flat = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = value
+        .chars()
+        .map(|c| if is_unsafe_char(c) { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if flat.chars().count() <= limit {
         flat
     } else {
@@ -229,9 +249,11 @@ pub fn hint<'a, M: 'a>(
     full: impl Into<String>,
     c: Colors,
 ) -> Element<'a, M> {
+    let clean_label = sanitize_display(&label.into(), 256);
+    let clean_full = sanitize_display(&full.into(), 512);
     tooltip(
-        text(label.into()).size(13).color(c.ink),
-        container(text(full.into()).size(13))
+        text(clean_label).size(13).color(c.ink),
+        container(text(clean_full).size(13))
             .padding(10)
             .max_width(650)
             .style(move |_| container::Style {

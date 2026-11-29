@@ -1,13 +1,16 @@
 use super::*;
 use appearance::{Colors, compact, hint, page_range, panel, primary, secondary};
 use iced::{
-    Alignment, Element, Fill, Font, Length,
+    Alignment, Border, Color, Element, Fill, Font, Length,
     widget::{
-        Space, button, column, container, image, pick_list, progress_bar, row, shader, text,
-        tooltip,
+        Space, button, column, container, image, pick_list, row, shader, stack, text, tooltip,
     },
 };
-use trogdor::{analytics::Metrics, crew};
+use trogdor::{
+    analytics::{Metrics, finite_non_neg},
+    crew,
+    valuation::ModelPricing,
+};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Detail {
     #[default]
@@ -24,7 +27,7 @@ pub(super) fn amount(n: u64) -> String {
     }
 }
 pub(super) fn rate(n: f64) -> String {
-    amount(n.max(0.).round() as u64)
+    amount(finite_non_neg(n).min(u64::MAX as f64).round() as u64)
 }
 pub(super) fn age(at: i64, now: i64) -> String {
     if at <= 0 {
@@ -45,7 +48,7 @@ pub(super) fn reset(at: Option<i64>, now: i64) -> String {
         None => "Reset not reported".into(),
         Some(t) if t <= now => "Reset due · awaiting refresh".into(),
         Some(t) => {
-            let mins = (t - now) / 60_000;
+            let mins = t.saturating_sub(now) / 60_000;
             format!("Resets in {}h {}m", mins / 60, mins % 60)
         }
     }
@@ -64,14 +67,88 @@ fn change(current: u64, prior: u64) -> String {
         )
     }
 }
-fn metric<'a>(label: &str, value: String, caption: String, c: Colors) -> Element<'a, Message> {
-    column![
-        text(label.to_string()).size(12).color(c.muted),
-        text(value).size(26).font(Font::MONOSPACE),
-        text(caption).size(11).color(c.muted)
-    ]
-    .spacing(3)
-    .width(Fill)
+fn change_styled(current: u64, prior: u64, c: Colors) -> (String, Color) {
+    if prior == 0 {
+        if current == 0 {
+            ("No change".into(), c.muted)
+        } else {
+            ("New activity".into(), c.positive)
+        }
+    } else {
+        let pct = (current as f64 / prior as f64 - 1.) * 100.;
+        let tone = if pct > 5. {
+            c.accent
+        } else if pct < -5. {
+            c.positive
+        } else {
+            c.muted
+        };
+        (format!("{pct:+.0}% vs prior"), tone)
+    }
+}
+fn sub_card<'a>(
+    content: impl Into<Element<'a, Message>>,
+    c: Colors,
+) -> container::Container<'a, Message> {
+    container(content)
+        .padding([8, 10])
+        .style(move |_| container::Style {
+            background: Some(c.raised.into()),
+            border: Border {
+                width: 1.,
+                color: c.line,
+                radius: 8.into(),
+            },
+            ..Default::default()
+        })
+}
+fn swatch<'a>(color: Color, size: f32) -> Element<'a, Message> {
+    container(Space::new().width(size).height(size))
+        .width(size)
+        .height(size)
+        .style(move |_| container::Style {
+            background: Some(color.into()),
+            border: Border {
+                radius: (size * 0.35).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+fn fire_stage_name(intensity: f32, fresh: bool) -> &'static str {
+    if !fresh {
+        "Stale"
+    } else if intensity <= 0.01 {
+        "Idle"
+    } else if intensity < 0.38 {
+        "Embers"
+    } else if intensity < 0.63 {
+        "Flames"
+    } else if intensity < 0.88 {
+        "Blaze"
+    } else {
+        "Full fire"
+    }
+}
+fn metric<'a>(
+    label: &str,
+    value: String,
+    caption: String,
+    caption_color: Color,
+    c: Colors,
+) -> Element<'a, Message> {
+    sub_card(
+        column![
+            text(label.to_ascii_uppercase()).size(10).color(c.muted),
+            text(value).size(22).font(Font::MONOSPACE),
+            text(caption).size(10).color(caption_color)
+        ]
+        .spacing(2)
+        .width(Fill),
+        c,
+    )
+    .width(Length::FillPortion(1))
     .into()
 }
 pub(super) fn bars<'a>(values: &[u64], height: f32, c: Colors, unit: &str) -> Element<'a, Message> {
@@ -333,7 +410,7 @@ impl App {
                 providers_map
                     .entry(p.harness.clone())
                     .and_modify(|existing| {
-                        existing.accounts += p.accounts;
+                        existing.accounts = existing.accounts.saturating_add(p.accounts);
                         let existing_empty = existing.metrics.observed_at == 0
                             && existing.metrics.last_activity.is_none();
                         let incoming_empty =
@@ -387,10 +464,15 @@ impl App {
             metrics,
             handoffs: vec![],
             notices,
-            source_files: crew.map_or(0, |s| s.source_files)
-                + private.map_or(0, |s| s.source_files),
-            bytes_read: crew.map_or(0, |s| s.bytes_read) + private.map_or(0, |s| s.bytes_read),
-            scan_ms: crew.map_or(0, |s| s.scan_ms) + private.map_or(0, |s| s.scan_ms),
+            source_files: crew
+                .map_or(0, |s| s.source_files)
+                .saturating_add(private.map_or(0, |s| s.source_files)),
+            bytes_read: crew
+                .map_or(0, |s| s.bytes_read)
+                .saturating_add(private.map_or(0, |s| s.bytes_read)),
+            scan_ms: crew
+                .map_or(0, |s| s.scan_ms)
+                .saturating_add(private.map_or(0, |s| s.scan_ms)),
         })
     }
     fn selected_metrics<'a>(
@@ -448,7 +530,7 @@ impl App {
         } else {
             "Across your providers".into()
         };
-        let (pace_fresh, pace_velocity, observed_line) = if all_selected {
+        let (pace_fresh, pace_velocity, pace_tps, observed_line) = if all_selected {
             let newest = s
                 .providers
                 .iter()
@@ -461,6 +543,17 @@ impl App {
                 .providers
                 .iter()
                 .any(|p| p.metrics.observed_at > 0 && !p.metrics.fresh(now));
+            let fresh_tps: f64 = if s.fresh(now) && !s.providers.is_empty() {
+                s.providers
+                    .iter()
+                    .filter(|p| p.metrics.fresh(now))
+                    .map(|p| finite_non_neg(p.metrics.tokens_per_second))
+                    .sum()
+            } else if any_fresh {
+                finite_non_neg(m.tokens_per_second)
+            } else {
+                0.0
+            };
             let line = format!(
                 "Usage observed {}{}",
                 age(newest, now),
@@ -472,274 +565,685 @@ impl App {
                     ""
                 }
             );
-            (any_fresh, s.burn(now), line)
+            (any_fresh, s.burn(now), fresh_tps, line)
         } else {
             let fresh = s.fresh(now) && m.fresh(now);
             let line = format!(
                 "Usage observed {}{}",
                 age(m.observed_at, now),
-                if m.fresh(now) { "" } else { " · stale" }
+                if fresh { "" } else { " · stale" }
             );
-            (fresh, m.velocity, line)
-        };
-        let totals = row![
-            metric(
-                "Last minute",
-                amount(m.tokens_1m),
-                change(m.tokens_1m, m.previous_1m),
-                c
-            ),
-            metric(
-                "Last hour",
-                amount(m.tokens_1h),
-                change(m.tokens_1h, m.previous_1h),
-                c
-            ),
-            metric(
-                "Last 24 hours",
-                amount(m.tokens_24h),
-                change(m.tokens_24h, m.previous_24h),
-                c
+            (
+                fresh,
+                finite_non_neg(m.velocity),
+                if fresh {
+                    finite_non_neg(m.tokens_per_second)
+                } else {
+                    0.0
+                },
+                line,
             )
-        ]
-        .spacing(16);
-        let main = panel(
-            column![
-                row![
-                    column![
-                        text(compact(&title, 24)).size(20),
-                        text(observed_line).size(11).color(c.muted)
-                    ],
-                    Space::new().width(Fill),
-                    pick_list(
-                        providers,
-                        Some(selected_provider.to_string()),
-                        Message::UsageProvider
-                    )
-                    .width(142)
-                    .padding(9),
-                    pick_list(
-                        accounts,
-                        Some(selected_account.to_string()),
-                        Message::UsageAccount
-                    )
-                    .width(188)
-                    .padding(9)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text(if m.last_activity.is_none() {
-                    "No usage observed for this selection. Check account source coverage."
-                        .to_string()
-                } else {
-                    s.accounts
+        };
+        let models_proj =
+            (self.usage_detail == Detail::Routing).then(|| projections::models_value(m));
+        let coverage_line = if m.last_activity.is_none() {
+            "No usage observed for this selection. Check account source coverage.".to_string()
+        } else {
+            s.accounts
+                .iter()
+                .find(|a| a.key == selected_account)
+                .map(|a| a.coverage.clone())
+                .or_else(|| {
+                    s.providers
                         .iter()
-                        .find(|a| a.key == selected_account)
-                        .map(|a| a.coverage.clone())
-                        .or_else(|| {
-                            s.providers
-                                .iter()
-                                .find(|p| p.harness == selected_provider)
-                                .map(|p| p.coverage.clone())
-                        })
-                        .unwrap_or_else(|| {
-                            "Local session usage · account ownership verified where available"
-                                .into()
-                        })
+                        .find(|p| p.harness == selected_provider)
+                        .map(|p| p.coverage.clone())
                 })
-                .size(11)
-                .color(c.muted),
-                totals,
-                row![
-                    text(if s.notices.is_empty() {
-                        "TOKEN BURN · LAST HOUR"
-                    } else {
-                        "TOKEN BURN · LAST HOUR · PARTIAL HISTORY"
-                    })
-                    .size(11)
-                    .color(c.muted),
-                    Space::new().width(Fill),
-                    text(format!(
-                        "Peak {} / minute",
-                        amount(m.minute_burn.iter().copied().max().unwrap_or(0))
-                    ))
-                    .size(11)
-                    .color(c.muted)
-                ],
-                bars(&m.minute_burn, 80., c, "minutes"),
-                row![
-                    text("60 minutes ago").size(10).color(c.muted),
-                    Space::new().width(Fill),
-                    text("Now").size(10).color(c.muted)
-                ],
-                row![
-                    text("DAILY USAGE · 7 DAYS").size(11).color(c.muted),
-                    Space::new().width(Fill),
-                    text(format!("{} tokens", amount(m.tokens_7d))).size(12)
-                ],
-                bars(&m.daily_burn, 38., c, "days"),
-                row![
-                    text("7 days ago").size(10).color(c.muted),
-                    Space::new().width(Fill),
-                    text("Last 24h").size(10).color(c.muted)
-                ]
-            ]
-            .spacing(10),
-            c,
-        )
-        .height(Fill);
-        let toggle = row![
-            button("Tokens")
-                .padding([10, 12])
-                .style(if self.usage_detail != Detail::Routing {
-                    primary
-                } else {
-                    secondary
+                .unwrap_or_else(|| {
+                    "Local session usage · account ownership verified where available".into()
                 })
-                .on_press(Message::UsageDetail(Detail::Usage)),
-            button("Models & value")
-                .padding([10, 12])
-                .style(if self.usage_detail == Detail::Routing {
-                    primary
-                } else {
-                    secondary
-                })
-                .on_press(Message::UsageDetail(Detail::Routing))
+        };
+        let header_bar = row![
+            column![
+                text(compact(&title, 24)).size(20),
+                text(observed_line).size(11).color(c.muted)
+            ],
+            Space::new().width(Fill),
+            pick_list(
+                providers,
+                Some(selected_provider.to_string()),
+                Message::UsageProvider
+            )
+            .width(142)
+            .padding(9),
+            pick_list(
+                accounts,
+                Some(selected_account.to_string()),
+                Message::UsageAccount
+            )
+            .width(188)
+            .padding(9)
         ]
-        .spacing(6);
-        let mut detail = column![toggle].spacing(10);
-        if self.usage_detail != Detail::Routing {
-            detail = detail
-                .push(
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let main = if self.usage_detail != Detail::Routing {
+            let (d1m, c1m) = change_styled(m.tokens_1m, m.previous_1m, c);
+            let (d1h, c1h) = change_styled(m.tokens_1h, m.previous_1h, c);
+            let (d24h, c24h) = change_styled(m.tokens_24h, m.previous_24h, c);
+            let totals = row![
+                metric("Last minute", amount(m.tokens_1m), d1m, c1m, c),
+                metric("Last hour", amount(m.tokens_1h), d1h, c1h, c),
+                metric("Last 24 hours", amount(m.tokens_24h), d24h, c24h, c)
+            ]
+            .spacing(10);
+            let peak_1h = m.minute_burn.iter().copied().max().unwrap_or(0);
+            let avg_1h = if m.minute_burn.is_empty() {
+                0
+            } else {
+                m.minute_burn
+                    .iter()
+                    .copied()
+                    .fold(0u64, u64::saturating_add)
+                    / m.minute_burn.len() as u64
+            };
+            let area_well = container(
+                shader(charts::AreaChart {
+                    values: m.minute_burn.clone(),
+                    theme: self.theme,
+                    colors: c,
+                })
+                .width(Fill)
+                .height(Fill),
+            )
+            .padding([6, 8])
+            .height(Length::FillPortion(2))
+            .width(Fill)
+            .style(move |_| container::Style {
+                background: Some(c.background.into()),
+                border: Border {
+                    width: 1.,
+                    color: c.line,
+                    radius: 8.into(),
+                },
+                ..Default::default()
+            });
+            panel(
+                column![
+                    header_bar,
+                    hint(compact(&coverage_line, 82), coverage_line, c),
+                    totals,
                     row![
-                        text("15-minute pace").size(20),
-                        Space::new().width(Fill),
-                        shader(flame::Flame {
-                            time: self.elapsed,
-                            intensity: if pace_fresh {
-                                self.fire.intensity(pace_velocity)
-                            } else {
-                                0.
-                            }
-                        })
-                        .width(64)
-                        .height(26)
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .push(
-                    row![
-                        text(if pace_fresh {
-                            rate(pace_velocity)
+                        text(if s.notices.is_empty() {
+                            "TOKEN BURN · LAST HOUR"
                         } else {
-                            "—".into()
+                            "TOKEN BURN · LAST HOUR · PARTIAL HISTORY"
                         })
-                        .size(34)
-                        .font(Font::MONOSPACE),
-                        text("tok / min").size(12).color(c.muted)
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .push(
-                    text(format!(
-                        "{:.1} tok/s · 5m activity average",
-                        m.tokens_per_second
-                    ))
-                    .size(11)
-                    .color(c.muted),
-                )
-                .push(
-                    text("tok/min uses the last 15m of activity")
                         .size(10)
                         .color(c.muted),
-                )
-                .push(text("Token mix · last 5 hours").size(14))
-                .push(self.composition(m, c))
-                .push(
-                    text(format!(
-                        "{} usage events · {} sessions",
-                        m.turns_5h, m.sessions_5h
-                    ))
-                    .size(11)
-                    .color(c.muted),
-                )
-                .push(
-                    text(format!(
-                        "Last 5h: {} · {}",
-                        amount(m.tokens_5h),
-                        change(m.tokens_5h, m.previous_5h)
-                    ))
-                    .size(12),
-                )
-                .push(
-                    text(format!(
-                        "Last activity: {}",
-                        m.last_activity
-                            .map_or("None observed".into(), |t| age(t, now))
-                    ))
-                    .size(11)
-                    .color(c.muted),
-                );
+                        Space::new().width(Fill),
+                        text(format!(
+                            "Peak {}/m · Avg {}/m",
+                            amount(peak_1h),
+                            amount(avg_1h)
+                        ))
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(c.muted)
+                    ],
+                    area_well,
+                    row![
+                        text("60m ago").size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text("30m").size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text("Now").size(10).color(c.muted)
+                    ],
+                    row![
+                        text("DAILY USAGE · 7 DAYS").size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text(format!("{} tokens", amount(m.tokens_7d)))
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                    ],
+                    charts::daily_columns(&m.daily_burn, 44., c),
+                    row![
+                        text("6d").size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text("3d").size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text("Last 24h").size(10).color(c.muted)
+                    ]
+                ]
+                .spacing(8),
+                c,
+            )
+            .height(Fill)
         } else {
-            detail = detail.push(text("Top models · last 5h").size(18));
-            if m.top_models.is_empty() {
-                detail = detail.push(text("No model usage reported").size(12).color(c.muted));
-            } else {
-                for model in m.top_models.iter().take(4) {
-                    detail = detail.push(
-                        row![
-                            hint(compact(&model.model, 23), model.model.clone(), c),
-                            Space::new().width(Fill),
-                            text(amount(model.tokens)).size(12)
+            let mv = models_proj
+                .as_ref()
+                .expect("models_value computed for Routing tab");
+            let donut_segments: Vec<(Color, f32)> = mv
+                .models
+                .iter()
+                .map(|row| (charts::model_slot_color(row.slot, c), row.share as f32))
+                .collect();
+            let donut = container(
+                stack![
+                    shader(charts::DonutChart {
+                        segments: donut_segments,
+                        theme: self.theme,
+                        colors: c,
+                    })
+                    .width(146)
+                    .height(146),
+                    container(
+                        column![
+                            text(amount(mv.total_5h_tokens))
+                                .size(18)
+                                .font(Font::MONOSPACE),
+                            text("5h tokens").size(10).color(c.muted),
                         ]
-                        .spacing(5),
+                        .align_x(Alignment::Center)
+                        .spacing(1),
+                    )
+                    .width(146)
+                    .height(146)
+                    .center_x(146)
+                    .center_y(146),
+                ]
+                .width(146)
+                .height(146),
+            )
+            .width(156)
+            .center_x(156);
+
+            let mut model_rows = column![row![
+                text("TOP MODELS · LAST 5H").size(10).color(c.muted),
+                Space::new().width(Fill),
+                text(format!("{} active", mv.active_model_count))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(c.muted),
+            ]]
+            .spacing(6)
+            .width(Fill);
+
+            if mv.models.is_empty() {
+                model_rows = model_rows.push(
+                    sub_card(
+                        text("No model usage reported in the last 5 hours.")
+                            .size(12)
+                            .color(c.muted),
+                        c,
+                    )
+                    .width(Fill),
+                );
+            } else {
+                for row_data in &mv.models {
+                    let slot_col = charts::model_slot_color(row_data.slot, c);
+                    let (pricing_tag, tag_col) = match row_data.pricing {
+                        ModelPricing::Priced => ("Priced", c.muted),
+                        ModelPricing::LocalFree => ("Local $0", c.positive),
+                        ModelPricing::Unpriced => ("Unpriced", c.accent),
+                    };
+                    let pct_str = format!("{:.0}%", row_data.share * 100.0);
+                    model_rows = model_rows.push(
+                        column![
+                            row![
+                                swatch(slot_col, 8.),
+                                hint(compact(&row_data.name, 24), row_data.name.clone(), c),
+                                Space::new().width(Fill),
+                                text(pricing_tag).size(10).color(tag_col),
+                                text(format!("{} · {pct_str}", amount(row_data.tokens)))
+                                    .size(11)
+                                    .font(Font::MONOSPACE),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                            row![
+                                charts::rank_bar(row_data.bar_ratio as f32, slot_col, true, 5., c),
+                                text(format!(
+                                    "{} {}",
+                                    row_data.turns,
+                                    if row_data.turns == 1 { "turn" } else { "turns" }
+                                ))
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(c.muted)
+                                .width(56)
+                                .align_x(Alignment::End),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(3),
                     );
                 }
             }
-            detail=detail.push(text(format!("API equivalent · 5h  ${:.2}",m.estimated_api_5h)).size(14)).push(text(format!("API equivalent · 7d  ${:.2}",m.estimated_api_7d)).size(14)).push(text(format!("Cache savings · 5h  ${:.2}",m.cache_savings_5h)).size(14)).push(text(if m.from_crew { "Estimates reported by Crew; pricing coverage is not supplied.".into() } else { format!("{} of {} tokens priced",amount(m.priced_tokens_7d),amount(m.tokens_7d)) }).size(11).color(c.muted)).push(text("Estimates use Crew’s pricing rules from Nov 28, 2026. They are not a bill or live vendor prices; unknown models are unpriced.").size(11).color(c.muted));
+
+            let value_card = sub_card(
+                column![
+                    row![
+                        text("5H COMPARATIVE VALUE · NET API VS CACHE SAVED")
+                            .size(10)
+                            .color(c.muted),
+                        Space::new().width(Fill),
+                        text(format!("Gross ${:.2}", mv.gross_uncached_5h))
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(c.ink),
+                    ],
+                    charts::stacked_bar(
+                        &[
+                            (c.accent, mv.net_share as f32),
+                            (c.positive, mv.savings_share as f32),
+                        ],
+                        10.,
+                        c,
+                    ),
+                    row![
+                        swatch(c.accent, 8.),
+                        text(format!(
+                            "API equiv ${:.2} ({:.0}%)",
+                            mv.estimated_api_5h,
+                            mv.net_share * 100.0
+                        ))
+                        .size(11)
+                        .font(Font::MONOSPACE),
+                        Space::new().width(Fill),
+                        swatch(c.positive, 8.),
+                        text(format!(
+                            "Cache saved ${:.2} ({:.0}%)",
+                            mv.cache_savings_5h,
+                            mv.savings_share * 100.0
+                        ))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(c.positive),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    if let Some(cov) = mv.pricing_coverage {
+                        Element::from(
+                            column![
+                                row![
+                                    text("7D PRICING COVERAGE").size(10).color(c.muted),
+                                    Space::new().width(Fill),
+                                    text(format!(
+                                        "{:.0}% · {} of {} tokens",
+                                        cov * 100.0,
+                                        amount(mv.priced_tokens_7d),
+                                        amount(mv.tokens_7d)
+                                    ))
+                                    .size(10)
+                                    .font(Font::MONOSPACE)
+                                    .color(c.muted),
+                                ],
+                                charts::rank_bar(cov as f32, c.accent, true, 5., c),
+                            ]
+                            .spacing(3),
+                        )
+                    } else {
+                        text(if mv.from_crew {
+                            "Estimates reported by Crew; pricing coverage is not supplied."
+                        } else {
+                            "No 7-day token volume to evaluate pricing coverage."
+                        })
+                        .size(10)
+                        .color(c.muted)
+                        .into()
+                    },
+                ]
+                .spacing(6),
+                c,
+            )
+            .width(Fill);
+
+            panel(
+                column![
+                    header_bar,
+                    hint(compact(&coverage_line, 82), coverage_line, c),
+                    row![donut, model_rows]
+                        .spacing(14)
+                        .align_y(Alignment::Center)
+                        .height(Fill),
+                    value_card,
+                ]
+                .spacing(8),
+                c,
+            )
+            .height(Fill)
+        };
+
+        let toggle = container(
+            row![
+                button(
+                    text("Tokens")
+                        .size(13)
+                        .width(Fill)
+                        .align_x(Alignment::Center)
+                )
+                .padding([7, 10])
+                .width(Length::FillPortion(1))
+                .style(if self.usage_detail != Detail::Routing {
+                    primary
+                } else {
+                    button::text
+                })
+                .on_press(Message::UsageDetail(Detail::Usage)),
+                button(
+                    text("Models & value")
+                        .size(13)
+                        .width(Fill)
+                        .align_x(Alignment::Center)
+                )
+                .padding([7, 10])
+                .width(Length::FillPortion(1))
+                .style(if self.usage_detail == Detail::Routing {
+                    primary
+                } else {
+                    button::text
+                })
+                .on_press(Message::UsageDetail(Detail::Routing))
+            ]
+            .spacing(4),
+        )
+        .padding(3)
+        .width(Fill)
+        .style(move |_| container::Style {
+            background: Some(c.raised.into()),
+            border: Border {
+                width: 1.,
+                color: c.line,
+                radius: 8.into(),
+            },
+            ..Default::default()
+        });
+
+        let mut detail = column![toggle].spacing(8);
+        if self.usage_detail != Detail::Routing {
+            let fire_intensity = if pace_fresh {
+                self.fire.intensity(pace_velocity)
+            } else {
+                0.
+            };
+            let fire_time = if self.motion { self.elapsed } else { 2.7 };
+            let stage = fire_stage_name(fire_intensity, pace_fresh);
+            let pace_card = sub_card(
+                column![
+                    row![
+                        column![
+                            text("15-MIN PACE").size(10).color(c.muted),
+                            row![
+                                text(if pace_fresh {
+                                    rate(pace_velocity)
+                                } else {
+                                    "—".into()
+                                })
+                                .size(30)
+                                .font(Font::MONOSPACE),
+                                text("tok/m").size(11).color(c.muted)
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        shader(flame::Flame {
+                            time: fire_time,
+                            intensity: fire_intensity,
+                            theme: self.theme,
+                        })
+                        .width(116)
+                        .height(52),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    row![
+                        text(if pace_fresh {
+                            format!("{pace_tps:.1} tok/s · 5m avg")
+                        } else {
+                            "Stale · refresh needed".into()
+                        })
+                        .size(11)
+                        .color(c.muted),
+                        Space::new().width(Fill),
+                        text(stage)
+                            .size(11)
+                            .color(if pace_fresh && fire_intensity > 0.01 {
+                                c.accent
+                            } else {
+                                c.muted
+                            }),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(format!(
+                        "Last active: {} · 5h: {}",
+                        m.last_activity.map_or("None".into(), |t| age(t, now)),
+                        amount(m.tokens_5h)
+                    ))
+                    .size(10)
+                    .color(c.muted),
+                ]
+                .spacing(5),
+                c,
+            )
+            .width(Fill);
+
+            detail = detail.push(pace_card).push(self.composition(m, c)).push(
+                text(format!(
+                    "{} usage events · {} sessions · {}",
+                    m.turns_5h,
+                    m.sessions_5h,
+                    change(m.tokens_5h, m.previous_5h)
+                ))
+                .size(10)
+                .color(c.muted),
+            );
+        } else {
+            let mv = models_proj
+                .as_ref()
+                .expect("models_value computed for Routing tab");
+            let value_pair = row![
+                sub_card(
+                    column![
+                        text("API EQUIV · 5H").size(10).color(c.muted),
+                        text(format!("${:.2}", mv.estimated_api_5h))
+                            .size(20)
+                            .font(Font::MONOSPACE),
+                    ]
+                    .spacing(2),
+                    c,
+                )
+                .width(Length::FillPortion(1)),
+                sub_card(
+                    column![
+                        text("CACHE SAVED · 5H").size(10).color(c.muted),
+                        text(format!("${:.2}", mv.cache_savings_5h))
+                            .size(20)
+                            .font(Font::MONOSPACE)
+                            .color(c.positive),
+                    ]
+                    .spacing(2),
+                    c,
+                )
+                .width(Length::FillPortion(1)),
+            ]
+            .spacing(8);
+
+            let week_card = sub_card(
+                row![
+                    column![
+                        text("API EQUIV · 7 DAYS").size(10).color(c.muted),
+                        text(format!("${:.2}", mv.estimated_api_7d))
+                            .size(22)
+                            .font(Font::MONOSPACE),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    column![
+                        text("CACHE HIT").size(10).color(c.muted),
+                        text(mv.cache_hit_pct.map_or("—".into(), |v| format!("{v:.0}%")))
+                            .size(18)
+                            .font(Font::MONOSPACE)
+                            .color(c.positive),
+                    ]
+                    .align_x(Alignment::End)
+                    .spacing(2),
+                ]
+                .align_y(Alignment::Center),
+                c,
+            )
+            .width(Fill);
+
+            let t = &m.composition_5h;
+            let mix_card = sub_card(
+                column![
+                    row![
+                        text("TOKEN MIX · 5H").size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text(amount(t.total())).size(10).font(Font::MONOSPACE),
+                    ],
+                    charts::stacked_bar(
+                        &[
+                            (c.positive, t.cache_read as f32),
+                            (c.accent, t.input as f32),
+                            (charts::model_slot_color(2, c), t.output as f32),
+                            (c.muted, t.cache_write as f32),
+                        ],
+                        8.,
+                        c,
+                    ),
+                    row![
+                        text(format!("Cache rd {}", amount(t.cache_read)))
+                            .size(10)
+                            .color(c.positive),
+                        Space::new().width(Fill),
+                        text(format!("In {} · Out {}", amount(t.input), amount(t.output)))
+                            .size(10)
+                            .color(c.muted),
+                    ],
+                ]
+                .spacing(5),
+                c,
+            )
+            .width(Fill);
+
+            detail = detail
+                .push(value_pair)
+                .push(week_card)
+                .push(mix_card)
+                .push(
+                    text("Estimates use Crew’s pricing rules from Nov 28, 2026. They are not a bill or live vendor prices; unknown models remain unpriced.")
+                        .size(10)
+                        .color(c.muted),
+                );
         }
         let unassigned: u64 = s
             .providers
             .iter()
             .filter(|p| selected_provider == "All providers" || p.harness == selected_provider)
             .map(|p| p.unassigned_tokens_24h)
-            .sum();
-        detail=detail.push(Space::new().height(Fill)).push(text(if unassigned>0{format!("{} tokens / 24h have no confirmed account owner; counted once in provider totals.",amount(unassigned))}else{"Local logs measure this device. Missing history is marked in source coverage.".into()}).size(11).color(c.muted));
-        row![main, panel(detail, c).width(300).height(Fill)]
+            .fold(0u64, u64::saturating_add);
+        detail = detail.push(Space::new().height(Fill)).push(
+            text(if unassigned > 0 {
+                format!(
+                    "{} tokens / 24h have no confirmed account owner; counted once in provider totals.",
+                    amount(unassigned)
+                )
+            } else {
+                "Local logs measure this device. Missing history is marked in source coverage."
+                    .into()
+            })
+            .size(10)
+            .color(c.muted),
+        );
+        row![main, panel(detail, c).width(308).height(Fill)]
             .spacing(14)
             .height(Fill)
             .into()
     }
     fn composition<'a>(&self, m: &Metrics, c: Colors) -> Element<'a, Message> {
         let t = &m.composition_5h;
-        let mut col = column![].spacing(5);
-        for (label, n) in [
-            ("Input", t.input),
-            ("Output", t.output),
-            ("Cache read", t.cache_read),
-            ("Cache write", t.cache_write),
-        ] {
+        let total = t.total();
+        let out_color = charts::model_slot_color(2, c);
+        let items = [
+            ("Cache read", t.cache_read, c.positive),
+            ("Input", t.input, c.accent),
+            ("Output", t.output, out_color),
+            ("Cache write", t.cache_write, c.muted),
+        ];
+        let mut col = column![
+            row![
+                text("TOKEN MIX · 5H").size(10).color(c.muted),
+                Space::new().width(Fill),
+                text(format!("{} tokens", amount(total)))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(c.muted),
+            ],
+            charts::stacked_bar(
+                &[
+                    (c.positive, t.cache_read as f32),
+                    (c.accent, t.input as f32),
+                    (out_color, t.output as f32),
+                    (c.muted, t.cache_write as f32),
+                ],
+                9.,
+                c,
+            ),
+        ]
+        .spacing(5);
+        for (label, n, tone) in items {
+            let pct = if total > 0 {
+                format!("{:.0}%", n as f64 / total as f64 * 100.0)
+            } else {
+                "—".into()
+            };
             col = col.push(
                 row![
-                    text(label).size(12).width(82),
-                    progress_bar(0.0..=t.total().max(1) as f32, n as f32)
-                        .girth(5)
-                        .length(Fill),
-                    text(amount(n)).size(12).width(48)
+                    swatch(tone, 8.),
+                    text(label).size(11).width(Fill),
+                    text(pct)
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(c.muted)
+                        .width(34),
+                    text(amount(n)).size(11).font(Font::MONOSPACE).width(48)
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_y(Alignment::Center),
             );
         }
         col.push(
-            text(format!(
-                "Cache hit {} · reasoning {} (included in output)",
-                m.cache_hit().map_or("—".into(), |v| format!("{v:.0}%")),
-                amount(t.reasoning)
-            ))
-            .size(10)
-            .color(c.muted),
+            row![
+                sub_card(
+                    text(format!(
+                        "Cache hit {}",
+                        m.cache_hit().map_or("—".into(), |v| format!("{v:.0}%"))
+                    ))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(c.positive),
+                    c,
+                )
+                .padding([4, 8]),
+                Space::new().width(Fill),
+                tooltip(
+                    sub_card(
+                        text(format!("Reasoning {}", amount(t.reasoning)))
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(c.muted),
+                        c,
+                    )
+                    .padding([4, 8]),
+                    text("Reasoning tokens are included inside Output tokens.").size(11),
+                    tooltip::Position::Top,
+                ),
+            ]
+            .align_y(Alignment::Center),
         )
         .into()
     }

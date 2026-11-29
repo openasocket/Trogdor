@@ -141,7 +141,18 @@ impl App {
     }
     pub(super) fn menu_dashboard(&self) -> Dashboard {
         let now = now_ms();
-        let mut cards = Vec::new();
+        let mut items: Vec<(AccountCard, projections::SortInput)> = Vec::new();
+        let mut burn_inputs: Vec<projections::AccountBurnInput> = Vec::new();
+        let crew_snap_fresh = self
+            .crew_inventory
+            .as_ref()
+            .or(self.crew_snapshot.as_ref())
+            .is_some_and(|s| s.fresh(now));
+        let private_snap_fresh = self
+            .private_inventory
+            .as_ref()
+            .or(self.crew_snapshot.as_ref())
+            .is_some_and(|s| s.fresh(now));
         for account in self.all_accounts() {
             let mut card = AccountCard {
                 key: account.key(),
@@ -149,6 +160,8 @@ impl App {
                 name: account.label(),
                 owner: account.owner().into(),
                 active: false,
+                burning: false,
+                live_rate: String::new(),
                 headline: String::new(),
                 detail: String::new(),
                 history_label: String::new(),
@@ -156,18 +169,36 @@ impl App {
                 history_known: false,
                 gauges: vec![],
             };
-            match account {
-                Account::Local(_, a) => {
+            let sort_input = match account {
+                Account::Local(is_crew, a) => {
+                    let snap_fresh = if is_crew {
+                        crew_snap_fresh
+                    } else {
+                        private_snap_fresh
+                    };
+                    let fresh = snap_fresh && a.metrics.fresh(now);
+                    let velocity = trogdor::analytics::finite_non_neg(a.metrics.velocity);
+                    let burning = fresh && velocity > 0.0;
                     card.active = a.active || a.active_sessions > 0;
-                    card.headline = if a.metrics.last_activity.is_none() {
+                    card.burning = burning;
+                    if burning {
+                        card.live_rate = format!("{}/m", rate(velocity));
+                    }
+                    card.headline = if burning {
+                        format!(
+                            "{} tok/min · {} / 24h",
+                            rate(velocity),
+                            amount(a.metrics.tokens_24h)
+                        )
+                    } else if a.metrics.last_activity.is_none() {
                         "Usage not reported".into()
                     } else {
                         format!("{} tokens / 24h", amount(a.metrics.tokens_24h))
                     };
-                    card.detail = if a.metrics.fresh(now) {
+                    card.detail = if fresh {
                         format!(
                             "{} tokens/min · {} sessions",
-                            rate(a.metrics.velocity),
+                            rate(velocity),
                             a.active_sessions
                         )
                     } else {
@@ -187,11 +218,7 @@ impl App {
                         a.metrics.last_activity.is_some() && !card.history.is_empty();
                     card.history_label = format!(
                         "Tokens / minute · last hour{}",
-                        if a.metrics.fresh(now) {
-                            ""
-                        } else {
-                            " · last known"
-                        }
+                        if fresh { "" } else { " · last known" }
                     );
                     card.gauges = accounts::quota_windows(a)
                         .into_iter()
@@ -227,6 +254,26 @@ impl App {
                             }
                         })
                         .collect();
+                    burn_inputs.push(projections::AccountBurnInput {
+                        key: card.key.clone(),
+                        provider: card.provider.clone(),
+                        label: card.name.clone(),
+                        fresh,
+                        velocity,
+                        tokens_24h: a.metrics.tokens_24h,
+                    });
+                    projections::SortInput {
+                        key: card.key.clone(),
+                        provider: card.provider.clone(),
+                        name: card.name.clone(),
+                        is_cloud: false,
+                        active: card.active,
+                        active_sessions: a.active_sessions,
+                        fresh,
+                        live_velocity: velocity,
+                        tokens_24h: a.metrics.tokens_24h,
+                        last_activity: a.metrics.last_activity,
+                    }
                 }
                 Account::Cloud => {
                     let o = &self.openrouter;
@@ -284,11 +331,27 @@ impl App {
                     if !o.configured {
                         card.detail = "No accessible OpenRouter key · open account".into();
                     }
+                    projections::SortInput {
+                        key: card.key.clone(),
+                        provider: card.provider.clone(),
+                        name: card.name.clone(),
+                        is_cloud: true,
+                        active: false,
+                        active_sessions: 0,
+                        fresh: key_fresh,
+                        live_velocity: 0.0,
+                        tokens_24h: 0,
+                        last_activity: None,
+                    }
                 }
-            }
-            cards.push(card);
+            };
+            items.push((card, sort_input));
         }
-        cards.sort_by_key(|a| !a.active);
+        items.sort_by(|(_, a), (_, b)| projections::compare_accounts(a, b));
+        let cards: Vec<AccountCard> = items.into_iter().map(|(c, _)| c).collect();
+        let usage_snap = self.usage_snapshot();
+        let burn_breakdown =
+            projections::burn_breakdown(&burn_inputs, usage_snap.as_ref(), cards.len(), now);
         let entries = self.menu_sections();
         let next = if self.routing_mode() == RoutingMode::Crew {
             "Crew selects the next account".into()
@@ -308,15 +371,20 @@ impl App {
         } else {
             "Checking the next eligible accounts…".into()
         };
+        let live_burn = if self.args.demo {
+            trogdor::analytics::finite_non_neg(self.live_burn())
+        } else {
+            burn_breakdown.total_live_velocity
+        };
         Dashboard {
             theme: self.theme,
             heading: self.routing_header(),
             summary: format!(
-                "{} active · {} account{} · {:.0} tokens/min",
+                "{} active · {} account{} · {} tok/min",
                 cards.iter().filter(|a| a.active).count(),
                 cards.len(),
                 if cards.len() == 1 { "" } else { "s" },
-                self.live_burn().max(0.)
+                rate(live_burn)
             ),
             next,
             next_label: if self.routing_mode() == RoutingMode::Crew {
@@ -325,6 +393,7 @@ impl App {
                 "NEXT ACCOUNT · TROGDOR CONVERSATIONS"
             }
             .into(),
+            burn_breakdown,
             accounts: cards,
             sections: entries,
         }
@@ -359,17 +428,28 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         {
+            if !self.menu_bar_enabled {
+                native::disable();
+                return Task::none();
+            }
             let dashboard = self.menu_dashboard();
-            native::update(self.menu_bar_enabled, &dashboard, false);
+            native::update(true, &dashboard, false);
             if let Some(action) = native::take_action() {
                 return self.handle_tray_action(action);
             }
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
+            if !self.menu_bar_enabled {
+                native::shutdown();
+                return Task::none();
+            }
             let dashboard = self.menu_dashboard();
-            let heat = (self.fire.intensity(self.live_burn()) * 4.) as u8;
-            native::update(self.menu_bar_enabled, &dashboard, heat);
+            let heat = (self
+                .fire
+                .intensity(dashboard.burn_breakdown.total_live_velocity)
+                * 4.) as u8;
+            native::update(true, &dashboard, heat);
             if let Some(action) = native::take_action() {
                 return self.handle_tray_action(action);
             }
@@ -401,6 +481,8 @@ pub(super) struct AccountCard {
     pub(super) name: String,
     pub(super) owner: String,
     pub(super) active: bool,
+    pub(super) burning: bool,
+    pub(super) live_rate: String,
     pub(super) headline: String,
     pub(super) detail: String,
     pub(super) history_label: String,
@@ -415,6 +497,7 @@ pub(super) struct Dashboard {
     pub(super) summary: String,
     pub(super) next: String,
     pub(super) next_label: String,
+    pub(super) burn_breakdown: projections::BurnBreakdown,
     pub(super) accounts: Vec<AccountCard>,
     pub(super) sections: Vec<Entry>,
 }

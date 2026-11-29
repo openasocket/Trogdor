@@ -8,6 +8,26 @@ struct ModelRatesPerM {
     cache_write: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum ModelPricing {
+    Priced,
+    LocalFree,
+    Unpriced,
+}
+
+/// Classify a model name into priced cloud, local $0 sovereign, or unpriced unknown.
+pub fn classify_model(raw_model: &str) -> ModelPricing {
+    match lookup_model_rates(raw_model) {
+        None => ModelPricing::Unpriced,
+        Some(r)
+            if r.input == 0.0 && r.output == 0.0 && r.cache_read == 0.0 && r.cache_write == 0.0 =>
+        {
+            ModelPricing::LocalFree
+        }
+        Some(_) => ModelPricing::Priced,
+    }
+}
+
 /// Calibrated multi-family USD rates per 1M tokens (Anthropic Claude, Google Gemini/Antigravity,
 /// OpenAI/Codex, xAI Grok, and `$0.00` local Ollama/MLX models).
 pub fn model_rates_per_m(raw_model: &str) -> Option<(f64, f64, f64, f64)> {
@@ -21,14 +41,17 @@ fn lookup_model_rates(raw_model: &str) -> Option<ModelRatesPerM> {
         return None;
     }
     // Local / self-hosted sovereign models run at $0 API burn.
+    // Bare open-weight family names only match when un-namespaced (no `/`) so cloud-hosted
+    // vendor slugs like `mistralai/mistral-large` or `meta-llama/llama-3.3-70b` stay unpriced.
     if m.starts_with("ollama/")
         || m.starts_with("mlx/")
         || m.starts_with("local/")
-        || m.contains("llama")
-        || m.contains("qwen")
-        || m.contains("mistral")
-        || m.contains("gemma")
-        || m.contains("phi-")
+        || (!m.contains('/')
+            && (m.contains("llama")
+                || m.contains("qwen")
+                || m.contains("mistral")
+                || m.contains("gemma")
+                || m.contains("phi-")))
     {
         return Some(ModelRatesPerM {
             input: 0.0,

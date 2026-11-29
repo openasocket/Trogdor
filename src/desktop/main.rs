@@ -1,12 +1,14 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod accounts;
 mod appearance;
+mod charts;
 mod flame;
 mod icon;
 mod layout;
 mod menu;
 mod monitoring;
 mod music;
+mod projections;
 mod providers;
 mod routing;
 mod settings;
@@ -97,6 +99,7 @@ enum CaptureView {
     Providers,
     Settings,
     Usage,
+    UsageModels,
     Dashboard,
     Inspector,
     BudgetEditor,
@@ -1092,6 +1095,10 @@ impl App {
                                 CaptureView::Inspector
                                 | CaptureView::BudgetEditor
                                 | CaptureView::Accounts => Page::Accounts,
+                                CaptureView::UsageModels => {
+                                    self.usage_detail = monitoring::Detail::Routing;
+                                    Page::Usage
+                                }
                                 _ => Page::Usage,
                             };
                             if matches!(preview, CaptureView::Inspector | CaptureView::BudgetEditor)
@@ -1688,6 +1695,10 @@ impl App {
                                     self.page = Page::Accounts
                                 }
                                 CaptureView::Usage => self.page = Page::Usage,
+                                CaptureView::UsageModels => {
+                                    self.page = Page::Usage;
+                                    self.usage_detail = monitoring::Detail::Routing;
+                                }
                                 CaptureView::Settings => self.page = Page::Settings,
                                 CaptureView::Inspector | CaptureView::BudgetEditor => {
                                     self.inspected = self
@@ -2108,9 +2119,8 @@ impl App {
             && self.page == Page::Usage
             && self.usage_detail != monitoring::Detail::Routing
             && self.setup.is_none()
-            && self.inspected.is_none()
             && self.args.capture.is_none()
-            && self.live_burn() > 0.
+            && self.fire.intensity(self.live_burn()) > 0.001
         {
             subscriptions
                 .push(iced::time::every(Duration::from_millis(33)).map(|_| Message::Frame));
@@ -2196,6 +2206,7 @@ mod ux_tests {
             })
             .collect();
         app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
             accounts,
             ..Default::default()
         });
@@ -2665,6 +2676,7 @@ mod ux_tests {
             })
             .collect();
         app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
             accounts,
             ..Default::default()
         });

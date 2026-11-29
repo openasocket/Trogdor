@@ -4,6 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MINUTE: i64 = 60_000;
 pub const DAY: i64 = 86_400_000;
+
+/// Sanitize floating-point rates and USD estimates at the shared analytics boundary.
+pub fn finite_non_neg(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Tokens {
     pub input: u64,
@@ -217,18 +222,22 @@ impl Metrics {
                 sessions_5h
             );
             total.composition_5h.add(&m.composition_5h);
-            total.velocity += m.velocity;
-            total.tokens_per_second += m.tokens_per_second;
-            total.estimated_api_5h += m.estimated_api_5h;
-            total.estimated_api_7d += m.estimated_api_7d;
-            total.cache_savings_5h += m.cache_savings_5h;
+            total.velocity += finite_non_neg(m.velocity);
+            total.tokens_per_second += finite_non_neg(m.tokens_per_second);
+            total.estimated_api_5h += finite_non_neg(m.estimated_api_5h);
+            total.estimated_api_7d += finite_non_neg(m.estimated_api_7d);
+            total.cache_savings_5h += finite_non_neg(m.cache_savings_5h);
             total.last_activity = total.last_activity.max(m.last_activity);
             for (to, from) in [
                 (&mut total.minute_burn, &m.minute_burn),
                 (&mut total.daily_burn, &m.daily_burn),
             ] {
-                to.resize(to.len().max(from.len()), 0);
-                for (a, b) in to.iter_mut().zip(from) {
+                if from.len() > to.len() {
+                    let pad = from.len() - to.len();
+                    to.splice(0..0, std::iter::repeat_n(0, pad));
+                }
+                let offset = to.len().saturating_sub(from.len());
+                for (a, b) in to[offset..].iter_mut().zip(from) {
                     *a = a.saturating_add(*b);
                 }
             }
@@ -246,7 +255,7 @@ impl Metrics {
         total.top_models = models.into_values().collect();
         total
             .top_models
-            .sort_by_key(|m| std::cmp::Reverse(m.tokens));
+            .sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)));
         total
     }
 }
