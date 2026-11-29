@@ -1011,13 +1011,24 @@ impl App {
                         48.,
                         c,
                     ));
-                body=body.push(text(if o.api_activity.is_some() {"Account-wide activity across keys. History excludes today; key spend above refreshes every minute."} else {"Crew-recorded requests only. Dollar spend is not a token count. Unrecorded requests and other API keys are not attributed here."}).size(12).color(c.muted));
                 if activity.models.is_empty() {
-                    body=body.push(text(if o.api_activity.is_some() {"No model activity reported for the last seven completed days."} else {"No OpenRouter model attempts are published in the readable Crew ledger. Account spend above can still be available."}).size(13));
+                    body = body.push(
+                        text(if o.api_activity.is_some() {
+                            "No model activity reported for the last seven completed days."
+                        } else {
+                            "No OpenRouter model attempts recorded yet."
+                        })
+                        .size(13),
+                    );
                 }
                 body = body.push(
                     text(format!(
-                        "Model history observed {}",
+                        "{} · observed {}",
+                        if o.api_activity.is_some() {
+                            "Account-wide across keys (excludes today)"
+                        } else {
+                            "Crew-recorded requests only"
+                        },
                         age(activity.observed_at, now_ms())
                     ))
                     .size(11)
@@ -1140,35 +1151,27 @@ impl App {
                     ]
                     .spacing(12),
                 );
-                body = body.push(
-                    row![
-                        stat("Total credits", dollars(o.total_credits), c),
-                        stat("Account total spend", dollars(o.total_usage), c),
-                        stat("BYOK lifetime usage", dollars(o.byok), c)
-                    ]
-                    .spacing(12),
-                );
-                body = body.push(
-                    text(format!(
-                        "Account balance observed {} · key limits observed {}",
-                        age(o.credits_at, now_ms()),
-                        age(o.observed_at, now_ms())
-                    ))
-                    .size(12)
-                    .color(c.muted),
-                );
-                body = body.push(
-                    text(format!(
-                        "Tier: {} · expires: {}",
-                        o.free_tier.map_or("Not reported", |free| if free {
-                            "Free tier"
-                        } else {
-                            "Paid tier"
-                        }),
-                        o.expires.as_deref().unwrap_or("Not reported / no expiry")
-                    ))
-                    .size(13),
-                );
+                body = body
+                    .push(
+                        row![
+                            stat("Total credits", dollars(o.total_credits), c),
+                            stat("Account total spend", dollars(o.total_usage), c),
+                            stat("BYOK lifetime usage", dollars(o.byok), c)
+                        ]
+                        .spacing(12),
+                    )
+                    .push(
+                        text(format!(
+                            "Tier: {} · expires: {}",
+                            o.free_tier.map_or("Not reported", |free| if free {
+                                "Free tier"
+                            } else {
+                                "Paid tier"
+                            }),
+                            o.expires.as_deref().unwrap_or("Not reported / no expiry")
+                        ))
+                        .size(13),
+                    );
             }
             Detail::Models => {
                 let summary = row![
@@ -1299,11 +1302,36 @@ impl App {
                 return content.into();
             }
             Detail::Routing => {
-                body=body.push(text("OpenRouter · shared cloud API account").size(20))
-                    .push(text(format!("Credential source: {}",if o.source.is_empty(){"Not resolved"}else{&o.source})).size(14))
-                    .push(text("Uses Crew’s configured key for read-only account metadata. Routing, key storage and existing Crew sessions are unchanged.").size(13))
-                    .push(text("Metadata refreshes every minute. Local Crew usage is checked every five seconds. No inference requests are issued by this monitor.").size(13))
-                    .push(text(format!("Key observed {} · catalog {} · recorded usage {}",age(o.observed_at,now_ms()),age(o.catalog_at,now_ms()),age(self.openrouter_activity.observed_at,now_ms()))).size(12).color(c.muted));
+                body = body
+                    .push(text("OpenRouter · shared cloud API account").size(20))
+                    .push(
+                        text(format!(
+                            "Credential source: {}",
+                            if o.source.is_empty() {
+                                "Not resolved"
+                            } else {
+                                &o.source
+                            }
+                        ))
+                        .size(14),
+                    )
+                    .push(
+                        text(
+                            "Read-only key metadata from Crew · no inference requests are issued.",
+                        )
+                        .size(13)
+                        .color(c.muted),
+                    )
+                    .push(
+                        text(format!(
+                            "Key observed {} · catalog {} · recorded usage {}",
+                            age(o.observed_at, now_ms()),
+                            age(o.catalog_at, now_ms()),
+                            age(self.openrouter_activity.observed_at, now_ms())
+                        ))
+                        .size(12)
+                        .color(c.muted),
+                    );
             }
         }
         for notice in o
@@ -1362,8 +1390,17 @@ impl App {
                 };
                 body=body.push(row![stat("Last 5 hours",value(m.tokens_5h),c),stat("Last 24 hours",value(m.tokens_24h),c),stat("Last 7 days",value(m.tokens_7d),c),stat("Tokens / minute",if known && m.fresh(now_ms()) {rate(m.velocity)} else {"—".into()},c)].spacing(12))
                     .push(row![column![text("Last hour · tokens per minute").size(12),bars(&m.minute_burn,50.,c,"minutes")].spacing(6).width(Fill),column![text("Seven-day token burn").size(12),bars(&m.daily_burn,50.,c,"days")].spacing(6).width(Fill)].spacing(24))
-                    .push(text(format!("5h input {} · output {} · cached {} · reasoning {} · {} turns · {} sessions",amount(m.composition_5h.input),amount(m.composition_5h.output),amount(m.composition_5h.cache_read),amount(m.composition_5h.reasoning),m.turns_5h,m.sessions_5h)).size(12))
-                    .push(text(format!("7d API-value estimate ${:.4} · cache savings (5h) ${:.4}. Estimates are not provider bills.",m.estimated_api_7d,m.cache_savings_5h)).size(12).color(c.muted));
+                    .push(text(format!("5h input {} · output {} · cached {} · reasoning {} · {} turns · {} sessions",amount(m.composition_5h.input),amount(m.composition_5h.output),amount(m.composition_5h.cache_read),amount(m.composition_5h.reasoning),m.turns_5h,m.sessions_5h)).size(12));
+                if m.estimated_api_7d > 0.0 || m.cache_savings_5h > 0.0 {
+                    body = body.push(
+                        text(format!(
+                            "7d API-value estimate ${:.4} · cache savings (5h) ${:.4}",
+                            m.estimated_api_7d, m.cache_savings_5h
+                        ))
+                        .size(12)
+                        .color(c.muted),
+                    );
+                }
             }
             Detail::Limits => {
                 body = column![quota_cards(a, c)].spacing(12);
@@ -1402,8 +1439,9 @@ impl App {
                     );
                 }
                 body = body.push(plan_row);
-                if !a.quota_status.is_empty() {
-                    body = body.push(text(quota_state(a)).size(12).color(c.muted));
+                let state_note = quota_state(a);
+                if let Some(note) = &state_note {
+                    body = body.push(text(note.clone()).size(12).color(c.muted));
                 }
                 if let Some(summary) = &a.quota_summary {
                     body = body.push(text(summary).size(12));
@@ -1429,13 +1467,26 @@ impl App {
                         .iter()
                         .any(|l| !l.local_budget && l.fresh(now_ms()))
                 {
-                    body=body.push(text(if !owner {"This private profile has no verified provider quota. Its original native account appears as a separate tile; sign in to this private profile before routing with it."}else{"Check this account's native sign-in and refresh. Token burn does not establish remaining subscription allowance."}).size(13).color(c.muted));
                     if !owner {
+                        body = body
+                            .push(
+                                text("Private profile has no verified provider quota — sign in before routing.")
+                                    .size(13)
+                                    .color(c.muted),
+                            )
+                            .push(
+                                button("Profile sign-in & controls")
+                                    .style(secondary)
+                                    .padding(10)
+                                    .on_press(Message::AccountTab(Detail::Routing)),
+                            );
+                    } else if state_note.is_none() && a.quota_summary.is_none() {
                         body = body.push(
-                            button("Profile sign-in & controls")
-                                .style(secondary)
-                                .padding(10)
-                                .on_press(Message::AccountTab(Detail::Routing)),
+                            text(
+                                "Check this account's native sign-in, then click Check quota now.",
+                            )
+                            .size(13)
+                            .color(c.muted),
                         );
                     }
                 }
@@ -1472,19 +1523,13 @@ impl App {
                 if models.is_empty() {
                     body = body.push(text("No attributed model usage matches this view.").size(13));
                 }
-                body = body
-                    .push(super::views::pager_for_monitor(
-                        range.start / 4,
-                        models.len(),
-                        4,
-                        Message::ModelPage,
-                        c,
-                    ))
-                    .push(
-                        text("Observed models, not an availability catalog.")
-                            .size(12)
-                            .color(c.muted),
-                    );
+                body = body.push(super::views::pager_for_monitor(
+                    range.start / 4,
+                    models.len(),
+                    4,
+                    Message::ModelPage,
+                    c,
+                ));
             }
             Detail::Routing => {
                 if !owner
@@ -1523,18 +1568,6 @@ impl App {
                     .push(text(if owner{"Manage this account in Crew. Trogdor observes without changing its credentials, routing or sessions."}else{"Switch Crew mode off to manage this private Trogdor account."}).size(13));
             }
         }
-        body = body.push(
-            text(format!(
-                "{} · account updated {} · last activity {}",
-                a.coverage,
-                age(a.updated_at, now_ms()),
-                a.metrics
-                    .last_activity
-                    .map_or("not reported".into(), |t| age(t, now_ms()))
-            ))
-            .size(11)
-            .color(c.muted),
-        );
         scrollable(body.padding(iced::Padding {
             top: 0.,
             right: 24.,
@@ -1546,41 +1579,35 @@ impl App {
         .into()
     }
 }
-fn quota_state(a: &crew::Account) -> String {
+fn quota_state(a: &crew::Account) -> Option<String> {
     match a.quota_status.as_str() {
-        "fresh" => "Provider quota received; each window shows its observation age.".into(),
-        "standby_daily" => {
-            "Inactive standby account (checked once per day). Shows overage readiness; run Check quota now or activate before automatic routing."
-                .into()
-        }
+        "" | "fresh" => None,
+        "standby_daily" => Some(
+            "Inactive standby account (checked daily). Run Check quota now for live routing capacity."
+                .into(),
+        ),
         state if state.starts_with("stale · ") => {
             let reason = state.trim_start_matches("stale · ");
-            format!(
+            Some(format!(
                 "Latest quota refresh failed ({}). Previous windows are retained as stale.",
                 compact(reason, 180)
-            )
+            ))
         }
         state if state.starts_with("stale") => {
-            "Latest quota refresh failed. Previous windows are retained as stale.".into()
+            Some("Latest quota refresh failed. Previous windows are retained as stale.".into())
         }
         state if state.starts_with("unavailable · ") => {
             let reason = state.trim_start_matches("unavailable · ");
-            format!(
-                "Quota unavailable: {}. Usage history remains available.",
-                compact(reason, 180)
-            )
+            Some(format!("Quota unavailable: {}.", compact(reason, 180)))
         }
-        "auth_required" => "Sign in to this account using its native CLI.".into(),
-        "cli_missing" => "Provider CLI is not installed or could not be found.".into(),
-        "pending" => "Native quota refresh is queued.".into(),
+        "auth_required" => Some("Sign in to this account using its native CLI.".into()),
+        "cli_missing" => Some("Provider CLI is not installed or could not be found.".into()),
+        "pending" => Some("Native quota refresh is queued.".into()),
         "unsupported" => {
-            "This provider does not expose a supported subscription quota protocol.".into()
+            Some("This provider does not expose a supported subscription quota protocol.".into())
         }
-        "not_applicable" => "No subscription quota applies to this account.".into(),
-        _ => {
-            "The provider did not return quota. Check its native sign-in; usage history remains available."
-                .into()
-        }
+        "not_applicable" => Some("No subscription quota applies to this account.".into()),
+        _ => Some("Provider did not return quota. Check native sign-in and retry.".into()),
     }
 }
 

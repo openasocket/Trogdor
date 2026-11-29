@@ -781,44 +781,86 @@ impl Setup {
                     .trim()
                     .parse::<f64>()
                     .is_ok_and(|n| n.is_finite() && (1.0..=100.0).contains(&n));
-                row![column![text("Choose your routing").size(18),text("Preferred provider").size(12).color(c.muted),
-                    pick_list(Provider::ALL,Some(self.provider),Message::Provider).padding(12).width(Fill),
-                    checkbox(self.fallback).label("Allow context sharing across Codex, Claude and Antigravity").on_toggle(Message::Fallback),
-                    row![text("Switch at % used").size(14),text_input("90",&self.threshold).padding(12).on_input(Message::Threshold).width(90)].spacing(16).align_y(Alignment::Center),
-                    text(if valid{"Leave headroom for the current turn to finish."}else{"Enter a threshold between 1 and 100."}).size(12).color(if valid{c.muted}else{c.negative})
-                ].spacing(16).width(Fill),
-                panel(column![text("What moves with you").size(18),text("Saved requests, responses and reported tool activity follow each managed turn.").size(14),
-                    text("Running work stays on its account. Interrupted turns require review before continuing.").size(13).color(c.muted),
-                    text("Sign in to each account, then refresh. Routing waits for a fresh capacity reading.").size(13).color(c.muted)
-                ].spacing(18),c).width(320)].spacing(28).height(Fill).into()
+                let mut form = column![
+                    text("Choose your routing").size(18),
+                    text("Preferred provider").size(12).color(c.muted),
+                    pick_list(Provider::ALL, Some(self.provider), Message::Provider)
+                        .padding(12)
+                        .width(Fill),
+                    checkbox(self.fallback)
+                        .label("Allow context sharing across Codex, Claude and Antigravity")
+                        .on_toggle(Message::Fallback),
+                    row![
+                        text("Switch at % used").size(14),
+                        text_input("90", &self.threshold)
+                            .padding(12)
+                            .on_input(Message::Threshold)
+                            .width(90)
+                    ]
+                    .spacing(16)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(16)
+                .width(Fill);
+                if !valid {
+                    form = form.push(
+                        text("Enter a threshold between 1 and 100.")
+                            .size(12)
+                            .color(c.negative),
+                    );
+                }
+                row![
+                    form,
+                    panel(
+                        column![
+                            text("What moves with you").size(18),
+                            text("Saved requests, responses and reported tool activity follow each managed turn.")
+                                .size(14),
+                            text("Running work stays on its account. Interrupted turns require review before continuing.")
+                                .size(13)
+                                .color(c.muted),
+                            text("Sign in to each account, then refresh. Routing waits for a fresh capacity reading.")
+                                .size(13)
+                                .color(c.muted)
+                        ]
+                        .spacing(18),
+                        c
+                    )
+                    .width(320)
+                ]
+                .spacing(28)
+                .height(Fill)
+                .into()
             }
         };
         let status = self.error.as_ref().unwrap_or(&self.notice);
-        let statusrow: Element<'a, Message> = if status.is_empty() {
-            Space::new().height(24).into()
+        let statusrow: Option<Element<'a, Message>> = if status.is_empty() {
+            None
         } else {
-            row![
-                container(hint(
-                    compact(status, 100),
-                    status,
-                    if self.error.is_some() {
-                        super::appearance::Colors {
-                            ink: c.negative,
-                            ..c
+            Some(
+                row![
+                    container(hint(
+                        compact(status, 100),
+                        status,
+                        if self.error.is_some() {
+                            super::appearance::Colors {
+                                ink: c.negative,
+                                ..c
+                            }
+                        } else {
+                            c
                         }
-                    } else {
-                        c
-                    }
-                ))
-                .width(Fill),
-                button("Copy details")
-                    .style(button::text)
-                    .on_press(Message::CopyStatus)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .height(24)
-            .into()
+                    ))
+                    .width(Fill),
+                    button("Copy details")
+                        .style(button::text)
+                        .on_press(Message::CopyStatus)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .height(24)
+                .into(),
+            )
         };
         let finish_ready = can_finish(snapshot, self.provider, self.fallback, &self.threshold);
         let (label, message, enabled) = if self.step == 0 && !self.selected.is_empty() {
@@ -862,18 +904,12 @@ impl Setup {
         .spacing(12)
         .align_y(Alignment::Center)
         .height(44);
-        panel(
-            column![
-                header,
-                container(content).height(Fill),
-                statusrow,
-                container(footer).id("wizard-footer")
-            ]
-            .spacing(10),
-            c,
-        )
-        .height(Fill)
-        .into()
+        let mut wizard_col = column![header, container(content).height(Fill)].spacing(10);
+        if let Some(statusrow) = statusrow {
+            wizard_col = wizard_col.push(statusrow);
+        }
+        wizard_col = wizard_col.push(container(footer).id("wizard-footer"));
+        panel(wizard_col, c).height(Fill).into()
     }
 }
 fn valid_budget(value: &str, required: bool) -> bool {

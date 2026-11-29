@@ -246,11 +246,29 @@ impl App {
         .spacing(12)
         .height(Fill);
         if id == "openrouter" {
-            body=body.push(panel(column![row![stat("Account credit",dollars(self.openrouter.balance()),c),
-                stat("Catalog",model_count(&self.openrouter),c)].spacing(20),
-                text(self.cloud_burn().map_or("Recorded spend (USD)",|(label,_)|label)).size(12),self.provider_cloud_chart(60.,c),
-                text(format!("Account information observed {} · open the account for key limits and the model catalog",age(self.openrouter.observed_at,now_ms()))).size(12).color(c.muted)
-            ].spacing(12),c));
+            body = body.push(panel(
+                column![
+                    row![
+                        stat("Account credit", dollars(self.openrouter.balance()), c),
+                        stat("Catalog", model_count(&self.openrouter), c)
+                    ]
+                    .spacing(20),
+                    text(
+                        self.cloud_burn()
+                            .map_or("Recorded spend (USD)", |(label, _)| label)
+                    )
+                    .size(12),
+                    self.provider_cloud_chart(60., c),
+                    text(format!(
+                        "Observed {}",
+                        age(self.openrouter.observed_at, now_ms())
+                    ))
+                    .size(12)
+                    .color(c.muted)
+                ]
+                .spacing(12),
+                c,
+            ));
         } else {
             let sources = self.provider_sources(id);
             let mut lanes = row![].spacing(12);

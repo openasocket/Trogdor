@@ -86,10 +86,28 @@ impl App {
         )
     }
     fn menu_sections(&self) -> Vec<Entry> {
+        if self.routing_mode() == RoutingMode::Crew {
+            return vec![];
+        }
         let now = now_ms();
-        let next = if self.routing_mode() == RoutingMode::Crew {
-            vec![Entry::text("Crew decides next; Trogdor observes")]
-        } else if self.routing_target.is_some() {
+        let mut sections = Vec::new();
+        if let Some(r) = &self.next_routes {
+            if !r.fresh(now) {
+                sections.push(Entry::group(
+                    "Transfer alerts",
+                    vec![Entry::text("Status expired · refresh required")],
+                ));
+            } else if !r.warnings.is_empty() {
+                sections.push(Entry::group(
+                    "Transfer alerts",
+                    r.warnings
+                        .iter()
+                        .map(|(_, message)| Entry::text(message))
+                        .collect(),
+                ));
+            }
+        }
+        let next = if self.routing_target.is_some() {
             vec![Entry::text("Routing mode changing; preview unavailable")]
         } else if let Some(routes) = &self.next_routes {
             if !routes.fresh(now) {
@@ -113,31 +131,8 @@ impl App {
         } else {
             vec![Entry::text("Checking eligible accounts…")]
         };
-        vec![
-            Entry::group(
-                "Transfer alerts",
-                if self.routing_mode() == RoutingMode::Standalone {
-                    self.next_routes.as_ref().map_or_else(
-                        || vec![Entry::text("Checking active accounts…")],
-                        |r| {
-                            if !r.fresh(now) {
-                                return vec![Entry::text("Status expired · refresh required")];
-                            }
-                            if r.warnings.is_empty() {
-                                return vec![Entry::text("No account needs a transfer review")];
-                            }
-                            r.warnings
-                                .iter()
-                                .map(|(_, message)| Entry::text(message))
-                                .collect()
-                        },
-                    )
-                } else {
-                    vec![Entry::text("Crew owns transfer notifications")]
-                },
-            ),
-            Entry::group("Next account · provisional by client", next),
-        ]
+        sections.push(Entry::group("Next account · provisional by client", next));
+        sections
     }
     pub(super) fn menu_dashboard(&self) -> Dashboard {
         let now = now_ms();

@@ -115,46 +115,49 @@ impl App {
                     .color(c.muted),
                 );
         }
-        controls = controls
-            .push(
-                text(
-                    valid
-                        .as_ref()
-                        .err()
-                        .map(String::as_str)
-                        .unwrap_or("Changes apply without restarting Trogdor.")
-                        .to_owned(),
-                )
-                .size(12)
-                .color(if valid.is_ok() { c.muted } else { c.negative }),
-            )
-            .push(
-                row![
-                    button("Save provider rates")
-                        .padding(10)
-                        .style(primary)
-                        .on_press_maybe(
-                            (valid.is_ok() && !self.preferences_saving)
-                                .then_some(Message::SaveRefresh)
-                        ),
-                    button("Use defaults")
-                        .padding(10)
-                        .style(secondary)
-                        .on_press(Message::ResetRefresh)
-                ]
-                .spacing(8),
-            );
-        let summary = column![
+        if let Err(err) = &valid {
+            controls = controls.push(text(err.clone()).size(12).color(c.negative));
+        }
+        controls = controls.push(
+            row![
+                button("Save provider rates")
+                    .padding(10)
+                    .style(primary)
+                    .on_press_maybe(
+                        (valid.is_ok() && !self.preferences_saving).then_some(Message::SaveRefresh)
+                    ),
+                button("Use defaults")
+                    .padding(10)
+                    .style(secondary)
+                    .on_press(Message::ResetRefresh)
+            ]
+            .spacing(8),
+        );
+        let mut summary = column![
             text("Independent schedules").size(22),
-            text(format!("{} · applied intervals", appearance::provider_name(&self.refresh_provider))).size(15).color(c.accent),
+            text(format!(
+                "{} · applied intervals",
+                appearance::provider_name(&self.refresh_provider)
+            ))
+            .size(15)
+            .color(c.accent),
             text(format!("Local usage interval: {} s", active.usage_secs)).size(14),
-            text(if no_probe { "Quota checks: unavailable".into() } else { format!("Quota/API interval: {} s", active.quota_secs) }).size(14),
-            text("Active accounts use these intervals; inactive standby accounts run a read-only check once per day (saved across restarts) to show overage readiness without aggressive polling.").size(13).color(c.muted),
-            text("Slower polling and daily standby checks keep their original observation timestamps; stale quota still cannot authorize automatic routing without a fresh check.").size(13).color(c.muted),
-            text("Use Check quota now on any standby account, or Refresh, to check immediately without waiting for the timer. Crew’s own refresh rates are unchanged.").size(13).color(c.muted),
-            Space::new().height(Fill),
-            text(if self.preferences_saving { "Saving preferences…" } else { "Save provider rates keeps these intervals for the next launch." }).size(12).color(c.muted),
-        ].spacing(8);
+            text(if no_probe {
+                "Quota checks: unavailable".into()
+            } else {
+                format!("Quota/API interval: {} s", active.quota_secs)
+            })
+            .size(14),
+            text("Active accounts use these intervals; inactive standby accounts run a daily read-only check for overage readiness.")
+                .size(13)
+                .color(c.muted),
+        ]
+        .spacing(8);
+        if self.preferences_saving {
+            summary = summary
+                .push(Space::new().height(Fill))
+                .push(text("Saving preferences…").size(12).color(c.muted));
+        }
         row![
             panel(controls, c).width(Fill).height(Fill),
             panel(summary, c).width(Fill).height(Fill)
@@ -180,21 +183,35 @@ impl App {
         let sound = column![
             text("Console music").size(24),
             text("Your soundtrack while Trogdor is open.").color(c.muted),
-            checkbox(self.music.enabled).label("Enable background music").on_toggle(Message::MusicEnabled),
+            checkbox(self.music.enabled)
+                .label("Enable background music")
+                .on_toggle(Message::MusicEnabled),
             text("Track").size(13).color(c.muted),
-            pick_list(MusicTrack::ALL, Some(self.music.track), Message::MusicTrack).padding(12).width(Fill),
+            pick_list(MusicTrack::ALL, Some(self.music.track), Message::MusicTrack)
+                .padding(12)
+                .width(Fill),
             text(format!("Volume · {}%", self.music.volume)).size(13),
             slider(0..=100, self.music.volume, Message::MusicVolume),
-            text("Both tracks loop and are included in the app. Playback stops when you close Trogdor.").size(13).color(c.muted),
             Space::new().height(8),
-            text(if self.args.capture.is_some() { "Audio is silent in preview captures.".into() }
-                else if let Some(error) = self.player.as_ref().and_then(music::Player::error) { error }
-                else if self.player.is_none() { "The music player could not start. Reopen Trogdor to retry.".into() }
-                else if self.music.enabled && self.player.as_ref().and_then(music::Player::applied) != Some(self.music) { "Starting audio…".into() }
-                else if self.music.enabled { format!("Playing · {}", self.music.track) }
-                else { "Music is off".into() }).size(13),
-        ].spacing(16);
-        let appearance = column![
+            text(if self.args.capture.is_some() {
+                "Audio is silent in preview captures.".into()
+            } else if let Some(error) = self.player.as_ref().and_then(music::Player::error) {
+                error
+            } else if self.player.is_none() {
+                "The music player could not start. Reopen Trogdor to retry.".into()
+            } else if self.music.enabled
+                && self.player.as_ref().and_then(music::Player::applied) != Some(self.music)
+            {
+                "Starting audio…".into()
+            } else if self.music.enabled {
+                format!("Playing · {}", self.music.track)
+            } else {
+                "Music is off".into()
+            })
+            .size(13),
+        ]
+        .spacing(16);
+        let mut appearance = column![
             row![
                 text("Appearance").size(20),
                 Space::new().width(Fill),
@@ -214,21 +231,20 @@ impl App {
                     "Show top-bar status icon"
                 })
                 .on_toggle(Message::MenuBar),
-            text("Status icon opens visual account graphs and provisional routes. Closing Trogdor also closes its status icon.").size(12).color(c.muted),
             Space::new().height(4),
             text(self.routing_header()).size(12).color(c.accent),
             self.crew_mode_toggle(),
-            button("Routing policies").style(secondary).padding(10).on_press(Message::Navigate(Page::Routing)),
-            Space::new().height(Fill),
-            text(if self.preferences_saving {
-                "Saving preferences…"
-            } else {
-                "Settings are saved on this computer."
-            })
-            .size(11)
-            .color(c.muted),
+            button("Routing policies")
+                .style(secondary)
+                .padding(10)
+                .on_press(Message::Navigate(Page::Routing)),
         ]
         .spacing(10);
+        if self.preferences_saving {
+            appearance = appearance
+                .push(Space::new().height(Fill))
+                .push(text("Saving preferences…").size(11).color(c.muted));
+        }
         let valid = self.fire_values();
         let mut fire = column![
             text("Fire stages").size(24),
@@ -264,8 +280,17 @@ impl App {
                 .align_y(iced::Alignment::Center),
             );
         }
-        fire = fire.push(text(valid.as_ref().err().map(String::as_str).unwrap_or("Intensity rises smoothly between stages. Full fire begins at the final threshold.").to_owned()).size(12).color(if valid.is_ok() { c.muted } else { c.negative }))
-            .push(button("Save fire stages").style(primary).padding(10).on_press_maybe((valid.is_ok() && !self.preferences_saving).then_some(Message::SaveFire)));
+        if let Err(err) = &valid {
+            fire = fire.push(text(err.clone()).size(12).color(c.negative));
+        }
+        fire = fire.push(
+            button("Save fire stages")
+                .style(primary)
+                .padding(10)
+                .on_press_maybe(
+                    (valid.is_ok() && !self.preferences_saving).then_some(Message::SaveFire),
+                ),
+        );
         let about_view = || -> Element<'_, Message> {
             let tribute_card = container(
                 column![
@@ -410,10 +435,6 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                Space::new().height(Fill),
-                text("Local-first monitoring & routing · read-only credential observation.")
-                    .size(11)
-                    .color(c.muted),
             ]
             .spacing(8);
 

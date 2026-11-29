@@ -188,20 +188,7 @@ pub(super) fn bars<'a>(values: &[u64], height: f32, c: Colors, unit: &str) -> El
 impl App {
     pub fn monitoring_view(&self) -> Element<'_, Message> {
         let c = appearance::colors(self.theme);
-        let now = now_ms();
         let snap = self.crew_snapshot.as_ref();
-        let _status = if self.polling {
-            "Reading sources…".into()
-        } else {
-            snap.map(|s| {
-                format!(
-                    "{} · {}",
-                    if s.fresh(now) { "Observed" } else { "Stale" },
-                    age(s.observed_at, now)
-                )
-            })
-            .unwrap_or_else(|| "Reading local accounts…".into())
-        };
         let header = row![
             image(self.wordmark.clone()).width(42).height(42),
             column![
@@ -342,43 +329,45 @@ impl App {
                 .into(),
             }
         };
-        let footer = if let Some(e) = &self.error {
-            hint(
-                compact(e, 100),
-                e,
-                Colors {
-                    ink: c.negative,
-                    ..c
-                },
+        let footer: Option<Element<'_, Message>> = if let Some(e) = &self.error {
+            Some(
+                row![
+                    hint(
+                        compact(e, 100),
+                        e,
+                        Colors {
+                            ink: c.negative,
+                            ..c
+                        },
+                    ),
+                    Space::new().width(Fill),
+                    button("Copy")
+                        .padding([3, 8])
+                        .style(button::text)
+                        .on_press(Message::CopyNotice),
+                    button("Dismiss")
+                        .padding([3, 10])
+                        .style(secondary)
+                        .on_press(Message::Dismiss),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
             )
-        } else if let Some(note) = &self.notice {
-            row![
-                hint(compact(note, 100), note, Colors { ink: c.accent, ..c },),
-                Space::new().width(Fill),
-                button("Dismiss")
-                    .padding([3, 10])
-                    .style(secondary)
-                    .on_press(Message::Dismiss),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
-        } else if let Some(s) = snap {
-            let text = format!(
-                "Read-only · {} source files · {}ms scan · {}",
-                s.source_files,
-                s.scan_ms,
-                s.notices
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("Local usage only; provider quota may include other devices.")
-            );
-            hint(compact(&text, 116), text, c)
         } else {
-            text("Connecting to local sources; no credentials are imported.")
-                .size(11)
-                .color(c.muted)
+            self.notice.as_ref().map(|note| {
+                row![
+                    hint(compact(note, 100), note, Colors { ink: c.accent, ..c }),
+                    Space::new().width(Fill),
+                    button("Dismiss")
+                        .padding([3, 10])
+                        .style(secondary)
+                        .on_press(Message::Dismiss),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
                 .into()
+            })
         };
         let mut root_col = column![
             container(header).id("app-header"),
@@ -388,9 +377,10 @@ impl App {
         if let Some(banner) = self.limit_banner(c) {
             root_col = root_col.push(banner);
         }
-        root_col = root_col
-            .push(container(content).id("workspace").height(Fill))
-            .push(container(footer).height(28).id("app-footer"));
+        root_col = root_col.push(container(content).id("workspace").height(Fill));
+        if let Some(footer) = footer {
+            root_col = root_col.push(container(footer).height(28).id("app-footer"));
+        }
         container(root_col)
             .padding(16)
             .width(Fill)
@@ -897,83 +887,71 @@ impl App {
                 }
             }
 
-            let value_card = sub_card(
-                column![
-                    row![
-                        text("5H COMPARATIVE VALUE · NET API VS CACHE SAVED")
-                            .size(10)
-                            .color(c.muted),
-                        Space::new().width(Fill),
-                        text(format!("Gross ${:.2}", mv.gross_uncached_5h))
-                            .size(11)
-                            .font(Font::MONOSPACE)
-                            .color(c.ink),
-                    ],
-                    charts::stacked_bar(
-                        &[
-                            (c.accent, mv.net_share as f32),
-                            (c.positive, mv.savings_share as f32),
-                        ],
-                        10.,
-                        c,
-                    ),
-                    row![
-                        swatch(c.accent, 8.),
-                        text(format!(
-                            "API equiv ${:.2} ({:.0}%)",
-                            mv.estimated_api_5h,
-                            mv.net_share * 100.0
-                        ))
-                        .size(11)
-                        .font(Font::MONOSPACE),
-                        Space::new().width(Fill),
-                        swatch(c.positive, 8.),
-                        text(format!(
-                            "Cache saved ${:.2} ({:.0}%)",
-                            mv.cache_savings_5h,
-                            mv.savings_share * 100.0
-                        ))
+            let mut value_card_col = column![
+                row![
+                    text("5H COMPARATIVE VALUE · NET API VS CACHE SAVED")
+                        .size(10)
+                        .color(c.muted),
+                    Space::new().width(Fill),
+                    text(format!("Gross ${:.2}", mv.gross_uncached_5h))
                         .size(11)
                         .font(Font::MONOSPACE)
-                        .color(c.positive),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    if let Some(cov) = mv.pricing_coverage {
-                        Element::from(
-                            column![
-                                row![
-                                    text("7D PRICING COVERAGE").size(10).color(c.muted),
-                                    Space::new().width(Fill),
-                                    text(format!(
-                                        "{:.0}% · {} of {} tokens",
-                                        cov * 100.0,
-                                        amount(mv.priced_tokens_7d),
-                                        amount(mv.tokens_7d)
-                                    ))
-                                    .size(10)
-                                    .font(Font::MONOSPACE)
-                                    .color(c.muted),
-                                ],
-                                charts::rank_bar(cov as f32, c.accent, true, 5., c),
-                            ]
-                            .spacing(3),
-                        )
-                    } else {
-                        text(if mv.from_crew {
-                            "Estimates reported by Crew; pricing coverage is not supplied."
-                        } else {
-                            "No 7-day token volume to evaluate pricing coverage."
-                        })
-                        .size(10)
-                        .color(c.muted)
-                        .into()
-                    },
+                        .color(c.ink),
+                ],
+                charts::stacked_bar(
+                    &[
+                        (c.accent, mv.net_share as f32),
+                        (c.positive, mv.savings_share as f32),
+                    ],
+                    10.,
+                    c,
+                ),
+                row![
+                    swatch(c.accent, 8.),
+                    text(format!(
+                        "API equiv ${:.2} ({:.0}%)",
+                        mv.estimated_api_5h,
+                        mv.net_share * 100.0
+                    ))
+                    .size(11)
+                    .font(Font::MONOSPACE),
+                    Space::new().width(Fill),
+                    swatch(c.positive, 8.),
+                    text(format!(
+                        "Cache saved ${:.2} ({:.0}%)",
+                        mv.cache_savings_5h,
+                        mv.savings_share * 100.0
+                    ))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(c.positive),
                 ]
-                .spacing(6),
-                c,
-            )
-            .width(Fill);
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6);
+            if let Some(cov) = mv.pricing_coverage {
+                value_card_col = value_card_col.push(
+                    column![
+                        row![
+                            text("7D PRICING COVERAGE").size(10).color(c.muted),
+                            Space::new().width(Fill),
+                            text(format!(
+                                "{:.0}% · {} of {} tokens",
+                                cov * 100.0,
+                                amount(mv.priced_tokens_7d),
+                                amount(mv.tokens_7d)
+                            ))
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(c.muted),
+                        ],
+                        charts::rank_bar(cov as f32, c.accent, true, 5., c),
+                    ]
+                    .spacing(3),
+                );
+            }
+            let value_card = sub_card(value_card_col, c).width(Fill);
 
             panel(
                 column![
@@ -1234,15 +1212,18 @@ impl App {
             )
             .width(Fill);
 
-            detail = detail
-                .push(value_pair)
-                .push(week_card)
-                .push(mix_card)
-                .push(
-                    text("Estimates use Crew’s pricing rules from Nov 28, 2026. They are not a bill or live vendor prices; unknown models remain unpriced.")
+            detail = detail.push(value_pair).push(week_card).push(mix_card);
+            if mv
+                .models
+                .iter()
+                .any(|row| matches!(row.pricing, ModelPricing::Unpriced))
+            {
+                detail = detail.push(
+                    text("Unpriced models are excluded from USD estimates.")
                         .size(10)
                         .color(c.muted),
                 );
+            }
         }
         let unassigned: u64 = s
             .providers
@@ -1250,19 +1231,16 @@ impl App {
             .filter(|p| selected_provider == "All providers" || p.harness == selected_provider)
             .map(|p| p.unassigned_tokens_24h)
             .fold(0u64, u64::saturating_add);
-        detail = detail.push(Space::new().height(Fill)).push(
-            text(if unassigned > 0 {
-                format!(
+        if unassigned > 0 {
+            detail = detail.push(Space::new().height(Fill)).push(
+                text(format!(
                     "{} tokens / 24h have no confirmed account owner; counted once in provider totals.",
                     amount(unassigned)
-                )
-            } else {
-                "Local logs measure this device. Missing history is marked in source coverage."
-                    .into()
-            })
-            .size(10)
-            .color(c.muted),
-        );
+                ))
+                .size(10)
+                .color(c.muted),
+            );
+        }
         row![main, panel(detail, c).width(308).height(Fill)]
             .spacing(14)
             .height(Fill)
@@ -1379,8 +1357,7 @@ impl App {
                 .spacing(12),
             );
         }
-        let right = column![self.routing_controls(false), Space::new().height(Fill),
-            text("Crew’s saved strategies are shown here. Process presence does not confirm router health.").size(12).color(c.muted)].spacing(16);
+        let right = column![self.routing_controls(false)].spacing(16);
         row![
             panel(left, c).height(Fill),
             panel(right, c).width(316).height(Fill)

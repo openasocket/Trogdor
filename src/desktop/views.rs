@@ -146,48 +146,56 @@ impl App {
             .height(Fill)
             .into()
         };
-        let mut footer = row![].spacing(8).align_y(Alignment::Center).height(28);
-        if let Some(message) = self.error.as_ref().or(self.notice.as_ref()) {
-            footer = footer
-                .push(
-                    text(if self.error.is_some() {
-                        "Attention"
-                    } else {
-                        "Notice"
-                    })
-                    .size(12)
-                    .color(if self.error.is_some() {
-                        c.negative
-                    } else {
-                        c.positive
-                    }),
+        let footer: Option<Element<'_, Message>> =
+            if let Some(message) = self.error.as_ref().or(self.notice.as_ref()) {
+                Some(
+                    row![
+                        text(if self.error.is_some() {
+                            "Attention"
+                        } else {
+                            "Notice"
+                        })
+                        .size(12)
+                        .color(if self.error.is_some() {
+                            c.negative
+                        } else {
+                            c.positive
+                        }),
+                        hint(
+                            compact(message, 83),
+                            message,
+                            if self.error.is_some() {
+                                Colors {
+                                    ink: c.negative,
+                                    ..c
+                                }
+                            } else {
+                                c
+                            },
+                        ),
+                        Space::new().width(Fill),
+                        button("Copy")
+                            .style(button::text)
+                            .on_press(Message::CopyNotice),
+                        button("Dismiss")
+                            .style(button::text)
+                            .on_press(Message::Dismiss),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .height(28)
+                    .into(),
                 )
-                .push(hint(
-                    compact(message, 83),
-                    message,
-                    if self.error.is_some() {
-                        Colors {
-                            ink: c.negative,
-                            ..c
-                        }
-                    } else {
-                        c
-                    },
-                ))
-                .push(Space::new().width(Fill))
-                .push(
-                    button("Copy")
-                        .style(button::text)
-                        .on_press(Message::CopyNotice),
+            } else if self.busy {
+                Some(
+                    row![text("Working…").size(11).color(c.muted)]
+                        .align_y(Alignment::Center)
+                        .height(28)
+                        .into(),
                 )
-                .push(
-                    button("Dismiss")
-                        .style(button::text)
-                        .on_press(Message::Dismiss),
-                );
-        } else {
-            footer = footer.push(text(if self.busy { "Working… your current task stays active when you switch views." } else { "Context follows managed turns. Running native sessions stay on their current account." }).size(11).color(c.muted));
-        }
+            } else {
+                None
+            };
         let mut root_col = column![
             container(header).id("app-header"),
             container(nav).id("app-nav"),
@@ -196,9 +204,10 @@ impl App {
         if let Some(banner) = self.limit_banner(c) {
             root_col = root_col.push(banner);
         }
-        root_col = root_col
-            .push(container(content).id("workspace").height(Fill))
-            .push(container(footer).id("app-footer"));
+        root_col = root_col.push(container(content).id("workspace").height(Fill));
+        if let Some(footer) = footer {
+            root_col = root_col.push(container(footer).id("app-footer"));
+        }
         container(root_col)
             .padding(16)
             .width(Fill)
@@ -454,13 +463,6 @@ impl App {
                 .width(Fill)
             ]
             .spacing(6),
-            text(if valid {
-                "Limits apply to new turns. Active work is never replayed."
-            } else {
-                "Enter a number between 1 and 100."
-            })
-            .size(13)
-            .color(if valid { c.muted } else { c.negative }),
             Space::new().height(Fill),
             row![
                 button("Save routing rules")
@@ -482,6 +484,15 @@ impl App {
             .spacing(10)
         ]
         .spacing(18);
+        let controls = if valid {
+            controls
+        } else {
+            controls.push(
+                text("Enter a number between 1 and 100.")
+                    .size(13)
+                    .color(c.negative),
+            )
+        };
         let order = if s.policy.provider_order.is_empty() {
             "Within each provider".into()
         } else {

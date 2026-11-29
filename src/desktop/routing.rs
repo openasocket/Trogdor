@@ -238,15 +238,6 @@ impl App {
                 .push(button("Connect accounts").padding(10).style(appearance::secondary)
                     .on_press_maybe((!self.routing_locked()).then_some(Message::OpenSetup)));
         }
-        controls = controls.push(
-            text(if crew {
-                "Switching modes leaves existing Crew sessions with their current owner."
-            } else {
-                "Codex / Claude / Antigravity · existing sessions stay pinned. Interrupted turns require review."
-            })
-            .size(12)
-            .color(c.muted),
-        );
         controls.into()
     }
     pub(super) fn change_routing(&mut self, use_crew: bool) -> Task<Message> {
@@ -354,7 +345,6 @@ impl App {
                     ),
             );
         }
-        providers = providers.push(text("Other provider types remain visible in monitoring. Managed routing adapters currently support Claude, Codex and Antigravity.").size(12).color(c.muted));
         let rule = s.policy.client_rule(self.rule_client, self.rule_source);
         let mut rules = column![
             text("Routing by client").size(22),
@@ -387,10 +377,24 @@ impl App {
                     ),
             );
         }
-        rules = rules.push(checkbox(rule.confirm).label("Review same-provider account changes").on_toggle_maybe((!self.busy).then_some(Message::RuleConfirm)))
-            .push(text("Cross-provider context transfers always require explicit review. No destinations means routing is blocked for this source/client.").size(12).color(c.muted))
-            .push(text("Native apps stay pinned. Export/copy their context and choose Review transfer in Trogdor to continue here. Maestro integrations must launch through Trogdor with --client maestro; existing agents are not intercepted.").size(12).color(c.muted))
-            .push(button("Review transfer in Trogdor").padding(10).style(primary).on_press_maybe((!self.busy).then_some(Message::OpenChat)));
+        rules = rules.push(
+            checkbox(rule.confirm)
+                .label("Review same-provider account changes")
+                .on_toggle_maybe((!self.busy).then_some(Message::RuleConfirm)),
+        );
+        if rule.targets.is_empty() {
+            rules = rules.push(
+                text("No destinations selected — routing is blocked for this source/client.")
+                    .size(12)
+                    .color(c.negative),
+            );
+        }
+        rules = rules.push(
+            button("Review transfer in Trogdor")
+                .padding(10)
+                .style(primary)
+                .on_press_maybe((!self.busy).then_some(Message::OpenChat)),
+        );
         column![
             button("← Limits & strategy")
                 .padding(10)
