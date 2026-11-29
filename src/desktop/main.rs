@@ -3,6 +3,7 @@ mod accounts;
 mod appearance;
 mod charts;
 mod flame;
+mod handoff;
 mod icon;
 mod layout;
 mod menu;
@@ -110,6 +111,7 @@ enum CaptureView {
     Accounts,
     Routing,
     Conversation,
+    Continue,
     StatusPanel,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +212,25 @@ enum Message {
     ChatCopy,
     ChatDone(Result<conversation::Turn, String>),
     ChatLoaded(Result<Option<conversation::Conversation>, String>),
+    RescanSessions,
+    SessionsScanned(u64, Vec<trogdor::harvest::LiveSession>),
+    CliInstalledChecked([bool; 4]),
+    SelectSession(usize),
+    SelectHandoffDest(handoff::DestChoice),
+    ToggleHandoffPreview,
+    HandoffPreviewReady(
+        u64,
+        String,
+        Result<trogdor::harvest::HarvestedContext, String>,
+    ),
+    LaunchHandoff,
+    HandoffLaunched(u64, Result<trogdor::handoff::LaunchOutcome, String>),
+    CopyHandoff,
+    HandoffCopyReady(u64, Result<String, String>),
+    ClearHandoffStatus,
+    BannerSwitch(String, trogdor::harvest::Harness, String),
+    DismissLimitBanner(String),
+    ToggleAdvancedRunner(bool),
     Poll,
     Frame,
     Icon,
@@ -318,6 +339,18 @@ struct App {
     chat_saved: Option<conversation::Conversation>,
     chat_review: bool,
     chat_turn_page: usize,
+    live_sessions: Vec<trogdor::harvest::LiveSession>,
+    sessions_scanning: bool,
+    sessions_scanned_once: bool,
+    cli_installed: [bool; 4],
+    selected_session_idx: usize,
+    selected_handoff_dest: Option<String>,
+    handoff_preview: Option<trogdor::harvest::HarvestedContext>,
+    handoff_preview_expanded: bool,
+    handoff_busy: bool,
+    handoff_status: Option<(bool, String)>,
+    dismissed_limit_alerts: std::collections::BTreeSet<String>,
+    advanced_runner: bool,
     store: Store,
     snapshot: Option<Snapshot>,
     error: Option<String>,
@@ -641,6 +674,18 @@ impl App {
             chat_saved: None,
             chat_review: false,
             chat_turn_page: 0,
+            live_sessions: Vec::new(),
+            sessions_scanning: false,
+            sessions_scanned_once: false,
+            cli_installed: [false; 4],
+            selected_session_idx: 0,
+            selected_handoff_dest: None,
+            handoff_preview: None,
+            handoff_preview_expanded: false,
+            handoff_busy: false,
+            handoff_status: None,
+            dismissed_limit_alerts: Default::default(),
+            advanced_runner: false,
             store,
             snapshot: None,
             error: preference_error,
@@ -706,6 +751,11 @@ impl App {
             Task::none()
         };
         let cloud = app.load_openrouter(false);
+        let cli_probe = if app.args.capture.is_none() {
+            app.probe_cli_installs()
+        } else {
+            Task::none()
+        };
         let switch = app
             .args
             .capture_routing_switch
@@ -725,6 +775,7 @@ impl App {
                 cloud,
                 private_usage,
                 routes,
+                cli_probe,
             ]),
         )
     }
@@ -800,6 +851,11 @@ impl App {
                     | Message::Event(_, _)
                     | Message::Navigate(_)
                     | Message::AppearanceSaved(_)
+                    | Message::SessionsScanned(_, _)
+                    | Message::CliInstalledChecked(_)
+                    | Message::HandoffPreviewReady(_, _, _)
+                    | Message::HandoffLaunched(_, _)
+                    | Message::HandoffCopyReady(_, _)
                     | Message::Capture
                     | Message::LayoutChecked(_)
                     | Message::Captured(_)
@@ -815,7 +871,6 @@ impl App {
                     | Message::OpenSetup
                     | Message::ConfigureProviders
                     | Message::Setup(_)
-                    | Message::OpenChat
                     | Message::ChatSend
                     | Message::ChatRecover
                     | Message::ChatApprove
@@ -852,7 +907,16 @@ impl App {
                                 accounts::merge_quotas(&mut s, quotas);
                             }
                             self.crew_inventory = Some(s);
-                            return self.load_quotas(false);
+                            let quotas = self.load_quotas(false);
+                            let sessions = if !self.sessions_scanned_once
+                                && self.args.capture.is_none()
+                                && !self.args.demo
+                            {
+                                self.scan_live_sessions()
+                            } else {
+                                Task::none()
+                            };
+                            return Task::batch([quotas, sessions]);
                         } else {
                             self.private_inventory = Some(s);
                         }
@@ -957,6 +1021,8 @@ impl App {
                         self.dock_heat = None;
                         self.next_routes = None;
                         self.routes_polling = false;
+                        self.sessions_scanning = false;
+                        self.sessions_scanned_once = false;
                         return self.update(Message::Poll);
                     }
                     Ok(_) => {}
@@ -1121,6 +1187,20 @@ impl App {
                                     self.usage_detail = monitoring::Detail::Routing;
                                     Page::Usage
                                 }
+                                CaptureView::Continue => {
+                                    self.advanced_runner = false;
+                                    self.populate_capture_sessions();
+                                    Page::Conversation
+                                }
+                                CaptureView::Usage => {
+                                    self.cli_installed = trogdor::handoff::probe_installed_clis();
+                                    if self.active_limit_alert().is_some()
+                                        && self.live_sessions.is_empty()
+                                    {
+                                        self.populate_capture_sessions();
+                                    }
+                                    Page::Usage
+                                }
                                 _ => Page::Usage,
                             };
                             if matches!(preview, CaptureView::Inspector | CaptureView::BudgetEditor)
@@ -1135,7 +1215,16 @@ impl App {
                     }
                     Err(e) => self.error = Some(e),
                 }
-                return self.load_quotas(false);
+                let quotas = self.load_quotas(false);
+                let sessions = if !self.sessions_scanned_once
+                    && self.args.capture.is_none()
+                    && !self.args.demo
+                {
+                    self.scan_live_sessions()
+                } else {
+                    Task::none()
+                };
+                return Task::batch([quotas, sessions]);
             }
             Message::Navigate(page) => {
                 if page != Page::Accounts && self.usage_provider == "openrouter" {
@@ -1428,7 +1517,154 @@ impl App {
                 if !self.setup.as_ref().is_some_and(|s| s.busy) {
                     self.page = Page::Conversation;
                     self.setup = None;
+                    return self.scan_live_sessions();
                 }
+            }
+            Message::RescanSessions => {
+                return self.scan_live_sessions();
+            }
+            Message::SessionsScanned(epoch, sessions) => {
+                if epoch != self.mode_epoch {
+                    return Task::none();
+                }
+                self.sessions_scanning = false;
+                self.sessions_scanned_once = true;
+                let prev_id = self.selected_session().map(|s| s.session_id.clone());
+                self.live_sessions = sessions;
+                if let Some(prev) = prev_id
+                    && let Some(pos) = self.live_sessions.iter().position(|s| s.session_id == prev)
+                {
+                    self.selected_session_idx = pos;
+                } else {
+                    self.selected_session_idx = 0;
+                }
+                return self.load_selected_handoff_preview();
+            }
+            Message::CliInstalledChecked(installed) => {
+                self.cli_installed = installed;
+            }
+            Message::SelectSession(idx) => {
+                if !self.handoff_busy && idx < self.live_sessions.len() {
+                    self.selected_session_idx = idx;
+                    self.selected_handoff_dest = None;
+                    self.handoff_status = None;
+                    self.handoff_preview = None;
+                    return self.load_selected_handoff_preview();
+                }
+            }
+            Message::SelectHandoffDest(choice) => {
+                self.selected_handoff_dest = Some(choice.key);
+                self.handoff_status = None;
+            }
+            Message::ToggleHandoffPreview => {
+                self.handoff_preview_expanded = !self.handoff_preview_expanded;
+            }
+            Message::HandoffPreviewReady(epoch, sid, result) => {
+                if epoch != self.mode_epoch {
+                    return Task::none();
+                }
+                if self.selected_session().is_some_and(|s| s.session_id == sid) {
+                    match result {
+                        Ok(ctx) => self.handoff_preview = Some(ctx),
+                        Err(e) => {
+                            self.handoff_preview = None;
+                            self.handoff_status = Some((false, e));
+                        }
+                    }
+                }
+            }
+            Message::LaunchHandoff => {
+                return self.launch_selected_handoff();
+            }
+            Message::HandoffLaunched(epoch, result) => {
+                self.handoff_busy = false;
+                if epoch != self.mode_epoch {
+                    return Task::none();
+                }
+                match result {
+                    Ok(trogdor::handoff::LaunchOutcome::TerminalLaunched { terminal, handoff }) => {
+                        let kb = if handoff.clipboard_text.len() < 1024 {
+                            format!("{} B", handoff.clipboard_text.len())
+                        } else {
+                            format!("{:.1} KB", handoff.clipboard_text.len() as f64 / 1024.0)
+                        };
+                        let dest_display = handoff::format_account_display(
+                            handoff.destination_harness,
+                            &handoff.destination_label,
+                            24,
+                        );
+                        let msg = format!(
+                            "Opened in {terminal} with {dest_display} · {kb} loaded & copied."
+                        );
+                        self.handoff_status = Some((true, msg.clone()));
+                        self.notice = Some(msg);
+                        return iced::clipboard::write(handoff.clipboard_text);
+                    }
+                    Ok(trogdor::handoff::LaunchOutcome::ClipboardOnly { reason, handoff }) => {
+                        self.handoff_status = Some((true, reason.clone()));
+                        self.notice = Some(reason);
+                        return iced::clipboard::write(handoff.clipboard_text);
+                    }
+                    Err(e) => {
+                        self.handoff_status = Some((
+                            false,
+                            format!("Launch failed ({e}) — context is still ready to copy."),
+                        ));
+                    }
+                }
+            }
+            Message::CopyHandoff => {
+                return self.copy_selected_handoff();
+            }
+            Message::HandoffCopyReady(epoch, result) => {
+                if epoch != self.mode_epoch {
+                    return Task::none();
+                }
+                match result {
+                    Ok(md) => {
+                        let kb = if md.len() < 1024 {
+                            format!("{} B", md.len())
+                        } else {
+                            format!("{:.1} KB", md.len() as f64 / 1024.0)
+                        };
+                        self.handoff_status = Some((
+                            true,
+                            format!(
+                                "Copied {kb} for Desktop app — paste into Claude Desktop, Codex, Antigravity, or Maestro."
+                            ),
+                        ));
+                        self.notice = Some(format!("Handoff context copied ({kb})."));
+                        return iced::clipboard::write(md);
+                    }
+                    Err(e) => {
+                        self.handoff_status = Some((false, format!("Could not read chat: {e}")));
+                    }
+                }
+            }
+            Message::ClearHandoffStatus => {
+                self.handoff_status = None;
+            }
+            Message::BannerSwitch(source_key, source_harness, dest_key) => {
+                self.page = Page::Conversation;
+                self.advanced_runner = false;
+                self.setup = None;
+                self.selected_handoff_dest = Some(dest_key);
+                self.handoff_status = None;
+                if let Some(pos) = self
+                    .live_sessions
+                    .iter()
+                    .position(|s| s.account_key == source_key || s.harness == source_harness)
+                {
+                    self.selected_session_idx = pos;
+                    return self.load_selected_handoff_preview();
+                }
+                return self.scan_live_sessions();
+            }
+            Message::DismissLimitBanner(key) => {
+                self.dismissed_limit_alerts.insert(key);
+            }
+            Message::ToggleAdvancedRunner(show) => {
+                self.advanced_runner = show;
             }
             Message::RoutingDecisions(show) => {
                 self.routing_decisions = show;
@@ -1444,6 +1680,7 @@ impl App {
                 }
                 self.chat_id = id;
                 self.chat_saved = None;
+                self.advanced_runner = true;
                 self.page = Page::Conversation;
                 return self.update(Message::ChatReview);
             }
@@ -1747,7 +1984,13 @@ impl App {
                                 CaptureView::Discover => return self.update(Message::OpenSetup),
                                 CaptureView::Conversation => {
                                     self.page = Page::Conversation;
+                                    self.advanced_runner = true;
                                     return self.update(Message::ChatReview);
+                                }
+                                CaptureView::Continue => {
+                                    self.page = Page::Conversation;
+                                    self.advanced_runner = false;
+                                    self.populate_capture_sessions();
                                 }
                                 CaptureView::Routing => {
                                     let mut setup = setup::Setup::new(

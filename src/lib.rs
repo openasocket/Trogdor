@@ -4,6 +4,8 @@ pub mod conversation;
 mod credentials;
 pub mod crew;
 pub mod discovery;
+pub mod handoff;
+pub mod harvest;
 pub mod model;
 pub mod openrouter;
 pub mod profiles;

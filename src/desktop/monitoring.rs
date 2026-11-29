@@ -237,14 +237,20 @@ impl App {
             (Page::Usage, "Usage"),
             (Page::Accounts, "Accounts"),
             (Page::Providers, "Providers"),
+            (Page::Conversation, "Continue"),
             (Page::Routing, "Routing"),
             (Page::Activity, "Handoffs"),
             (Page::Settings, "Settings"),
         ] {
             let active = self.page == page;
+            let target = if page == Page::Conversation {
+                Message::OpenChat
+            } else {
+                Message::Navigate(page)
+            };
             nav = nav.push(
                 button(text(label).size(14))
-                    .padding([12, 18])
+                    .padding([12, 14])
                     .style(move |t, s| {
                         if active {
                             primary(t, s)
@@ -252,7 +258,7 @@ impl App {
                             button::text(t, s)
                         }
                     })
-                    .on_press(Message::Navigate(page)),
+                    .on_press(target),
             );
         }
         let mut providers = vec!["All providers".to_string()];
@@ -261,7 +267,7 @@ impl App {
         }
         if !matches!(
             self.page,
-            Page::Accounts | Page::Providers | Page::Usage | Page::Settings
+            Page::Accounts | Page::Providers | Page::Usage | Page::Settings | Page::Conversation
         ) {
             nav = nav.push(Space::new().width(Fill)).push(
                 pick_list(
@@ -275,6 +281,8 @@ impl App {
         }
         let content = if self.page == Page::Settings {
             self.settings_view()
+        } else if self.page == Page::Conversation {
+            self.continue_view(c)
         } else if self.page == Page::Usage {
             self.usage_snapshot().map_or_else(
                 || {
@@ -372,20 +380,23 @@ impl App {
                 .color(c.muted)
                 .into()
         };
-        container(
-            column![
-                container(header).id("app-header"),
-                container(nav).id("app-nav"),
-                container(content).id("workspace").height(Fill),
-                container(footer).height(28).id("app-footer")
-            ]
-            .spacing(10),
-        )
-        .padding(16)
-        .width(Fill)
-        .height(Fill)
-        .id("viewport")
-        .into()
+        let mut root_col = column![
+            container(header).id("app-header"),
+            container(nav).id("app-nav"),
+        ]
+        .spacing(10);
+        if let Some(banner) = self.limit_banner(c) {
+            root_col = root_col.push(banner);
+        }
+        root_col = root_col
+            .push(container(content).id("workspace").height(Fill))
+            .push(container(footer).height(28).id("app-footer"));
+        container(root_col)
+            .padding(16)
+            .width(Fill)
+            .height(Fill)
+            .id("viewport")
+            .into()
     }
     /// Combine disjoint native/Crew and private Trogdor usage inventories for the Usage page,
     /// flame animation, Dock icon, Settings burn meter, and menu bar.

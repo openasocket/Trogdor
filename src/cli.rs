@@ -164,6 +164,9 @@ pub enum Commands {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Internal single-use trampoline invoked inside a freshly launched terminal for handoff.
+    #[command(hide = true)]
+    HandoffExec { token: String },
 }
 pub async fn run(cli: Cli) -> std::process::ExitCode {
     match execute(cli).await {
@@ -175,6 +178,16 @@ pub async fn run(cli: Cli) -> std::process::ExitCode {
     }
 }
 async fn execute(cli: Cli) -> Result<u8> {
+    if let Commands::HandoffExec { token } = &cli.command {
+        let root = cli
+            .data_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(profiles::default_data_dir)?;
+        let store = Store::open(root)?;
+        crate::handoff::exec_handoff_manifest(&store, token)?;
+        return Ok(0);
+    }
     if matches!(cli.command, Commands::OpenrouterStatus) {
         let locations = crate::crew::Locations::system()?;
         let account = crate::openrouter::refresh(locations.home.clone(), Default::default()).await;
@@ -253,7 +266,9 @@ async fn execute(cli: Cli) -> Result<u8> {
             store.restore_account(&key)?;
             println!("Account restored; managed profiles remain disabled.");
         }
-        Commands::CrewStatus { .. } | Commands::OpenrouterStatus => unreachable!(),
+        Commands::CrewStatus { .. } | Commands::OpenrouterStatus | Commands::HandoffExec { .. } => {
+            unreachable!()
+        }
         Commands::Budget { account, tokens } => {
             store.set_budget(&account, tokens)?;
             println!("Daily budget saved. Refresh before automatic routing.");

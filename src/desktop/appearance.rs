@@ -91,6 +91,34 @@ fn contrast(a: Color, b: Color) -> f32 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
+/// High-contrast ember alert banner palette (border, fill, dot) verified >= 4.5:1 across all themes.
+pub fn ember_banner(choice: DesktopTheme) -> (Color, Color, Color) {
+    let c = colors(choice);
+    match choice {
+        DesktopTheme::Graphite => {
+            let ember = mix(hex(0xD97757), c.accent, 0.45);
+            (ember, mix(c.surface, ember, 0.10), ember)
+        }
+        DesktopTheme::Paper => {
+            let ember = mix(hex(0xD97757), c.accent, 0.55);
+            (ember, mix(c.surface, ember, 0.08), ember)
+        }
+        DesktopTheme::Midnight => {
+            let ember = hex(0xE88B5A);
+            (ember, mix(c.surface, ember, 0.11), ember)
+        }
+    }
+}
+
+/// Selected session card background preserving >= 4.5:1 text/muted/negative contrast on all themes.
+pub fn selected_card_bg(choice: DesktopTheme, accent: Color) -> Color {
+    let c = colors(choice);
+    match choice {
+        DesktopTheme::Paper => mix(c.surface, accent, 0.06),
+        DesktopTheme::Graphite | DesktopTheme::Midnight => mix(c.raised, accent, 0.14),
+    }
+}
+
 /// Crew's brand-inspired hue families, adapted to the current native theme.
 /// Health keeps its semantic colors and labels; color never replaces the provider name.
 pub fn provider_colors(provider: &str, mut c: Colors) -> Colors {
@@ -308,6 +336,25 @@ mod tests {
     fn themes_keep_text_and_status_legible_on_every_surface() {
         for theme in DesktopTheme::ALL {
             let c = colors(theme);
+            let (_, banner_bg, _) = ember_banner(theme);
+            assert!(
+                contrast(c.ink, banner_bg) >= 4.5,
+                "{theme}: ink on ember banner"
+            );
+            assert!(
+                contrast(c.muted, banner_bg) >= 4.5,
+                "{theme}: muted on ember banner"
+            );
+            for id in ["claude", "codex", "antigravity", "grok"] {
+                let pc = provider_colors(id, c);
+                let sel_bg = selected_card_bg(theme, pc.accent);
+                for fg in [c.ink, c.muted, c.negative] {
+                    assert!(
+                        contrast(fg, sel_bg) >= 4.5,
+                        "{theme} {id}: {fg:?} on selected_card_bg"
+                    );
+                }
+            }
             for foreground in [c.ink, c.muted, c.accent, c.positive, c.negative] {
                 for background in [c.background, c.surface, c.raised] {
                     let (a, b) = (luminance(foreground), luminance(background));

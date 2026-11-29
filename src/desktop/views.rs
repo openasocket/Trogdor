@@ -74,7 +74,7 @@ impl App {
             (Page::Usage, "Usage"),
             (Page::Accounts, "Accounts"),
             (Page::Providers, "Providers"),
-            (Page::Conversation, "Conversation"),
+            (Page::Conversation, "Continue"),
             (Page::Routing, "Routing"),
             (Page::Activity, "Handoffs"),
             (Page::Settings, "Settings"),
@@ -119,6 +119,8 @@ impl App {
             self.account_tiles(c)
         } else if self.page == Page::Providers {
             self.providers_view(c)
+        } else if self.page == Page::Conversation {
+            self.continue_view(c)
         } else if let Some(s) = &self.snapshot {
             match self.page {
                 Page::Settings => self.settings_view(),
@@ -128,7 +130,7 @@ impl App {
                 ),
                 Page::Accounts => self.account_tiles(c),
                 Page::Providers => self.providers_view(c),
-                Page::Conversation => self.conversation_view(c),
+                Page::Conversation => self.continue_view(c),
                 Page::Routing => self.routing_view(s, c),
                 Page::Activity => self.activity_view(s, c),
             }
@@ -186,20 +188,23 @@ impl App {
         } else {
             footer = footer.push(text(if self.busy { "Working… your current task stays active when you switch views." } else { "Context follows managed turns. Running native sessions stay on their current account." }).size(11).color(c.muted));
         }
-        container(
-            column![
-                container(header).id("app-header"),
-                container(nav).id("app-nav"),
-                container(content).id("workspace").height(Fill),
-                container(footer).id("app-footer")
-            ]
-            .spacing(10),
-        )
-        .padding(16)
-        .width(Fill)
-        .height(Fill)
-        .id("viewport")
-        .into()
+        let mut root_col = column![
+            container(header).id("app-header"),
+            container(nav).id("app-nav"),
+        ]
+        .spacing(10);
+        if let Some(banner) = self.limit_banner(c) {
+            root_col = root_col.push(banner);
+        }
+        root_col = root_col
+            .push(container(content).id("workspace").height(Fill))
+            .push(container(footer).id("app-footer"));
+        container(root_col)
+            .padding(16)
+            .width(Fill)
+            .height(Fill)
+            .id("viewport")
+            .into()
     }
     pub(super) fn account_detail<'a>(
         &'a self,
@@ -608,7 +613,7 @@ impl App {
         .height(Fill)
         .into()
     }
-    fn conversation_view(&self, c: Colors) -> Element<'_, Message> {
+    pub(super) fn conversation_view(&self, c: Colors) -> Element<'_, Message> {
         let can_send = !self.busy
             && !self.args.demo
             && !self.chat_request.text().trim().is_empty()

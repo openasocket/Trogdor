@@ -235,6 +235,7 @@ pub fn scrub_environment(command: &mut Command) {
                 "AGY_",
                 "GOOGLE_",
                 "GROK_",
+                "XAI_",
                 "COPILOT_",
             ]
             .iter()

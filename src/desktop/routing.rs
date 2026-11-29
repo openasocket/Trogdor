@@ -142,6 +142,7 @@ impl App {
         self.routing_target.is_some()
             || self.monitor_starting
             || self.busy
+            || self.handoff_busy
             || self.setup.is_some()
             || self.policy_edited
             || self.budget_edit.is_some()
