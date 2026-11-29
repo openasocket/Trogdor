@@ -141,7 +141,8 @@ analysis fields avoid conflating model usage with a provider's quota window.
 The desktop now collects native usage and quota itself, independent of Crew's
 publication. The older export path remains an explicit `crew-status` diagnostic.
 Crew compatibility selects routing ownership only. `quota::Collector` bounds native
-probes to four, pins concrete profile paths, caches for 45 seconds, and preserves
+probes to four, pins concrete profile paths, caches for each provider’s configured
+interval (45 seconds by default), and preserves
 original limit ages after failure. See `crew-parity.md` for current behavior.
 
 `removed_accounts` stores local tombstones. Removing a managed account atomically
@@ -178,3 +179,28 @@ No daemon, second app or Dock icon is added. Crew mode never predicts Crew's tar
 Fire preferences are separate from routing policy: four validated, increasing
 token/minute thresholds map continuously to shader and Dock intensity. Old saved
 preferences receive the previous 25,000-token/minute full-fire default.
+
+
+## Per-provider refresh scheduling
+
+`refresh::Settings` is validated inside persisted desktop preferences. Missing
+entries keep defaults: local scans 5 seconds, native quota 45 seconds, OpenRouter
+API 60 seconds. The usage scanner tracks last attempts and cached file inventories
+per harness, reading only due providers while retaining other parsed samples.
+New/removed sources force inventory reconciliation. Cached metrics keep the last
+actual provider-scan timestamp; one stale provider cannot suppress another
+provider’s fresh burn visualization.
+
+Desktop usage, native quota and OpenRouter jobs run separately. Late quota results
+merge only quota fields into matching account keys and concrete roots; they cannot
+replace newer usage or populate a replacement profile. The native collector keeps
+per-account cache deadlines using the provider interval. Managed monitoring uses
+per-provider in-flight state and file locks shared with manual refresh; at most
+four native adapter probes run concurrently. Failed attempts are scheduled normally,
+not retried in a tight loop. OpenRouter has one in-flight API job, and optional local
+Crew activity has its own usage interval.
+
+Saving an interval changes the next due check, without resetting other providers.
+Manual refresh bypasses due timers but respects in-flight guards. These cadences
+never change the source timestamp or the routing freshness deadline, and never
+write Crew settings. Unsupported native quota adapters remain explicit in Settings.

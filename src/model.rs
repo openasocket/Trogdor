@@ -46,6 +46,8 @@ pub struct DesktopPreferences {
     pub fire: FirePreferences,
     #[serde(default = "enabled")]
     pub menu_bar: bool,
+    #[serde(default)]
+    pub refresh: crate::refresh::Settings,
 }
 impl Default for DesktopPreferences {
     fn default() -> Self {
@@ -55,6 +57,7 @@ impl Default for DesktopPreferences {
             music: MusicPreferences::default(),
             fire: FirePreferences::default(),
             menu_bar: true,
+            refresh: Default::default(),
         }
     }
 }

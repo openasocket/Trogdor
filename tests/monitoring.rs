@@ -28,6 +28,172 @@ fn codex(t: i64, n: u64) -> String {
         json!({"timestamp":iso(t),"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":n,"output_tokens":20,"cached_input_tokens":n/2,"reasoning_output_tokens":5}}}})
     )
 }
+
+#[test]
+fn scheduled_scans_keep_fast_and_slow_providers_independent_without_refreshing_cached_age() {
+    use trogdor::refresh::{Rate, Settings};
+    let t = temp();
+    let now = now_ms();
+    let codex_dir = t.path().join("codex");
+    let claude_dir = t.path().join("claude");
+    let c = codex_dir.join("one.jsonl");
+    let a = claude_dir.join("one.jsonl");
+    let claude = |id: &str, n: u64| {
+        format!(
+            "{}\n",
+            json!({"timestamp":iso(now),"message":{"id":id,"model":"claude-opus","usage":{"input_tokens":n,"output_tokens":20}}})
+        )
+    };
+    write(&c, &codex(now, 100));
+    write(&a, &claude("one", 100));
+    let sources = vec![
+        Source {
+            root: codex_dir.clone(),
+            harness: "codex".into(),
+            accounts: vec!["codex:one".into()],
+        },
+        Source {
+            root: claude_dir,
+            harness: "claude".into(),
+            accounts: vec!["claude:one".into()],
+        },
+    ];
+    let mut settings = Settings::default();
+    settings.0.insert(
+        "codex".into(),
+        Rate {
+            usage_secs: 1,
+            quota_secs: 45,
+        },
+    );
+    settings.0.insert(
+        "claude".into(),
+        Rate {
+            usage_secs: 60,
+            quota_secs: 300,
+        },
+    );
+    let mut scanner = Scanner::default();
+    let tokens = |scan: &trogdor::usage::Scan, h: &str| {
+        scan.samples
+            .iter()
+            .filter(|(p, _, _)| p == h)
+            .map(|(_, _, s)| s.tokens.total())
+            .sum::<u64>()
+    };
+    let first = scanner
+        .scan_scheduled(&sources, now, &settings, false)
+        .unwrap();
+    assert_eq!(tokens(&first, "claude"), 120);
+    write(&c, &(codex(now, 100) + &codex(now + 1000, 200)));
+    write(&codex_dir.join("new.jsonl"), &codex(now + 1000, 5));
+    write(&a, &(claude("one", 100) + &claude("two", 200)));
+    let fast = scanner
+        .scan_scheduled(&sources, now + 1000, &settings, false)
+        .unwrap();
+    assert_eq!(tokens(&fast, "codex"), 245);
+    assert_eq!(tokens(&fast, "claude"), 120);
+    assert_eq!(fast.refreshed_at["claude"], now);
+    assert_eq!(fast.refreshed_at["codex"], now + 1000);
+    settings.0.get_mut("codex").unwrap().usage_secs = 300;
+    let slower = scanner
+        .scan_scheduled(&sources, now + 2000, &settings, false)
+        .unwrap();
+    assert_eq!(slower.bytes_read, 0);
+    assert_eq!(slower.refreshed_at["codex"], now + 1000);
+    settings.0.get_mut("claude").unwrap().usage_secs = 1;
+    let changed = scanner
+        .scan_scheduled(&sources, now + 2000, &settings, false)
+        .unwrap();
+    assert_eq!(tokens(&changed, "claude"), 340);
+    assert_eq!(changed.refreshed_at["codex"], now + 1000);
+    let forced = scanner
+        .scan_scheduled(&sources, now + 3000, &settings, true)
+        .unwrap();
+    assert_eq!(forced.refreshed_at["codex"], now + 3000);
+    let removed = scanner
+        .scan_scheduled(&sources[..1], now + 4000, &settings, false)
+        .unwrap();
+    assert_eq!(tokens(&removed, "claude"), 0);
+}
+
+#[test]
+fn fast_provider_growth_cannot_overrun_the_shared_sample_budget_with_slow_cached_history() {
+    use trogdor::refresh::{Rate, Settings};
+    let t = temp();
+    let now = now_ms();
+    let slow = t.path().join("codex");
+    let fast = t.path().join("claude");
+    let history: String = (1..=12_000).map(|n| codex(now, n)).collect();
+    for i in 0..8 {
+        let path = slow.join(format!("{i}.jsonl"));
+        write(&path, &history);
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+    }
+    let rows = |count: usize| -> String {
+        (0..count)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    json!({"timestamp":iso(now),"message":{"id":format!("m{i}"),"usage":{"input_tokens":1}}})
+                )
+            })
+            .collect()
+    };
+    let path = fast.join("live.jsonl");
+    write(&path, &rows(4000));
+    let sources = vec![
+        Source {
+            root: fast,
+            harness: "claude".into(),
+            accounts: vec!["claude:one".into()],
+        },
+        Source {
+            root: slow,
+            harness: "codex".into(),
+            accounts: vec!["codex:one".into()],
+        },
+    ];
+    let mut settings = Settings::default();
+    settings.0.insert(
+        "claude".into(),
+        Rate {
+            usage_secs: 1,
+            quota_secs: 45,
+        },
+    );
+    settings.0.insert(
+        "codex".into(),
+        Rate {
+            usage_secs: 3600,
+            quota_secs: 45,
+        },
+    );
+    let mut scanner = Scanner::default();
+    let initial = scanner
+        .scan_scheduled(&sources, now, &settings, false)
+        .unwrap();
+    assert_eq!(initial.samples.len(), 100_000);
+    assert!(initial.partial.is_empty());
+    write(&path, &rows(5000));
+    let next = scanner
+        .scan_scheduled(&sources, now + 1000, &settings, false)
+        .unwrap();
+    assert_eq!(next.samples.len(), 100_000);
+    assert_eq!(
+        next.samples
+            .iter()
+            .filter(|(p, _, _)| p == "claude")
+            .count(),
+        5000
+    );
+    assert!(next.partial.contains("codex"));
+    assert_eq!(next.refreshed_at["codex"], now);
+    assert!(next.bytes_read < 200_000);
+}
 fn registry(root: &Path) -> rusqlite::Connection {
     fs::create_dir_all(root).unwrap();
     let c = rusqlite::Connection::open(root.join("ledger.db")).unwrap();

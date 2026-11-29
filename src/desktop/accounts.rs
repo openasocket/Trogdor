@@ -335,6 +335,45 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
     cards.into()
 }
 impl App {
+    pub(super) fn load_quotas(&mut self, force: bool) -> Task<Message> {
+        if self.quota_polling
+            || self.args.demo
+            || (self.args.capture.is_some() && !self.args.capture_live_quotas)
+        {
+            return Task::none();
+        }
+        let Some(mut snapshot) = self.crew_inventory.clone() else {
+            return Task::none();
+        };
+        let Some(locations) = &self.crew_candidate else {
+            return Task::none();
+        };
+        self.quota_polling = true;
+        let home = locations.home.clone();
+        let settings = self.refresh.clone();
+        let collector = self.quota_collector.clone();
+        Task::perform(
+            async move {
+                collector
+                    .lock()
+                    .await
+                    .refresh_scheduled(&mut snapshot, &home, &settings, force)
+                    .await;
+                Ok(snapshot)
+            },
+            Message::QuotasLoaded,
+        )
+    }
+    pub(super) fn apply_quotas(&mut self, quotas: &crew::Snapshot) {
+        if let Some(current) = &mut self.crew_inventory {
+            merge_quotas(current, quotas);
+        }
+        if self.routing_mode() == RoutingMode::Crew
+            && let Some(current) = &mut self.crew_snapshot
+        {
+            merge_quotas(current, quotas);
+        }
+    }
     pub(super) fn cloud_burn(&self) -> Option<(&'static str, Vec<f64>)> {
         let deltas = self.openrouter.spend_deltas();
         if !deltas.is_empty() {
@@ -366,7 +405,7 @@ impl App {
             let _ = self.update(Message::OpenRouterModelSelected(choice));
         }
     }
-    pub(super) fn initial_private_usage(&mut self) -> Task<Message> {
+    pub(super) fn initial_private_usage(&mut self, force: bool) -> Task<Message> {
         if self.usage_polling {
             return Task::none();
         }
@@ -374,13 +413,16 @@ impl App {
         let observer = self.private_observer.clone();
         let store = self.store.clone();
         let epoch = self.mode_epoch;
+        let settings = self.refresh.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     observer
                         .lock()
                         .map_err(|_| anyhow::anyhow!("Account reader stopped."))
-                        .and_then(|mut o| o.standalone(&store, now_ms()))
+                        .and_then(|mut o| {
+                            o.standalone_scheduled(&store, now_ms(), &settings, force)
+                        })
                 })
                 .await
                 .map_err(|_| "Account reader could not finish.".to_string())?
@@ -390,13 +432,14 @@ impl App {
         )
     }
 
-    pub(super) fn load_openrouter(&mut self) -> Task<Message> {
+    pub(super) fn load_openrouter(&mut self, force: bool) -> Task<Message> {
         if (self.args.capture.is_some() && !self.args.capture_live_openrouter)
             || self.args.demo
             || self.openrouter_polling
-            || self
-                .openrouter_polled
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            || self.openrouter_polled.is_some_and(|t| {
+                !force
+                    && t.elapsed() < Duration::from_secs(self.refresh.get("openrouter").quota_secs)
+            })
         {
             return Task::none();
         }
@@ -406,11 +449,15 @@ impl App {
         self.openrouter_polling = true;
         self.openrouter_polled = Some(Instant::now());
         Task::perform(
-            openrouter::refresh(l.home.clone(), self.openrouter.clone()),
+            openrouter::refresh_scheduled(
+                l.home.clone(),
+                self.openrouter.clone(),
+                self.refresh.get("openrouter").quota_secs,
+            ),
             Message::OpenRouterLoaded,
         )
     }
-    pub(super) fn load_inventory(&mut self) -> Task<Message> {
+    pub(super) fn load_inventory(&mut self, force: bool) -> Task<Message> {
         if self.inventory_polling {
             return Task::none();
         }
@@ -423,21 +470,30 @@ impl App {
         };
         let locations = self.crew_candidate.clone();
         let store = self.store.clone();
-        let collector = self.quota_collector.clone();
+        let settings = self.refresh.clone();
+        let read_activity = force
+            || self.activity_polled.is_none_or(|t| {
+                t.elapsed() >= Duration::from_secs(settings.get("openrouter").usage_secs)
+            });
+        if read_activity {
+            self.activity_polled = Some(Instant::now());
+        }
         let live =
             !self.args.demo && (self.args.capture.is_none() || self.args.capture_live_quotas);
         Task::perform(
             async move {
-                let activity = if let Some(l) = locations.clone() {
-                    tokio::task::spawn_blocking(move || openrouter::activity(&l, now_ms()))
-                        .await
-                        .unwrap_or_default()
+                let activity = if let Some(l) = locations.clone().filter(|_| read_activity) {
+                    Some(
+                        tokio::task::spawn_blocking(move || openrouter::activity(&l, now_ms()))
+                            .await
+                            .unwrap_or_default(),
+                    )
                 } else {
                     Default::default()
                 };
                 let result = if read_crew {
                     if let Some(l) = locations {
-                        read_observed(observer, l, collector, live).await
+                        read_observed(observer, l, settings, force, live).await
                     } else {
                         Ok(Default::default())
                     }
@@ -447,7 +503,7 @@ impl App {
                             .lock()
                             .map_err(|_| "Account reader stopped.".into())
                             .and_then(|mut o| {
-                                o.standalone(&store, now_ms())
+                                o.standalone_scheduled(&store, now_ms(), &settings, force)
                                     .map_err(|_| "Private usage could not be read.".into())
                             })
                     })
@@ -1390,39 +1446,88 @@ pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
         if stale { "last known" } else { "current" }
     )
 }
+/// A slow quota job may update allowances, never replace newer usage or inventory.
+pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot) {
+    for account in &mut current.accounts {
+        if let Some(q) = quotas.accounts.iter().find(|q| {
+            q.key == account.key
+                && q.root == account.root
+                && q.vendor_source == "Trogdor · native quota probe"
+        }) {
+            account.limits = q.limits.clone();
+            account.plan_type = q.plan_type.clone();
+            account.vendor_source = q.vendor_source.clone();
+            account.quota_status = q.quota_status.clone();
+        }
+    }
+}
+
 pub(super) async fn read_observed(
     observer: std::sync::Arc<std::sync::Mutex<crew::Observer>>,
     locations: crew::Locations,
-    collector: std::sync::Arc<tokio::sync::Mutex<trogdor::quota::Collector>>,
+    settings: refresh::Settings,
+    force: bool,
     live: bool,
 ) -> Result<crew::Snapshot, String> {
-    let home = locations.home.clone();
-    let mut snapshot = tokio::task::spawn_blocking(move || {
+    let snapshot = tokio::task::spawn_blocking(move || {
         observer
             .lock()
             .map_err(|_| anyhow::anyhow!("Account reader stopped."))
-            .and_then(|mut o| {
-                if live {
-                    o.read_independent(&locations, now_ms())
-                } else {
-                    o.read(&locations, now_ms())
-                }
-            })
+            .and_then(|mut o| o.read_scheduled(&locations, now_ms(), !live, &settings, force))
     })
     .await
     .map_err(|_| "Account reader stopped.".to_string())?
     .map_err(|_| {
         "Account data could not be read; previous observations are retained.".to_string()
     })?;
-    if live {
-        collector.lock().await.refresh(&mut snapshot, &home).await;
-    }
     Ok(snapshot)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_quotas_preserve_newer_usage_and_cannot_populate_a_replaced_profile() {
+        let a = crew::Account {
+            key: "codex:one".into(),
+            root: "one".into(),
+            metrics: trogdor::analytics::Metrics {
+                observed_at: 500,
+                tokens_24h: 123,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut current = crew::Snapshot {
+            accounts: vec![a.clone()],
+            observed_at: 500,
+            ..Default::default()
+        };
+        let mut old = a;
+        old.metrics.tokens_24h = 1;
+        old.vendor_source = "Trogdor · native quota probe".into();
+        old.limits = vec![trogdor::usage::Limit {
+            label: "Weekly".into(),
+            used_pct: 20.,
+            observed_at: 100,
+            reset_at: None,
+            local_budget: false,
+            unconfirmed: false,
+        }];
+        let mut quotas = crew::Snapshot {
+            accounts: vec![old],
+            observed_at: 100,
+            ..Default::default()
+        };
+        merge_quotas(&mut current, &quotas);
+        assert_eq!(current.accounts[0].metrics.tokens_24h, 123);
+        assert_eq!(current.observed_at, 500);
+        assert_eq!(current.accounts[0].limits[0].observed_at, 100);
+        current.accounts[0].root = "replacement".into();
+        quotas.accounts[0].limits[0].used_pct = 99.;
+        merge_quotas(&mut current, &quotas);
+        assert_eq!(current.accounts[0].limits[0].used_pct, 20.);
+    }
     #[test]
     fn capacity_charts_keep_unknown_and_uncapped_distinct_from_zero_spend() {
         for (used, total) in [

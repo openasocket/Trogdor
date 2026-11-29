@@ -55,8 +55,9 @@ Crew writes `account_telemetry_cache` in its existing private WAL ledger, with
 schema version 1 and one bounded JSON DTO per account. Publication is transactional,
 limited to 200 rows / 64 KiB per row / 2 MiB per batch. Filtered refreshes preserve
 other accounts; older collections cannot replace newer observations; removed
-profiles are not resurrected. The desktop collects sequentially every 15 seconds
-after each pass, sharing the existing 45-second quota cache and four-probe limit.
+profiles are not resurrected. Crew’s desktop exporter collects sequentially every
+15 seconds after each pass, sharing Crew’s 45-second quota cache and four-probe
+limit; Trogdor’s independent schedules below do not change those Crew settings.
 There is no new daemon, port or credential migration.
 
 Trogdor reads private DB/WAL copies, validates the envelope and account identity,
@@ -130,10 +131,11 @@ No keys, response labels, user/workspace IDs or key hashes are serialized or log
 A process-random, memory-only credential tag discards retained account data when the
 resolved credential changes. Periodic Keychain reads cannot raise authentication UI.
 
-Every minute the app issues read-only HTTPS GETs to fixed OpenRouter endpoints.
+The app issues read-only HTTPS GETs to fixed OpenRouter endpoints every minute by
+default; Settings → Refresh rates can increase that interval to one day.
 Redirects, proxies and transport retries are disabled; each response is bounded to
 8 MiB, the catalog to 4,096 entries and activity to 20,000 rows. One refresh runs at
-a time; the five-second local inventory poll never starts inference. Failed sections
+a time; local usage scans default to five seconds and never start inference. Failed sections
 retain their own observation timestamps. No cloud cache is written to disk.
 
 - [Current-key metadata](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key): lifetime/daily/weekly/monthly key usage, limits, tier and expiry.
@@ -146,8 +148,9 @@ provides recorded model use when present. Records are read from private DB/WAL c
 deduplicated by operation/attempt and bounded to 20,000 recent attempts. Unknown and
 estimated costs are excluded from provider-reported charges; missing tokens are
 labeled unreported. Neither source can reconstruct unpublished historical requests.
-Current-key spend differences build in memory after two successful minute refreshes.
-Gaps over 150 seconds, counter decreases and backwards clocks break the series;
+Current-key spend differences build in memory after two successful scheduled reads.
+Gaps over the configured API interval plus 90 seconds, counter decreases and backwards
+clocks break the series. Changing the API interval starts a new series;
 there is no invented burn rate across an outage.
 
 `cargo run --bin trogdor -- openrouter-status` prints sanitized account/activity JSON

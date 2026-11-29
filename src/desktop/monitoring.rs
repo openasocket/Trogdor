@@ -427,7 +427,11 @@ impl App {
                         Space::new().width(Fill),
                         shader(flame::Flame {
                             time: self.elapsed,
-                            intensity: if s.fresh(now_ms()) && m.fresh(now_ms()) {
+                            intensity: if self.usage_provider == "All providers"
+                                && self.usage_account == "All accounts"
+                            {
+                                self.fire.intensity(s.burn(now_ms()))
+                            } else if s.fresh(now_ms()) && m.fresh(now_ms()) {
                                 self.fire.intensity(m.velocity)
                             } else {
                                 0.

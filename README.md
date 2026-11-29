@@ -69,14 +69,28 @@ details. A verified null key limit is labeled **No key cap**;
 account credits remain a separate, shared balance. Public-catalog fallbacks are marked
 unconfirmed for the configured key. Trogdor reads the existing Crew/environment
 credential for current-key spend, account credit balance, limits and a searchable
-model catalog with prices and context lengths. Metadata refreshes every minute;
+model catalog with prices and context lengths. Metadata refreshes every minute by default;
 live spend intervals appear after two successful observations. Historical model
 analytics requires OpenRouter management access; otherwise only published Crew
 attempts can supply model history. The UI labels missing permissions, stale data,
 credential source and the difference between available models and measured use.
 No inference requests or credential writes are made by this observer.
 
-Reads run every five seconds off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity and cost analysis, and checks native quota protocols directly. Optional Crew export diagnostics remain available with `crew-status`; [parity status](docs/crew-parity.md) describes deployment and provider limits. Trogdor owns native quota collection in both routing modes; Crew is optional registry metadata, never a required telemetry service. Probes are bounded to four concurrent native adapters and refresh every 45 seconds. Use `trogdor local-status` to inspect this independent feed.
+Local usage reads run every five seconds by default, off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity and cost analysis, and checks native quota protocols directly. Optional Crew export diagnostics remain available with `crew-status`; [parity status](docs/crew-parity.md) describes deployment and provider limits. Trogdor owns native quota collection in both routing modes; Crew is optional registry metadata, never a required telemetry service. Probes are bounded to four concurrent native adapters and refresh every 45 seconds by default. Use `trogdor local-status` to inspect this independent feed.
+
+**Settings → Refresh rates** lets you select any monitored provider and save its own
+local-usage and quota/API intervals. Local usage accepts 1–3,600 seconds; native
+quota checks accept 15–86,400 seconds; OpenRouter API reads accept 60–86,400 seconds.
+For example, set Codex local usage to 1 second and OpenRouter API reads to 600
+seconds. OpenCode and Pi expose local usage only because they have no native quota
+adapter. OpenRouter local usage reads optional Crew model-use records without HTTP.
+
+Changes persist and apply without restarting. Running checks finish normally;
+slower quota/API requests do not block local usage scans. **Refresh** checks on
+demand while preventing overlapping work. Longer intervals do not renew old
+observation timestamps or extend routing freshness: stale quota cannot authorize
+routing. These preferences control Trogdor, including its standalone monitor;
+they do not alter Crew’s own refresh schedule.
 
 ```sh
 target/debug/trogdor-desktop crew-status
@@ -240,7 +254,7 @@ In Crew mode the menu states that Crew decides the next account. Previews expire
 after 15 seconds and never start work. Disable the icon in **Settings → Appearance
 & fire**; closing Trogdor removes it. It lives in the desktop process.
 
-Monitoring polls about every 45 seconds, with at most four probes in parallel. The desktop refreshes local usage and cached state every five seconds. Limits govern routing decisions, not hard termination or guaranteed spend caps: in-flight work can continue past a threshold. Up to 20 accounts and 20 fresh session reservations are supported. After a machine sleeps, session accounting recovers without killing healthy processes; the count can temporarily omit a process whose reservation could not be restored.
+Monitoring checks native quota about every 45 seconds by default, with at most four probes in parallel. Local usage scans default to five seconds. Both intervals are configurable independently per provider in Settings → Refresh rates. Limits govern routing decisions, not hard termination or guaranteed spend caps: in-flight work can continue past a threshold. Up to 20 accounts and 20 fresh session reservations are supported. After a machine sleeps, session accounting recovers without killing healthy processes; the count can temporarily omit a process whose reservation could not be restored.
 
 ## Desktop workflow and themes
 

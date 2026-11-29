@@ -146,3 +146,99 @@ fn fire_stage_validation_migration_and_saved_intensity() {
     }
     assert_eq!(store.desktop_preferences().unwrap().fire, saved.fire);
 }
+
+#[test]
+fn provider_refresh_rates_migrate_persist_and_reject_hostile_values_atomically() {
+    use trogdor::refresh::{PROVIDERS, Rate};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+        [r#"{"theme":"paper","motion":false}"#],
+    )
+    .unwrap();
+    let mut prefs = store.desktop_preferences().unwrap();
+    let policy = store.policy().unwrap();
+    assert_eq!(prefs.refresh.get("openrouter").quota_secs, 60);
+    for provider in PROVIDERS {
+        prefs.refresh.0.insert(
+            provider.into(),
+            Rate {
+                usage_secs: if provider == "codex" { 1 } else { 30 },
+                quota_secs: 600,
+            },
+        );
+    }
+    store.save_desktop_preferences(&prefs).unwrap();
+    let saved = Store::open(dir.path())
+        .unwrap()
+        .desktop_preferences()
+        .unwrap();
+    assert_eq!(saved.refresh, prefs.refresh);
+    assert_eq!(saved.refresh.tick_secs(), 1);
+    assert_eq!(store.policy().unwrap(), policy);
+    for (provider, rate) in [
+        (
+            "claude",
+            Rate {
+                usage_secs: 0,
+                quota_secs: 45,
+            },
+        ),
+        (
+            "codex",
+            Rate {
+                usage_secs: 3601,
+                quota_secs: 45,
+            },
+        ),
+        (
+            "antigravity",
+            Rate {
+                usage_secs: 5,
+                quota_secs: 14,
+            },
+        ),
+        (
+            "openrouter",
+            Rate {
+                usage_secs: 5,
+                quota_secs: 59,
+            },
+        ),
+        (
+            "openrouter",
+            Rate {
+                usage_secs: 5,
+                quota_secs: 86_401,
+            },
+        ),
+        (
+            "../unknown",
+            Rate {
+                usage_secs: 5,
+                quota_secs: 60,
+            },
+        ),
+    ] {
+        let mut invalid = saved.clone();
+        invalid.refresh.0.insert(provider.into(), rate);
+        assert!(store.save_desktop_preferences(&invalid).is_err());
+        assert_eq!(store.desktop_preferences().unwrap().refresh, saved.refresh);
+    }
+    for rates in [
+        r#"{"codex":{"usage_secs":-1,"quota_secs":45}}"#,
+        r#"{"codex":{"usage_secs":1.5,"quota_secs":45}}"#,
+        r#"{"codex":{"usage_secs":5,"quota_secs":null}}"#,
+        r#"{"codex":{"usage_secs":5,"quota_secs":45,"command":"anything"}}"#,
+    ] {
+        let raw = format!(r#"{{"theme":"paper","motion":false,"refresh":{rates}}}"#);
+        db.execute(
+            "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+            [raw],
+        )
+        .unwrap();
+        assert!(store.desktop_preferences().is_err());
+    }
+}

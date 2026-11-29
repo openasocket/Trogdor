@@ -15,6 +15,7 @@ use std::{
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_FILES: usize = 512;
 const MAX_SAMPLES: usize = 12_000;
+const SAMPLE_BUDGET: usize = 100_000;
 const READ_BUDGET: u64 = 128 * 1024 * 1024;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Limit {
@@ -54,10 +55,11 @@ struct Parsed {
 type Inventory = Vec<(PathBuf, (String, BTreeSet<String>, SystemTime))>;
 #[derive(Default)]
 pub struct Scanner {
+    checked: BTreeMap<String, i64>,
+    last_partial: BTreeSet<String>,
     files: BTreeMap<PathBuf, Parsed>,
     inventory: Inventory,
     inventory_sources: Vec<Source>,
-    inventory_at: i64,
     inventory_partial: BTreeSet<String>,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -67,6 +69,7 @@ pub struct Source {
     pub accounts: Vec<String>,
 }
 pub struct Scan {
+    pub refreshed_at: BTreeMap<String, i64>,
     pub samples: Vec<(String, std::sync::Arc<Vec<String>>, Sample)>,
     pub limits: BTreeMap<String, Vec<Limit>>,
     pub partial: BTreeSet<String>,
@@ -146,6 +149,17 @@ fn limit(v: &Value, at: i64) -> Option<Limit> {
     })
 }
 impl Parsed {
+    fn limit_samples(&mut self, remaining: usize) {
+        self.capacity = MAX_SAMPLES.min(remaining);
+        if self.samples.len() > self.capacity {
+            let mut retained = 0;
+            self.samples.retain(|_, _| {
+                retained += 1;
+                retained <= self.capacity
+            });
+            self.bad = true;
+        }
+    }
     fn line(&mut self, h: &str, v: &Value, key: String, now: i64) {
         if h == "codex" {
             if matches!(
@@ -375,7 +389,35 @@ fn identity(meta: &fs::Metadata) -> u64 {
 }
 impl Scanner {
     pub fn scan(&mut self, sources: &[Source], now: i64) -> Result<Scan> {
+        self.scan_scheduled(sources, now, &Default::default(), true)
+    }
+    pub fn scan_scheduled(
+        &mut self,
+        sources: &[Source],
+        now: i64,
+        settings: &crate::refresh::Settings,
+        force: bool,
+    ) -> Result<Scan> {
+        let changed = self.inventory_sources != sources;
+        let due: BTreeSet<_> = sources
+            .iter()
+            .chain(self.inventory_sources.iter())
+            .filter(|s| {
+                force
+                    || changed
+                    || crate::refresh::due(
+                        self.checked.get(&s.harness).copied(),
+                        settings.get(&s.harness).usage_secs,
+                        now,
+                    )
+            })
+            .map(|s| s.harness.clone())
+            .collect();
+        for h in &due {
+            self.checked.insert(h.clone(), now);
+        }
         let mut out = Scan {
+            refreshed_at: self.checked.clone(),
             samples: vec![],
             limits: BTreeMap::new(),
             partial: BTreeSet::new(),
@@ -383,11 +425,23 @@ impl Scanner {
             bytes_read: 0,
         };
         let mut files: BTreeMap<PathBuf, (String, BTreeSet<String>, SystemTime)> = BTreeMap::new();
-        let refresh_inventory = self.inventory_sources != sources
-            || now - self.inventory_at >= 15_000
-            || self.inventory.is_empty();
+        let refresh_inventory = changed || !due.is_empty();
         if refresh_inventory {
-            for source in sources {
+            // Preserve cached inventory for providers that are not due. Discovery
+            // and file contents follow the same per-provider interval.
+            files.extend(
+                self.inventory
+                    .iter()
+                    .filter(|(_, (h, _, _))| !due.contains(h))
+                    .cloned(),
+            );
+            out.partial.extend(
+                self.inventory_partial
+                    .iter()
+                    .filter(|h| !due.contains(*h))
+                    .cloned(),
+            );
+            for source in sources.iter().filter(|s| due.contains(&s.harness)) {
                 let mut entries = 0;
                 if !source.root.is_dir()
                     || fs::symlink_metadata(&source.root).is_ok_and(|m| profiles::is_link(&m))
@@ -477,137 +531,145 @@ impl Scanner {
             files.truncate(MAX_FILES);
             self.inventory = files;
             self.inventory_sources = sources.to_vec();
-            self.inventory_at = now;
             self.inventory_partial = out.partial.clone();
         }
         let files = self.inventory.clone();
         out.partial.extend(self.inventory_partial.iter().cloned());
+        out.partial.extend(
+            self.last_partial
+                .iter()
+                .filter(|h| !due.contains(*h))
+                .cloned(),
+        );
         let seen: BTreeSet<_> = files.iter().map(|(p, _)| p.clone()).collect();
         self.files.retain(|p, _| seen.contains(p));
         let mut budget = READ_BUDGET;
-        let mut sample_budget = 100_000usize;
+        let mut sample_budget = SAMPLE_BUDGET;
         for (path, (h, owners, modified)) in files {
             let result = (|| -> Result<()> {
-                let mut file = profiles::read_file(&path)?;
-                let meta = file.metadata()?;
-                let len = meta.len();
-                let identity = identity(&meta);
-                let modified = meta.modified().unwrap_or(modified);
-                let p = self.files.entry(path.clone()).or_default();
-                if identity != p.identity
-                    || len < p.offset
-                    || (p.modified != Some(modified) && len == p.len)
-                {
-                    *p = Parsed::default();
-                }
-                if p.session.is_empty() {
-                    p.session = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("session")
-                        .into();
-                    if matches!(h.as_str(), "grok" | "antigravity") {
+                if due.contains(&h) {
+                    let mut file = profiles::read_file(&path)?;
+                    let meta = file.metadata()?;
+                    let len = meta.len();
+                    let identity = identity(&meta);
+                    let modified = meta.modified().unwrap_or(modified);
+                    let p = self.files.entry(path.clone()).or_default();
+                    if identity != p.identity
+                        || len < p.offset
+                        || (p.modified != Some(modified) && len == p.len)
+                    {
+                        *p = Parsed::default();
+                    }
+                    if p.session.is_empty() {
                         p.session = path
-                            .parent()
-                            .map(|x| x.to_string_lossy().into_owned())
-                            .unwrap_or_default();
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("session")
+                            .into();
+                        if matches!(h.as_str(), "grok" | "antigravity") {
+                            p.session = path
+                                .parent()
+                                .map(|x| x.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                        }
                     }
-                }
-                p.capacity = MAX_SAMPLES.min(sample_budget);
-                let mut retained = 0;
-                p.samples.retain(|_, _| {
-                    retained += 1;
-                    retained <= p.capacity
-                });
-                if retained > p.capacity {
-                    p.bad = true;
-                }
-                p.identity = identity;
-                p.modified = Some(modified);
-                p.len = len;
-                p.samples.retain(|_, s| s.at >= now - 7 * DAY);
-                if h == "gemini" && p.offset < len {
-                    if len <= 8 * 1024 * 1024 && len <= budget {
-                        let mut raw = vec![];
-                        file.take(len).read_to_end(&mut raw)?;
-                        budget -= len;
-                        out.bytes_read += len;
-                        let v: Value = serde_json::from_slice(&raw)?;
-                        p.samples.clear();
-                        if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
-                            p.session = clean(s, 160);
-                        }
-                        if let Some(messages) = v.get("messages").and_then(Value::as_array) {
-                            for (i, m) in messages.iter().take(MAX_SAMPLES).enumerate() {
-                                p.line(&h, m, i.to_string(), now);
+                    p.limit_samples(sample_budget);
+                    p.identity = identity;
+                    p.modified = Some(modified);
+                    p.len = len;
+                    p.samples.retain(|_, s| s.at >= now - 7 * DAY);
+                    if h == "gemini" && p.offset < len {
+                        if len <= 8 * 1024 * 1024 && len <= budget {
+                            let mut raw = vec![];
+                            file.take(len).read_to_end(&mut raw)?;
+                            budget -= len;
+                            out.bytes_read += len;
+                            let v: Value = serde_json::from_slice(&raw)?;
+                            p.samples.clear();
+                            if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
+                                p.session = clean(s, 160);
                             }
-                            if messages.len() > MAX_SAMPLES {
-                                p.bad = true;
-                            }
-                        }
-                        p.offset = len;
-                    }
-                } else if p.offset < len && budget > 0 {
-                    file.seek(SeekFrom::Start(p.offset))?;
-                    let mut reader = BufReader::new(file.take((len - p.offset).min(budget)));
-                    loop {
-                        let mut line = vec![];
-                        let n = reader
-                            .by_ref()
-                            .take((MAX_LINE + 1) as u64)
-                            .read_until(b'\n', &mut line)?;
-                        if n == 0 {
-                            break;
-                        }
-                        budget = budget.saturating_sub(n as u64);
-                        out.bytes_read += n as u64;
-                        if n > MAX_LINE {
-                            p.bad = true;
-                            let mut skipped = n as u64;
-                            while line.last() != Some(&b'\n') {
-                                line.clear();
-                                let n = reader
-                                    .by_ref()
-                                    .take((MAX_LINE + 1) as u64)
-                                    .read_until(b'\n', &mut line)?;
-                                budget = budget.saturating_sub(n as u64);
-                                out.bytes_read += n as u64;
-                                skipped += n as u64;
-                                if n == 0 {
-                                    break;
+                            if let Some(messages) = v.get("messages").and_then(Value::as_array) {
+                                for (i, m) in messages.iter().take(MAX_SAMPLES).enumerate() {
+                                    p.line(&h, m, i.to_string(), now);
+                                }
+                                if messages.len() > MAX_SAMPLES {
+                                    p.bad = true;
                                 }
                             }
-                            if line.last() == Some(&b'\n') {
-                                p.offset += skipped;
-                            } else {
+                            p.offset = len;
+                        }
+                    } else if p.offset < len && budget > 0 {
+                        file.seek(SeekFrom::Start(p.offset))?;
+                        let mut reader = BufReader::new(file.take((len - p.offset).min(budget)));
+                        loop {
+                            let mut line = vec![];
+                            let n = reader
+                                .by_ref()
+                                .take((MAX_LINE + 1) as u64)
+                                .read_until(b'\n', &mut line)?;
+                            if n == 0 {
                                 break;
                             }
-                            continue;
-                        }
-                        if line.last() != Some(&b'\n') {
-                            break;
-                        }
-                        let key = p.offset.to_string();
-                        p.offset += n as u64;
-                        let relevant = [
-                            b"token_count".as_slice(),
-                            b"turn_context",
-                            b"session_meta",
-                            b"usage",
-                            b"PLANNER_RESPONSE",
-                            b"turn_completed",
-                        ]
-                        .iter()
-                        .any(|needle| line.windows(needle.len()).any(|w| w == *needle));
-                        if relevant {
-                            match serde_json::from_slice::<Value>(&line) {
-                                Ok(v) => p.line(&h, &v, key, now),
-                                Err(_) => p.bad = true,
+                            budget = budget.saturating_sub(n as u64);
+                            out.bytes_read += n as u64;
+                            if n > MAX_LINE {
+                                p.bad = true;
+                                let mut skipped = n as u64;
+                                while line.last() != Some(&b'\n') {
+                                    line.clear();
+                                    let n = reader
+                                        .by_ref()
+                                        .take((MAX_LINE + 1) as u64)
+                                        .read_until(b'\n', &mut line)?;
+                                    budget = budget.saturating_sub(n as u64);
+                                    out.bytes_read += n as u64;
+                                    skipped += n as u64;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                }
+                                if line.last() == Some(&b'\n') {
+                                    p.offset += skipped;
+                                } else {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if line.last() != Some(&b'\n') {
+                                break;
+                            }
+                            let key = p.offset.to_string();
+                            p.offset += n as u64;
+                            let relevant = [
+                                b"token_count".as_slice(),
+                                b"turn_context",
+                                b"session_meta",
+                                b"usage",
+                                b"PLANNER_RESPONSE",
+                                b"turn_completed",
+                            ]
+                            .iter()
+                            .any(|needle| line.windows(needle.len()).any(|w| w == *needle));
+                            if relevant {
+                                match serde_json::from_slice::<Value>(&line) {
+                                    Ok(v) => p.line(&h, &v, key, now),
+                                    Err(_) => p.bad = true,
+                                }
                             }
                         }
                     }
+                    if p.offset < len || p.bad {
+                        out.partial.insert(h.clone());
+                    }
                 }
-                if p.offset < len || p.bad {
+                let Some(p) = self.files.get_mut(&path) else {
+                    return Ok(());
+                };
+                // A faster provider can grow ahead of cached, non-due files in
+                // inventory order. Those files still share the same memory bound.
+                p.limit_samples(sample_budget);
+                if p.bad {
                     out.partial.insert(h.clone());
                 }
                 let owners = std::sync::Arc::new(owners.into_iter().collect::<Vec<_>>());
@@ -633,9 +695,12 @@ impl Scanner {
             }
         }
         ensure!(
-            out.samples.len() <= MAX_FILES * MAX_SAMPLES,
+            out.samples.len() <= SAMPLE_BUDGET,
             "Usage sample bound exceeded."
         );
+        self.last_partial = out.partial.clone();
+        self.checked
+            .retain(|h, _| sources.iter().any(|s| &s.harness == h));
         Ok(out)
     }
 }

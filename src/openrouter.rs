@@ -53,6 +53,8 @@ pub struct Overview {
     pub api_activity: Option<Activity>,
     pub spend_samples: Vec<SpendSample>,
     pub notices: Vec<String>,
+    #[serde(skip)]
+    poll_interval_secs: u64,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SpendSample {
@@ -60,6 +62,9 @@ pub struct SpendSample {
     pub lifetime_usd: f64,
 }
 impl Overview {
+    fn sample_gap_ms(&self) -> i64 {
+        self.poll_interval_secs.clamp(60, 86_400) as i64 * 1000 + 90_000
+    }
     pub fn key_has_no_cap(&self) -> bool {
         self.observed_at > 0 && self.limit_known && self.limit.is_none()
     }
@@ -70,7 +75,7 @@ impl Overview {
             .filter_map(|w| {
                 let elapsed = w[1].at - w[0].at;
                 let delta = w[1].lifetime_usd - w[0].lifetime_usd;
-                (elapsed > 0 && elapsed <= 150_000 && delta >= 0.).then_some(delta)
+                (elapsed > 0 && elapsed <= self.sample_gap_ms() && delta >= 0.).then_some(delta)
             })
             .collect()
     }
@@ -277,11 +282,9 @@ fn parse_key(body: &Value, out: &mut Overview, now: i64) -> Result<(), String> {
     }
     out.usage = usd(&d["usage"]);
     if let Some(usage) = out.usage {
-        if out
-            .spend_samples
-            .last()
-            .is_some_and(|s| s.at >= now || usage < s.lifetime_usd || now - s.at > 150_000)
-        {
+        if out.spend_samples.last().is_some_and(|s| {
+            s.at >= now || usage < s.lifetime_usd || now - s.at > out.sample_gap_ms()
+        }) {
             out.spend_samples.clear();
         }
         out.spend_samples.push(SpendSample {
@@ -349,7 +352,7 @@ async fn get(client: &reqwest::Client, key: &str, endpoint: &'static str) -> Res
             401 => "OpenRouter rejected this credential. Update it in Crew, then refresh.".into(),
             403 if endpoint == "activity" => "OpenRouter model history requires management-key analytics access. Crew-recorded activity remains available when published.".into(),
             403 if endpoint == "credits" => "Account balance requires an OpenRouter management key; this key’s spend and limits are shown separately.".into(),
-            429 => "OpenRouter rate limited metadata reads. Automatic refresh waits one minute.".into(),
+            429 => "OpenRouter rate limited metadata reads. Retry at the next scheduled refresh or increase its interval in Settings.".into(),
             status => format!("OpenRouter {endpoint} is unavailable (HTTP {status}). Previous values are retained."),
         });
     }
@@ -368,6 +371,13 @@ async fn get(client: &reqwest::Client, key: &str, endpoint: &'static str) -> Res
 }
 /// Preserve section timestamps on partial failure. Keys are never part of Overview or disk caches.
 pub async fn refresh(home: std::path::PathBuf, previous: Overview) -> Overview {
+    refresh_scheduled(home, previous, 60).await
+}
+pub async fn refresh_scheduled(
+    home: std::path::PathBuf,
+    previous: Overview,
+    interval_secs: u64,
+) -> Overview {
     let resolved = tokio::task::spawn_blocking(move || resolve(&home)).await;
     let mut out = previous;
     out.notices.clear();
@@ -399,6 +409,11 @@ pub async fn refresh(home: std::path::PathBuf, previous: Overview) -> Overview {
         out = Overview::default();
     }
     out.credential_tag = Some(tag);
+    let interval_secs = interval_secs.clamp(60, 86_400);
+    if out.poll_interval_secs != interval_secs {
+        out.spend_samples.clear();
+        out.poll_interval_secs = interval_secs;
+    }
     out.configured = true;
     out.source = cred.source;
     if cred.fallback {
@@ -710,6 +725,19 @@ mod tests {
             parse_key(&json!({"data":{"usage":2.0}}), &mut o, 600_000 + i * 60_000).unwrap();
         }
         assert_eq!(o.spend_samples.len(), 61);
+    }
+    #[test]
+    fn slower_scheduled_cloud_reads_keep_measured_deltas_but_not_outage_bridges() {
+        let mut o = Overview {
+            poll_interval_secs: 600,
+            ..Default::default()
+        };
+        parse_key(&json!({"data":{"usage":1.0}}), &mut o, 100_000).unwrap();
+        parse_key(&json!({"data":{"usage":1.25}}), &mut o, 700_000).unwrap();
+        assert_eq!(o.spend_deltas(), vec![0.25]);
+        assert!(!o.fresh(900_000));
+        parse_key(&json!({"data":{"usage":2.0}}), &mut o, 1_900_000).unwrap();
+        assert!(o.spend_deltas().is_empty());
     }
     #[test]
     fn activity_uses_only_completed_days_and_keeps_unknown_costs_unknown() {

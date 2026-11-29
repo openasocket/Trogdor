@@ -2,15 +2,22 @@ use crate::{model::Provider, now_ms, profiles, provider, store::Store};
 use anyhow::{Context, Result};
 use fs2::FileExt;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     path::PathBuf,
     process::Stdio,
     time::Duration,
 };
 pub fn lock(store: &Store) -> Result<File> {
-    let path = store.root.join("monitor.lock");
+    lock_file(store, "monitor.lock").context("The Trogdor monitor is already running.")
+}
+fn lock_file(store: &Store, name: &str) -> Result<File> {
+    let path = store.root.join(name);
     if let Ok(m) = std::fs::symlink_metadata(&path) {
-        anyhow::ensure!(!profiles::is_link(&m), "Unsafe monitor lock.");
+        anyhow::ensure!(
+            !profiles::is_link(&m) && m.is_file(),
+            "Unsafe monitor lock."
+        );
     }
     let file = OpenOptions::new()
         .read(true)
@@ -18,15 +25,27 @@ pub fn lock(store: &Store) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    file.try_lock_exclusive()
-        .context("The Trogdor monitor is already running.")?;
+    file.try_lock_exclusive()?;
     Ok(file)
 }
 pub async fn refresh(store: &Store) -> Result<()> {
+    for provider in Provider::ALL {
+        refresh_provider(store, provider).await?;
+    }
+    Ok(())
+}
+async fn refresh_provider(store: &Store, provider: Provider) -> Result<()> {
     store.require_live()?;
+    let _owner = lock_file(store, &format!("quota-{provider}.lock"))
+        .context("A quota refresh for this provider is already running. Wait for it to finish.")?;
     let accounts = store.accounts()?;
     let mut jobs = tokio::task::JoinSet::new();
-    for chunk in accounts.chunks(4) {
+    for chunk in accounts
+        .into_iter()
+        .filter(|a| a.provider == provider)
+        .collect::<Vec<_>>()
+        .chunks(4)
+    {
         for account in chunk.iter().filter(|a| a.enabled).cloned() {
             let data = store.root.clone();
             jobs.spawn(async move {
@@ -58,20 +77,31 @@ async fn monitor_owned(store: Store, once: bool, _owner: File) -> Result<()> {
         store.heartbeat(0)?;
         return result;
     }
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut next_refresh = 0;
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut checked = BTreeMap::new();
+    let mut active = BTreeSet::new();
+    let mut tasks = tokio::task::JoinSet::<(Provider, Result<()>)>::new();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = tick.tick() => {
                 if store.monitor_stop_requested()? {break;}
                 store.heartbeat(now_ms())?;
-                if let Some(done) = tasks.try_join_next() && !matches!(done, Ok(Ok(()))) {
-                    eprintln!("A refresh failed; cached observations retain their freshness deadline.");
+                while let Some(done) = tasks.try_join_next() {
+                    let (provider, result) = done.context("Quota refresh worker stopped.")?;
+                    active.remove(&provider);
+                    checked.insert(provider, now_ms());
+                    if result.is_err() { eprintln!("A refresh failed; cached observations retain their freshness deadline."); }
                 }
-                if tasks.is_empty() && now_ms() >= next_refresh { let copy = store.clone(); tasks.spawn(async move { refresh(&copy).await }); next_refresh = now_ms()+45_000; }
+                let settings = store.desktop_preferences()?.refresh;
+                for provider in Provider::ALL {
+                    if !active.contains(&provider) && crate::refresh::due(checked.get(&provider).copied(), settings.get(provider.as_str()).quota_secs, now_ms()) {
+                        active.insert(provider);
+                        let copy = store.clone();
+                        tasks.spawn(async move { (provider, refresh_provider(&copy, provider).await) });
+                    }
+                }
                 store.reconcile(now_ms())?;
             }
         }
@@ -264,20 +294,26 @@ impl Drop for Embedded {
 }
 /// Lock before creating a GUI window, so a second launch cannot create another Dock icon.
 pub fn desktop_lock(store: &Store) -> Result<File> {
-    let path = store.root.join("desktop.lock");
-    if let Ok(m) = std::fs::symlink_metadata(&path) {
-        anyhow::ensure!(
-            !profiles::is_link(&m) && m.is_file(),
-            "Unsafe desktop lock."
+    lock_file(store, "desktop.lock").context("Trogdor is already open for this account store.")
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    #[tokio::test]
+    async fn manual_and_background_quota_jobs_share_a_per_provider_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let lock = lock_file(&store, "quota-codex.lock").unwrap();
+        assert!(
+            refresh_provider(&store, Provider::Codex)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("already running")
         );
+        refresh_provider(&store, Provider::Claude).await.unwrap();
+        drop(lock);
+        refresh_provider(&store, Provider::Codex).await.unwrap();
     }
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    f.try_lock_exclusive()
-        .context("Trogdor is already open for this account store.")?;
-    Ok(f)
 }

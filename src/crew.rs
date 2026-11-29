@@ -223,7 +223,13 @@ impl Snapshot {
         self.observed_at > 0 && now >= self.observed_at && now - self.observed_at < 15_000
     }
     pub fn burn(&self, now: i64) -> f64 {
-        if self.fresh(now) && self.metrics.fresh(now) {
+        if self.fresh(now) && !self.providers.is_empty() {
+            self.providers
+                .iter()
+                .filter(|p| p.metrics.fresh(now))
+                .map(|p| p.metrics.velocity)
+                .sum()
+        } else if self.fresh(now) && self.metrics.fresh(now) {
             self.metrics.velocity
         } else {
             0.
@@ -396,6 +402,15 @@ pub struct Observer {
 }
 impl Observer {
     pub fn standalone(&mut self, store: &crate::store::Store, now: i64) -> Result<Snapshot> {
+        self.standalone_scheduled(store, now, &Default::default(), true)
+    }
+    pub fn standalone_scheduled(
+        &mut self,
+        store: &crate::store::Store,
+        now: i64,
+        settings: &crate::refresh::Settings,
+        force: bool,
+    ) -> Result<Snapshot> {
         let started = Instant::now();
         let state = store.snapshot(now)?;
         let mut accounts = BTreeMap::new();
@@ -454,7 +469,9 @@ impl Observer {
                 },
             );
         }
-        let scan = self.scanner.scan(&sources, now)?;
+        let scan = self
+            .scanner
+            .scan_scheduled(&sources, now, settings, force)?;
         let mut result = Snapshot {
             observed_at: now,
             ..Default::default()
@@ -476,6 +493,16 @@ impl Observer {
         self.read_sources(l, now, false)
     }
     fn read_sources(&mut self, l: &Locations, now: i64, published: bool) -> Result<Snapshot> {
+        self.read_scheduled(l, now, published, &Default::default(), true)
+    }
+    pub fn read_scheduled(
+        &mut self,
+        l: &Locations,
+        now: i64,
+        published: bool,
+        settings: &crate::refresh::Settings,
+        force: bool,
+    ) -> Result<Snapshot> {
         let started = Instant::now();
         let export = l.config.join("active-accounts/telemetry-cache.json");
         if self.vendor_path.as_ref() != Some(&export) {
@@ -726,7 +753,9 @@ impl Observer {
             });
         }
         ensure!(accounts.len() <= 400, "Too many combined Crew accounts.");
-        let scan = self.scanner.scan(&sources, now)?;
+        let scan = self
+            .scanner
+            .scan_scheduled(&sources, now, settings, force)?;
         aggregate(&mut result, accounts, &scan, &assignments, now);
         result.handoffs = handoffs.into_values().collect();
         result.handoffs.sort_by_key(|h| std::cmp::Reverse(h.at));
@@ -797,6 +826,7 @@ fn aggregate(
     for a in accounts.values_mut() {
         a.metrics =
             Metrics::from_samples(by_account.get(&a.key).into_iter().flatten().copied(), now);
+        a.metrics.observed_at = scan.refreshed_at.get(&a.harness).copied().unwrap_or(0);
         if let Some(limits) = scan.limits.get(&a.key)
             && limits.first().is_some_and(|l| {
                 l.observed_at
@@ -827,7 +857,9 @@ fn aggregate(
         if count == 0 {
             continue;
         }
-        let metrics = Metrics::from_samples(by_provider.get(h).into_iter().flatten().copied(), now);
+        let mut metrics =
+            Metrics::from_samples(by_provider.get(h).into_iter().flatten().copied(), now);
+        metrics.observed_at = scan.refreshed_at.get(h).copied().unwrap_or(0);
         let unassigned =
             Metrics::from_samples(unattributed.get(h).into_iter().flatten().copied(), now)
                 .tokens_24h;
@@ -847,6 +879,12 @@ fn aggregate(
         });
     }
     result.metrics = Metrics::from_samples(scan.samples.iter().map(|(_, _, s)| s), now);
+    result.metrics.observed_at = result
+        .providers
+        .iter()
+        .map(|p| p.metrics.observed_at)
+        .min()
+        .unwrap_or(now);
     result.accounts = accounts.into_values().collect();
 }
 

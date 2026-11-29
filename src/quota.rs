@@ -350,6 +350,16 @@ pub struct Collector {
 impl Collector {
     /// At most four native probes at once; failed reads never renew a prior limit's timestamp.
     pub async fn refresh(&mut self, snapshot: &mut crate::crew::Snapshot, home: &Path) {
+        self.refresh_scheduled(snapshot, home, &Default::default(), false)
+            .await;
+    }
+    pub async fn refresh_scheduled(
+        &mut self,
+        snapshot: &mut crate::crew::Snapshot,
+        home: &Path,
+        settings: &crate::refresh::Settings,
+        force: bool,
+    ) {
         let now = crate::now_ms();
         let mut jobs = tokio::task::JoinSet::new();
         for account in snapshot.accounts.iter().take(200) {
@@ -388,7 +398,10 @@ impl Collector {
                 continue;
             }
             if self.cache.get(&account.key).is_some_and(|cached| {
-                cached.root == root && cached.checked.elapsed() < Duration::from_secs(45)
+                !force
+                    && cached.root == root
+                    && cached.checked.elapsed()
+                        < Duration::from_secs(settings.get(harness).quota_secs)
             }) {
                 continue;
             }
@@ -414,7 +427,11 @@ impl Collector {
         self.cache
             .retain(|key, _| snapshot.accounts.iter().any(|a| &a.key == key));
         for a in &mut snapshot.accounts {
-            if let Some(cached) = self.cache.get(&a.key) {
+            if let Some(cached) = self
+                .cache
+                .get(&a.key)
+                .filter(|c| a.root.canonicalize().is_ok_and(|root| root == c.root))
+            {
                 a.limits = cached.limits.clone();
                 a.plan_type = cached.plan.clone();
                 a.vendor_source = "Trogdor · native quota probe".into();
@@ -434,6 +451,57 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn configured_quota_interval_keeps_cached_age_without_starting_a_probe() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let root = home.join(".codex");
+        std::fs::create_dir(&root).unwrap();
+        let at = crate::now_ms() - 65_000;
+        let mut cached = Cached::update(
+            root.clone(),
+            None,
+            Ok(Probe {
+                windows: vec![QuotaWindow {
+                    key: "weekly".into(),
+                    label: "Weekly".into(),
+                    used_pct: 34.,
+                    resets_at_ms: None,
+                }],
+                plan: None,
+            }),
+            at,
+        );
+        cached.checked = Instant::now() - Duration::from_secs(65);
+        let checked = cached.checked;
+        let mut collector = Collector::default();
+        collector.cache.insert("codex:fixture".into(), cached);
+        let mut snapshot = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "codex:fixture".into(),
+                id: "fixture".into(),
+                harness: "codex".into(),
+                root,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut settings = crate::refresh::Settings::default();
+        settings.0.insert(
+            "codex".into(),
+            crate::refresh::Rate {
+                usage_secs: 1,
+                quota_secs: 600,
+            },
+        );
+        collector
+            .refresh_scheduled(&mut snapshot, &home, &settings, false)
+            .await;
+        assert_eq!(collector.cache["codex:fixture"].checked, checked);
+        assert_eq!(snapshot.accounts[0].limits[0].observed_at, at);
+        assert_eq!(snapshot.accounts[0].limits[0].used_pct, 34.);
+        assert!(!snapshot.accounts[0].limits[0].fresh(at + 120_001));
+    }
     #[test]
     fn quota_parsers_preserve_binding_windows_and_reject_unsafe_capacity() {
         let claude=parse_claude(&json!({"rate_limits_available":true,"rate_limits":{"five_hour":null,"seven_day":{"utilization":36,"resets_at":null},"model_scoped":[{"display_name":"Fable","utilization":0}]}})).unwrap();

@@ -6,6 +6,153 @@ use iced::{
 };
 
 impl App {
+    pub(super) fn edit_refresh_provider(&mut self, provider: String) {
+        if !refresh::PROVIDERS.contains(&provider.as_str()) {
+            return;
+        }
+        let rate = self.refresh.get(&provider);
+        self.refresh_usage = rate.usage_secs.to_string();
+        self.refresh_quota = rate.quota_secs.to_string();
+        self.refresh_provider = provider;
+    }
+    pub(super) fn refresh_values(&self) -> Result<refresh::Rate, String> {
+        let parse = |s: &str| {
+            s.trim()
+                .parse::<u64>()
+                .map_err(|_| "Use whole seconds for each refresh interval.".to_string())
+        };
+        let rate = refresh::Rate {
+            usage_secs: parse(&self.refresh_usage)?,
+            quota_secs: parse(&self.refresh_quota)?,
+        };
+        rate.validate(&self.refresh_provider)
+            .map_err(|e| e.to_string())?;
+        Ok(rate)
+    }
+    fn refresh_view(&self) -> Element<'_, Message> {
+        let c = appearance::colors(self.theme);
+        let cloud = self.refresh_provider == "openrouter";
+        let no_probe = ["opencode", "pi"].contains(&self.refresh_provider.as_str());
+        let valid = self.refresh_values();
+        let active = self.refresh.get(&self.refresh_provider);
+        let mut controls = column![
+            text("Refresh rates").size(24),
+            text("Choose how often Trogdor reads each provider.")
+                .size(13)
+                .color(c.muted),
+            pick_list(
+                refresh::PROVIDERS
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>(),
+                Some(self.refresh_provider.clone()),
+                Message::RefreshProvider
+            )
+            .padding(10)
+            .width(Fill),
+            row![
+                text(if cloud {
+                    "Local recorded usage · seconds"
+                } else {
+                    "Local CLI usage · seconds"
+                })
+                .size(13)
+                .width(Fill),
+                text_input("5", &self.refresh_usage)
+                    .on_input(Message::RefreshUsage)
+                    .padding(10)
+                    .width(135)
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center),
+            text(if cloud {
+                "Crew’s local model-use records, when available. No API request."
+            } else {
+                "Read local transcripts for tokens and velocity. 1–3,600 seconds."
+            })
+            .size(12)
+            .color(c.muted),
+        ]
+        .spacing(10);
+        if no_probe {
+            controls = controls.push(text("No native quota adapter is available for this provider. Local usage remains configurable.").size(13).color(c.muted));
+        } else {
+            controls = controls
+                .push(
+                    row![
+                        text(if cloud {
+                            "OpenRouter API · seconds"
+                        } else {
+                            "Provider quota checks · seconds"
+                        })
+                        .size(13)
+                        .width(Fill),
+                        text_input(if cloud { "60" } else { "45" }, &self.refresh_quota)
+                            .on_input(Message::RefreshQuota)
+                            .padding(10)
+                            .width(135)
+                    ]
+                    .spacing(12)
+                    .align_y(iced::Alignment::Center),
+                )
+                .push(
+                    text(if cloud {
+                        "Balance, key usage, models and activity. 60–86,400 seconds."
+                    } else {
+                        "Native allowance probes · 15–86,400 seconds."
+                    })
+                    .size(12)
+                    .color(c.muted),
+                );
+        }
+        controls = controls
+            .push(
+                text(
+                    valid
+                        .as_ref()
+                        .err()
+                        .map(String::as_str)
+                        .unwrap_or("Changes apply without restarting Trogdor.")
+                        .to_owned(),
+                )
+                .size(12)
+                .color(if valid.is_ok() { c.muted } else { c.negative }),
+            )
+            .push(
+                row![
+                    button("Save provider rates")
+                        .padding(10)
+                        .style(primary)
+                        .on_press_maybe(
+                            (valid.is_ok() && !self.preferences_saving)
+                                .then_some(Message::SaveRefresh)
+                        ),
+                    button("Use defaults")
+                        .padding(10)
+                        .style(secondary)
+                        .on_press(Message::ResetRefresh)
+                ]
+                .spacing(8),
+            );
+        let summary = column![
+            text("Independent schedules").size(22),
+            text(format!("{} · applied intervals", appearance::provider_name(&self.refresh_provider))).size(15).color(c.accent),
+            text(format!("Local usage interval: {} s", active.usage_secs)).size(14),
+            text(if no_probe { "Quota checks: unavailable".into() } else { format!("Quota/API interval: {} s", active.quota_secs) }).size(14),
+            text("Local usage keeps updating during quota/API checks. Running checks finish normally; at most four native probes run at once.").size(13).color(c.muted),
+            text("Slower polling leaves older readings on screen. Observation ages and routing freshness limits stay unchanged; stale quota cannot authorize a handoff.").size(13).color(c.muted),
+            text("Refresh on an account or provider page checks now, without waiting for the timer. These settings only control Trogdor; Crew’s own refresh rates are unchanged.").size(13).color(c.muted),
+            Space::new().height(Fill),
+            text(if self.preferences_saving { "Saving preferences…" } else { "Save provider rates keeps these intervals for the next launch." }).size(12).color(c.muted),
+        ].spacing(12);
+        row![
+            panel(controls, c).width(Fill).height(Fill),
+            panel(summary, c).width(Fill).height(Fill)
+        ]
+        .spacing(14)
+        .height(Fill)
+        .into()
+    }
     pub(super) fn fire_values(&self) -> Result<FirePreferences, String> {
         let mut thresholds = [0; 4];
         for (i, value) in self.fire_draft.iter().enumerate() {
@@ -106,11 +253,22 @@ impl App {
         } else {
             fire.into()
         };
+        let content: Element<'_, Message> = if self.settings_refresh {
+            self.refresh_view()
+        } else {
+            row![
+                panel(left, c).width(Fill).height(Fill),
+                panel(appearance, c).width(Fill).height(Fill)
+            ]
+            .spacing(14)
+            .height(Fill)
+            .into()
+        };
         column![
             row![
                 button("Appearance & fire")
                     .padding(10)
-                    .style(if self.settings_music {
+                    .style(if self.settings_music || self.settings_refresh {
                         secondary
                     } else {
                         primary
@@ -118,20 +276,23 @@ impl App {
                     .on_press(Message::SettingsMusic(false)),
                 button("Music")
                     .padding(10)
-                    .style(if self.settings_music {
+                    .style(if self.settings_music && !self.settings_refresh {
                         primary
                     } else {
                         secondary
                     })
-                    .on_press(Message::SettingsMusic(true))
+                    .on_press(Message::SettingsMusic(true)),
+                button("Refresh rates")
+                    .padding(10)
+                    .style(if self.settings_refresh {
+                        primary
+                    } else {
+                        secondary
+                    })
+                    .on_press(Message::SettingsRefresh)
             ]
             .spacing(8),
-            row![
-                panel(left, c).width(Fill).height(Fill),
-                panel(appearance, c).width(Fill).height(Fill)
-            ]
-            .spacing(14)
-            .height(Fill)
+            content
         ]
         .spacing(12)
         .height(Fill)

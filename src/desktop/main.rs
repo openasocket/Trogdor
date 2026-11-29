@@ -18,7 +18,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use trogdor::{conversation, model::*, now_ms, profiles, service, store::Store};
+use trogdor::{conversation, model::*, now_ms, profiles, refresh, service, store::Store};
 
 #[derive(Parser, Clone)]
 #[command(version, about = "Trogdor account control")]
@@ -53,6 +53,8 @@ struct Args {
     capture_client_policy: bool,
     #[arg(long, hide = true, requires = "capture")]
     capture_route_review: bool,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_refresh_provider: Option<String>,
     #[arg(long, hide = true, requires = "capture")]
     capture_account: Option<String>,
     #[arg(long, value_enum, hide = true, requires = "capture")]
@@ -123,9 +125,10 @@ enum Message {
     InventoryLoaded(
         bool,
         Result<trogdor::crew::Snapshot, String>,
-        trogdor::openrouter::Activity,
+        Option<trogdor::openrouter::Activity>,
     ),
     OpenRouterLoaded(trogdor::openrouter::Overview),
+    QuotasLoaded(Result<trogdor::crew::Snapshot, String>),
     OpenRouterModelSelected(accounts::ModelChoice),
     AccountTab(accounts::Detail),
     RemoveAccount(String),
@@ -140,6 +143,12 @@ enum Message {
     CrewAvailability(trogdor::crew::Availability),
     MusicEnabled(bool),
     SettingsMusic(bool),
+    SettingsRefresh,
+    RefreshProvider(String),
+    RefreshUsage(String),
+    RefreshQuota(String),
+    SaveRefresh,
+    ResetRefresh,
     FireThreshold(usize, String),
     SaveFire,
     MenuBar(bool),
@@ -231,6 +240,14 @@ struct App {
     fire: FirePreferences,
     fire_draft: [String; 4],
     settings_music: bool,
+    settings_refresh: bool,
+    refresh: refresh::Settings,
+    refresh_provider: String,
+    refresh_usage: String,
+    refresh_quota: String,
+    quota_polling: bool,
+    native_quotas: Option<trogdor::crew::Snapshot>,
+    activity_polled: Option<Instant>,
     menu_bar_enabled: bool,
     player: Option<music::Player>,
     crew_locations: Option<trogdor::crew::Locations>,
@@ -440,6 +457,14 @@ impl App {
             fire: preferences.fire,
             fire_draft: preferences.fire.thresholds.map(|n| n.to_string()),
             settings_music: false,
+            settings_refresh: args.capture_refresh_provider.is_some(),
+            refresh_provider: "claude".into(),
+            refresh_usage: preferences.refresh.get("claude").usage_secs.to_string(),
+            refresh_quota: preferences.refresh.get("claude").quota_secs.to_string(),
+            refresh: preferences.refresh.clone(),
+            quota_polling: false,
+            native_quotas: None,
+            activity_polled: None,
             menu_bar_enabled: preferences.menu_bar,
             player: if capture {
                 None
@@ -533,12 +558,15 @@ impl App {
             args,
         };
 
+        if let Some(provider) = app.args.capture_refresh_provider.clone() {
+            app.edit_refresh_provider(provider);
+        }
         app.openrouter_models.refresh(&app.openrouter.models);
         app.select_capture_model();
         if let Some(player) = &app.player {
             player.update(app.music);
         }
-        let load = app.load();
+        let load = app.load(false);
         let routes = app.load_routes();
         let capture = if capture {
             Task::perform(
@@ -570,13 +598,13 @@ impl App {
             Task::none()
         };
         let availability = app.check_crew();
-        let inventory = app.load_inventory();
+        let inventory = app.load_inventory(false);
         let private_usage = if app.routing_mode() == RoutingMode::Standalone {
-            app.initial_private_usage()
+            app.initial_private_usage(false)
         } else {
             Task::none()
         };
-        let cloud = app.load_openrouter();
+        let cloud = app.load_openrouter(false);
         let switch = app
             .args
             .capture_routing_switch
@@ -598,7 +626,7 @@ impl App {
             ]),
         )
     }
-    fn load(&mut self) -> Task<Message> {
+    fn load(&mut self, force: bool) -> Task<Message> {
         if self.polling || self.routing_target.is_some() {
             return Task::none();
         }
@@ -609,11 +637,11 @@ impl App {
                 return Task::done(Message::CrewLoaded(epoch, Err("Crew’s configuration location is unavailable. Select an engine in Routing or Settings.".into())));
             };
             let observer = self.crew_observer.clone();
-            let collector = self.quota_collector.clone();
+            let settings = self.refresh.clone();
             let live =
                 !self.args.demo && (self.args.capture.is_none() || self.args.capture_live_quotas);
             return Task::perform(
-                accounts::read_observed(observer, locations, collector, live),
+                accounts::read_observed(observer, locations, settings, force, live),
                 move |result| Message::CrewLoaded(epoch, result),
             );
         }
@@ -654,6 +682,7 @@ impl App {
             && !matches!(
                 &message,
                 Message::InventoryLoaded(_, _, _)
+                    | Message::QuotasLoaded(_)
                     | Message::OpenRouterLoaded(_)
                     | Message::RoutingChanged(_)
                     | Message::CrewAvailability(_)
@@ -709,16 +738,33 @@ impl App {
         match message {
             Message::InventoryLoaded(crew, result, activity) => {
                 self.inventory_polling = false;
-                self.openrouter_activity = activity;
+                if let Some(activity) = activity {
+                    self.openrouter_activity = activity;
+                }
                 match result {
                     Ok(s) => {
                         if crew {
+                            let mut s = s;
+                            if let Some(quotas) = &self.native_quotas {
+                                accounts::merge_quotas(&mut s, quotas);
+                            }
                             self.crew_inventory = Some(s);
+                            return self.load_quotas(false);
                         } else {
                             self.private_inventory = Some(s);
                         }
                     }
                     Err(e) => self.error = Some(e),
+                }
+            }
+            Message::QuotasLoaded(result) => {
+                self.quota_polling = false;
+                match result {
+                    Ok(quotas) => {
+                        self.apply_quotas(&quotas);
+                        self.native_quotas = Some(quotas);
+                    }
+                    Err(error) => self.error = Some(error),
                 }
             }
             Message::OpenRouterLoaded(s) => {
@@ -813,7 +859,27 @@ impl App {
                     }
                 }
             }
-            Message::SettingsMusic(v) => self.settings_music = v,
+            Message::SettingsMusic(v) => {
+                self.settings_music = v;
+                self.settings_refresh = false;
+            }
+            Message::SettingsRefresh => self.settings_refresh = true,
+            Message::RefreshProvider(p) => self.edit_refresh_provider(p),
+            Message::RefreshUsage(v) => self.refresh_usage = v,
+            Message::RefreshQuota(v) => self.refresh_quota = v,
+            Message::ResetRefresh => {
+                let rate = refresh::Rate::defaults(&self.refresh_provider);
+                self.refresh_usage = rate.usage_secs.to_string();
+                self.refresh_quota = rate.quota_secs.to_string();
+            }
+            Message::SaveRefresh => match self.refresh_values() {
+                Ok(rate) => {
+                    self.refresh.0.insert(self.refresh_provider.clone(), rate);
+                    self.notice = Some("Refresh rates applied. Checks already running will finish; the next checks use these intervals.".into());
+                    return self.music_changed();
+                }
+                Err(e) => self.error = Some(e),
+            },
             Message::FireThreshold(i, value) => {
                 if i < 4 {
                     self.fire_draft[i] = value;
@@ -919,6 +985,10 @@ impl App {
                 self.polling = false;
                 match result {
                     Ok(s) => {
+                        let mut s = s;
+                        if let Some(quotas) = &self.native_quotas {
+                            accounts::merge_quotas(&mut s, quotas);
+                        }
                         self.crew_inventory = Some(s.clone());
                         self.crew_snapshot = Some(s);
                         if let Some(preview) = self.args.capture_view.take() {
@@ -944,6 +1014,7 @@ impl App {
                     }
                     Err(e) => self.error = Some(e),
                 }
+                return self.load_quotas(false);
             }
             Message::Navigate(page) => {
                 if page != Page::Accounts && self.usage_provider == "openrouter" {
@@ -1220,13 +1291,13 @@ impl App {
                     if self.embedded.is_none() {
                         self.embedded = service::Embedded::start(self.store.clone()).ok();
                     }
-                    return self.load();
+                    return self.load(false);
                 }
                 let changed = matches!(message, setup::Message::Changed(_));
                 if let Some(setup) = &mut self.setup {
                     let task = setup.update(message, &self.store).map(Message::Setup);
                     return if changed {
-                        Task::batch([task, self.load()])
+                        Task::batch([task, self.load(false)])
                     } else {
                         task
                     };
@@ -1399,35 +1470,17 @@ impl App {
                 if self.routing_target.is_some() {
                     return availability;
                 }
-                let load = self.load();
+                let load = self.load(false);
                 let routes = self.load_routes();
-                let inventory = self.load_inventory();
-                let cloud = self.load_openrouter();
-                if self.routing_mode() == RoutingMode::Standalone
-                    && !self.args.demo
-                    && !self.usage_polling
-                {
-                    self.usage_polling = true;
-                    let observer = self.private_observer.clone();
-                    let store = self.store.clone();
-                    let epoch = self.mode_epoch;
-                    let task = Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                observer
-                                    .lock()
-                                    .map_err(|_| anyhow::anyhow!("Usage reader stopped."))
-                                    .and_then(|mut o| o.standalone(&store, now_ms()))
-                            })
-                            .await
-                            .map_err(|_| "Usage reader could not finish.".to_string())?
-                            .map_err(|e| e.to_string())
-                        },
-                        move |result| Message::StandaloneUsage(epoch, result),
-                    );
-                    return Task::batch([load, task, availability, inventory, cloud, routes]);
-                }
-                return Task::batch([load, availability, inventory, cloud, routes]);
+                let inventory = self.load_inventory(false);
+                let cloud = self.load_openrouter(false);
+                let quotas = self.load_quotas(false);
+                let usage = if self.routing_mode() == RoutingMode::Standalone && !self.args.demo {
+                    self.initial_private_usage(false)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([load, routes, inventory, cloud, quotas, usage, availability]);
             }
             Message::NextRoutes(epoch, result) => {
                 self.routes_polling = false;
@@ -1576,21 +1629,22 @@ impl App {
                     .store
                     .removed_accounts()
                     .unwrap_or_else(|_| self.removed_accounts.clone());
-                let load = self.load();
-                let inventory = self.load_inventory();
+                let load = self.load(false);
+                let inventory = self.load_inventory(false);
                 let private = if self.routing_mode() == RoutingMode::Standalone {
-                    self.initial_private_usage()
+                    self.initial_private_usage(false)
                 } else {
                     Task::none()
                 };
                 return Task::batch([load, inventory, private]);
             }
             Message::Refresh => {
-                let load = self.load();
-                let inventory = self.load_inventory();
-                let cloud = self.load_openrouter();
+                let load = self.load(true);
+                let inventory = self.load_inventory(true);
+                let cloud = self.load_openrouter(true);
+                let quotas = self.load_quotas(true);
                 let private = if self.routing_mode() == RoutingMode::Standalone {
-                    self.initial_private_usage()
+                    self.initial_private_usage(true)
                 } else {
                     Task::none()
                 };
@@ -1599,7 +1653,7 @@ impl App {
                     || self.busy
                     || self.args.capture.is_some()
                 {
-                    return Task::batch([load, inventory, cloud, private]);
+                    return Task::batch([load, inventory, cloud, private, quotas]);
                 }
                 // Preserve explicit private quota refresh; Crew mode never reaches this branch.
                 self.busy = true;
@@ -1614,7 +1668,7 @@ impl App {
                     },
                     Message::Finished,
                 );
-                return Task::batch([load, inventory, cloud, private, refresh]);
+                return Task::batch([load, inventory, cloud, private, quotas, refresh]);
             }
             Message::Start => {
                 if !self.args.demo && self.embedded.is_none() {
@@ -1765,7 +1819,8 @@ impl App {
             Message::Capture => {
                 if self.polling
                     || (self.args.capture_live_openrouter && self.openrouter_polling)
-                    || (self.args.capture_live_quotas && self.inventory_polling)
+                    || (self.args.capture_live_quotas
+                        && (self.inventory_polling || self.quota_polling))
                     || (self.args.capture_menu && self.routes_polling)
                     || (self.args.capture_route_review && self.busy)
                 {
@@ -1868,7 +1923,7 @@ impl App {
     }
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
-            iced::time::every(Duration::from_secs(5)).map(|_| Message::Poll),
+            iced::time::every(Duration::from_secs(self.refresh.tick_secs())).map(|_| Message::Poll),
             iced::event::listen().map(Message::Event),
         ];
         if self.args.capture.is_none() {
@@ -1915,6 +1970,7 @@ impl App {
             music: self.music,
             fire: self.fire,
             menu_bar: self.menu_bar_enabled,
+            refresh: self.refresh.clone(),
         };
         Task::perform(
             async move {
@@ -1931,6 +1987,40 @@ impl App {
 #[cfg(test)]
 mod ux_tests {
     use super::*;
+    #[test]
+    fn refresh_settings_apply_per_provider_and_cloud_jobs_do_not_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        app.args.capture = None;
+        app.args.demo = false;
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            dir.path().into(),
+            dir.path().join("crew"),
+        ));
+        app.edit_refresh_provider("openrouter".into());
+        app.refresh_usage = "30".into();
+        app.refresh_quota = "600".into();
+        app.preferences_saving = true;
+        let _ = app.update(Message::SaveRefresh);
+        assert_eq!(app.refresh.get("openrouter").quota_secs, 600);
+        assert_eq!(app.refresh.get("codex").usage_secs, 5);
+        app.openrouter_polled = Some(Instant::now() - Duration::from_secs(65));
+        let _ = app.load_openrouter(false);
+        assert!(!app.openrouter_polling);
+        app.refresh.0.get_mut("openrouter").unwrap().quota_secs = 60;
+        let _ = app.load_openrouter(false); // Dropped tasks never execute network requests.
+        assert!(app.openrouter_polling);
+        let started = app.openrouter_polled;
+        let _ = app.load_openrouter(true);
+        assert_eq!(app.openrouter_polled, started);
+        app.openrouter_polling = false;
+        let _ = app.load_openrouter(true);
+        assert!(app.openrouter_polling);
+        app.refresh_quota = "0".into();
+        let _ = app.update(Message::SaveRefresh);
+        assert_eq!(app.refresh.get("openrouter").quota_secs, 60);
+        assert!(app.error.as_ref().unwrap().contains("60"));
+    }
     #[test]
     fn standalone_readiness_never_claims_an_empty_or_unready_pool_can_handoff() {
         let dir = tempfile::tempdir().unwrap();
