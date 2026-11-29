@@ -134,11 +134,21 @@ impl Store {
             None => Ok(DesktopPreferences::default()),
             Some(raw) => {
                 ensure!(raw.len() <= 4096, "Appearance preferences are too large.");
-                serde_json::from_str(&raw).context("Appearance preferences could not be read.")
+                let preferences: DesktopPreferences =
+                    serde_json::from_str(&raw).context("Desktop preferences could not be read.")?;
+                ensure!(
+                    preferences.music.volume <= 100,
+                    "Music volume must be between 0 and 100."
+                );
+                Ok(preferences)
             }
         }
     }
     pub fn save_desktop_preferences(&self, preferences: &DesktopPreferences) -> Result<()> {
+        ensure!(
+            preferences.music.volume <= 100,
+            "Music volume must be between 0 and 100."
+        );
         self.connect()?.execute(
             "INSERT INTO metadata(name,value) VALUES('desktop-preferences',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
             [serde_json::to_string(preferences)?],

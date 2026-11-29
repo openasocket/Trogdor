@@ -21,7 +21,7 @@ pub fn cli_command(binary: &Path, root: &Path, args: &[&str]) -> String {
         }
     };
     format!(
-        "{}{} --data-dir {} {}",
+        "{}{} --standalone --data-dir {} {}",
         if cfg!(windows) { "& " } else { "" },
         quote(&binary.to_string_lossy()),
         quote(&root.to_string_lossy()),

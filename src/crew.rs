@@ -1,0 +1,799 @@
+//! Crew observation only. This module never opens a writable database or runs a harness.
+use crate::{
+    analytics::{Metrics, Sample},
+    discovery, profiles,
+    usage::{Limit, Scanner, Source},
+};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+const HARNESSES: [&str; 8] = [
+    "claude",
+    "codex",
+    "antigravity",
+    "grok",
+    "gemini",
+    "opencode",
+    "pi",
+    "copilot",
+];
+#[derive(Clone, Debug)]
+pub struct Locations {
+    pub home: PathBuf,
+    pub config: PathBuf,
+    pub ledgers: Vec<PathBuf>,
+}
+impl Locations {
+    pub fn system() -> Result<Self> {
+        let (home, config) = discovery::locations()?;
+        Ok(Self::new(home, config))
+    }
+    pub fn new(home: PathBuf, config: PathBuf) -> Self {
+        let desktop = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/com.openasocket.crew")
+        } else if cfg!(windows) {
+            home.join("AppData/Local/com.openasocket.crew")
+        } else {
+            home.join(".local/share/com.openasocket.crew")
+        };
+        let mut ledgers = vec![config.join("ledger.db")];
+        if desktop != config {
+            ledgers.push(desktop.join("ledger.db"));
+        }
+        Self {
+            home,
+            config,
+            ledgers,
+        }
+    }
+    pub fn detected(&self) -> bool {
+        self.ledgers.iter().any(|p| p.exists())
+            || self.config.join("registry.json").exists()
+            || self
+                .home
+                .join("Applications/Crew.app/Contents/Info.plist")
+                .is_file()
+            || Path::new("/Applications/Crew.app/Contents/Info.plist").is_file()
+            || std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|p| {
+                    p.join(if cfg!(windows) { "crew.exe" } else { "crew" })
+                        .is_file()
+                })
+            })
+            || self
+                .home
+                .join(".config/crew/active-accounts/state.json")
+                .exists()
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Account {
+    pub key: String,
+    pub id: String,
+    pub harness: String,
+    pub label: String,
+    pub health: String,
+    pub strategy: String,
+    pub active: bool,
+    pub updated_at: i64,
+    pub cached_quota: Option<f64>,
+    pub reset_at: Option<i64>,
+    pub crew_tokens: u64,
+    pub crew_velocity: f64,
+    pub estimated_api_usd: Option<f64>,
+    pub verified_value: f64,
+    pub active_sessions: usize,
+    pub limits: Vec<Limit>,
+    pub vendor_source: String,
+    pub plan_type: Option<String>,
+    pub metrics: Metrics,
+    pub coverage: String,
+    #[serde(skip)]
+    pub root: PathBuf,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Handoff {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+    pub resume_mode: String,
+    pub status: String,
+    pub at: i64,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    pub harness: String,
+    pub accounts: usize,
+    pub metrics: Metrics,
+    pub unassigned_tokens_24h: u64,
+    pub coverage: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub observed_at: i64,
+    pub accounts: Vec<Account>,
+    pub providers: Vec<ProviderUsage>,
+    pub metrics: Metrics,
+    pub handoffs: Vec<Handoff>,
+    pub notices: Vec<String>,
+    pub source_files: usize,
+    pub bytes_read: u64,
+    pub scan_ms: u64,
+}
+impl Snapshot {
+    pub fn fresh(&self, now: i64) -> bool {
+        self.observed_at > 0 && now >= self.observed_at && now - self.observed_at < 15_000
+    }
+    pub fn burn(&self, now: i64) -> f64 {
+        if self.fresh(now) {
+            self.metrics.velocity
+        } else {
+            0.
+        }
+    }
+}
+fn safe_text(s: &str, n: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(n).collect()
+}
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+fn no_links(path: &Path) -> Result<()> {
+    for p in path.ancestors() {
+        if let Ok(m) = fs::symlink_metadata(p) {
+            ensure!(!profiles::is_link(&m), "Crew ledger path contains a link.");
+        }
+    }
+    Ok(())
+}
+struct PrivateLedger {
+    connection: Connection,
+    _directory: tempfile::TempDir,
+}
+/// SQLite may write its shared-memory sidecar even for READ_ONLY connections. Work on a
+/// stable private copy of db + WAL instead; never open the source with SQLite.
+fn connect(path: &Path) -> Result<PrivateLedger> {
+    no_links(path)?;
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let p = PathBuf::from(format!("{}{suffix}", path.display()));
+        if fs::symlink_metadata(&p).is_ok() {
+            no_links(&p)?;
+            ensure!(fs::metadata(&p)?.is_file(), "Unsafe Crew sidecar.");
+            if suffix == "-journal" {
+                ensure!(
+                    fs::metadata(&p)?.len() == 0,
+                    "Crew rollback journal is active; retry later."
+                );
+            }
+        }
+    }
+    let stamp = |p: &Path| -> Result<Option<(u64, Option<std::time::SystemTime>)>> {
+        match fs::symlink_metadata(p) {
+            Ok(m) => {
+                ensure!(m.is_file() && !profiles::is_link(&m), "Unsafe ledger.");
+                Ok(Some((m.len(), m.modified().ok())))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    for _ in 0..3 {
+        let before = (stamp(path)?, stamp(&wal)?);
+        let db = profiles::read_bounded(path, 64 * 1024 * 1024)?;
+        let wal_bytes = if before.1.is_some() {
+            Some(profiles::read_bounded(&wal, 64 * 1024 * 1024)?)
+        } else {
+            None
+        };
+        if before != (stamp(path)?, stamp(&wal)?) {
+            continue;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("trogdor-observer-")
+            .tempdir()?;
+        let copied = dir.path().join("ledger.db");
+        profiles::write_private_new(&copied, &db)?;
+        if let Some(bytes) = wal_bytes {
+            profiles::write_private_new(&dir.path().join("ledger.db-wal"), &bytes)?;
+        }
+        let c = Connection::open_with_flags(
+            &copied,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        c.busy_timeout(Duration::from_millis(150))?;
+        c.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")?;
+        return Ok(PrivateLedger {
+            connection: c,
+            _directory: dir,
+        });
+    }
+    anyhow::bail!("Crew is updating the ledger; retain the last observation and retry.")
+}
+fn table(c: &Connection, name: &str) -> bool {
+    c.query_row(
+        "SELECT type='table' FROM sqlite_master WHERE name=?1",
+        [name],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+fn native(h: &str) -> &str {
+    match h {
+        "claude" => ".claude",
+        "codex" => ".codex",
+        "antigravity" => ".gemini/antigravity-cli",
+        "grok" => ".grok",
+        "gemini" => ".gemini",
+        "opencode" => ".local/share/opencode",
+        "pi" => ".pi/agent",
+        _ => ".copilot",
+    }
+}
+fn root(home: &Path, h: &str, id: &str) -> PathBuf {
+    if id == "local" || id == format!("{h}-local") {
+        home.join(native(h))
+    } else if matches!(h, "codex" | "claude" | "opencode") {
+        home.join(format!(".{h}-{}", id.to_ascii_lowercase()))
+    } else {
+        home.join(".crew-homes")
+            .join(format!("{h}-{}", id.to_ascii_lowercase()))
+            .join(native(h))
+    }
+}
+fn log_name(h: &str) -> &str {
+    match h {
+        "claude" => "projects",
+        "codex" | "grok" | "pi" => "sessions",
+        "antigravity" => "brain",
+        "gemini" => "tmp",
+        _ => "sessions",
+    }
+}
+/// Resolve only known native/profile/shared locations; never a path obtained from a transcript.
+fn source_root(l: &Locations, a: &Account) -> Result<PathBuf> {
+    let requested = a.root.join(log_name(&a.harness));
+    let canonical = requested.canonicalize()?;
+    let home = l.home.canonicalize()?;
+    let native_root = home.join(native(&a.harness));
+    let profile = a.root.canonicalize()?;
+    let native_target_valid = profile == native_root
+        || profile.parent() == Some(home.as_path())
+            && profile
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with(&format!(".{}-", a.harness)))
+        || profile.starts_with(home.join(".crew-homes"));
+    ensure!(
+        native_target_valid,
+        "Profile alias left the expected provider directories."
+    );
+    let allowed = [
+        profile.join(log_name(&a.harness)),
+        l.config
+            .join("shared-state")
+            .join(&a.harness)
+            .join(log_name(&a.harness)),
+        home.join(".config/crew/shared-state")
+            .join(&a.harness)
+            .join(log_name(&a.harness)),
+    ];
+    ensure!(
+        allowed.iter().any(|p| p == &canonical),
+        "Usage alias left the expected shared directory."
+    );
+    no_links(&canonical)?;
+    Ok(canonical)
+}
+#[derive(Default)]
+pub struct Observer {
+    scanner: Scanner,
+    vendor_path: Option<PathBuf>,
+    vendor_cache: BTreeMap<String, (Option<String>, Vec<Limit>)>,
+}
+impl Observer {
+    pub fn standalone(&mut self, store: &crate::store::Store, now: i64) -> Result<Snapshot> {
+        let started = Instant::now();
+        let state = store.snapshot(now)?;
+        let mut accounts = BTreeMap::new();
+        let mut sources = vec![];
+        for view in state.accounts {
+            let a = view.account;
+            let h = a.provider.to_string();
+            let key = format!("{h}:{}", a.id);
+            let root = store.root.join("profiles").join(&a.id);
+            let logs = root.join(log_name(&h));
+            if logs.is_dir() {
+                sources.push(Source {
+                    root: logs,
+                    harness: h.clone(),
+                    accounts: vec![key.clone()],
+                });
+            }
+            let observation = view.observation.as_ref();
+            let limits = observation
+                .map(|o| {
+                    o.windows
+                        .iter()
+                        .map(|w| Limit {
+                            label: w.label.clone(),
+                            used_pct: w.used_pct,
+                            reset_at: w.resets_at_ms,
+                            observed_at: o.observed_at_ms,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            accounts.insert(
+                key.clone(),
+                Account {
+                    key,
+                    id: a.id.clone(),
+                    label: a.id,
+                    harness: h,
+                    health: view.readiness.to_string(),
+                    strategy: state.policy.strategy.to_string(),
+                    active: view.active,
+                    active_sessions: view.sessions,
+                    updated_at: observation.map_or(0, |o| o.observed_at_ms),
+                    limits,
+                    root,
+                    coverage: "Private profile logs".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let scan = self.scanner.scan(&sources, now)?;
+        let mut result = Snapshot {
+            observed_at: now,
+            ..Default::default()
+        };
+        aggregate(&mut result, accounts, &scan, &BTreeMap::new(), now);
+        result.scan_ms = started.elapsed().as_millis() as u64;
+        if !scan.partial.is_empty() {
+            result
+                .notices
+                .push("Some local history could not be read completely.".into());
+        }
+        Ok(result)
+    }
+    pub fn read(&mut self, l: &Locations, now: i64) -> Result<Snapshot> {
+        let started = Instant::now();
+        let mut result = Snapshot {
+            observed_at: now,
+            ..Default::default()
+        };
+        let mut accounts: BTreeMap<String, Account> = BTreeMap::new();
+        let mut assignments: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut handoffs = BTreeMap::new();
+        let mut failed_ledger = false;
+        let mut readable_ledgers = 0;
+        let configured_alias = l.config.join("active-accounts/state.json");
+        let alias_path = if configured_alias.exists() {
+            configured_alias
+        } else {
+            l.home.join(".config/crew/active-accounts/state.json")
+        };
+        let active: BTreeMap<String, String> = profiles::read_bounded(&alias_path, 64 * 1024)
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default();
+        for path in &l.ledgers {
+            if !path.exists() {
+                continue;
+            }
+            let read = (|| -> Result<()> {
+                let db = connect(path)?;
+                let c = &db.connection;
+                ensure!(
+                    table(c, "account_profiles"),
+                    "Crew registry schema is unavailable."
+                );
+                let mut stmt=c.prepare("SELECT substr(profile_id,1,65),substr(harness_type,1,32),substr(slot_label,1,81),substr(health_status,1,32),substr(routing_strategy,1,40),quota_used_pct,reset_at_ms,total_tokens_consumed,consumption_velocity_per_min,est_api_value_usd,total_vv_produced,updated_at_ms FROM account_profiles LIMIT 201")?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(Account {
+                            id: r.get(0)?,
+                            harness: r.get(1)?,
+                            label: r.get(2)?,
+                            health: r.get(3)?,
+                            strategy: r.get(4)?,
+                            cached_quota: r.get(5)?,
+                            reset_at: r.get(6)?,
+                            crew_tokens: r.get(7)?,
+                            crew_velocity: r.get(8)?,
+                            estimated_api_usd: r.get(9)?,
+                            verified_value: r.get(10)?,
+                            updated_at: r.get(11)?,
+                            ..Default::default()
+                        })
+                    })?
+                    .collect::<Vec<_>>();
+                ensure!(rows.len() <= 200, "Crew has more than 200 accounts.");
+                for row in rows {
+                    let Ok(mut a) = row else {
+                        result
+                            .notices
+                            .push("A malformed Crew account row was skipped.".into());
+                        continue;
+                    };
+                    if !identifier(&a.id) || !HARNESSES.contains(&a.harness.as_str()) {
+                        result
+                            .notices
+                            .push("An unsupported Crew account row was skipped.".into());
+                        continue;
+                    }
+                    if !(a
+                        .cached_quota
+                        .is_none_or(|p| p.is_finite() && (0.0..=100.).contains(&p))
+                        && a.crew_velocity.is_finite()
+                        && a.crew_velocity >= 0.
+                        && a.estimated_api_usd.is_none_or(|x| x.is_finite() && x >= 0.)
+                        && a.verified_value.is_finite()
+                        && a.verified_value >= 0.)
+                    {
+                        result
+                            .notices
+                            .push("Invalid Crew account telemetry was skipped.".into());
+                        continue;
+                    }
+                    a.key = format!("{}:{}", a.harness, a.id);
+                    a.root = root(&l.home, &a.harness, &a.id);
+                    a.label = safe_text(&a.label, 80);
+                    a.active = active.get(&a.harness) == Some(&a.id);
+                    a.coverage = "Crew summary only".into();
+                    if accounts
+                        .get(&a.key)
+                        .is_none_or(|old| old.updated_at < a.updated_at)
+                    {
+                        accounts.insert(a.key.clone(), a);
+                    }
+                }
+                if table(c, "session_account_assignments") {
+                    let mut stmt=c.prepare("SELECT substr(profile_id,1,65),substr(harness_session_ref,1,161),active FROM session_account_assignments ORDER BY assignment_id DESC LIMIT 2001")?;
+                    for row in stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    })? {
+                        let (id, session, _active) = row?;
+                        if !session.is_empty() {
+                            assignments.entry(session).or_default().insert(id);
+                        }
+                    }
+                }
+                if table(c, "runs") {
+                    let mut stmt=c.prepare("SELECT substr(account_profile_id,1,65),substr(harness_type,1,32),COUNT(*) FROM (SELECT account_profile_id,harness_type FROM runs WHERE status IN ('running','waiting_auth_handoff') LIMIT 1001) GROUP BY account_profile_id,harness_type")?;
+                    for row in stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, usize>(2)?,
+                        ))
+                    })? {
+                        let (id, h, count) = row?;
+                        if let Some(id) = id
+                            && let Some(a) = accounts.get_mut(&format!("{h}:{id}"))
+                        {
+                            a.active_sessions = a.active_sessions.max(count);
+                        }
+                    }
+                }
+                if table(c, "account_handoffs") {
+                    let mut stmt=c.prepare("SELECT substr(handoff_id,1,128),substr(COALESCE(from_profile_id,''),1,65),substr(COALESCE(to_profile_id,''),1,65),substr(reason,1,256),substr(resume_mode,1,64),substr(status,1,32),created_at_ms FROM account_handoffs ORDER BY created_at_ms DESC LIMIT 100")?;
+                    for row in stmt.query_map([], |r| {
+                        Ok(Handoff {
+                            id: r.get(0)?,
+                            from: r.get(1)?,
+                            to: r.get(2)?,
+                            reason: r.get(3)?,
+                            resume_mode: r.get(4)?,
+                            status: r.get(5)?,
+                            at: r.get(6)?,
+                        })
+                    })? {
+                        let mut h = row?;
+                        h.reason = safe_text(&h.reason, 200);
+                        handoffs.insert(h.id.clone(), h);
+                    }
+                }
+                Ok(())
+            })();
+            if read.is_ok() {
+                readable_ledgers += 1;
+            }
+            if read.is_err() {
+                failed_ledger = true;
+                result.notices.push("A Crew registry could not be read safely. Crew remains in control; retry after it finishes updating.".into());
+            }
+        }
+        ensure!(
+            !failed_ledger || readable_ledgers > 0,
+            "Crew registry unavailable; keep the previous snapshot."
+        );
+        // Installed Crew may not have registered a native CLI yet. Observe its logs without importing auth.
+        for h in HARNESSES {
+            let p = l.home.join(native(h));
+            if p.is_dir() && !accounts.values().any(|a| a.harness == h) {
+                let id = format!("{h}-local");
+                let key = format!("{h}:{id}");
+                accounts.insert(
+                    key.clone(),
+                    Account {
+                        key,
+                        id,
+                        harness: h.into(),
+                        label: format!("{h} · native"),
+                        root: p,
+                        health: "not registered".into(),
+                        strategy: "Crew default".into(),
+                        coverage: "Native logs".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let mut sources = vec![];
+        let mut roots: BTreeMap<(String, PathBuf), Vec<String>> = BTreeMap::new();
+        for a in accounts.values_mut() {
+            if !matches!(
+                a.harness.as_str(),
+                "codex" | "claude" | "grok" | "antigravity" | "gemini"
+            ) {
+                continue;
+            }
+            match source_root(l, a) {
+                Ok(r) => {
+                    roots
+                        .entry((a.harness.clone(), r))
+                        .or_default()
+                        .push(a.key.clone());
+                    a.coverage = "Local logs".into();
+                }
+                Err(_) => a.coverage = "Usage source unavailable".into(),
+            }
+            // Private Claude history is the account attribution evidence used by Crew.
+            if a.harness == "claude"
+                && let Ok(bytes) =
+                    profiles::read_bounded(&a.root.join("history.jsonl"), 8 * 1024 * 1024)
+            {
+                for line in bytes.split(|b| *b == b'\n') {
+                    if line.len() > 256 * 1024 {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(line)
+                        && let Some(id) = v
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| s.len() <= 160)
+                    {
+                        assignments
+                            .entry(id.into())
+                            .or_default()
+                            .insert(a.id.clone());
+                    }
+                }
+            }
+        }
+        // Native CLI usage can exist even when Crew only lists secondary slots.
+        // Include the physical source once, without inventing an account owner.
+        for h in ["codex", "claude", "grok", "antigravity", "gemini"] {
+            let native_account = Account {
+                harness: h.into(),
+                root: l.home.join(native(h)),
+                ..Default::default()
+            };
+            if let Ok(path) = source_root(l, &native_account) {
+                roots.entry((h.into(), path)).or_default();
+            }
+        }
+        for ((h, root), owners) in roots {
+            let shared = root.starts_with(l.config.join("shared-state"))
+                || root.starts_with(l.home.join(".config/crew/shared-state"));
+            sources.push(Source {
+                root,
+                harness: h,
+                accounts: if shared { vec![] } else { owners },
+            });
+        }
+        ensure!(accounts.len() <= 400, "Too many combined Crew accounts.");
+        let scan = self.scanner.scan(&sources, now)?;
+        aggregate(&mut result, accounts, &scan, &assignments, now);
+        result.handoffs = handoffs.into_values().collect();
+        result.handoffs.sort_by_key(|h| std::cmp::Reverse(h.at));
+        result.handoffs.truncate(100);
+        if !scan.partial.is_empty() {
+            result.notices.push("Some history is still indexing or could not be read. Totals show observed usage; quota and routing stay with Crew.".into());
+        }
+        let export = l.config.join("active-accounts/telemetry-cache.json");
+        if self.vendor_path.as_ref() != Some(&export) {
+            self.vendor_cache.clear();
+            self.vendor_path = Some(export.clone());
+        }
+        if export.exists() {
+            match read_vendor_export(&export, now) {
+                Ok(rows) => for (key, plan, limits) in rows {
+                    let at = limits.first().map_or(0, |l|l.observed_at);
+                    let previous = self.vendor_cache.get(&key).and_then(|(_,limits)|limits.first()).map_or(0, |l|l.observed_at);
+                    if at > 0 && at >= previous { self.vendor_cache.insert(key, (plan,limits)); }
+                },
+                Err(_) => result.notices.push("Crew’s detailed quota export could not be read. Last known windows retain their original observation time.".into()),
+            }
+        }
+        self.vendor_cache
+            .retain(|key, _| result.accounts.iter().any(|a| &a.key == key));
+        for a in &mut result.accounts {
+            if let Some((plan, limits)) = self.vendor_cache.get(&a.key) {
+                a.plan_type = plan.clone();
+                if limits.first().map_or(0, |l| l.observed_at)
+                    >= a.limits.first().map_or(0, |l| l.observed_at)
+                {
+                    a.vendor_source = "Crew telemetry export".into();
+                    a.limits = limits.clone();
+                }
+            }
+        }
+        result.scan_ms = started.elapsed().as_millis() as u64;
+        Ok(result)
+    }
+}
+
+fn aggregate(
+    result: &mut Snapshot,
+    mut accounts: BTreeMap<String, Account>,
+    scan: &crate::usage::Scan,
+    assignments: &BTreeMap<String, BTreeSet<String>>,
+    now: i64,
+) {
+    result.source_files = scan.files;
+    result.bytes_read = scan.bytes_read;
+    let mut by_account: BTreeMap<String, Vec<&Sample>> = BTreeMap::new();
+    let mut by_provider: BTreeMap<String, Vec<&Sample>> = BTreeMap::new();
+    let mut unattributed: BTreeMap<String, Vec<&Sample>> = BTreeMap::new();
+    // Each physical log is scanned once; shared history is never multiplied by account count.
+    for (h, owners, s) in &scan.samples {
+        by_provider.entry(h.clone()).or_default().push(s);
+        let explicit = assignments
+            .get(&s.session)
+            .and_then(|set| if set.len() == 1 { set.first() } else { None })
+            .map(|id| format!("{h}:{id}"))
+            .filter(|key| accounts.contains_key(key));
+        let owner = explicit.or_else(|| {
+            (!assignments.contains_key(&s.session) && owners.len() == 1).then(|| owners[0].clone())
+        });
+        if let Some(owner) = owner {
+            by_account.entry(owner).or_default().push(s);
+        } else {
+            unattributed.entry(h.clone()).or_default().push(s);
+        }
+    }
+    for a in accounts.values_mut() {
+        a.metrics =
+            Metrics::from_samples(by_account.get(&a.key).into_iter().flatten().copied(), now);
+        if let Some(limits) = scan.limits.get(&a.key) {
+            a.limits = limits.clone();
+        }
+        if scan.partial.contains(&a.harness) {
+            a.coverage = "Partial local history".into();
+        }
+    }
+    for h in HARNESSES {
+        let count = accounts.values().filter(|a| a.harness == h).count();
+        if count == 0 {
+            continue;
+        }
+        let metrics = Metrics::from_samples(by_provider.get(h).into_iter().flatten().copied(), now);
+        let unassigned =
+            Metrics::from_samples(unattributed.get(h).into_iter().flatten().copied(), now)
+                .tokens_24h;
+        let coverage = if scan.partial.contains(h) {
+            "Partial local history"
+        } else if by_provider.contains_key(h) {
+            "Local session logs"
+        } else {
+            "Crew summary / no local activity"
+        };
+        result.providers.push(ProviderUsage {
+            harness: h.into(),
+            accounts: count,
+            metrics,
+            unassigned_tokens_24h: unassigned,
+            coverage: coverage.into(),
+        });
+    }
+    result.metrics = Metrics::from_samples(scan.samples.iter().map(|(_, _, s)| s), now);
+    result.accounts = accounts.into_values().collect();
+}
+
+/// Optional zero-secret bridge for Crew's otherwise in-memory vendor windows.
+/// All ownership decisions remain in Crew. An old export is visible as old, never freshened.
+type VendorExport = Vec<(String, Option<String>, Vec<Limit>)>;
+fn read_vendor_export(path: &Path, now: i64) -> Result<VendorExport> {
+    no_links(path)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&profiles::read_bounded(path, 2 * 1024 * 1024)?)?;
+    ensure!(
+        value.get("schemaVersion").and_then(|v| v.as_u64()) == Some(1),
+        "Unsupported Crew telemetry export."
+    );
+    let rows = value
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("Invalid export accounts."))?;
+    ensure!(rows.len() <= 200, "Too many exported accounts.");
+    let mut result = vec![];
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let id = row.get("profileId").and_then(|v| v.as_str()).unwrap_or("");
+        let h = row.get("harness").and_then(|v| v.as_str()).unwrap_or("");
+        ensure!(
+            identifier(id) && HARNESSES.contains(&h),
+            "Invalid exported identity."
+        );
+        let key = format!("{h}:{id}");
+        ensure!(seen.insert(key.clone()), "Duplicate exported identity.");
+        let at = row
+            .get("observedAtMs")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        ensure!(at > 0 && at <= now + 5000, "Invalid export timestamp.");
+        let windows = row
+            .get("vendorLimits")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow::anyhow!("Invalid vendor windows."))?;
+        ensure!(windows.len() <= 64, "Too many vendor windows.");
+        let mut limits = vec![];
+        for w in windows {
+            let pct = w
+                .get("usedPct")
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| anyhow::anyhow!("Missing quota percentage."))?;
+            ensure!(
+                pct.is_finite() && (0.0..=100.).contains(&pct),
+                "Invalid quota percentage."
+            );
+            let group = w.get("group").and_then(|v| v.as_str()).unwrap_or("");
+            let label = w.get("windowLabel").and_then(|v| v.as_str()).unwrap_or("");
+            ensure!(
+                group.len() <= 80 && label.len() <= 80,
+                "Invalid quota label."
+            );
+            let reset = w
+                .get("resetAtMs")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_i64()
+                        .filter(|t| *t > 0)
+                        .ok_or_else(|| anyhow::anyhow!("Invalid reset time."))
+                })
+                .transpose()?;
+            limits.push(Limit {
+                label: safe_text(&format!("{group} · {label}"), 100),
+                used_pct: pct,
+                reset_at: reset,
+                observed_at: at,
+            });
+        }
+        let plan = row
+            .get("planType")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.len() <= 40 && !s.contains('@'))
+            .map(|s| safe_text(s, 40));
+        limits.sort_by(|a, b| b.used_pct.total_cmp(&a.used_pct));
+        result.push((key, plan, limits));
+    }
+    Ok(result)
+}

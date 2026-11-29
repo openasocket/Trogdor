@@ -1,27 +1,52 @@
 # Trogdor
 
-A standalone account monitor and automatic account router for AI command-line tools.
+A desktop usage monitor for AI command-line accounts, with optional standalone routing.
 
-The implementation uses Rust, Iced/wgpu, Tokio, and SQLite. Account monitoring and routing run independently of the desktop window.
+The desktop uses one Rust/Iced process for its window, monitoring and bundled music. Closing it stops its monitor and soundtrack. Native CLI sessions remain separate processes.
 
-This is a **developer preview**. It imports Crew accounts, guides first-run setup, and rotates accounts for new CLI launches or managed conversation turns. Managed conversations preserve context across accounts and approved providers. Existing processes stay pinned; ambiguous failed work is never automatically replayed.
+This is a **developer preview**. When Crew is detected, Trogdor automatically observes Crew’s existing accounts and logs while Crew keeps control of routing. Explicit `--standalone` mode enables private account setup, imports and routing for new CLI launches or managed conversation turns. Managed conversations preserve context across accounts and approved providers. Existing processes stay pinned; ambiguous failed work is never automatically replayed.
 
 ## Run the desktop
 
-Install a current stable Rust toolchain, then build both executables:
+Install a current stable Rust toolchain, then build the desktop:
 
 ```sh
-cargo build --locked --features desktop --bins
+cargo build --locked --features desktop --bin trogdor-desktop
 cargo run --features desktop --bin trogdor-desktop
 ```
 
-Linux builds need the X11/Wayland development libraries listed in `.github/workflows/ci.yml`. Windows provider launching currently requires native `codex.exe` / `claude.exe` executables on PATH; npm `.cmd` shims are deliberately not executed through a shell. Keep `trogdor` and `trogdor-desktop` together when moving the built binaries.
+Linux builds need the X11/Wayland development libraries listed in `.github/workflows/ci.yml`. Windows provider launching currently requires native `codex.exe` / `claude.exe` executables on PATH; npm `.cmd` shims are deliberately not executed through a shell. The desktop executable also accepts CLI subcommands; no sibling executable is required. The separate `trogdor` CLI remains available for terminal-only installations.
 
-An empty store opens a three-step setup wizard: discover/import accounts, create profiles and sign in, then choose provider order and routing thresholds. **Setup / import** reopens it. The app also lets you inspect allowances and burn, edit daily budgets, pause accounts, and start/stop the monitor. Native sign-in currently happens in your terminal. Successful profile creation alone does not enable automatic routing.
+In standalone mode, an empty store opens a three-step setup wizard: discover/import accounts, create profiles and sign in, then choose provider order and routing thresholds. **Setup / import** reopens it. The app also lets you inspect allowances and burn, edit daily budgets, pause accounts, and start/stop the monitor. Native sign-in currently happens in your terminal. Successful profile creation alone does not enable automatic routing.
+
+## Crew compatibility and live usage
+
+Crew detection checks its config/desktop ledgers and registry metadata before starting any private monitor. Trogdor reads private snapshots of both ledgers and the original Codex, Claude, Grok, Antigravity and Gemini usage files. Known Crew shared-log links are resolved within approved roots. Accounts for all eight Crew harness types remain visible; OpenCode, Pi and Copilot currently have ledger-only coverage, matching Crew’s collector.
+
+**Usage** provides account/provider filters, a 60-minute burn chart, seven daily buckets, prior-period comparisons, token composition, cache hit/savings, model totals and clearly labeled API-equivalent estimates. **Accounts** ranks usage with velocity bars and exposes per-account trends, quota freshness, reset times and Crew state. **Routing** and **Handoffs** observe Crew’s existing decisions. Shared usage without confirmed ownership stays at provider level, counted once.
+
+Reads run every five seconds off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. The ledger provides aggregate quota; detailed vendor windows are available from account-owned Codex logs or an optional Crew telemetry export. The current Crew build does not publish that export; [parity status](docs/crew-parity.md) describes the remaining integration. Trogdor does not launch competing vendor probes in compatibility mode.
+
+```sh
+target/debug/trogdor-desktop crew-status
+target/debug/trogdor-desktop crew-status --watch
+target/debug/trogdor-desktop --standalone
+```
+
+## Music and packaging
+
+**Settings → Console music** controls playback, track and volume. Burnished Grove loops by default at 20% volume; Dragon of the Build Forge is the alternate theme. Both original MP3s are compiled into the executable and need no download, network connection or external player. Music, theme and motion preferences persist locally. Preview captures are silent.
+
+```sh
+cargo build --locked --release --features desktop --bin trogdor-desktop
+python3 scripts/bundle-macos.py --binary target/release/trogdor-desktop --output .local/Trogdor.app
+```
+
+The macOS bundle contains a single executable and its icon. Signed/notarized public distribution remains separate from this local build.
 
 ## Connect and route
 
-Use `target/debug/trogdor` below, or add the binary directory to PATH. In PowerShell, executable paths can also be written with `/`; append `.exe` if needed.
+The sections below describe explicit standalone routing. Build `trogdor` with `cargo build`, or substitute `trogdor-desktop` for the CLI. On Crew systems, include `--standalone` before these mutating commands. In PowerShell, executable paths can also be written with `/`; append `.exe` if needed.
 
 ```sh
 target/debug/trogdor add codex personal
@@ -53,7 +78,7 @@ target/debug/trogdor run claude -- "Review this change"
 
 Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota probes make no inference requests.
 
-## Import an existing Crew setup
+## Explicit standalone import
 
 Use **Setup / import** or inspect discovery keys with:
 
@@ -115,7 +140,7 @@ Portable context is capped at 256 KiB, individual input at 64 KiB, and persisted
 records at 2 MiB with recovery headroom. Exceeding a limit stops visibly; history is
 never silently truncated. Copy/export and summarize into a new conversation when
 needed. Closing the desktop during a managed turn can interrupt that turn; the
-independent account monitor continues. Ordinary `trogdor run` keeps native terminal
+desktop-owned monitor stops. An explicitly started CLI monitor is independent. Ordinary `trogdor run` keeps native terminal
 behavior and **does not transfer conversation context**.
 
 ## Routing controls
@@ -128,12 +153,12 @@ behavior and **does not transfer conversation context**.
 - `enable ACCOUNT --enabled false` pauses an account. `policy --paused true` pauses automatic routing.
 - `start` starts a separate monitor. `stop` stops it without stopping CLI sessions. `monitor` runs in the foreground; `monitor --once` refreshes once. `refresh` also performs a one-shot observation.
 
-Monitoring polls about every 45 seconds, with at most four probes in parallel. The desktop refreshes cached state every two seconds. Limits govern routing decisions, not hard termination or guaranteed spend caps: in-flight work can continue past a threshold. Up to 20 accounts and 20 fresh session reservations are supported. After a machine sleeps, session accounting recovers without killing healthy processes; the count can temporarily omit a process whose reservation could not be restored.
+Monitoring polls about every 45 seconds, with at most four probes in parallel. The desktop refreshes local usage and cached state every five seconds. Limits govern routing decisions, not hard termination or guaranteed spend caps: in-flight work can continue past a threshold. Up to 20 accounts and 20 fresh session reservations are supported. After a machine sleeps, session accounting recovers without killing healthy processes; the count can temporarily omit a process whose reservation could not be restored.
 
 ## Desktop workflow and themes
 
 The desktop opens at **1100 × 720** and supports **980 × 640**. Accounts,
-Conversation, Routing, and Activity are separate views, with fixed navigation and
+Usage, Conversation, Routing, Activity and Settings are separate views in standalone mode, with fixed navigation and
 status controls. Account lists, discovery results, and activity are paginated;
 there is no whole-window scroll. Only long conversation text scrolls inside its
 reading pane. Select an account row to inspect allowances, copy sign-in, set its
@@ -155,9 +180,9 @@ stores without appearance settings start with Graphite.
 
 ## Rendering
 
-The dashboard uses Iced 0.14 and wgpu. Fire is a custom WGSL shader driven by the five-minute average token rate, reaching full intensity at 25,000 observed tokens/minute. It is separate from quota pressure. Turning off **Animate fire** freezes both animations. Window animation pauses when unfocused.
+The dashboard uses Iced 0.14 and wgpu. Fire is a custom WGSL shader driven by observed token velocity, reaching full intensity at 25,000 observed tokens/minute. It is separate from quota pressure. Turning off **Animate fire** disables continuous window animation. Window animation pauses when unfocused.
 
-The selected identity is **Burninator Ink (option 2)**. Its transparent dragon mark appears beside the theme-colored title, and its icon receives a burn-driven animated glow. The original opaque wordmark assets remain available for other uses. Original artwork is in `assets/brand/options/02-burninator-ink/`. OS icons use small generated bitmaps at up to four frames/second: AppKit updates the macOS Dock icon; Iced updates the Windows/X11 window icon. Wayland launcher icons and desktop-specific docks may remain static. Those shell integrations need validation on each target desktop; they are not a portable GPU canvas.
+The selected identity is **Burninator Ink (option 2)**. Its transparent dragon mark appears beside the theme-colored title, and its icon shows a discrete burn heat level. The original opaque wordmark assets remain available for other uses. Original artwork is in `assets/brand/options/02-burninator-ink/`. OS icons update only when their heat level changes, checked every five seconds: AppKit updates the macOS Dock icon; Iced updates the Windows/X11 window icon. Wayland launcher icons and desktop-specific docks may remain static. Those shell integrations need validation on each target desktop; they are not a portable GPU canvas.
 
 For an isolated sample with no provider activity:
 

@@ -44,7 +44,10 @@ pub async fn refresh(store: &Store) -> Result<()> {
 }
 pub async fn monitor(store: Store, once: bool) -> Result<()> {
     store.require_live()?;
-    let _lock = lock(&store)?;
+    let owner = lock(&store)?;
+    monitor_owned(store, once, owner).await
+}
+async fn monitor_owned(store: Store, once: bool, _owner: File) -> Result<()> {
     store.request_monitor_stop(false)?;
     store.heartbeat(now_ms())?;
     if once {
@@ -55,25 +58,22 @@ pub async fn monitor(store: Store, once: bool) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next_refresh = 0;
-    let mut task: Option<tokio::task::JoinHandle<Result<()>>> = None;
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = tick.tick() => {
                 if store.monitor_stop_requested()? {break;}
                 store.heartbeat(now_ms())?;
-                if task.as_ref().is_some_and(|t| t.is_finished()) && let Some(done) = task.take() && !matches!(done.await, Ok(Ok(()))) {
+                if let Some(done) = tasks.try_join_next() && !matches!(done, Ok(Ok(()))) {
                     eprintln!("A refresh failed; cached observations retain their freshness deadline.");
                 }
-                if task.is_none() && now_ms() >= next_refresh { let copy = store.clone(); task = Some(tokio::spawn(async move { refresh(&copy).await })); next_refresh = now_ms()+45_000; }
+                if tasks.is_empty() && now_ms() >= next_refresh { let copy = store.clone(); tasks.spawn(async move { refresh(&copy).await }); next_refresh = now_ms()+45_000; }
                 store.reconcile(now_ms())?;
             }
         }
     }
-    if let Some(task) = task {
-        task.abort();
-        let _ = task.await;
-    }
+    tasks.shutdown().await;
     store.heartbeat(0)?;
     Ok(())
 }
@@ -98,6 +98,7 @@ pub fn start(store: &Store) -> Result<()> {
     command
         .arg("--data-dir")
         .arg(&store.root)
+        .arg("--standalone")
         .arg("monitor")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -151,6 +152,13 @@ pub fn cli_binary() -> Result<PathBuf> {
     } else {
         "trogdor"
     });
+    if !sibling.is_file()
+        && executable
+            .file_stem()
+            .is_some_and(|s| s == "trogdor-desktop")
+    {
+        return Ok(executable);
+    }
     anyhow::ensure!(
         sibling.is_file(),
         "Build the CLI alongside the desktop application: cargo build --features desktop --bins"
@@ -213,4 +221,59 @@ pub fn seed_demo(store: &Store) -> Result<()> {
     store.add(Provider::Claude, "studio", None)?;
     store.reconcile(now)?;
     Ok(())
+}
+
+/// Desktop-owned monitor. No sibling executable and no detached daemon.
+pub struct Embedded {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Embedded {
+    pub fn start(store: Store) -> Result<Self> {
+        store.require_live()?;
+        let owner = lock(&store)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let thread=std::thread::Builder::new().name("trogdor-monitor".into()).spawn(move||{
+            let copy=store.clone();
+            runtime.block_on(async move {tokio::select!{_ = done=>{}, result=monitor_owned(copy,false,owner)=>{if result.is_err(){eprintln!("Integrated monitor stopped. Retry from Trogdor.");}}}});
+            let _=store.heartbeat(0);
+        })?;
+        Ok(Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+impl Drop for Embedded {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+/// Lock before creating a GUI window, so a second launch cannot create another Dock icon.
+pub fn desktop_lock(store: &Store) -> Result<File> {
+    let path = store.root.join("desktop.lock");
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        anyhow::ensure!(
+            !profiles::is_link(&m) && m.is_file(),
+            "Unsafe desktop lock."
+        );
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    f.try_lock_exclusive()
+        .context("Trogdor is already open for this account store.")?;
+    Ok(f)
 }

@@ -1,4 +1,4 @@
-//! Burninator Ink, with a bounded burn glow behind the character at 4 fps.
+//! Burninator Ink with discrete heat levels; unchanged Dock frames are never redrawn.
 use std::{io::Cursor, sync::OnceLock};
 
 pub fn decode(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
@@ -106,6 +106,34 @@ pub fn dock(rgba: &[u8]) {
             NSApplication::sharedApplication(main).setApplicationIconImage(Some(&image));
         }
     }
+}
+
+/// Iced/winit activates NSApplication even for invisible windows. Capture processes use
+/// a private application subclass whose activation request is a no-op. Run these from
+/// the LSUIElement render bundle so launch services also excludes them from the Dock.
+#[cfg(target_os = "macos")]
+pub fn prepare_capture() {
+    use objc2::{
+        ClassType, msg_send,
+        runtime::{AnyObject, Bool, ClassBuilder, Sel},
+        sel,
+    };
+    extern "C" fn ignore_activation(_: *mut AnyObject, _: Sel, _: Bool) {}
+    let mut builder = ClassBuilder::new(
+        "TrogdorCaptureApplication",
+        objc2_app_kit::NSApplication::class(),
+    )
+    .expect("unique capture application class");
+    // The method exactly matches AppKit's -(void)activateIgnoringOtherApps:(BOOL).
+    unsafe {
+        builder.add_method(
+            sel!(activateIgnoringOtherApps:),
+            ignore_activation as extern "C" fn(*mut AnyObject, Sel, Bool),
+        );
+    }
+    let class = builder.register();
+    // Initialize the singleton as our capture-only subclass before winit requests it.
+    let _: *mut AnyObject = unsafe { msg_send![class, sharedApplication] };
 }
 
 #[cfg(test)]

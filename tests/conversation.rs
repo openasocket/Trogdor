@@ -139,7 +139,8 @@ fi
         }
         fn cli(&self) -> Command {
             let mut c = Command::new(env!("CARGO_BIN_EXE_trogdor"));
-            c.arg("--data-dir")
+            c.arg("--standalone")
+                .arg("--data-dir")
                 .arg(&self.store.root)
                 .env("PATH", &self.bin);
             c

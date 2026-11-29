@@ -1,7 +1,34 @@
 use std::process::Command;
+
+#[test]
+fn custom_data_directory_does_not_bypass_crew_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("crew");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(config.join("registry.json"), "{}").unwrap();
+    let root = dir.path().join("private");
+    let out = Command::new(env!("CARGO_BIN_EXE_trogdor"))
+        .env("CREW_CONFIG_DIR", &config)
+        .arg("--data-dir")
+        .arg(&root)
+        .args(["add", "codex", "one"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Crew owns routing"));
+    assert!(!root.exists());
+    assert!(
+        cli(&root)
+            .env("CREW_CONFIG_DIR", &config)
+            .args(["add", "codex", "one"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
 fn cli(root: &std::path::Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_trogdor"));
-    c.arg("--data-dir").arg(root);
+    c.arg("--standalone").arg("--data-dir").arg(root);
     c
 }
 #[test]

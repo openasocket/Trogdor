@@ -1,7 +1,11 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod appearance;
 mod flame;
 mod icon;
 mod layout;
+mod monitoring;
+mod music;
+mod settings;
 mod setup;
 mod views;
 use clap::Parser;
@@ -15,8 +19,18 @@ use trogdor::{conversation, model::*, now_ms, profiles, service, store::Store};
 #[derive(Parser, Clone)]
 #[command(version, about = "Trogdor account control")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<trogdor::cli::Commands>,
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    /// Explicitly manage private Trogdor accounts even if Crew is installed.
+    #[arg(long, conflicts_with = "crew_dir")]
+    standalone: bool,
+    /// Observe this Crew configuration directory (without importing credentials).
+    #[arg(long)]
+    crew_dir: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_home: Option<PathBuf>,
     /// Show sample accounts in a separate, empty data directory.
     #[arg(long, requires = "data_dir")]
     demo: bool,
@@ -34,6 +48,8 @@ struct Args {
 }
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum CaptureView {
+    Settings,
+    Usage,
     Dashboard,
     Inspector,
     BudgetEditor,
@@ -46,6 +62,8 @@ enum CaptureView {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Settings,
+    Usage,
     Accounts,
     Conversation,
     Routing,
@@ -53,6 +71,16 @@ enum Page {
 }
 #[derive(Debug, Clone)]
 enum Message {
+    MusicEnabled(bool),
+    MusicTrack(MusicTrack),
+    MusicVolume(u8),
+    CrewLoaded(Result<trogdor::crew::Snapshot, String>),
+    StandaloneUsage(Result<trogdor::crew::Snapshot, String>),
+    MonitorReady(Result<(), String>),
+    UsageProvider(String),
+    UsageAccount(String),
+    UsageDetail(monitoring::Detail),
+    LimitsPage(usize),
     Navigate(Page),
     Appearance(DesktopTheme),
     AppearanceSaved(Result<(), String>),
@@ -109,9 +137,22 @@ enum Message {
     Captured(iced::window::Screenshot),
 }
 struct App {
+    music: MusicPreferences,
+    player: Option<music::Player>,
+    crew_locations: Option<trogdor::crew::Locations>,
+    crew_observer: std::sync::Arc<std::sync::Mutex<trogdor::crew::Observer>>,
+    crew_snapshot: Option<trogdor::crew::Snapshot>,
+    usage_polling: bool,
+    embedded: Option<service::Embedded>,
+    usage_provider: String,
+    usage_account: String,
+    usage_detail: monitoring::Detail,
+    dock_heat: Option<u8>,
+    limits_page: usize,
     page: Page,
     theme: DesktopTheme,
     preferences_saving: bool,
+    preferences_dirty: bool,
     account_page: usize,
     event_page: usize,
     account_filter: String,
@@ -152,6 +193,19 @@ enum Pending {
 }
 fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
+    if let Some(command) = args.command.take() {
+        let rt = tokio::runtime::Runtime::new()?;
+        let code = rt.block_on(trogdor::cli::run(trogdor::cli::Cli {
+            data_dir: args.data_dir,
+            standalone: args.standalone,
+            command,
+        }));
+        std::process::exit(if code == std::process::ExitCode::SUCCESS {
+            0
+        } else {
+            1
+        });
+    }
     let root = args
         .data_dir
         .clone()
@@ -163,6 +217,15 @@ fn main() -> anyhow::Result<()> {
     }
     args.demo = store.is_demo()?;
     let hidden = args.capture.is_some();
+    let _instance = if hidden {
+        None
+    } else {
+        Some(service::desktop_lock(&store)?)
+    };
+    #[cfg(target_os = "macos")]
+    if hidden {
+        icon::prepare_capture();
+    }
     let size = if hidden {
         iced::Size::new(args.capture_width as f32, args.capture_height as f32)
     } else {
@@ -203,10 +266,48 @@ impl App {
                 ),
             ),
         };
+        let crew_locations = if !args.demo && !args.standalone {
+            trogdor::crew::Locations::system().ok().and_then(|mut l| {
+                if let Some(config) = &args.crew_dir {
+                    l = trogdor::crew::Locations::new(l.home, config.clone());
+                }
+                (args.crew_dir.is_some() || l.detected()).then_some(l)
+            })
+        } else {
+            None
+        };
+        let crew_locations = if let Some(home) = &args.capture_home {
+            Some(trogdor::crew::Locations::new(
+                home.clone(),
+                args.crew_dir
+                    .clone()
+                    .unwrap_or_else(|| home.join(".config/crew")),
+            ))
+        } else {
+            crew_locations
+        };
+        let embedded = None;
         let mut app = Self {
+            music: preferences.music,
+            player: if capture {
+                None
+            } else {
+                music::Player::new().ok()
+            },
+            crew_locations,
+            crew_observer: Default::default(),
+            crew_snapshot: None,
+            usage_polling: false,
+            embedded,
+            usage_provider: "All providers".into(),
+            usage_account: "All accounts".into(),
+            usage_detail: monitoring::Detail::Usage,
+            dock_heat: None,
+            limits_page: 0,
             page: Page::Accounts,
             theme: args.theme.unwrap_or(preferences.theme),
             preferences_saving: false,
+            preferences_dirty: false,
             account_page: 0,
             event_page: 0,
             account_filter: String::new(),
@@ -242,6 +343,12 @@ impl App {
             elapsed: 2.5,
             args,
         };
+        if app.crew_locations.is_some() {
+            app.page = Page::Usage;
+        }
+        if let Some(player) = &app.player {
+            player.update(app.music);
+        }
         let load = app.load();
         let capture = if capture {
             Task::perform(
@@ -253,13 +360,41 @@ impl App {
         } else {
             Task::none()
         };
-        (app, Task::batch([load, capture]))
+        let monitor = if app.args.capture.is_none() && !app.args.demo {
+            let store = app.store.clone();
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        if store.snapshot(now_ms())?.service_running() {
+                            service::stop(&store)?;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await
+                    .map_err(|_| "Monitor migration could not finish.".to_string())?
+                    .map_err(|e| e.to_string())
+                },
+                Message::MonitorReady,
+            )
+        } else {
+            Task::none()
+        };
+        (app, Task::batch([load, capture, monitor]))
     }
     fn load(&mut self) -> Task<Message> {
         if self.polling {
             return Task::none();
         }
         self.polling = true;
+        if let Some(locations) = self.crew_locations.clone() {
+            let observer = self.crew_observer.clone();
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move||observer.lock().map_err(|_|anyhow::anyhow!("Usage reader stopped.")).and_then(|mut o|o.read(&locations,now_ms()))).await.map_err(|_|"Usage reader could not finish.".to_string())?.map_err(|_|"Crew data could not be refreshed. Last observations are retained; retry shortly.".to_string())
+                },
+                Message::CrewLoaded,
+            );
+        }
         let store = self.store.clone();
         Task::perform(
             async move {
@@ -292,7 +427,103 @@ impl App {
         )
     }
     fn update(&mut self, message: Message) -> Task<Message> {
+        if self.crew_locations.is_some()
+            && matches!(
+                &message,
+                Message::Start
+                    | Message::Stop
+                    | Message::AddForm
+                    | Message::OpenSetup
+                    | Message::ConfigureProviders
+                    | Message::Setup(_)
+                    | Message::OpenChat
+                    | Message::ChatSend
+                    | Message::ChatRecover
+                    | Message::ChatApprove
+                    | Message::SaveBudget
+                    | Message::Save
+                    | Message::Pause
+                    | Message::Select(_)
+                    | Message::Toggle(_, _)
+                    | Message::Login(_)
+                    | Message::Launch(_)
+            )
+        {
+            self.error=Some("Crew owns account routing. Manage accounts in Crew; Trogdor observes this setup without changing it.".into());
+            return Task::none();
+        }
         match message {
+            Message::MusicEnabled(enabled) => {
+                self.music.enabled = enabled;
+                return self.music_changed();
+            }
+            Message::MusicTrack(track) => {
+                self.music.track = track;
+                return self.music_changed();
+            }
+            Message::MusicVolume(volume) => {
+                self.music.volume = volume.min(100);
+                return self.music_changed();
+            }
+
+            Message::MonitorReady(result) => match result {
+                Ok(()) => {
+                    if self.crew_locations.is_none() {
+                        match service::Embedded::start(self.store.clone()) {
+                            Ok(m) => self.embedded = Some(m),
+                            Err(e) => self.error = Some(e.to_string()),
+                        }
+                    }
+                }
+                Err(e) => self.error = Some(e),
+            },
+            Message::UsageProvider(p) => {
+                self.usage_provider = p;
+                self.usage_account = "All accounts".into();
+                self.account_page = 0;
+                self.inspected = None;
+            }
+            Message::UsageAccount(a) => {
+                self.usage_account = a;
+                self.page = Page::Usage;
+            }
+            Message::UsageDetail(d) => self.usage_detail = d,
+            Message::LimitsPage(p) => self.limits_page = p,
+            Message::StandaloneUsage(result) => {
+                self.usage_polling = false;
+                match result {
+                    Ok(s) => self.crew_snapshot = Some(s),
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::CrewLoaded(result) => {
+                self.polling = false;
+                match result {
+                    Ok(s) => {
+                        self.crew_snapshot = Some(s);
+                        if let Some(preview) = self.args.capture_view.take() {
+                            self.page = match preview {
+                                CaptureView::Policy | CaptureView::Routing => Page::Routing,
+                                CaptureView::Settings => Page::Settings,
+                                CaptureView::Activity => Page::Activity,
+                                CaptureView::Inspector
+                                | CaptureView::BudgetEditor
+                                | CaptureView::Accounts => Page::Accounts,
+                                _ => Page::Usage,
+                            };
+                            if matches!(preview, CaptureView::Inspector | CaptureView::BudgetEditor)
+                            {
+                                self.inspected = self
+                                    .crew_snapshot
+                                    .as_ref()
+                                    .and_then(|s| s.accounts.first())
+                                    .map(|a| a.key.clone());
+                            }
+                        }
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
             Message::Navigate(page) => {
                 if !self.setup.as_ref().is_some_and(|s| s.busy) {
                     self.page = page;
@@ -307,9 +538,13 @@ impl App {
             }
             Message::AppearanceSaved(result) => {
                 self.preferences_saving = false;
+                if self.preferences_dirty {
+                    self.preferences_dirty = false;
+                    return self.save_appearance();
+                }
                 if let Err(e) = result {
                     self.error = Some(format!(
-                        "Theme applied for this window, but could not be saved: {e}"
+                        "Preferences applied for this window, but could not be saved: {e}"
                     ));
                 }
             }
@@ -432,8 +667,12 @@ impl App {
                 if matches!(message, setup::Message::Closed) {
                     self.setup = None;
                     self.page = Page::Accounts;
-                    self.notice =
-                        Some("Setup saved. Monitoring runs independently of this window.".into());
+                    self.notice = Some(
+                        "Setup saved. Monitoring runs inside Trogdor while it is open.".into(),
+                    );
+                    if self.embedded.is_none() {
+                        self.embedded = service::Embedded::start(self.store.clone()).ok();
+                    }
                     return self.load();
                 }
                 let changed = matches!(message, setup::Message::Changed(_));
@@ -550,24 +789,43 @@ impl App {
                     );
                 }
             }
-            Message::Poll => return self.load(),
+            Message::Poll => {
+                let load = self.load();
+                if self.crew_locations.is_none() && !self.args.demo && !self.usage_polling {
+                    self.usage_polling = true;
+                    let observer = self.crew_observer.clone();
+                    let store = self.store.clone();
+                    let task = Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                observer
+                                    .lock()
+                                    .map_err(|_| anyhow::anyhow!("Usage reader stopped."))
+                                    .and_then(|mut o| o.standalone(&store, now_ms()))
+                            })
+                            .await
+                            .map_err(|_| "Usage reader could not finish.".to_string())?
+                            .map_err(|e| e.to_string())
+                        },
+                        Message::StandaloneUsage,
+                    );
+                    return Task::batch([load, task]);
+                }
+                return load;
+            }
             Message::Frame => self.elapsed = self.started.elapsed().as_secs_f32(),
             Message::Icon => {
                 if self.args.capture.is_none() {
-                    let intensity = self
-                        .snapshot
-                        .as_ref()
-                        .map_or(0., |s| (s.burn() / 25000.).min(1.) as f32);
-                    let rgba = icon::pixels(
-                        if self.motion {
-                            self.started.elapsed().as_secs_f32()
-                        } else {
-                            0.
-                        },
-                        intensity,
-                    );
+                    let heat = (self.live_burn() / 6250.).clamp(0., 4.) as u8;
+                    if self.dock_heat == Some(heat) {
+                        return Task::none();
+                    }
+                    self.dock_heat = Some(heat);
+                    let intensity = heat as f32 / 4.;
+                    let rgba = icon::pixels(0., intensity);
                     #[cfg(target_os = "macos")]
                     icon::dock(&rgba);
+                    #[cfg(not(target_os = "macos"))]
                     if let Ok(icon) = iced::window::icon::from_rgba(rgba, 128, 128) {
                         return iced::window::latest()
                             .and_then(move |id| iced::window::set_icon(id, icon.clone()));
@@ -605,6 +863,8 @@ impl App {
                         if let Some(preview) = preview {
                             match preview {
                                 CaptureView::Dashboard => self.page = Page::Accounts,
+                                CaptureView::Usage => self.page = Page::Usage,
+                                CaptureView::Settings => self.page = Page::Settings,
                                 CaptureView::Inspector | CaptureView::BudgetEditor => {
                                     self.inspected = self
                                         .snapshot
@@ -683,6 +943,9 @@ impl App {
                 }
             }
             Message::Refresh => {
+                if self.crew_locations.is_some() {
+                    return self.load();
+                }
                 if self.args.demo || self.busy {
                     return Task::none();
                 }
@@ -700,18 +963,22 @@ impl App {
                 );
             }
             Message::Start => {
-                if !self.args.demo {
-                    return self.action(|s| {
-                        service::start(&s)?;
-                        Ok("Monitor started. It keeps running when this window closes.".into())
-                    });
+                if !self.args.demo && self.embedded.is_none() {
+                    match service::Embedded::start(self.store.clone()) {
+                        Ok(m) => {
+                            self.embedded = Some(m);
+                            self.notice = Some(
+                                "Monitoring inside Trogdor. Closing the app stops monitoring."
+                                    .into(),
+                            );
+                        }
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
                 }
             }
             Message::Stop => {
-                return self.action(|s| {
-                    service::stop(&s)?;
-                    Ok("Monitor stopped. Running CLI processes continue.".into())
-                });
+                self.embedded = None;
+                self.notice = Some("Monitoring paused. Native CLI sessions continue.".into());
             }
             Message::Threshold(v) => {
                 self.threshold = v;
@@ -841,6 +1108,14 @@ impl App {
             }
             Message::Event(_) => {}
             Message::Capture => {
+                if self.polling {
+                    return Task::perform(
+                        async {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        },
+                        |_| Message::Capture,
+                    );
+                }
                 return iced::advanced::widget::operate(layout::Audit::default())
                     .map(Message::LayoutChecked);
             }
@@ -881,33 +1156,41 @@ impl App {
     }
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
-            iced::time::every(Duration::from_secs(2)).map(|_| Message::Poll),
+            iced::time::every(Duration::from_secs(5)).map(|_| Message::Poll),
             iced::event::listen().map(Message::Event),
         ];
         if self.args.capture.is_none() {
-            let interval = if self.motion
-                && self.focused
-                && self.snapshot.as_ref().is_some_and(|s| s.burn() > 0.)
-            {
-                250
-            } else {
-                2000
-            };
-            subscriptions
-                .push(iced::time::every(Duration::from_millis(interval)).map(|_| Message::Icon));
+            subscriptions.push(iced::time::every(Duration::from_secs(5)).map(|_| Message::Icon));
         }
         if self.motion
             && self.focused
-            && self.page == Page::Accounts
+            && ((self.page == Page::Usage && self.usage_detail != monitoring::Detail::Routing)
+                || (self.page == Page::Accounts && self.crew_locations.is_none()))
             && self.setup.is_none()
             && self.inspected.is_none()
             && self.args.capture.is_none()
-            && self.snapshot.as_ref().is_some_and(|s| s.burn() > 0.)
+            && self.live_burn() > 0.
         {
             subscriptions
                 .push(iced::time::every(Duration::from_millis(33)).map(|_| Message::Frame));
         }
         Subscription::batch(subscriptions)
+    }
+    fn live_burn(&self) -> f64 {
+        self.crew_snapshot.as_ref().map_or_else(
+            || self.snapshot.as_ref().map_or(0., Snapshot::burn),
+            |s| s.burn(now_ms()),
+        )
+    }
+    fn music_changed(&mut self) -> Task<Message> {
+        if let Some(player) = &self.player {
+            player.update(self.music);
+        }
+        if self.preferences_saving {
+            self.preferences_dirty = true;
+            return Task::none();
+        }
+        self.save_appearance()
     }
     fn save_appearance(&mut self) -> Task<Message> {
         self.preferences_saving = true;
@@ -915,6 +1198,7 @@ impl App {
         let preferences = DesktopPreferences {
             theme: self.theme,
             motion: self.motion,
+            music: self.music,
         };
         Task::perform(
             async move {
@@ -931,8 +1215,52 @@ impl App {
 #[cfg(test)]
 mod ux_tests {
     use super::*;
+    #[test]
+    fn crew_observer_blocks_routing_but_keeps_music_and_navigation_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        app.crew_locations = Some(trogdor::crew::Locations::new(
+            dir.path().into(),
+            dir.path().join("crew"),
+        ));
+        for message in [
+            Message::Start,
+            Message::Stop,
+            Message::OpenSetup,
+            Message::Save,
+            Message::Pause,
+            Message::Select("one".into()),
+            Message::Toggle("one".into(), false),
+            Message::Login("one".into()),
+            Message::Launch("one".into()),
+            Message::ChatSend,
+            Message::SaveBudget,
+        ] {
+            let _ = app.update(message);
+            assert!(
+                app.error
+                    .as_ref()
+                    .unwrap()
+                    .contains("Crew owns account routing")
+            );
+            assert!(app.embedded.is_none());
+            assert!(app.store.accounts().unwrap().is_empty());
+        }
+        let _ = app.update(Message::Navigate(Page::Settings));
+        assert_eq!(app.page, Page::Settings);
+        let _ = app.update(Message::MusicEnabled(false));
+        assert!(!app.music.enabled);
+        let _ = app.update(Message::MusicTrack(MusicTrack::DragonOfTheBuildForge));
+        assert!(app.preferences_dirty);
+        let _ = app.update(Message::MusicVolume(37));
+        let _ = app.update(Message::AppearanceSaved(Ok(())));
+        assert!(!app.preferences_dirty);
+        assert!(app.preferences_saving);
+        assert_eq!(app.music.volume, 37);
+    }
     fn app(store: Store) -> App {
-        let args = Args::try_parse_from(["trogdor-desktop"]).unwrap();
+        let mut args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        args.capture = Some(store.root.join("test.png"));
         App::new(store, args).0
     }
     #[test]

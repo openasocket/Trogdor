@@ -199,7 +199,7 @@ impl Setup {
                     let mut order=vec![provider];if fallback {order.extend(Provider::ALL.into_iter().filter(|p|*p!=provider));}
                     for p in &order {profiles::executable(*p)?; anyhow::ensure!(s.accounts()?.iter().any(|a|a.provider==*p),"Add an account for {p} before enabling it.");}
                     s.update_policy(|p|{p.provider_order=order;p.threshold_pct=n;Ok(())})?;
-                    service::start(&s)?;
+
                     Ok("Setup saved. Monitor running. Use Conversation for context-preserving turns; routing waits for fresh capacity.".into())
                 });
             }

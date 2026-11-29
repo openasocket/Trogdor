@@ -16,6 +16,7 @@ fn appearance_persists_without_changing_routing_policy() {
             .save_desktop_preferences(&DesktopPreferences {
                 theme,
                 motion: false,
+                ..Default::default()
             })
             .unwrap();
         let saved = Store::open(dir.path())
@@ -53,4 +54,31 @@ fn invalid_or_oversized_appearance_data_is_not_silently_accepted() {
         store.desktop_preferences().unwrap().theme,
         DesktopTheme::Graphite
     );
+}
+
+#[test]
+fn music_preferences_migrate_and_remain_separate_from_routing() {
+    use trogdor::model::MusicTrack;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+        [r#"{"theme":"paper","motion":false}"#],
+    )
+    .unwrap();
+    let mut preferences = store.desktop_preferences().unwrap();
+    assert!(preferences.music.enabled);
+    assert_eq!(preferences.music.track, MusicTrack::BurnishedGrove);
+    preferences.music.enabled = false;
+    preferences.music.track = MusicTrack::DragonOfTheBuildForge;
+    preferences.music.volume = 37;
+    store.save_desktop_preferences(&preferences).unwrap();
+    assert_eq!(
+        store.desktop_preferences().unwrap().music,
+        preferences.music
+    );
+    preferences.music.volume = 101;
+    assert!(store.save_desktop_preferences(&preferences).is_err());
+    assert_eq!(store.desktop_preferences().unwrap().music.volume, 37);
 }

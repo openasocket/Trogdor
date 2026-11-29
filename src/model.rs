@@ -25,12 +25,49 @@ impl std::fmt::Display for DesktopTheme {
 pub struct DesktopPreferences {
     pub theme: DesktopTheme,
     pub motion: bool,
+    #[serde(default)]
+    pub music: MusicPreferences,
 }
 impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
             theme: DesktopTheme::default(),
             motion: true,
+            music: MusicPreferences::default(),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MusicTrack {
+    #[default]
+    BurnishedGrove,
+    DragonOfTheBuildForge,
+}
+impl MusicTrack {
+    pub const ALL: [Self; 2] = [Self::BurnishedGrove, Self::DragonOfTheBuildForge];
+}
+impl std::fmt::Display for MusicTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BurnishedGrove => "Burnished Grove",
+            Self::DragonOfTheBuildForge => "Dragon of the Build Forge",
+        })
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MusicPreferences {
+    pub enabled: bool,
+    pub track: MusicTrack,
+    pub volume: u8,
+}
+impl Default for MusicPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            track: MusicTrack::default(),
+            volume: 20,
         }
     }
 }

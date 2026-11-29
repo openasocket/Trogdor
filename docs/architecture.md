@@ -1,8 +1,8 @@
-# Account control, independent of the window
+# Embedded desktop monitoring and explicit routing
 
 ```mermaid
 flowchart LR
-  native[Native CLI allowances and local logs] --> monitor[Background monitor]
+  native[Native CLI allowances and local logs] --> monitor[In-process observer / private monitor]
   monitor --> db[(SQLite: accounts, observations, policy)]
   ui[Iced dashboard] <--> db
   launch[trogdor run] --> select[Transactional selection and reservation]
@@ -11,9 +11,11 @@ flowchart LR
   db --> fire[Token rate → shader and OS icon]
 ```
 
-One Rust package deliberately keeps the first version small. The library contains model, profiles, store, provider and service modules. The CLI and desktop share that library. SQLite WAL is the local control plane; there is no unauthenticated TCP API or separate IPC protocol. The monitor uses an OS file lock and a heartbeat. The desktop can close independently of the monitor.
+One Rust package deliberately keeps the first version small. The library contains model, profiles, store, provider and service modules. The CLI and desktop share that library. The packaged desktop also executes CLI subcommands, so there is no companion executable requirement. Its default observer reads Crew; standalone mode starts an in-process monitor thread with the existing lock and heartbeat. Closing the desktop joins that thread. Explicit CLI `start` remains the opt-in independent service. SQLite WAL is the private control plane; no TCP listener is introduced.
 
 ## Relationship to Crew
+
+The default is now read-only Crew compatibility. Both registries are merged by harness/profile with the newest duplicate metadata retained. Native/shared logs are scanned without copying credentials; ambiguous ownership remains provider-level. The previous independent implementation analysis below applies only to explicit standalone routing. See [current parity status](crew-parity.md).
 
 Analysis used the sibling Crew checkout at commit `8c00659`, principally `crates/crew-core/src/harness/registry.rs` and the orchestration layer. Crew couples account pool management, telemetry, profile provisioning, shell aliases, and some stop/resume behavior to a much broader agent system. Trogdor implements the narrower account-management path independently; it does not import personas, prompts, agent orchestration, native-profile repointing, or broad credential migrations. The explicit account importer now reads CLI/desktop account registries and copies selected auth files into isolated profiles.
 

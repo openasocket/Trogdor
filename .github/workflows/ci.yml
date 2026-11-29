@@ -16,7 +16,7 @@ jobs:
           components: rustfmt, clippy
       - name: Linux window libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libvulkan-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libvulkan-dev libasound2-dev
       - run: cargo fmt --check
       - run: cargo test --locked --all-targets --features desktop
       - run: cargo clippy --locked --all-targets --features desktop -- -D warnings

@@ -10,6 +10,9 @@ use iced::{
 
 impl App {
     pub fn view(&self) -> Element<'_, Message> {
+        if self.crew_locations.is_some() {
+            return self.monitoring_view();
+        }
         let c = appearance::colors(self.theme);
         let running = self
             .snapshot
@@ -58,10 +61,12 @@ impl App {
         .height(48);
         let mut nav = row![].spacing(6).align_y(Alignment::Center);
         for (page, label) in [
+            (Page::Usage, "Usage"),
             (Page::Accounts, "Accounts"),
             (Page::Conversation, "Conversation"),
             (Page::Routing, "Routing"),
             (Page::Activity, "Activity"),
+            (Page::Settings, "Settings"),
         ] {
             let active = self.setup.is_none() && self.page == page;
             let target = if page == Page::Conversation {
@@ -71,7 +76,7 @@ impl App {
             };
             nav = nav.push(
                 button(text(label).size(14))
-                    .padding([12, 20])
+                    .padding([12, 14])
                     .on_press_maybe((!locked).then_some(target))
                     .style(move |theme, status| {
                         if active {
@@ -92,8 +97,15 @@ impl App {
         );
         let content: Element<'_, Message> = if let Some(setup) = &self.setup {
             setup.view(self.snapshot.as_ref(), c).map(Message::Setup)
+        } else if self.page == Page::Settings {
+            self.settings_view()
         } else if let Some(s) = &self.snapshot {
             match self.page {
+                Page::Settings => self.settings_view(),
+                Page::Usage => self.crew_snapshot.as_ref().map_or_else(
+                    || panel(text("Reading local usage…"), c).height(Fill).into(),
+                    |usage| self.usage_view(usage, c),
+                ),
                 Page::Accounts => self.accounts_view(s, c),
                 Page::Conversation => self.conversation_view(c),
                 Page::Routing => self.routing_view(s, c),
@@ -922,4 +934,14 @@ pub fn pager<'a, M: Clone + 'a>(
     .height(44)
     .id("collection-pager")
     .into()
+}
+
+pub(super) fn pager_for_monitor(
+    page: usize,
+    total: usize,
+    size: usize,
+    message: fn(usize) -> Message,
+    c: Colors,
+) -> Element<'static, Message> {
+    pager(page, total, size, message, c)
 }

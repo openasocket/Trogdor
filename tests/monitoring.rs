@@ -1,0 +1,406 @@
+use serde_json::json;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use trogdor::{
+    analytics::{DAY, MINUTE, Metrics, Sample, Tokens},
+    crew::{Locations, Observer},
+    now_ms, service,
+    store::Store,
+    usage::{Scanner, Source},
+};
+fn temp() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+fn write(p: &Path, s: &str) {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, s).unwrap();
+}
+fn iso(t: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(t)
+        .unwrap()
+        .to_rfc3339()
+}
+fn codex(t: i64, n: u64) -> String {
+    format!(
+        "{}\n",
+        json!({"timestamp":iso(t),"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":n,"output_tokens":20,"cached_input_tokens":n/2,"reasoning_output_tokens":5}}}})
+    )
+}
+fn registry(root: &Path) -> rusqlite::Connection {
+    fs::create_dir_all(root).unwrap();
+    let c = rusqlite::Connection::open(root.join("ledger.db")).unwrap();
+    c.execute_batch("CREATE TABLE account_profiles(profile_id TEXT PRIMARY KEY,harness_type TEXT,slot_label TEXT,health_status TEXT,routing_strategy TEXT,quota_used_pct REAL,reset_at_ms INTEGER,total_tokens_consumed INTEGER,consumption_velocity_per_min REAL,est_api_value_usd REAL,total_vv_produced REAL,updated_at_ms INTEGER);").unwrap();
+    c
+}
+fn add(c: &rusqlite::Connection, id: &str, h: &str) {
+    c.execute("INSERT INTO account_profiles VALUES(?1,?2,?1,'healthy','fill_then_switch',40,NULL,500,10,1.2,2,?3)",rusqlite::params![id,h,now_ms()]).unwrap();
+}
+fn loc(t: &tempfile::TempDir) -> Locations {
+    Locations::new(t.path().join("home"), t.path().join("crew"))
+}
+#[test]
+fn rolling_windows_decay_and_cache_is_not_double_counted() {
+    let now = now_ms();
+    let s = Sample {
+        at: now - 30_000,
+        model: "gpt-5-codex".into(),
+        session: "one".into(),
+        tokens: Tokens {
+            input: 50,
+            output: 20,
+            cache_read: 50,
+            cache_write: 0,
+            reasoning: 5,
+        },
+    };
+    let m = Metrics::from_samples([&s].into_iter(), now);
+    assert_eq!(m.tokens_1m, 120);
+    assert_eq!(m.tokens_24h, 120);
+    assert_eq!(m.cache_hit(), Some(50.));
+    assert!(m.estimated_api_5h > 0.);
+    assert_eq!(m.priced_tokens_7d, 120);
+    let quiet = Metrics::from_samples([&s].into_iter(), now + 6 * MINUTE);
+    assert_eq!(quiet.tokens_per_second, 0.);
+    assert!(quiet.velocity > 0.);
+    let decayed = Metrics::from_samples([&s].into_iter(), now + 16 * MINUTE);
+    assert_eq!(decayed.velocity, 0.);
+    assert_eq!(decayed.tokens_24h, 120);
+    assert_eq!(
+        Metrics::from_samples([&s].into_iter(), now + 8 * DAY).tokens_7d,
+        0
+    );
+}
+#[test]
+fn scanner_appends_partial_lines_and_avoids_recounting() {
+    let t = temp();
+    let now = now_ms();
+    let path = t.path().join("one.jsonl");
+    let line = codex(now - 1000, 100);
+    write(&path, &line[..line.len() / 2]);
+    let sources = [Source {
+        root: t.path().into(),
+        harness: "codex".into(),
+        accounts: vec!["codex:one".into()],
+    }];
+    let mut scanner = Scanner::default();
+    assert!(scanner.scan(&sources, now).unwrap().samples.is_empty());
+    write(&path, &line);
+    let first = scanner.scan(&sources, now).unwrap();
+    assert_eq!(first.samples.len(), 1);
+    assert_eq!(first.samples[0].2.tokens.total(), 120);
+    let second = scanner.scan(&sources, now + 1000).unwrap();
+    assert_eq!(second.bytes_read, 0);
+    assert_eq!(second.samples.len(), 1);
+    let mut raw = line;
+    raw.push_str(&codex(now, 200));
+    write(&path, &raw);
+    let next = scanner.scan(&sources, now + 1000).unwrap();
+    assert_eq!(
+        next.samples
+            .iter()
+            .map(|(_, _, s)| s.tokens.total())
+            .sum::<u64>(),
+        220
+    );
+}
+#[test]
+fn oversized_blob_does_not_hide_later_usage() {
+    let t = temp();
+    let now = now_ms();
+    write(
+        &t.path().join("one.jsonl"),
+        &format!("{}\n{}", "x".repeat(1024 * 1024 + 8), codex(now, 200)),
+    );
+    let scan = Scanner::default()
+        .scan(
+            &[Source {
+                root: t.path().into(),
+                harness: "codex".into(),
+                accounts: vec![],
+            }],
+            now,
+        )
+        .unwrap();
+    assert_eq!(scan.samples.len(), 1);
+    assert_eq!(scan.samples[0].2.tokens.total(), 220);
+    assert!(scan.partial.contains("codex"));
+}
+#[test]
+fn claude_streaming_max_and_future_records() {
+    let t = temp();
+    let now = now_ms();
+    let mut raw = String::new();
+    for n in [2, 40, 4000] {
+        raw.push_str(&format!("{}\n",json!({"timestamp":iso(now-1000),"message":{"id":"one","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":n,"cache_read_input_tokens":20,"cache_creation_input_tokens":5}}})));
+    }
+    raw.push_str(&format!("{}\n",json!({"timestamp":iso(now+60_000),"message":{"id":"future","usage":{"output_tokens":99999}}})));
+    write(&t.path().join("one.jsonl"), &raw);
+    let scan = Scanner::default()
+        .scan(
+            &[Source {
+                root: t.path().into(),
+                harness: "claude".into(),
+                accounts: vec![],
+            }],
+            now,
+        )
+        .unwrap();
+    assert_eq!(scan.samples.len(), 1);
+    assert_eq!(scan.samples[0].2.tokens.total(), 4035);
+}
+#[test]
+fn compatibility_reads_committed_wal_without_touching_source() {
+    let t = temp();
+    let l = loc(&t);
+    fs::create_dir_all(&l.home).unwrap();
+    let c = registry(&l.config);
+    c.execute_batch("PRAGMA journal_mode=WAL;PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    add(&c, "codex-local", "codex");
+    write(
+        &l.home.join(".codex/sessions/one.jsonl"),
+        &codex(now_ms() - 1000, 100),
+    );
+    let paths: Vec<PathBuf> = fs::read_dir(&l.config)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let before: Vec<_> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
+    let s = Observer::default().read(&l, now_ms()).unwrap();
+    assert_eq!(s.accounts.len(), 1);
+    assert_eq!(s.metrics.tokens_24h, 120);
+    for (p, b) in paths.iter().zip(before) {
+        assert_eq!(fs::read(p).unwrap(), b);
+    }
+    assert_eq!(fs::read_dir(&l.config).unwrap().count(), paths.len());
+}
+#[test]
+fn malformed_registry_row_does_not_hide_healthy_accounts() {
+    let t = temp();
+    let l = loc(&t);
+    fs::create_dir_all(&l.home).unwrap();
+    let c = registry(&l.config);
+    add(&c, "codex-local", "codex");
+    add(&c, "bad", "claude");
+    c.execute(
+        "UPDATE account_profiles SET quota_used_pct=900 WHERE profile_id='bad'",
+        [],
+    )
+    .unwrap();
+    let s = Observer::default().read(&l, now_ms()).unwrap();
+    assert!(s.accounts.iter().any(|a| a.id == "codex-local"));
+    assert!(!s.accounts.iter().any(|a| a.id == "bad"));
+    assert!(!s.notices.is_empty());
+}
+#[cfg(unix)]
+#[test]
+fn shared_usage_is_counted_once_and_never_moves_with_active_alias() {
+    use std::os::unix::fs::symlink;
+    let t = temp();
+    let l = loc(&t);
+    let c = registry(&l.config);
+    for id in ["first", "second"] {
+        add(&c, id, "claude");
+        let p = l.home.join(format!(".claude-{id}"));
+        fs::create_dir_all(&p).unwrap();
+    }
+    let shared = l.config.join("shared-state/claude/projects");
+    write(
+        &shared.join("session.jsonl"),
+        &format!(
+            "{}\n",
+            json!({"timestamp":iso(now_ms()-1000),"message":{"id":"a","usage":{"input_tokens":100,"output_tokens":20}}})
+        ),
+    );
+    for id in ["first", "second"] {
+        symlink(&shared, l.home.join(format!(".claude-{id}/projects"))).unwrap();
+        write(
+            &l.home.join(format!(".claude-{id}/history.jsonl")),
+            "{\"sessionId\":\"session\"}\n",
+        );
+    }
+    let mut observer = Observer::default();
+    let s = observer.read(&l, now_ms()).unwrap();
+    assert_eq!(s.metrics.tokens_24h, 120);
+    assert_eq!(
+        s.accounts.iter().map(|a| a.metrics.tokens_24h).sum::<u64>(),
+        0
+    );
+    assert_eq!(s.providers[0].unassigned_tokens_24h, 120);
+    write(
+        &l.config.join("active-accounts/state.json"),
+        "{\"claude\":\"second\"}",
+    );
+    let s = observer.read(&l, now_ms()).unwrap();
+    assert_eq!(s.metrics.tokens_24h, 120);
+    assert_eq!(
+        s.accounts.iter().map(|a| a.metrics.tokens_24h).sum::<u64>(),
+        0
+    );
+}
+#[cfg(unix)]
+#[test]
+fn hostile_alias_and_sidecar_are_rejected_without_reading_escape() {
+    use std::os::unix::fs::symlink;
+    let t = temp();
+    let l = loc(&t);
+    let c = registry(&l.config);
+    add(&c, "codex-local", "codex");
+    let outside = t.path().join("outside");
+    write(&outside.join("secret.jsonl"), &codex(now_ms(), 999));
+    fs::create_dir_all(l.home.join(".codex")).unwrap();
+    symlink(&outside, l.home.join(".codex/sessions")).unwrap();
+    let s = Observer::default().read(&l, now_ms()).unwrap();
+    assert_eq!(s.metrics.tokens_24h, 0);
+    assert_eq!(s.source_files, 0);
+    symlink(&outside, l.config.join("ledger.db-journal")).unwrap();
+    assert!(Observer::default().read(&l, now_ms()).is_err());
+}
+#[test]
+fn desktop_and_embedded_monitor_have_single_owners() {
+    let t = temp();
+    let store = Store::open(t.path().join("state")).unwrap();
+    let window = service::desktop_lock(&store).unwrap();
+    assert!(service::desktop_lock(&store).is_err());
+    drop(window);
+    assert!(service::desktop_lock(&store).is_ok());
+    let monitor = service::Embedded::start(store.clone()).unwrap();
+    assert!(service::lock(&store).is_err());
+    drop(monitor);
+    assert!(service::lock(&store).is_ok());
+    assert!(!store.snapshot(now_ms()).unwrap().service_running());
+}
+
+#[test]
+fn both_registries_survive_and_missing_alias_never_invents_an_active_account() {
+    let t = temp();
+    let l = loc(&t);
+    fs::create_dir_all(&l.home).unwrap();
+    let cli = registry(&l.config);
+    add(&cli, "first", "codex");
+    add(&cli, "shared", "claude");
+    let desktop = registry(l.ledgers[1].parent().unwrap());
+    add(&desktop, "second", "grok");
+    add(&desktop, "shared", "claude");
+    desktop.execute("UPDATE account_profiles SET slot_label='newer',updated_at_ms=updated_at_ms+1000 WHERE profile_id='shared'", []).unwrap();
+    let s = Observer::default().read(&l, now_ms()).unwrap();
+    assert_eq!(s.accounts.len(), 3);
+    assert!(s.accounts.iter().all(|a| !a.active));
+    assert_eq!(
+        s.accounts.iter().find(|a| a.id == "shared").unwrap().label,
+        "newer"
+    );
+    write(
+        &l.config.join("active-accounts/state.json"),
+        r#"{"codex":"first"}"#,
+    );
+    let s = Observer::default().read(&l, now_ms()).unwrap();
+    assert!(s.accounts.iter().find(|a| a.id == "first").unwrap().active);
+}
+
+#[test]
+fn native_activity_is_visible_when_only_secondary_slots_are_registered() {
+    let t = temp();
+    let l = loc(&t);
+    let now = now_ms();
+    let c = registry(&l.config);
+    add(&c, "secondary", "codex");
+    write(
+        &l.home.join(".codex/sessions/current.jsonl"),
+        &codex(now - 1000, 100),
+    );
+    let s = Observer::default().read(&l, now).unwrap();
+    assert_eq!(s.metrics.tokens_24h, 120);
+    assert_eq!(s.providers[0].unassigned_tokens_24h, 120);
+    assert_eq!(s.accounts[0].metrics.tokens_24h, 0);
+}
+
+#[test]
+fn five_native_schemas_preserve_cache_and_reasoning_accounting() {
+    let t = temp();
+    let now = now_ms();
+    let values = [
+        ("codex", "one.jsonl", codex(now - 1000, 100)),
+        ("claude", "one.jsonl", format!("{}\n",json!({"timestamp":iso(now-1000),"message":{"id":"m","model":"claude-sonnet","usage":{"input_tokens":50,"output_tokens":20,"cache_read_input_tokens":40,"cache_creation":{"ephemeral_5m_input_tokens":10}}}}))),
+        ("grok", "updates.jsonl", format!("{}\n",json!({"timestamp_us":(now-1000)*1000,"params":{"update":{"type":"turn_completed","model":"grok-4","usage":{"inputTokens":100,"outputTokens":20,"cachedReadTokens":50,"reasoningTokens":5}}}}))),
+        ("antigravity", "transcript.jsonl", format!("{}\n",json!({"type":"PLANNER_RESPONSE","created_at":iso(now-1000),"model":"gemini-pro","input_tokens":50,"output_tokens":20,"cache_read_tokens":50}))),
+        ("gemini", "session-1.json", json!({"sessionId":"one","messages":[{"timestamp":iso(now-1000),"model":"gemini-pro","tokens":{"input":100,"output":20,"cached":50,"thoughts":5}}]}).to_string()),
+    ];
+    let sources: Vec<_> = values
+        .iter()
+        .map(|(h, n, v)| {
+            let root = t.path().join(h);
+            write(&root.join(n), v);
+            Source {
+                root,
+                harness: (*h).into(),
+                accounts: vec![],
+            }
+        })
+        .collect();
+    let mut scanner = Scanner::default();
+    let scan = scanner.scan(&sources, now).unwrap();
+    assert_eq!(scan.samples.len(), 5);
+    for (_, _, s) in &scan.samples {
+        assert_eq!(s.tokens.total(), 120);
+    }
+    assert_eq!(scanner.scan(&sources, now + 1000).unwrap().bytes_read, 0);
+    let later = scanner.scan(&sources, now + 16 * MINUTE).unwrap();
+    assert_eq!(
+        Metrics::from_samples(later.samples.iter().map(|(_, _, s)| s), now + 16 * MINUTE).velocity,
+        0.
+    );
+}
+
+#[test]
+fn vendor_export_preserves_observation_age_and_rejects_bad_windows() {
+    let t = temp();
+    let l = loc(&t);
+    let now = now_ms();
+    fs::create_dir_all(&l.home).unwrap();
+    let c = registry(&l.config);
+    add(&c, "codex-local", "codex");
+    let path = l.config.join("active-accounts/telemetry-cache.json");
+    let export = json!({"schemaVersion":1,"accounts":[{"profileId":"codex-local","harness":"codex","observedAtMs":now-60000,"planType":"pro","vendorLimits":[{"group":"All models","windowLabel":"Weekly","usedPct":85.0,"resetAtMs":now+60000}]}]});
+    write(&path, &export.to_string());
+    let mut observer = Observer::default();
+    let s = observer.read(&l, now).unwrap();
+    assert_eq!(s.accounts[0].limits[0].observed_at, now - 60000);
+    assert_eq!(s.accounts[0].plan_type.as_deref(), Some("pro"));
+    let mut invalid = export;
+    invalid["accounts"][0]["vendorLimits"][0]["usedPct"] = json!(-1);
+    write(&path, &invalid.to_string());
+    let s = Observer::default().read(&l, now).unwrap();
+    assert!(s.accounts[0].limits.is_empty());
+    assert!(!s.notices.is_empty());
+    let retained = observer.read(&l, now + 1000).unwrap();
+    assert_eq!(retained.accounts[0].limits[0].used_pct, 85.);
+    assert_eq!(retained.accounts[0].limits[0].observed_at, now - 60000);
+}
+
+#[test]
+fn quota_only_codex_events_update_limits_without_inventing_usage() {
+    let t = temp();
+    let now = now_ms();
+    write(
+        &t.path().join("one.jsonl"),
+        &format!(
+            "{}\n",
+            json!({"type":"event_msg","timestamp":iso(now),"payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":79.0,"window_minutes":300,"resets_at":(now+60000)/1000}}}})
+        ),
+    );
+    let scan = Scanner::default()
+        .scan(
+            &[Source {
+                root: t.path().into(),
+                harness: "codex".into(),
+                accounts: vec!["codex:one".into()],
+            }],
+            now,
+        )
+        .unwrap();
+    assert!(scan.samples.is_empty());
+    assert_eq!(scan.limits["codex:one"][0].used_pct, 79.);
+}
