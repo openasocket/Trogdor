@@ -222,6 +222,9 @@ impl App {
             checkbox(self.motion)
                 .label("Animate token burn")
                 .on_toggle(Message::Motion),
+            checkbox(self.burnination_splash)
+                .label("Celebrate 1M+ tok/min burnination")
+                .on_toggle(Message::BurninationSplash),
             checkbox(self.menu_bar_enabled)
                 .label(if cfg!(target_os = "macos") {
                     "Show menu-bar status"
@@ -234,10 +237,21 @@ impl App {
             Space::new().height(4),
             text(self.routing_header()).size(12).color(c.accent),
             self.crew_mode_toggle(),
-            button("Routing policies")
-                .style(secondary)
-                .padding(10)
-                .on_press(Message::Navigate(Page::Routing)),
+            row![
+                button("Preview burnination")
+                    .style(secondary)
+                    .padding(10)
+                    .on_press_maybe(
+                        self.routing_target
+                            .is_none()
+                            .then_some(Message::PreviewBurnination),
+                    ),
+                button("Routing policies")
+                    .style(secondary)
+                    .padding(10)
+                    .on_press(Message::Navigate(Page::Routing)),
+            ]
+            .spacing(8),
         ]
         .spacing(10);
         if self.preferences_saving {

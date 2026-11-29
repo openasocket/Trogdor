@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod accounts;
 mod appearance;
+mod burnination;
 mod charts;
 mod flame;
 mod handoff;
@@ -81,6 +82,8 @@ struct Args {
     capture: Option<PathBuf>,
     #[arg(long, requires = "capture", hide = true)]
     capture_view: Option<CaptureView>,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_splash: Option<f32>,
     #[arg(long, value_enum)]
     theme: Option<DesktopTheme>,
     #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(980..=3840))]
@@ -114,6 +117,7 @@ enum CaptureView {
     Conversation,
     Continue,
     StatusPanel,
+    Burnination,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -162,6 +166,11 @@ enum Message {
     FireThreshold(usize, String),
     SaveFire,
     MenuBar(bool),
+    BurninationSplash(bool),
+    PreviewBurnination,
+    DismissBurnination,
+    DisableBurninationSplash,
+    BurninationExpired(u64),
     MusicTrack(MusicTrack),
     MusicVolume(u8),
     CrewLoaded(u64, Result<trogdor::crew::Snapshot, String>),
@@ -286,6 +295,9 @@ struct App {
     private_quotas: Option<trogdor::crew::Snapshot>,
     activity_polled: Option<Instant>,
     menu_bar_enabled: bool,
+    burnination_splash: bool,
+    burnination: burnination::Burnination,
+    cached_live_burn: Option<f64>,
     player: Option<music::Player>,
     crew_locations: Option<trogdor::crew::Locations>,
     quota_collector: std::sync::Arc<tokio::sync::Mutex<trogdor::quota::Collector>>,
@@ -606,6 +618,9 @@ impl App {
             private_quotas: None,
             activity_polled: None,
             menu_bar_enabled: preferences.menu_bar,
+            burnination_splash: preferences.burnination_splash,
+            burnination: burnination::Burnination::new(Instant::now()),
+            cached_live_burn: None,
             player: if capture {
                 None
             } else {
@@ -866,6 +881,9 @@ impl App {
                     | Message::HandoffPreviewReady(_, _, _, _)
                     | Message::HandoffLaunched(_, _)
                     | Message::HandoffCopyReady(_, _)
+                    | Message::DismissBurnination
+                    | Message::DisableBurninationSplash
+                    | Message::BurninationExpired(_)
                     | Message::Capture
                     | Message::LayoutChecked(_)
                     | Message::Captured(_)
@@ -919,6 +937,7 @@ impl App {
                                 accounts::merge_quotas(&mut s, quotas);
                             }
                             self.crew_inventory = Some(s);
+                            let burn_task = self.evaluate_burnination();
                             let quotas = self.load_quotas(false);
                             let sessions = if !self.sessions_scanned_once
                                 && self.args.capture.is_none()
@@ -928,13 +947,14 @@ impl App {
                             } else {
                                 Task::none()
                             };
-                            return Task::batch([quotas, sessions]);
+                            return Task::batch([burn_task, quotas, sessions]);
                         } else {
                             let mut s = s;
                             if let Some(quotas) = &self.private_quotas {
                                 accounts::merge_quotas(&mut s, quotas);
                             }
                             self.private_inventory = Some(s);
+                            return self.evaluate_burnination();
                         }
                     }
                     Err(e) => self.error = Some(e),
@@ -1028,6 +1048,7 @@ impl App {
                             });
                         self.snapshot = None;
                         self.crew_snapshot = None;
+                        self.cached_live_burn = None;
 
                         self.polling = false;
                         self.usage_polling = false;
@@ -1095,6 +1116,32 @@ impl App {
                     self.close_tray_panel()
                 };
                 return Task::batch([close, self.music_changed()]);
+            }
+            Message::BurninationSplash(v) => {
+                self.burnination_splash = v;
+                if !v {
+                    self.burnination.dismiss(Instant::now());
+                }
+                return self.persist_preferences();
+            }
+            Message::PreviewBurnination => {
+                let cmd = self.burnination.trigger_preview(
+                    self.cached_live_burn,
+                    self.motion,
+                    Instant::now(),
+                );
+                return Self::burnination_deadline(cmd);
+            }
+            Message::DismissBurnination => {
+                self.burnination.dismiss(Instant::now());
+            }
+            Message::DisableBurninationSplash => {
+                self.burnination_splash = false;
+                self.burnination.dismiss(Instant::now());
+                return self.persist_preferences();
+            }
+            Message::BurninationExpired(generation) => {
+                self.burnination.on_expired(generation, Instant::now());
             }
             Message::MusicEnabled(enabled) => {
                 self.music.enabled = enabled;
@@ -1173,6 +1220,7 @@ impl App {
                         }
                         self.private_inventory = Some(s.clone());
                         self.crew_snapshot = Some(s);
+                        return self.evaluate_burnination();
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -1224,6 +1272,18 @@ impl App {
                                     }
                                     Page::Usage
                                 }
+                                CaptureView::Burnination => {
+                                    let t = self
+                                        .args
+                                        .capture_splash
+                                        .unwrap_or(burnination::DEFAULT_CAPTURE_TIME_SECS);
+                                    self.burnination.start_capture_frozen(
+                                        t,
+                                        self.live_burn(),
+                                        Instant::now(),
+                                    );
+                                    Page::Usage
+                                }
                                 _ => Page::Usage,
                             };
                             if matches!(preview, CaptureView::Inspector | CaptureView::BudgetEditor)
@@ -1238,6 +1298,7 @@ impl App {
                     }
                     Err(e) => self.error = Some(e),
                 }
+                let burn_task = self.evaluate_burnination();
                 let quotas = self.load_quotas(false);
                 let sessions = if !self.sessions_scanned_once
                     && self.args.capture.is_none()
@@ -1247,7 +1308,7 @@ impl App {
                 } else {
                     Task::none()
                 };
-                return Task::batch([quotas, sessions]);
+                return Task::batch([burn_task, quotas, sessions]);
             }
             Message::Navigate(page) => {
                 if page != Page::Accounts && self.usage_provider == "openrouter" {
@@ -1918,7 +1979,11 @@ impl App {
             Message::TrayAction(action) => return self.handle_tray_action(action),
             Message::TrayPage(page) => self.tray_page = page,
             Message::CloseTrayPanel => return self.close_tray_panel(),
-            Message::Frame => self.elapsed = self.started.elapsed().as_secs_f32(),
+            Message::Frame => {
+                let now = Instant::now();
+                self.elapsed = self.started.elapsed().as_secs_f32();
+                self.burnination.on_frame(now);
+            }
             Message::Icon => {
                 if self.args.capture.is_none() {
                     let heat = (self.fire.intensity(self.live_burn()) * 4.) as u8;
@@ -2064,10 +2129,23 @@ impl App {
                                     self.setup = Some(setup);
                                 }
                                 CaptureView::StatusPanel => {}
+                                CaptureView::Burnination => {
+                                    self.page = Page::Usage;
+                                    let t = self
+                                        .args
+                                        .capture_splash
+                                        .unwrap_or(burnination::DEFAULT_CAPTURE_TIME_SECS);
+                                    self.burnination.start_capture_frozen(
+                                        t,
+                                        self.live_burn(),
+                                        Instant::now(),
+                                    );
+                                }
                             }
                         } else if first_empty {
                             self.page = Page::Accounts;
                         }
+                        return self.evaluate_burnination();
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -2344,6 +2422,7 @@ impl App {
             },
             Message::Motion(v) => {
                 self.motion = v;
+                self.burnination.on_motion_changed(v);
                 return self.persist_preferences();
             }
             Message::Event(
@@ -2355,6 +2434,10 @@ impl App {
             ) => {
                 if self.tray_window == Some(id) {
                     return self.close_tray_panel();
+                }
+                if id == self.main_window && self.burnination.is_active() {
+                    self.burnination.dismiss(Instant::now());
+                    return Task::none();
                 }
                 if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
                     self.setup = None;
@@ -2390,6 +2473,7 @@ impl App {
             Message::Event(id, iced::Event::Window(iced::window::Event::Focused)) => {
                 if id == self.main_window {
                     self.focused = true;
+                    self.burnination.on_focus_changed(true, Instant::now());
                 }
             }
             Message::Event(_, _) => {}
@@ -2525,18 +2609,118 @@ impl App {
             subscriptions
                 .push(iced::time::every(Duration::from_millis(500)).map(|_| Message::MenuTick));
         }
-        if self.motion
-            && self.focused
-            && self.page == Page::Usage
-            && self.usage_detail != monitoring::Detail::Routing
-            && self.setup.is_none()
-            && self.args.capture.is_none()
-            && self.fire.intensity(self.live_burn()) > 0.001
-        {
-            subscriptions
-                .push(iced::time::every(Duration::from_millis(33)).map(|_| Message::Frame));
+        if let Some(interval) = self.frame_interval() {
+            subscriptions.push(iced::time::every(interval).map(|_| Message::Frame));
         }
         Subscription::batch(subscriptions)
+    }
+    fn frame_interval(&self) -> Option<Duration> {
+        if !self.motion || !self.focused || self.args.capture.is_some() {
+            return None;
+        }
+        if self.burnination.is_animating() {
+            return Some(Duration::from_millis(16));
+        }
+        if self.page == Page::Usage
+            && self.usage_detail != monitoring::Detail::Routing
+            && self.setup.is_none()
+            && self.fire.intensity(self.cached_live_burn.unwrap_or(0.0)) > 0.001
+        {
+            return Some(Duration::from_millis(33));
+        }
+        None
+    }
+    /// Zero-allocation fresh burn rate reader (returns `None` when no fresh finite telemetry exists).
+    /// Evaluates per-provider freshness under mixed refresh cadences and validates `self.snapshot`
+    /// against live `now` with saturating finite addition so overflow never collapses to `0.0`.
+    fn fresh_burn_direct(&self, now: i64) -> Option<f64> {
+        if self.args.demo {
+            return self.snapshot.as_ref().and_then(|s| s.burn_at(s.now_ms));
+        }
+        let crew = self.crew_inventory.as_ref().or_else(|| {
+            (self.routing_mode() == RoutingMode::Crew)
+                .then_some(self.crew_snapshot.as_ref())
+                .flatten()
+        });
+        let private = self.private_inventory.as_ref().or_else(|| {
+            (self.routing_mode() == RoutingMode::Standalone)
+                .then_some(self.crew_snapshot.as_ref())
+                .flatten()
+        });
+        let sat_add = |acc: f64, v: f64| {
+            let next = acc + v;
+            if next.is_finite() { next } else { f64::MAX }
+        };
+        let mut any_fresh = false;
+        let mut total = 0.0f64;
+        for s in [crew, private].into_iter().flatten() {
+            if !s.fresh(now) {
+                continue;
+            }
+            if !s.providers.is_empty() {
+                for p in s.providers.iter().filter(|p| p.metrics.fresh(now)) {
+                    let v = p.metrics.velocity;
+                    if v.is_finite() && v >= 0.0 {
+                        total = sat_add(total, v);
+                        any_fresh = true;
+                    }
+                }
+            } else if s.metrics.fresh(now) {
+                let v = s.metrics.velocity;
+                if v.is_finite() && v >= 0.0 {
+                    total = sat_add(total, v);
+                    any_fresh = true;
+                }
+            }
+        }
+        if any_fresh {
+            return Some(total);
+        }
+        self.snapshot.as_ref().and_then(|snap| snap.burn_at(now))
+    }
+    fn evaluate_burnination(&mut self) -> Task<Message> {
+        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+        let ctx = burnination::TriggerCtx {
+            enabled: self.burnination_splash,
+            motion: self.motion,
+            focused: self.focused,
+            setup_open: self.setup.is_some() || self.routing_target.is_some(),
+            demo: self.args.demo,
+            capture: self.args.capture.is_some(),
+            initial_polls_pending: self.polling || self.inventory_polling || self.usage_polling,
+        };
+        if let Some(cmd) =
+            self.burnination
+                .on_observation(self.cached_live_burn, ctx, Instant::now())
+        {
+            return Self::burnination_deadline(cmd);
+        }
+        Task::none()
+    }
+    fn burnination_deadline(cmd: burnination::DeadlineCmd) -> Task<Message> {
+        Task::perform(
+            async move {
+                tokio::time::sleep(cmd.duration).await;
+                cmd.generation
+            },
+            Message::BurninationExpired,
+        )
+    }
+    pub(crate) fn with_burnination_overlay<'a>(
+        &'a self,
+        base: Element<'a, Message>,
+        c: appearance::Colors,
+    ) -> Element<'a, Message> {
+        if let Some(splash) = self.burnination.active() {
+            let elapsed = self.burnination.elapsed_secs(Instant::now());
+            let overlay = burnination::overlay_view(splash, elapsed, self.theme, c);
+            iced::widget::stack![base, overlay]
+                .width(iced::Fill)
+                .height(iced::Fill)
+                .into()
+        } else {
+            base
+        }
     }
     fn live_burn(&self) -> f64 {
         if self.args.demo {
@@ -2569,6 +2753,7 @@ impl App {
             music: self.music,
             fire: self.fire,
             menu_bar: self.menu_bar_enabled,
+            burnination_splash: self.burnination_splash,
             refresh: self.refresh.clone(),
         };
         Task::perform(
@@ -3177,5 +3362,147 @@ mod ux_tests {
         assert_eq!(priv_acct.vendor_source, trogdor::quota::SOURCE_CLI);
         assert_eq!(snap_acct.limits.len(), 1);
         assert_eq!(snap_acct.limits[0].used_pct, 42.0);
+    }
+
+    #[test]
+    fn burnination_escape_consumes_only_splash_and_disable_persists_quiescent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        app.args.capture = None;
+        app.focused = true;
+        app.motion = true;
+        app.inspected = Some("crew:claude:work".into());
+
+        // Trigger preview -> active & animating at 16ms on any page.
+        let _ = app.update(Message::PreviewBurnination);
+        assert!(app.burnination.is_active());
+        assert!(app.burnination.is_animating());
+        assert_eq!(app.frame_interval(), Some(Duration::from_millis(16)));
+
+        // Escape on main_window dismisses ONLY the splash, preserving inspected account!
+        let _ = app.update(Message::Event(
+            app.main_window,
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                physical_key: iced::keyboard::key::Physical::Unidentified(
+                    iced::keyboard::key::NativeCode::Unidentified,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers: iced::keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+        ));
+        assert!(!app.burnination.is_active());
+        assert_eq!(app.frame_interval(), None);
+        assert_eq!(app.inspected.as_deref(), Some("crew:claude:work"));
+
+        // Disable splash dismisses active splash and sets preference to false even while routing_target is active.
+        let _ = app.update(Message::PreviewBurnination);
+        assert!(app.burnination.is_active());
+        app.routing_target = Some(RoutingMode::Crew);
+        app.preferences_saving = true;
+        let _ = app.update(Message::DisableBurninationSplash);
+        assert!(!app.burnination.is_active());
+        assert!(!app.burnination_splash);
+        assert!(app.preferences_dirty);
+        app.routing_target = None;
+
+        // Unfocused immediately drops 16ms frame subscription; DismissBurnination works while routing_target is Some.
+        let _ = app.update(Message::PreviewBurnination);
+        assert_eq!(app.frame_interval(), Some(Duration::from_millis(16)));
+        let _ = app.update(Message::Event(
+            app.main_window,
+            iced::Event::Window(iced::window::Event::Unfocused),
+        ));
+        assert_eq!(app.frame_interval(), None);
+        app.routing_target = Some(RoutingMode::Standalone);
+        let _ = app.update(Message::DismissBurnination);
+        assert!(!app.burnination.is_active());
+    }
+
+    #[test]
+    fn fresh_burn_direct_handles_mixed_provider_cadences_and_rejects_stale_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        let now = now_ms();
+
+        // 1. Stale self.snapshot (snap.now_ms 1 hour old) must return None against live `now`.
+        let old = now - 3_600_000;
+        app.snapshot = Some(Snapshot {
+            accounts: vec![AccountView {
+                account: Account {
+                    id: "old".into(),
+                    provider: Provider::Claude,
+                    enabled: true,
+                    authenticated: true,
+                    daily_token_limit: None,
+                },
+                readiness: Readiness::Ready,
+                active: true,
+                sessions: 0,
+                observation: Some(Observation {
+                    observed_at_ms: old,
+                    source: "test".into(),
+                    windows: vec![],
+                    tokens_24h: 0,
+                    tokens_per_minute: 1_500_000.0,
+                    usage_complete: true,
+                    quota_complete: true,
+                    note: None,
+                }),
+            }],
+            policy: Policy::default(),
+            events: vec![],
+            handoffs: vec![],
+            service_seen_at_ms: Some(old),
+            now_ms: old,
+        });
+        assert_eq!(app.fresh_burn_direct(now), None);
+
+        // 2. Mixed-cadence providers: one idle provider stale (>120s) + one fresh provider at 1.2M -> Some(1_200_000.0).
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            metrics: trogdor::analytics::Metrics {
+                observed_at: now - 300_000, // combined min timestamp is stale!
+                velocity: 1_200_000.0,
+                ..Default::default()
+            },
+            providers: vec![
+                trogdor::crew::ProviderUsage {
+                    harness: "gemini".into(),
+                    accounts: 1,
+                    metrics: trogdor::analytics::Metrics {
+                        observed_at: now - 300_000,
+                        velocity: 999_999.0, // stale -> excluded
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                trogdor::crew::ProviderUsage {
+                    harness: "claude".into(),
+                    accounts: 1,
+                    metrics: trogdor::analytics::Metrics {
+                        observed_at: now,
+                        velocity: 1_200_000.0, // fresh -> included
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                trogdor::crew::ProviderUsage {
+                    harness: "codex".into(),
+                    accounts: 1,
+                    metrics: trogdor::analytics::Metrics {
+                        observed_at: now,
+                        velocity: f64::NAN, // hostile -> ignored
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(app.fresh_burn_direct(now), Some(1_200_000.0));
     }
 }

@@ -46,6 +46,8 @@ pub struct DesktopPreferences {
     pub fire: FirePreferences,
     #[serde(default = "enabled")]
     pub menu_bar: bool,
+    #[serde(default = "enabled")]
+    pub burnination_splash: bool,
     #[serde(default)]
     pub refresh: crate::refresh::Settings,
 }
@@ -57,6 +59,7 @@ impl Default for DesktopPreferences {
             music: MusicPreferences::default(),
             fire: FirePreferences::default(),
             menu_bar: true,
+            burnination_splash: true,
             refresh: Default::default(),
         }
     }
@@ -592,17 +595,27 @@ impl Snapshot {
             t > 0 && t <= self.now_ms + 5000 && self.now_ms.saturating_sub(t) < 10000
         })
     }
+    /// Returns `Some(total_tpm)` if at least one observation is fresh at `now` with a finite non-negative rate.
+    /// Uses saturating finite addition so `f64::MAX + f64::MAX` never overflows to `+Inf` or collapses to `0.0`.
+    pub fn burn_at(&self, now: i64) -> Option<f64> {
+        let max_age = self.policy.stale_after_secs as i64 * 1000;
+        let mut any_fresh = false;
+        let mut sum = 0.0f64;
+        for o in self.accounts.iter().filter_map(|a| a.observation.as_ref()) {
+            if o.observed_at_ms > 0
+                && o.observed_at_ms <= now.saturating_add(5000)
+                && now.saturating_sub(o.observed_at_ms) <= max_age
+                && o.tokens_per_minute.is_finite()
+                && o.tokens_per_minute >= 0.0
+            {
+                any_fresh = true;
+                let next = sum + o.tokens_per_minute;
+                sum = if next.is_finite() { next } else { f64::MAX };
+            }
+        }
+        any_fresh.then_some(sum)
+    }
     pub fn burn(&self) -> f64 {
-        self.accounts
-            .iter()
-            .filter_map(|a| a.observation.as_ref())
-            .filter(|o| {
-                o.observed_at_ms <= self.now_ms + 5000
-                    && self.now_ms.saturating_sub(o.observed_at_ms)
-                        <= self.policy.stale_after_secs as i64 * 1000
-            })
-            .map(|o| o.tokens_per_minute)
-            .sum::<f64>()
-            .max(0.0)
+        self.burn_at(self.now_ms).unwrap_or(0.0)
     }
 }

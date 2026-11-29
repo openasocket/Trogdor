@@ -271,7 +271,10 @@ impl Snapshot {
                 .iter()
                 .filter(|p| p.metrics.fresh(now))
                 .map(|p| crate::analytics::finite_non_neg(p.metrics.velocity))
-                .sum()
+                .fold(0.0f64, |acc, v| {
+                    let s = acc + v;
+                    if s.is_finite() { s } else { f64::MAX }
+                })
         } else if self.fresh(now) && self.metrics.fresh(now) {
             crate::analytics::finite_non_neg(self.metrics.velocity)
         } else {

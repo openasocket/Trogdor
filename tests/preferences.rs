@@ -242,3 +242,85 @@ fn provider_refresh_rates_migrate_persist_and_reject_hostile_values_atomically()
         assert!(store.desktop_preferences().is_err());
     }
 }
+
+#[test]
+fn burnination_splash_migrates_default_true_persists_false_and_sanitizes_snapshot_burn() {
+    use trogdor::model::{
+        Account, AccountView, Observation, Policy, Provider, Readiness, Snapshot,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    // Legacy JSON without `burnination_splash` must deserialize cleanly as true.
+    db.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+        [r#"{"theme":"midnight","motion":true}"#],
+    )
+    .unwrap();
+    let mut prefs = store.desktop_preferences().unwrap();
+    assert!(prefs.burnination_splash);
+    prefs.burnination_splash = false;
+    store.save_desktop_preferences(&prefs).unwrap();
+    assert!(
+        !Store::open(dir.path())
+            .unwrap()
+            .desktop_preferences()
+            .unwrap()
+            .burnination_splash
+    );
+
+    // Snapshot::burn() must ignore stale, NaN, ±Inf, negative rates and saturate f64::MAX overflow (never collapse to 0.0).
+    let now = 1_700_000_000_000i64;
+    let mk = |id: &str, tpm: f64, observed_at_ms: i64| AccountView {
+        account: Account {
+            id: id.into(),
+            provider: Provider::Claude,
+            enabled: true,
+            authenticated: true,
+            daily_token_limit: None,
+        },
+        readiness: Readiness::Ready,
+        active: true,
+        sessions: 0,
+        observation: Some(Observation {
+            observed_at_ms,
+            source: "test".into(),
+            windows: vec![],
+            tokens_24h: 0,
+            tokens_per_minute: tpm,
+            usage_complete: true,
+            quota_complete: true,
+            note: None,
+        }),
+    };
+    let snap = Snapshot {
+        accounts: vec![
+            mk("a", f64::INFINITY, now),
+            mk("b", f64::NEG_INFINITY, now),
+            mk("c", f64::NAN, now),
+            mk("d", -500_000.0, now),
+            mk("e", 999_999.0, now - 600_000), // stale beyond default 180s
+            mk("f", 123_456.0, now),
+        ],
+        policy: Policy::default(),
+        events: vec![],
+        handoffs: vec![],
+        service_seen_at_ms: Some(now),
+        now_ms: now,
+    };
+    assert_eq!(snap.burn(), 123_456.0);
+    // Live `now` one hour later must reject stale snapshot (returns None).
+    assert_eq!(snap.burn_at(now + 3_600_000), None);
+
+    // f64::MAX + f64::MAX must saturate to f64::MAX (never collapse to 0.0 or +Inf).
+    let overflow_snap = Snapshot {
+        accounts: vec![mk("x", f64::MAX, now), mk("y", f64::MAX, now)],
+        policy: Policy::default(),
+        events: vec![],
+        handoffs: vec![],
+        service_seen_at_ms: Some(now),
+        now_ms: now,
+    };
+    assert_eq!(overflow_snap.burn(), f64::MAX);
+    assert_eq!(overflow_snap.burn_at(now), Some(f64::MAX));
+}

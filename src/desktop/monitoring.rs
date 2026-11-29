@@ -381,8 +381,8 @@ impl App {
         if let Some(footer) = footer {
             root_col = root_col.push(container(footer).height(28).id("app-footer"));
         }
-        container(root_col)
-            .padding(16)
+        let base = container(root_col).padding(16).width(Fill).height(Fill);
+        container(self.with_burnination_overlay(base.into(), c))
             .width(Fill)
             .height(Fill)
             .id("viewport")

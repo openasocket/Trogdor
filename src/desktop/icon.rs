@@ -27,9 +27,20 @@ pub const TAGLINE: &str = "The Token Burninator!";
 
 pub const MARK: &[u8] =
     include_bytes!("../../assets/brand/options/02-burninator-ink/mark-transparent.png");
+pub const HERO_SPLASH: &[u8] =
+    include_bytes!("../../assets/brand/options/02-burninator-ink/trogdor-splash-rgba.png");
 pub fn mark() -> iced::widget::image::Handle {
     let (w, h, pixels) = decode(MARK);
     iced::widget::image::Handle::from_rgba(w, h, pixels)
+}
+pub fn hero_splash() -> iced::widget::image::Handle {
+    static HANDLE: OnceLock<iced::widget::image::Handle> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            let (w, h, pixels) = decode(HERO_SPLASH);
+            iced::widget::image::Handle::from_rgba(w, h, pixels)
+        })
+        .clone()
 }
 
 #[inline]

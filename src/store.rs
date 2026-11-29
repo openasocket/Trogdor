@@ -180,9 +180,11 @@ impl Store {
             preferences.music.volume <= 100,
             "Music volume must be between 0 and 100."
         );
+        let body = serde_json::to_string(preferences)?;
+        ensure!(body.len() <= 4096, "Appearance preferences are too large.");
         self.connect()?.execute(
             "INSERT INTO metadata(name,value) VALUES('desktop-preferences',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
-            [serde_json::to_string(preferences)?],
+            [body],
         )?;
         Ok(())
     }

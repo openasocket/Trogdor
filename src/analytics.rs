@@ -222,11 +222,19 @@ impl Metrics {
                 sessions_5h
             );
             total.composition_5h.add(&m.composition_5h);
-            total.velocity += finite_non_neg(m.velocity);
-            total.tokens_per_second += finite_non_neg(m.tokens_per_second);
-            total.estimated_api_5h += finite_non_neg(m.estimated_api_5h);
-            total.estimated_api_7d += finite_non_neg(m.estimated_api_7d);
-            total.cache_savings_5h += finite_non_neg(m.cache_savings_5h);
+            let sat_add = |a: f64, b: f64| {
+                let s = a + b;
+                if s.is_finite() { s } else { f64::MAX }
+            };
+            total.velocity = sat_add(total.velocity, finite_non_neg(m.velocity));
+            total.tokens_per_second =
+                sat_add(total.tokens_per_second, finite_non_neg(m.tokens_per_second));
+            total.estimated_api_5h =
+                sat_add(total.estimated_api_5h, finite_non_neg(m.estimated_api_5h));
+            total.estimated_api_7d =
+                sat_add(total.estimated_api_7d, finite_non_neg(m.estimated_api_7d));
+            total.cache_savings_5h =
+                sat_add(total.cache_savings_5h, finite_non_neg(m.cache_savings_5h));
             total.last_activity = total.last_activity.max(m.last_activity);
             for (to, from) in [
                 (&mut total.minute_burn, &m.minute_burn),
