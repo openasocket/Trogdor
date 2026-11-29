@@ -182,6 +182,41 @@ pub(super) fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a
     }
     chart.into()
 }
+/// Unified UI classification of an account's provider quota observation.
+/// `Standby` and `Stale` never authorize automatic routing (`INV-STANDBY-01`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum QuotaDisplayState {
+    Fresh(f64),
+    Standby(f64),
+    Stale(f64),
+    Unconfirmed,
+}
+
+pub(super) fn classify_quota(a: &crew::Account, now: i64) -> QuotaDisplayState {
+    let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+    let Some(peak) = peak_used_pct(&limits) else {
+        return QuotaDisplayState::Unconfirmed;
+    };
+    if limits.iter().all(|l| l.fresh(now)) {
+        QuotaDisplayState::Fresh(peak)
+    } else if a.quota_status == "standby_daily"
+        && limits.iter().all(|l| !l.unconfirmed)
+        && !trogdor::quota::has_elapsed_reset(&a.limits, now)
+    {
+        QuotaDisplayState::Standby(peak)
+    } else {
+        QuotaDisplayState::Stale(peak)
+    }
+}
+
+pub(super) fn earliest_reset_at(limits: &[&trogdor::usage::Limit]) -> Option<i64> {
+    limits.iter().filter_map(|l| l.reset_at).min()
+}
+
+fn newest_observed_at(limits: &[&trogdor::usage::Limit]) -> i64 {
+    limits.iter().map(|l| l.observed_at).max().unwrap_or(0)
+}
+
 /// Peak valid utilization percentage across quota windows.
 /// Returns `None` if no limits exist or if any window reports a non-finite or out-of-range value
 /// so corrupted telemetry can never masquerade as safe capacity.
@@ -345,9 +380,14 @@ pub(super) fn quota_windows(a: &crew::Account) -> Vec<(&str, Option<&trogdor::us
     }
     windows
 }
-fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
+fn quota_cards<'a>(a: &crew::Account, standby_quota_secs: u64, c: Colors) -> Element<'a, Message> {
     let now = now_ms();
     let windows = quota_windows(a);
+    let next_due = if a.quota_status == "standby_daily" {
+        monitoring::next_check(a.quota_checked_at, standby_quota_secs, now)
+    } else {
+        None
+    };
     let mut cards = column![].spacing(12);
     for chunk in windows.chunks(2) {
         let mut line = row![].spacing(12);
@@ -360,7 +400,19 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
                         .is_finite()
                         .then_some(l.used_pct)
                         .filter(|v| (0.0..=100.0).contains(v));
-                    let standby = !fresh && !l.unconfirmed && a.quota_status == "standby_daily";
+                    let standby = !fresh
+                        && !l.unconfirmed
+                        && a.quota_status == "standby_daily"
+                        && l.reset_at.is_none_or(|r| r > now);
+                    let mut foot = format!(
+                        "{} · observed {}",
+                        reset(l.reset_at, now),
+                        age(l.observed_at, now)
+                    );
+                    if standby && let Some(next) = &next_due {
+                        foot.push_str(" · ");
+                        foot.push_str(next);
+                    }
                     (
                         valid_pct,
                         match valid_pct {
@@ -368,7 +420,7 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
                             Some(_) => "Refresh needed".into(),
                             None => "Not available".into(),
                         },
-                        standby.then_some("Standby · daily"),
+                        standby.then_some("Standby"),
                         match valid_pct {
                             Some(v) => format!(
                                 "{v:.1}% used{}",
@@ -377,18 +429,14 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
                                 } else if fresh {
                                     " · filled portion"
                                 } else if standby {
-                                    " · daily standby check (refresh before routing)"
+                                    " · standby check (refresh before routing)"
                                 } else {
                                     " · last report, not verified capacity"
                                 }
                             ),
                             None => "No valid percentage reported".into(),
                         },
-                        format!(
-                            "{} · observed {}",
-                            reset(l.reset_at, now),
-                            age(l.observed_at, now)
-                        ),
+                        foot,
                         fresh,
                     )
                 }
@@ -418,12 +466,105 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
 }
 impl App {
     pub(super) fn load_quotas(&mut self, force: bool) -> Task<Message> {
-        // Periodic polls and global Refresh stay strictly in-process HTTPS (no CLI subprocesses).
-        self.load_quotas_for(true, force, false, None)
+        // Live desktop polls & global Refresh allow bounded 2-phase isolated CLI fallback
+        // strictly for typed Keychain-locked / HTTP 401/403 accounts (never during captures).
+        let allow_cli = self.args.capture.is_none();
+        self.load_quotas_for(
+            true,
+            force,
+            allow_cli,
+            None,
+            trogdor::quota::RefreshFilter::All,
+        )
+    }
+    pub(super) fn load_standby_quotas(&mut self) -> Task<Message> {
+        if self.quota_polling
+            || self.args.demo
+            || (self.args.capture.is_some() && !self.args.capture_live_quotas)
+        {
+            return Task::none();
+        }
+        let mut crew_snap = self.crew_inventory.clone();
+        let mut private_snap = self.private_inventory.clone();
+        if crew_snap.is_none() && private_snap.is_none() {
+            return Task::none();
+        }
+        let home = if let Some(locations) = &self.crew_candidate {
+            locations.home.clone()
+        } else if let Some(dirs) = directories_next::BaseDirs::new() {
+            dirs.home_dir().to_path_buf()
+        } else {
+            return Task::none();
+        };
+        let allow_cli = self.args.capture.is_none();
+        let store_root = self.store.root.clone();
+        self.quota_polling = true;
+        let settings = self.refresh.clone();
+        let standby_quota_secs = self.standby_quota_secs;
+        let collector = self.quota_collector.clone();
+        let persist_store =
+            (!self.args.demo && self.args.capture.is_none()).then(|| self.store.clone());
+        Task::perform(
+            async move {
+                let persisted = {
+                    let mut guard = collector.lock().await;
+                    let mut dirty = false;
+                    if let Some(snap) = crew_snap.as_mut() {
+                        dirty |= guard
+                            .refresh_with_options(
+                                snap,
+                                &home,
+                                &settings,
+                                trogdor::quota::RefreshOptions {
+                                    store_root: None,
+                                    force: true,
+                                    allow_cli_fallback: allow_cli,
+                                    only_key: None,
+                                    filter: trogdor::quota::RefreshFilter::StandbyOrUnconfirmed,
+                                    standby_quota_secs,
+                                },
+                            )
+                            .await;
+                    }
+                    if let Some(snap) = private_snap.as_mut() {
+                        dirty |= guard
+                            .refresh_with_options(
+                                snap,
+                                &home,
+                                &settings,
+                                trogdor::quota::RefreshOptions {
+                                    store_root: Some(store_root.as_path()),
+                                    force: true,
+                                    allow_cli_fallback: allow_cli,
+                                    only_key: None,
+                                    filter: trogdor::quota::RefreshFilter::StandbyOrUnconfirmed,
+                                    standby_quota_secs,
+                                },
+                            )
+                            .await;
+                    }
+                    (dirty && persist_store.is_some()).then(|| guard.export_persisted())
+                };
+                if let (Some(store), Some(cache)) = (persist_store, persisted) {
+                    let _ =
+                        tokio::task::spawn_blocking(move || store.save_quota_cache(&cache)).await;
+                }
+                (crew_snap, private_snap)
+            },
+            |(crew_q, priv_q)| Message::StandbyQuotasLoaded(Box::new((crew_q, priv_q))),
+        )
     }
     pub(super) fn load_account_quota(&mut self, crew_owner: bool, key: String) -> Task<Message> {
-        // Explicit single-account "Check quota now" allows ephemeral isolated CLI fallback.
-        self.load_quotas_for(crew_owner, true, true, Some(key))
+        // Explicit single-account "Check quota now" allows ephemeral isolated CLI fallback
+        // outside capture runs.
+        let allow_cli = self.args.capture.is_none();
+        self.load_quotas_for(
+            crew_owner,
+            true,
+            allow_cli,
+            Some(key),
+            trogdor::quota::RefreshFilter::All,
+        )
     }
     fn load_quotas_for(
         &mut self,
@@ -431,6 +572,7 @@ impl App {
         force: bool,
         allow_cli_fallback: bool,
         only_key: Option<String>,
+        filter: trogdor::quota::RefreshFilter<'static>,
     ) -> Task<Message> {
         if self.quota_polling
             || self.args.demo
@@ -438,6 +580,7 @@ impl App {
         {
             return Task::none();
         }
+        let allow_cli_fallback = allow_cli_fallback && self.args.capture.is_none();
         let Some(mut snapshot) = (if crew_owner {
             self.crew_inventory.clone()
         } else {
@@ -455,6 +598,7 @@ impl App {
         let store_root = (!crew_owner).then(|| self.store.root.clone());
         self.quota_polling = true;
         let settings = self.refresh.clone();
+        let standby_quota_secs = self.standby_quota_secs;
         let collector = self.quota_collector.clone();
         let persist_store =
             (!self.args.demo && self.args.capture.is_none()).then(|| self.store.clone());
@@ -472,6 +616,8 @@ impl App {
                                 force,
                                 allow_cli_fallback,
                                 only_key: only_key.as_deref(),
+                                filter,
+                                standby_quota_secs,
                             },
                         )
                         .await;
@@ -743,33 +889,41 @@ impl App {
                 .color(c.muted)
             ]
             .spacing(3)
-            .width(230),
+            .width(176),
             button("Removed")
-                .padding(10)
+                .padding([9, 10])
                 .style(secondary)
                 .on_press(Message::ShowRemoved(true)),
             text_input("Find any account…", &self.account_filter)
                 .on_input(Message::Filter)
-                .padding(10),
+                .padding(9),
             pick_list(
                 providers,
                 Some(self.usage_provider.clone()),
                 Message::UsageProvider
             )
-            .width(155)
-            .padding(10),
+            .width(142)
+            .padding(9),
+            button(if self.quota_polling {
+                "Checking…"
+            } else {
+                "Check standby"
+            })
+            .padding([9, 10])
+            .style(secondary)
+            .on_press_maybe((!self.quota_polling).then_some(Message::CheckStandbyQuotas)),
             button(if self.openrouter_polling || self.inventory_polling {
                 "Reading…"
             } else {
                 "Refresh"
             })
-            .padding(10)
+            .padding([9, 10])
             .style(secondary)
             .on_press_maybe(
                 (!self.inventory_polling && !self.openrouter_polling).then_some(Message::Refresh)
             ),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(Alignment::Center);
         let mut body = column![header].spacing(12).height(Fill);
         let selected = rows.iter().copied().find(|a| {
@@ -964,22 +1118,19 @@ impl App {
         grid.into()
     }
     fn account_tile<'a>(&'a self, a: Account<'a>, c: Colors) -> Element<'a, Message> {
+        let now = now_ms();
         let pc = provider_colors(&a.provider(), c);
         let (badge_label, badge_color) = match a {
-            Account::Local(_, acc) => {
-                let limits: Vec<_> = acc.limits.iter().filter(|l| !l.local_budget).collect();
-                let peak = peak_used_pct(&limits);
-                let current = !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms()));
-                match (peak, current) {
-                    (Some(p), true) if p >= 90.0 => (format!("{p:.0}% limit"), c.negative),
-                    (Some(p), true) if p >= 70.0 => (format!("{p:.0}% used"), c.warning),
-                    (Some(p), true) => (format!("{p:.0}%"), c.positive),
-                    (Some(_), false) => ("Stale".into(), c.warning),
-                    (None, _) => ("Unconfirmed".into(), c.muted),
-                }
-            }
+            Account::Local(_, acc) => match classify_quota(acc, now) {
+                QuotaDisplayState::Fresh(p) if p >= 90.0 => (format!("{p:.0}% limit"), c.negative),
+                QuotaDisplayState::Fresh(p) if p >= 70.0 => (format!("{p:.0}% used"), c.warning),
+                QuotaDisplayState::Fresh(p) => (format!("{p:.0}%"), c.positive),
+                QuotaDisplayState::Standby(p) => (format!("Standby · {p:.0}%"), c.muted),
+                QuotaDisplayState::Stale(_) => ("Stale".into(), c.warning),
+                QuotaDisplayState::Unconfirmed => ("Unconfirmed".into(), c.muted),
+            },
             Account::Cloud => {
-                if self.openrouter.fresh(now_ms()) {
+                if self.openrouter.fresh(now) {
                     ("Connected".into(), c.positive)
                 } else if self.openrouter.configured {
                     ("Refresh".into(), c.warning)
@@ -990,7 +1141,7 @@ impl App {
         };
         let mut content = column![
             row![
-                text(compact(&a.label(), 26))
+                text(compact(&a.label(), 24))
                     .size(15)
                     .font(appearance::font_semibold())
                     .width(Fill),
@@ -1012,8 +1163,8 @@ impl App {
                     &self.private_inventory
                 }
                 .as_ref()
-                .is_some_and(|s| s.fresh(now_ms()))
-                    && a.metrics.fresh(now_ms());
+                .is_some_and(|s| s.fresh(now))
+                    && a.metrics.fresh(now);
                 let observed = a.metrics.last_activity.is_some();
                 content = content
                     .push(row![
@@ -1034,30 +1185,62 @@ impl App {
                         .font(appearance::font_mono_bold())
                         .color(pc.accent)
                     ])
-                    .push(bars(&a.metrics.daily_burn, 16., pc, "days"));
+                    .push(bars(&a.metrics.daily_burn, 15., pc, "days"));
                 let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
-                let peak = peak_used_pct(&limits);
-                let current = !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms()));
-                let val_text = peak.map_or("Not reported".into(), |p| format!("{p:.0}% peak"));
-                let fill_col = peak.map_or(pc.muted, |p| {
-                    if current {
-                        appearance::semantic_quota_color(p as f32, pc.accent, pc)
-                    } else {
-                        pc.muted
+                let earliest_reset = earliest_reset_at(&limits);
+                let newest_obs = newest_observed_at(&limits);
+                let (gauge_label, val_text, ratio, bar_col, val_col) = match classify_quota(a, now)
+                {
+                    QuotaDisplayState::Fresh(p) => {
+                        let col = appearance::semantic_quota_color(p as f32, pc.accent, pc);
+                        let lbl = earliest_reset
+                            .map_or_else(|| "Quota · current".into(), |r| reset(Some(r), now));
+                        (
+                            lbl,
+                            format!("{p:.0}% peak"),
+                            Some((p / 100.0) as f32),
+                            col,
+                            col,
+                        )
                     }
-                });
+                    QuotaDisplayState::Standby(p) => {
+                        let semantic = appearance::semantic_quota_color(p as f32, pc.accent, pc);
+                        let soft = appearance::mix(semantic, pc.muted, 0.35);
+                        let lbl = match earliest_reset {
+                            Some(r) => {
+                                format!("{} · {}", reset(Some(r), now), age(newest_obs, now))
+                            }
+                            None => format!("Standby · {}", age(newest_obs, now)),
+                        };
+                        (
+                            lbl,
+                            format!("{p:.0}% peak"),
+                            Some((p / 100.0) as f32),
+                            soft,
+                            pc.muted,
+                        )
+                    }
+                    QuotaDisplayState::Stale(p) => (
+                        format!("Stale · {}", age(newest_obs, now)),
+                        format!("{p:.0}% last"),
+                        Some((p / 100.0) as f32),
+                        pc.muted,
+                        pc.muted,
+                    ),
+                    QuotaDisplayState::Unconfirmed => (
+                        "Provider quota".into(),
+                        "Not reported".into(),
+                        None,
+                        pc.muted,
+                        pc.muted,
+                    ),
+                };
                 content = content.push(appearance::quota_gauge(
-                    if current {
-                        "Quota · current"
-                    } else if peak.is_some() {
-                        "Quota · last known"
-                    } else {
-                        "Provider quota"
-                    },
+                    &gauge_label,
                     val_text,
-                    peak.map(|p| (p / 100.0) as f32),
-                    if current { fill_col } else { pc.muted },
-                    fill_col,
+                    ratio,
+                    val_col,
+                    bar_col,
                     pc,
                 ));
             }
@@ -1898,7 +2081,13 @@ impl App {
                 }
             }
             Detail::Limits => {
-                body = column![quota_cards(a, c)].spacing(12);
+                let effective_standby_secs = self
+                    .refresh
+                    .get(&a.harness)
+                    .quota_secs
+                    .max(self.standby_quota_secs);
+                let now = now_ms();
+                body = column![quota_cards(a, effective_standby_secs, c)].spacing(12);
                 let mut plan_row = row![
                     text(format!(
                         "Plan: {} · {}",
@@ -1934,7 +2123,7 @@ impl App {
                     );
                 }
                 body = body.push(plan_row);
-                let state_note = quota_state(a);
+                let state_note = quota_state(a, effective_standby_secs, now);
                 if let Some(note) = &state_note {
                     body = body.push(text(note.clone()).size(12).color(c.muted));
                 }
@@ -1955,7 +2144,8 @@ impl App {
                     ));
                 }
                 let healthy_standby = a.quota_status == "standby_daily"
-                    && a.limits.iter().any(|l| !l.local_budget && !l.unconfirmed);
+                    && a.limits.iter().any(|l| !l.local_budget && !l.unconfirmed)
+                    && !trogdor::quota::has_elapsed_reset(&a.limits, now);
                 if !healthy_standby
                     && !a
                         .limits
@@ -2475,9 +2665,7 @@ impl App {
             .saturating_add(comp.cache_write);
         let out_col = charts::model_slot_color(2, c);
         let provider_limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
-        let peak_used = peak_used_pct(&provider_limits);
-        let limits_fresh =
-            !provider_limits.is_empty() && provider_limits.iter().all(|l| l.fresh(now));
+        let quota_state_class = classify_quota(a, now);
         let policy_thresh = self
             .snapshot
             .as_ref()
@@ -2535,10 +2723,13 @@ impl App {
         .align_y(Alignment::Center);
 
         // 2. Hero KPI Strip (4-up row in full width, 2x2 grid in Standalone split pane)
-        let headroom_val = match (peak_used, limits_fresh) {
-            (Some(p), true) => format!("{:.0}% left", (100.0 - p).clamp(0.0, 100.0)),
-            (Some(_), false) => "Stale".into(),
-            (None, _) => "Unverified".into(),
+        let headroom_val = match classify_quota(a, now) {
+            QuotaDisplayState::Fresh(p) => format!("{:.0}% left", (100.0 - p).clamp(0.0, 100.0)),
+            QuotaDisplayState::Standby(p) => {
+                format!("{:.0}% standby", (100.0 - p).clamp(0.0, 100.0))
+            }
+            QuotaDisplayState::Stale(_) => "Stale".into(),
+            QuotaDisplayState::Unconfirmed => "Unverified".into(),
         };
         let api_val_opt = a
             .estimated_api_usd
@@ -2632,6 +2823,10 @@ impl App {
                 if !provider_limits.is_empty() {
                     for lim in &provider_limits {
                         let fresh = lim.fresh(now);
+                        let standby = !fresh
+                            && !lim.unconfirmed
+                            && a.quota_status == "standby_daily"
+                            && lim.reset_at.is_none_or(|r| r > now);
                         let valid_pct = valid_quota_pct(lim.used_pct);
                         let (val_text, val_col) = match valid_pct {
                             Some(used) => (
@@ -2652,7 +2847,13 @@ impl App {
                                         .font(appearance::font_semibold()),
                                     text(format!(
                                         "· {} · {}",
-                                        if fresh { "fresh" } else { "stale" },
+                                        if fresh {
+                                            "fresh"
+                                        } else if standby {
+                                            "standby"
+                                        } else {
+                                            "stale"
+                                        },
                                         reset(lim.reset_at, now)
                                     ))
                                     .size(10)
@@ -2882,8 +3083,8 @@ impl App {
                 };
 
                 // Ring 1: Quota
-                let (q_segs, q_val, q_sub, q_cap) = match (peak_used, limits_fresh) {
-                    (Some(p), true) => {
+                let (q_segs, q_val, q_sub, q_cap) = match quota_state_class {
+                    QuotaDisplayState::Fresh(p) => {
                         let used = p.clamp(0.0, 100.0) as f32;
                         let col = appearance::semantic_quota_color(used, c.accent, c);
                         (
@@ -2893,13 +3094,27 @@ impl App {
                             format!("{:.0}% headroom", (100.0 - used).max(0.0)),
                         )
                     }
-                    (Some(p), false) => (
+                    QuotaDisplayState::Standby(p) => {
+                        let used = p.clamp(0.0, 100.0) as f32;
+                        let soft = appearance::mix(
+                            appearance::semantic_quota_color(used, c.accent, c),
+                            c.muted,
+                            0.35,
+                        );
+                        (
+                            vec![(soft, used.max(0.5)), (c.raised, (100.0 - used).max(0.5))],
+                            format!("{used:.0}%"),
+                            "standby".into(),
+                            format!("{:.0}% standby left", (100.0 - used).max(0.0)),
+                        )
+                    }
+                    QuotaDisplayState::Stale(p) => (
                         vec![],
                         format!("{p:.0}%"),
                         "stale".into(),
                         "Refresh required".into(),
                     ),
-                    (None, _) => (
+                    QuotaDisplayState::Unconfirmed => (
                         vec![],
                         "—".into(),
                         "unverified".into(),
@@ -2985,20 +3200,34 @@ impl App {
             trogdor::model::AccountDetailsViz::Breakdown => {
                 let mut col = column![].spacing(10).width(Fill);
                 // Quota headroom ribbon
-                let quota_ribbon: Element<'_, Message> = match (peak_used, limits_fresh) {
-                    (Some(p), true) => {
+                let quota_ribbon: Element<'_, Message> = match quota_state_class {
+                    QuotaDisplayState::Fresh(p) | QuotaDisplayState::Standby(p) => {
+                        let is_standby = matches!(quota_state_class, QuotaDisplayState::Standby(_));
                         let used = p.clamp(0.0, 100.0) as f32;
-                        let used_col = appearance::semantic_quota_color(used, c.accent, c);
+                        let base_col = appearance::semantic_quota_color(used, c.accent, c);
+                        let used_col = if is_standby {
+                            appearance::mix(base_col, c.muted, 0.35)
+                        } else {
+                            base_col
+                        };
+                        let rem_col = if is_standby {
+                            appearance::mix(c.positive, c.muted, 0.45)
+                        } else {
+                            c.positive
+                        };
+                        let suffix = if is_standby { " (standby)" } else { "" };
                         if let Some(t) = policy_thresh {
                             let to_thresh = (t - used).max(0.0);
                             let reserve = (100.0 - used.max(t)).max(0.0);
                             charts::stacked_bar_titled(
                                 &[
-                                    (used_col, used, format!("Used · {used:.0}%")),
+                                    (used_col, used, format!("Used{suffix} · {used:.0}%")),
                                     (
-                                        c.positive,
+                                        rem_col,
                                         to_thresh,
-                                        format!("Headroom to {t:.0}% threshold · {to_thresh:.0}%"),
+                                        format!(
+                                            "Headroom to {t:.0}% threshold{suffix} · {to_thresh:.0}%"
+                                        ),
                                     ),
                                     (
                                         c.muted,
@@ -3013,8 +3242,12 @@ impl App {
                             let rem = (100.0 - used).max(0.0);
                             charts::stacked_bar_titled(
                                 &[
-                                    (used_col, used, format!("Used · {used:.0}%")),
-                                    (c.positive, rem, format!("Remaining headroom · {rem:.0}%")),
+                                    (used_col, used, format!("Used{suffix} · {used:.0}%")),
+                                    (
+                                        rem_col,
+                                        rem,
+                                        format!("Remaining headroom{suffix} · {rem:.0}%"),
+                                    ),
                                 ],
                                 14.0,
                                 c,
@@ -3141,7 +3374,14 @@ impl App {
                                     "—".into()
                                 }
                             ),
-                            kv("Updated", age(a.updated_at, now)),
+                            kv(
+                                "Quota checked",
+                                if a.quota_checked_at > 0 {
+                                    age(a.quota_checked_at, now)
+                                } else {
+                                    age(a.updated_at, now)
+                                }
+                            ),
                             kv("Coverage", compact(&a.coverage, 26)),
                         ]
                         .spacing(5)
@@ -3240,11 +3480,20 @@ fn format_usd_compact(v: Option<f64>) -> String {
     }
 }
 
-fn quota_state(a: &crew::Account) -> Option<String> {
+fn quota_state(a: &crew::Account, standby_quota_secs: u64, now: i64) -> Option<String> {
     match a.quota_status.as_str() {
         "" | "fresh" => None,
+        "standby_daily" if !trogdor::quota::has_elapsed_reset(&a.limits, now) => {
+            let cadence = monitoring::standby_cadence_label(standby_quota_secs);
+            let next = monitoring::next_check(a.quota_checked_at, standby_quota_secs, now)
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
+            Some(format!(
+                "Inactive standby account (checked every {cadence}{next}). Run Check quota now for live routing capacity."
+            ))
+        }
         "standby_daily" => Some(
-            "Inactive standby account (checked daily). Run Check quota now for live routing capacity."
+            "Standby window reset has elapsed. Run Check quota now or wait for the next check."
                 .into(),
         ),
         state if state.starts_with("stale · ") => {
@@ -3274,19 +3523,15 @@ fn quota_state(a: &crew::Account) -> Option<String> {
 
 pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
     let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
-    let Some(peak) = peak_used_pct(&limits) else {
-        return "Provider quota unavailable".into();
-    };
-    let stale = limits.iter().any(|l| !l.fresh(now));
-    if stale && a.quota_status == "standby_daily" {
-        let newest = limits.iter().map(|l| l.observed_at).max().unwrap_or(0);
-        return format!("Standby {:.0}% used · {}", peak, age(newest, now));
+    let newest = newest_observed_at(&limits);
+    match classify_quota(a, now) {
+        QuotaDisplayState::Fresh(peak) => format!("Quota {peak:.0}% peak · current"),
+        QuotaDisplayState::Standby(peak) => {
+            format!("Standby {peak:.0}% used · {}", age(newest, now))
+        }
+        QuotaDisplayState::Stale(peak) => format!("Quota {peak:.0}% peak · last known"),
+        QuotaDisplayState::Unconfirmed => "Provider quota unavailable".into(),
     }
-    format!(
-        "Quota {:.0}% peak · {}",
-        peak,
-        if stale { "last known" } else { "current" }
-    )
 }
 /// A slow quota job may update allowances, never replace newer usage or inventory.
 pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot) {
@@ -3309,6 +3554,7 @@ pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot
             account.plan_type = q.plan_type.clone();
             account.vendor_source = q.vendor_source.clone();
             account.quota_status = q.quota_status.clone();
+            account.quota_checked_at = q.quota_checked_at;
         }
     }
 }
@@ -3635,5 +3881,83 @@ mod tests {
         assert_eq!(saturating_sum_usd(f64::MAX, f64::MAX), Some(f64::MAX));
         assert_eq!(format_usd_compact(Some(5.325)), "$5.33");
         assert_eq!(format_usd_compact(Some(f64::NAN)), "Not reported");
+    }
+
+    #[test]
+    fn classify_quota_and_reset_formatting_handle_standby_elapsed_and_multiday() {
+        let now = 1_800_000_000_000i64;
+        let fresh_acc = crew::Account {
+            quota_status: "fresh".into(),
+            limits: vec![trogdor::usage::Limit {
+                label: "Weekly".into(),
+                used_pct: 42.0,
+                reset_at: Some(now + 5 * 86_400_000 + 2 * 3_600_000),
+                observed_at: now - 10_000,
+                local_budget: false,
+                unconfirmed: false,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_quota(&fresh_acc, now),
+            QuotaDisplayState::Fresh(42.0)
+        );
+        let lims: Vec<_> = fresh_acc.limits.iter().collect();
+        assert_eq!(reset(earliest_reset_at(&lims), now), "Resets in 5d 2h");
+
+        let standby_acc = crew::Account {
+            quota_status: "standby_daily".into(),
+            quota_checked_at: now - 4 * 3_600_000,
+            limits: vec![trogdor::usage::Limit {
+                label: "Weekly".into(),
+                used_pct: 43.0,
+                reset_at: Some(now + 86_400_000),
+                observed_at: now - 4 * 3_600_000,
+                local_budget: false,
+                unconfirmed: false,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_quota(&standby_acc, now),
+            QuotaDisplayState::Standby(43.0)
+        );
+        assert_eq!(
+            monitoring::next_check(standby_acc.quota_checked_at, 86_400, now).as_deref(),
+            Some("Next check in 20h 0m")
+        );
+
+        // Elapsed reset degrades Standby -> Stale (never stays Standby after reset_at <= now).
+        let mut elapsed_acc = standby_acc.clone();
+        elapsed_acc.limits[0].reset_at = Some(now - 1_000);
+        assert_eq!(
+            classify_quota(&elapsed_acc, now),
+            QuotaDisplayState::Stale(43.0)
+        );
+
+        // Unconfirmed limit degrades to Stale even if quota_status says standby_daily.
+        let mut unconf_acc = standby_acc;
+        unconf_acc.limits[0].unconfirmed = true;
+        assert_eq!(
+            classify_quota(&unconf_acc, now),
+            QuotaDisplayState::Stale(43.0)
+        );
+
+        assert_eq!(
+            classify_quota(&crew::Account::default(), now),
+            QuotaDisplayState::Unconfirmed
+        );
+
+        // StandbyQuotasLoaded arriving mid-routing-transition must still clear quota_polling.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("private")).unwrap();
+        let mut args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        args.capture = Some(dir.path().join("capture.png"));
+        args.capture_home = Some(dir.path().into());
+        let mut app = App::new(store, args).0;
+        app.quota_polling = true;
+        app.routing_target = Some(RoutingMode::Standalone);
+        let _ = app.update(Message::StandbyQuotasLoaded(Box::new((None, None))));
+        assert!(!app.quota_polling);
     }
 }

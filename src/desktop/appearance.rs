@@ -16,6 +16,8 @@ pub struct Colors {
     pub muted: Color,
     pub line: Color,
     pub accent: Color,
+    pub primary_bg: Color,
+    pub on_accent: Color,
     pub positive: Color,
     pub warning: Color,
     pub negative: Color,
@@ -38,6 +40,8 @@ pub fn colors(choice: DesktopTheme) -> Colors {
             muted: hex(0xA4B2C4),
             line: hex(0x3A4758),
             accent: hex(0xFFA76B),
+            primary_bg: hex(0xFFA76B),
+            on_accent: hex(0x0E1217),
             positive: hex(0x7CD8AA),
             warning: hex(0xF2C264),
             negative: hex(0xFF9494),
@@ -53,6 +57,8 @@ pub fn colors(choice: DesktopTheme) -> Colors {
             muted: hex(0x4D5B6E),
             line: hex(0xA6B2C2),
             accent: hex(0xA43D12),
+            primary_bg: hex(0xA43D12),
+            on_accent: hex(0xFFFFFF),
             positive: hex(0x1D6540),
             warning: hex(0x8A4F00),
             negative: hex(0xAE2735),
@@ -68,10 +74,46 @@ pub fn colors(choice: DesktopTheme) -> Colors {
             muted: hex(0xA7B9D6),
             line: hex(0x3E5576),
             accent: hex(0x8FC0FF),
+            primary_bg: hex(0x8FC0FF),
+            on_accent: hex(0x0A101E),
             positive: hex(0x7FDBBA),
             warning: hex(0xF4CA6E),
             negative: hex(0xFF9EA9),
             shadow: Color::from_rgba(0.0, 0.02, 0.08, 0.34),
+        },
+        DesktopTheme::DreSynth => Colors {
+            background: hex(0x0D0221),
+            well: hex(0x0A0118),
+            surface: hex(0x12042B),
+            raised: hex(0x150530),
+            border_subtle: hex(0x0D4A56),
+            ink: hex(0xF0E6FF),
+            muted: hex(0xA498C8),
+            line: hex(0x00D4AA),
+            accent: hex(0x00FFCC),
+            primary_bg: hex(0x00FFCC),
+            on_accent: hex(0x0D0221),
+            positive: hex(0x52FF7A),
+            warning: hex(0xF5E642),
+            negative: hex(0xFF2A6D),
+            shadow: Color::from_rgba(0.0, 0.0, 0.06, 0.48),
+        },
+        DesktopTheme::Pedurple => Colors {
+            background: hex(0x1A1A20),
+            well: hex(0x14141A),
+            surface: hex(0x1F1F26),
+            raised: hex(0x2B2735),
+            border_subtle: hex(0x3A3A46),
+            ink: hex(0xF4F3F7),
+            muted: hex(0xA09DAB),
+            line: hex(0x7D68AD),
+            accent: hex(0xB07CFF),
+            primary_bg: hex(0x9146FF),
+            on_accent: hex(0xFFFFFF),
+            positive: hex(0x3ECF8E),
+            warning: hex(0xF5B642),
+            negative: hex(0xFF5C6A),
+            shadow: Color::from_rgba(0.0, 0.0, 0.04, 0.36),
         },
     }
 }
@@ -226,6 +268,14 @@ pub fn ember_banner(choice: DesktopTheme) -> (Color, Color, Color) {
             let ember = hex(0xE88B5A);
             (ember, mix(c.surface, ember, 0.11), ember)
         }
+        DesktopTheme::DreSynth => {
+            let ember = hex(0xFF44EE);
+            (ember, mix(c.surface, ember, 0.10), ember)
+        }
+        DesktopTheme::Pedurple => {
+            let ember = hex(0xB07CFF);
+            (ember, mix(c.surface, ember, 0.10), ember)
+        }
     }
 }
 
@@ -235,6 +285,8 @@ pub fn selected_card_bg(choice: DesktopTheme, accent: Color) -> Color {
     match choice {
         DesktopTheme::Paper => mix(c.surface, accent, 0.06),
         DesktopTheme::Graphite | DesktopTheme::Midnight => mix(c.raised, accent, 0.14),
+        DesktopTheme::DreSynth => mix(c.raised, accent, 0.10),
+        DesktopTheme::Pedurple => mix(c.surface, accent, 0.09),
     }
 }
 
@@ -552,6 +604,10 @@ fn themed_colors(theme: &Theme) -> Colors {
         DesktopTheme::Paper
     } else if background == colors(DesktopTheme::Midnight).background {
         DesktopTheme::Midnight
+    } else if background == colors(DesktopTheme::DreSynth).background {
+        DesktopTheme::DreSynth
+    } else if background == colors(DesktopTheme::Pedurple).background {
+        DesktopTheme::Pedurple
     } else {
         DesktopTheme::Graphite
     })
@@ -644,13 +700,37 @@ pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+fn primary_state_bg(c: Colors, status: button::Status) -> Color {
+    // When primary label text is lighter than the button fill (Paper, Pedurple), darken toward
+    // black on hover/press so contrast strictly increases (>= 4.5:1) instead of lightening.
+    let target = if luminance(c.on_accent) > luminance(c.primary_bg) {
+        Color::BLACK
+    } else {
+        c.background
+    };
+    match status {
+        button::Status::Hovered => mix(c.primary_bg, target, 0.12),
+        button::Status::Pressed => mix(c.primary_bg, target, 0.22),
+        _ => c.primary_bg,
+    }
+}
+
 pub fn primary(theme: &Theme, status: button::Status) -> button::Style {
     if matches!(status, button::Status::Disabled) {
         secondary(theme, status)
     } else {
-        let mut style = button::primary(theme, status);
-        style.border.radius = 7.into();
-        style
+        let c = themed_colors(theme);
+        let bg = primary_state_bg(c, status);
+        button::Style {
+            background: Some(bg.into()),
+            text_color: c.on_accent,
+            border: Border {
+                radius: 7.into(),
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..Default::default()
+        }
     }
 }
 
@@ -790,6 +870,33 @@ mod tests {
                     );
                 }
             }
+            let hover_bg = primary_state_bg(c, button::Status::Hovered);
+            let pressed_bg = primary_state_bg(c, button::Status::Pressed);
+            assert!(
+                contrast(c.on_accent, c.primary_bg) >= 4.5,
+                "{theme}: on_accent on primary_bg"
+            );
+            assert!(
+                contrast(c.on_accent, hover_bg) >= 4.5,
+                "{theme}: on_accent on primary hover"
+            );
+            assert!(
+                contrast(c.on_accent, pressed_bg) >= 4.5,
+                "{theme}: on_accent on primary pressed"
+            );
+            assert_eq!(themed_colors(&super::theme(theme)).background, c.background);
+            // Semantic chart/legend roles must remain visually distinct on every theme.
+            let rgb_dist = |a: Color, b: Color| {
+                ((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2)).sqrt()
+            };
+            assert!(
+                rgb_dist(c.accent, c.positive) > 0.25,
+                "{theme}: accent and positive must stay distinct"
+            );
+            assert!(
+                rgb_dist(c.accent, c.muted) > 0.16,
+                "{theme}: accent and muted must stay distinct"
+            );
         }
     }
     #[test]

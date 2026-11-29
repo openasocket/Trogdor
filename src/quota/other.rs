@@ -134,13 +134,32 @@ pub(super) fn parse_grok(data: &Value) -> Result<Probe> {
     let used = config["creditUsagePercent"]
         .as_f64()
         .context("Grok allowance unavailable.")?;
+    const RESET_KEYS: &[&str] = &[
+        "resetAt",
+        "reset_at",
+        "nextResetAt",
+        "billingCycleEnd",
+        "billing_cycle_end",
+        "periodEnd",
+        "period_end",
+        "renewsAt",
+        "renews_at",
+    ];
+    let reset_ms = RESET_KEYS
+        .iter()
+        .find_map(|k| config.get(*k).and_then(super::parse_timestamp_ms))
+        .or_else(|| {
+            RESET_KEYS
+                .iter()
+                .find_map(|k| data.get(*k).and_then(super::parse_timestamp_ms))
+        });
     let mut windows = Vec::new();
     push(
         &mut windows,
         "plan-allowance".into(),
         "Grok · Plan allowance".into(),
         used,
-        None,
+        reset_ms,
     )?;
     Ok(Probe {
         windows,

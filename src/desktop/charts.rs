@@ -287,6 +287,16 @@ fn thermal_palette(theme: DesktopTheme) -> (Color, Color, Color) {
             Color::from_rgb8(0xC8, 0x5C, 0x1E), // rich copper-sienna mid burn
             Color::from_rgb8(0xC9, 0x2E, 0x0E), // vivid vermilion flame peak
         ),
+        DesktopTheme::DreSynth => (
+            Color::from_rgb8(0x7B, 0x3F, 0xE4), // deep synth violet low burn
+            Color::from_rgb8(0xFF, 0x44, 0xEE), // hot neon magenta mid burn
+            Color::from_rgb8(0x00, 0xFF, 0xCC), // electric cyber-mint peak
+        ),
+        DesktopTheme::Pedurple => (
+            Color::from_rgb8(0x4F, 0xD1, 0xE0), // cool teal-cyan low burn
+            Color::from_rgb8(0x91, 0x46, 0xFF), // royal Twitch purple mid burn
+            Color::from_rgb8(0xD0, 0xA6, 0xFF), // luminous lavender-orchid peak
+        ),
     }
 }
 
@@ -340,6 +350,8 @@ impl AreaChart {
             DesktopTheme::Graphite => 0,
             DesktopTheme::Midnight => 1,
             DesktopTheme::Paper => 2,
+            DesktopTheme::DreSynth => 3,
+            DesktopTheme::Pedurple => 4,
         };
         let count = slice.len().max(1);
         let unobs_count = self.unobs.saturating_sub(skipped).min(count) as u32;
@@ -1347,11 +1359,7 @@ mod tests {
         assert!((au.samples[0][2] - 1.0).abs() < 1e-5);
 
         // Model slot colors stay visually separable even on Grok's neutral slate palette.
-        for theme in [
-            DesktopTheme::Graphite,
-            DesktopTheme::Midnight,
-            DesktopTheme::Paper,
-        ] {
+        for theme in DesktopTheme::ALL {
             let grok_c = crate::appearance::provider_colors("grok", colors(theme));
             let s0 = model_slot_color(0, grok_c);
             let s1 = model_slot_color(1, grok_c);

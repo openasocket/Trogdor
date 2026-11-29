@@ -226,6 +226,8 @@ pub struct Account {
     pub quota_status: String,
     #[serde(default)]
     pub quota_summary: Option<String>,
+    #[serde(default)]
+    pub quota_checked_at: i64,
     pub metrics: Metrics,
     pub coverage: String,
     #[serde(skip)]

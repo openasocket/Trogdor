@@ -1,11 +1,11 @@
 //! Ephemeral, zero-inference, isolated provider CLI quota probes.
 //!
-//! Invoked ONLY on explicit single-account manual checks ("Check quota now") when
-//! in-process HTTPS quota reads fail (for example, macOS Keychain ACL restriction on
-//! another binary's entry or an expired short-lived OAuth access token on an inactive
-//! standby account). Uses an explicit minimal environment allowlist, process-group
-//! termination on Unix, bounded stdout, hard timeouts, and an ephemeral `0o700` empty
-//! working directory deleted on drop.
+//! Invoked ONLY in Phase 2 (`CLI_PROBES(2) -> PROBES(4)`) when `allow_cli_fallback` is enabled
+//! (never during `--capture`) and in-process HTTPS fails with a typed `FallbackEligible` error
+//! (`KeychainLocked` or HTTP `401`/`403` on an expired OAuth access token), gated by a 15-minute
+//! non-forced retry backoff (`CLI_RETRY_BACKOFF_SECS`). Uses an explicit minimal environment
+//! allowlist, process-group termination on Unix, bounded stdout, hard timeouts, and an ephemeral
+//! `0o700` empty working directory deleted on drop.
 use super::*;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};

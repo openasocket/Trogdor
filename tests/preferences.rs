@@ -383,3 +383,73 @@ fn chart_preferences_migrate_persist_per_screen_and_reject_hostile_fields() {
         assert!(store.desktop_preferences().is_err());
     }
 }
+
+#[test]
+fn standby_quota_interval_migrates_persists_and_enforces_bounds() {
+    use trogdor::model::{DEFAULT_STANDBY_QUOTA_SECS, MIN_STANDBY_QUOTA_SECS};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+        [r#"{"theme":"graphite","motion":true}"#],
+    )
+    .unwrap();
+    let mut prefs = store.desktop_preferences().unwrap();
+    assert_eq!(prefs.standby_quota_secs, DEFAULT_STANDBY_QUOTA_SECS);
+    // Default omits key to keep JSON compact.
+    assert!(
+        !serde_json::to_string(&prefs)
+            .unwrap()
+            .contains("standby_quota_secs")
+    );
+
+    for valid in [
+        MIN_STANDBY_QUOTA_SECS,
+        3_600,
+        21_600,
+        DEFAULT_STANDBY_QUOTA_SECS,
+    ] {
+        prefs.standby_quota_secs = valid;
+        store.save_desktop_preferences(&prefs).unwrap();
+        assert_eq!(
+            Store::open(dir.path())
+                .unwrap()
+                .desktop_preferences()
+                .unwrap()
+                .standby_quota_secs,
+            valid
+        );
+    }
+
+    for invalid in [0, 899, 86_401, u64::MAX] {
+        prefs.standby_quota_secs = invalid;
+        assert!(store.save_desktop_preferences(&prefs).is_err());
+    }
+    db.execute(
+        "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+        [r#"{"theme":"graphite","motion":true,"standby_quota_secs":60}"#],
+    )
+    .unwrap();
+    assert!(store.desktop_preferences().is_err());
+
+    // Dre-Synth & Pedurple ("purdurple" alias) persist cleanly.
+    db.execute(
+        "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+        [r#"{"theme":"purdurple","motion":true}"#],
+    )
+    .unwrap();
+    assert_eq!(
+        store.desktop_preferences().unwrap().theme,
+        DesktopTheme::Pedurple
+    );
+    db.execute(
+        "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+        [r#"{"theme":"dre-synth","motion":true}"#],
+    )
+    .unwrap();
+    assert_eq!(
+        store.desktop_preferences().unwrap().theme,
+        DesktopTheme::DreSynth
+    );
+}

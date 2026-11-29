@@ -154,7 +154,15 @@ enum Message {
     ),
     OpenRouterLoaded(trogdor::openrouter::Overview),
     QuotasLoaded(bool, Result<trogdor::crew::Snapshot, String>),
+    StandbyQuotasLoaded(
+        Box<(
+            Option<trogdor::crew::Snapshot>,
+            Option<trogdor::crew::Snapshot>,
+        )>,
+    ),
     CheckAccountQuota(bool, String),
+    CheckStandbyQuotas,
+    StandbyQuotaInterval(u64),
     OpenRouterModelSelected(accounts::ModelChoice),
     AccountTab(accounts::Detail),
     RemoveAccount(String),
@@ -322,6 +330,7 @@ struct App {
     fire_preview_stage: Option<usize>,
     settings_tab: settings::SettingsTab,
     refresh: refresh::Settings,
+    standby_quota_secs: u64,
     refresh_provider: String,
     refresh_usage: String,
     refresh_quota: String,
@@ -747,6 +756,7 @@ impl App {
             refresh_usage: preferences.refresh.get("claude").usage_secs.to_string(),
             refresh_quota: preferences.refresh.get("claude").quota_secs.to_string(),
             refresh: preferences.refresh.clone(),
+            standby_quota_secs: preferences.standby_quota_secs,
             quota_polling: false,
             native_quotas: None,
             private_quotas: None,
@@ -1049,6 +1059,7 @@ impl App {
                 &message,
                 Message::InventoryLoaded(_, _, _)
                     | Message::QuotasLoaded(_, _)
+                    | Message::StandbyQuotasLoaded(_)
                     | Message::OpenRouterLoaded(_)
                     | Message::RoutingChanged(_)
                     | Message::CrewAvailability(_)
@@ -1171,8 +1182,33 @@ impl App {
                     Err(error) => self.error = Some(error),
                 }
             }
+            Message::StandbyQuotasLoaded(loaded) => {
+                self.quota_polling = false;
+                let (crew_quotas, private_quotas) = *loaded;
+                if let Some(quotas) = crew_quotas {
+                    self.apply_quotas(true, &quotas);
+                    self.native_quotas = Some(quotas);
+                }
+                if let Some(quotas) = private_quotas {
+                    self.apply_quotas(false, &quotas);
+                    self.private_quotas = Some(quotas);
+                }
+            }
             Message::CheckAccountQuota(crew_owner, key) => {
                 return self.load_account_quota(crew_owner, key);
+            }
+            Message::CheckStandbyQuotas => {
+                return self.load_standby_quotas();
+            }
+            Message::StandbyQuotaInterval(secs) => {
+                if trogdor::model::validate_standby_quota_secs(secs).is_ok() {
+                    self.standby_quota_secs = secs;
+                    self.notice = Some(format!(
+                        "Standby account checks set to every {}.",
+                        monitoring::standby_cadence_label(secs)
+                    ));
+                    return self.persist_preferences();
+                }
             }
             Message::OpenRouterLoaded(s) => {
                 self.openrouter_polling = false;
@@ -3250,6 +3286,7 @@ impl App {
             menu_bar: self.menu_bar_enabled,
             burnination_splash: self.burnination_splash,
             refresh: self.refresh.clone(),
+            standby_quota_secs: self.standby_quota_secs,
             charts: self.charts,
         };
         Task::perform(

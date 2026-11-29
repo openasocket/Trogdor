@@ -1,6 +1,7 @@
-//! Trogdor-owned quota readers. Background monitoring uses in-process HTTPS only;
-//! explicit manual checks may fall back to ephemeral, zero-inference isolated CLI probes
-//! when Keychain ACLs block direct reads or inactive OAuth access tokens expire.
+//! Trogdor-owned quota readers. Background and manual checks run fast in-process HTTPS first
+//! (`PROBES(4)`), and when `allow_cli_fallback` is enabled, typed Keychain-locked or HTTP 401/403
+//! failures run a bounded Phase-2 isolated zero-inference CLI fallback (`CLI_PROBES(2)`) with a
+//! 15-minute non-forced retry backoff.
 mod http;
 mod isolated;
 mod other;
@@ -29,6 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static CLI_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 const MAX_BYTES: usize = 256 * 1024;
 pub const SOURCE: &str = "Trogdor · direct quota API";
 pub const SOURCE_CLI: &str = "Trogdor · isolated CLI quota probe";
@@ -37,13 +39,17 @@ pub fn is_trogdor_source(source: &str) -> bool {
     source == SOURCE || source == SOURCE_CLI
 }
 
-/// Inactive standby accounts are checked once per day so users can see overage readiness
-/// without aggressive background polling. Stale daily readings still cannot authorize
-/// automatic routing without a fresh check.
-pub const INACTIVE_QUOTA_SECS: u64 = 86_400;
+/// Inactive standby accounts default to a once-per-day check cadence so users can see
+/// overage readiness without aggressive background polling. Standby readings still cannot
+/// authorize automatic routing without a fresh check.
+pub const INACTIVE_QUOTA_SECS: u64 = crate::model::DEFAULT_STANDBY_QUOTA_SECS;
 
-/// Serializable snapshot of a direct quota probe stored in SQLite so daily standby
-/// cadences survive app restarts without fabricating fresh observation timestamps.
+/// Minimum cooldown between automatic (non-forced) CLI fallback retries for an account whose
+/// prior CLI fallback failed, preventing 45s retry storms on Keychain-locked profiles.
+pub const CLI_RETRY_BACKOFF_SECS: u64 = 900;
+
+/// Serializable snapshot of a direct quota probe stored in SQLite so standby cadences
+/// survive app restarts without fabricating fresh observation timestamps.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PersistedQuota {
     pub root: PathBuf,
@@ -54,10 +60,12 @@ pub struct PersistedQuota {
     pub error: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub cli_attempted_at_ms: i64,
 }
 
 /// Active accounts use the configured per-provider cadence; inactive standby accounts
-/// fall back to the daily check cadence unless explicitly refreshed.
+/// fall back to the configured standby check cadence unless explicitly refreshed.
 pub fn is_active_account(account: &crate::crew::Account, now: i64) -> bool {
     account.active
         || account.active_sessions > 0
@@ -66,17 +74,37 @@ pub fn is_active_account(account: &crate::crew::Account, now: i64) -> bool {
             && account.metrics.velocity > 0.0)
 }
 
-pub fn interval_secs(
+pub fn interval_secs_with_standby(
     account: &crate::crew::Account,
     settings: &crate::refresh::Settings,
+    standby_quota_secs: u64,
     now: i64,
 ) -> u64 {
     let base = settings.get(&account.harness).quota_secs;
     if is_active_account(account, now) {
         base
     } else {
-        base.max(INACTIVE_QUOTA_SECS)
+        let standby = standby_quota_secs.clamp(
+            crate::model::MIN_STANDBY_QUOTA_SECS,
+            crate::model::MAX_STANDBY_QUOTA_SECS,
+        );
+        base.max(standby)
     }
+}
+
+pub fn interval_secs(
+    account: &crate::crew::Account,
+    settings: &crate::refresh::Settings,
+    now: i64,
+) -> u64 {
+    interval_secs_with_standby(account, settings, INACTIVE_QUOTA_SECS, now)
+}
+
+/// True when any confirmed provider window reports a reset timestamp at or before `now`.
+pub fn has_elapsed_reset(limits: &[crate::usage::Limit], now: i64) -> bool {
+    limits
+        .iter()
+        .any(|l| !l.local_budget && !l.unconfirmed && l.reset_at.is_some_and(|r| r <= now))
 }
 #[derive(Clone, Debug, Default)]
 pub struct Probe {
@@ -90,10 +118,37 @@ fn label(s: &str) -> Result<String> {
     );
     Ok(s.into())
 }
+const MAX_REASONABLE_TIMESTAMP_MS: i64 = 32_503_680_000_000; // year 3000 UTC
+
+pub(super) fn parse_timestamp_ms(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => {
+            let raw = n.as_i64().or_else(|| {
+                let f = n.as_f64()?;
+                (f.is_finite() && f >= 0.0 && f <= MAX_REASONABLE_TIMESTAMP_MS as f64)
+                    .then_some(f as i64)
+            })?;
+            let ms = if raw <= 0 {
+                return None;
+            } else if raw >= 100_000_000_000 {
+                raw
+            } else if raw >= 1_000_000_000 {
+                raw.checked_mul(1_000)?
+            } else {
+                return None;
+            };
+            (ms > 86_400_000 && ms <= MAX_REASONABLE_TIMESTAMP_MS).then_some(ms)
+        }
+        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s.trim())
+            .ok()
+            .map(|dt| dt.timestamp_millis())
+            .filter(|&ms| ms > 86_400_000 && ms <= MAX_REASONABLE_TIMESTAMP_MS),
+        _ => None,
+    }
+}
+
 fn reset(s: Option<&str>) -> Option<i64> {
-    s.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.timestamp_millis())
-        .filter(|t| *t > 86_400_000)
+    s.and_then(|s| parse_timestamp_ms(&Value::String(s.to_string())))
 }
 fn push(
     windows: &mut Vec<QuotaWindow>,
@@ -247,12 +302,11 @@ fn sanitize_error(err: &anyhow::Error) -> String {
     }
 }
 
-async fn probe_with_fallback_checked(
+async fn probe_http_checked(
     provider: Provider,
     config: &Path,
     expected_root: Option<&Path>,
     native: bool,
-    allow_cli_fallback: bool,
 ) -> Result<(Probe, &'static str)> {
     let _permit = PROBES.acquire().await?;
     let concrete = config.canonicalize()?;
@@ -262,39 +316,82 @@ async fn probe_with_fallback_checked(
             "Account alias changed before quota read."
         );
     }
-    match http::probe(provider, &concrete, native).await {
-        Ok(result) => {
+    let res = http::probe(provider, &concrete, native).await;
+    ensure!(
+        config.canonicalize()? == concrete,
+        "Account alias changed during quota read."
+    );
+    res.map(|p| (p, SOURCE))
+}
+
+async fn probe_cli_checked(
+    provider: Provider,
+    config: &Path,
+    expected_root: Option<&Path>,
+    native: bool,
+) -> Result<(Probe, &'static str)> {
+    // Strict lock order: CLI_PROBES -> PROBES so waiting CLI fallbacks never hold PROBES idle.
+    let _cli_permit = CLI_PROBES.acquire().await?;
+    let _permit = PROBES.acquire().await?;
+    let concrete = config.canonicalize()?;
+    if let Some(expected) = expected_root {
+        ensure!(
+            concrete == expected,
+            "Account alias changed before quota read."
+        );
+    }
+    let cli_res = isolated::probe(provider, &concrete, native).await;
+    ensure!(
+        config.canonicalize()? == concrete,
+        "Account alias changed during quota read."
+    );
+    cli_res.map(|p| (p, SOURCE_CLI))
+}
+
+async fn probe_with_fallback_checked(
+    provider: Provider,
+    config: &Path,
+    expected_root: Option<&Path>,
+    native: bool,
+    allow_cli_fallback: bool,
+) -> Result<(Probe, &'static str)> {
+    let concrete = {
+        let _permit = PROBES.acquire().await?;
+        let concrete = config.canonicalize()?;
+        if let Some(expected) = expected_root {
             ensure!(
-                config.canonicalize()? == concrete,
-                "Account alias changed during quota read."
+                concrete == expected,
+                "Account alias changed before quota read."
             );
-            Ok((result, SOURCE))
         }
-        Err(_) if allow_cli_fallback => {
-            let cli_res = isolated::probe(provider, &concrete, native).await;
-            ensure!(
-                config.canonicalize()? == concrete,
-                "Account alias changed during quota read."
-            );
-            match cli_res {
-                Ok(result) => Ok((result, SOURCE_CLI)),
-                Err(cli_err) => Err(cli_err),
+        match http::probe(provider, &concrete, native).await {
+            Ok(result) => {
+                ensure!(
+                    config.canonicalize()? == concrete,
+                    "Account alias changed during quota read."
+                );
+                return Ok((result, SOURCE));
+            }
+            Err(http_err) if allow_cli_fallback && http::is_fallback_eligible(&http_err) => {
+                // Drop PROBES before acquiring CLI_PROBES -> PROBES to preserve strict lock order.
+                concrete
+            }
+            Err(http_err) => {
+                ensure!(
+                    config.canonicalize()? == concrete,
+                    "Account alias changed during quota read."
+                );
+                return Err(http_err);
             }
         }
-        Err(http_err) => {
-            ensure!(
-                config.canonicalize()? == concrete,
-                "Account alias changed during quota read."
-            );
-            Err(http_err)
-        }
-    }
+    };
+    probe_cli_checked(provider, config, Some(&concrete), native).await
 }
 
 /// Read only the selected concrete account. Background monitoring (`allow_cli_fallback = false`)
-/// uses strictly in-process HTTPS. Explicit manual single-account checks (`allow_cli_fallback = true`)
-/// try in-process HTTPS first and fall back to an ephemeral, zero-inference isolated CLI probe when
-/// Keychain ACLs block direct reads or short-lived OAuth access tokens on inactive accounts expire.
+/// uses strictly in-process HTTPS. When `allow_cli_fallback = true`, in-process HTTPS runs first
+/// and only typed Keychain-locked or HTTP 401/403 failures fall back to an ephemeral,
+/// zero-inference isolated CLI probe bounded by `CLI_PROBES`.
 pub async fn probe_with_fallback(
     provider: Provider,
     config: &Path,
@@ -319,15 +416,28 @@ struct Cached {
     confirmed: bool,
     error: Option<String>,
     source: &'static str,
+    cli_attempted_at_ms: i64,
 }
 impl Cached {
+    #[cfg(test)]
     fn update(
         root: PathBuf,
         prior: Option<Self>,
         result: Result<(Probe, &'static str)>,
         now: i64,
     ) -> Self {
+        Self::update_with_cli(root, prior, result, now, false)
+    }
+
+    fn update_with_cli(
+        root: PathBuf,
+        prior: Option<Self>,
+        result: Result<(Probe, &'static str)>,
+        now: i64,
+        cli_attempted: bool,
+    ) -> Self {
         let prior = prior.filter(|old| old.root == root);
+        let prior_cli_at = prior.as_ref().map_or(0, |old| old.cli_attempted_at_ms);
         let error = result.as_ref().err().map(sanitize_error);
         let (limits, plan, confirmed, source) = match result {
             Ok((probe, src)) => (
@@ -357,20 +467,30 @@ impl Cached {
                 (limits, plan, false, src)
             }
         };
+        let max_observed = limits.iter().map(|l| l.observed_at).max().unwrap_or(0);
+        let checked_at_ms = now.max(max_observed);
+        let cli_attempted_at_ms = if cli_attempted {
+            checked_at_ms
+        } else {
+            prior_cli_at.clamp(0, checked_at_ms)
+        };
         Self {
             root,
             checked: Some(Instant::now()),
-            checked_at_ms: now,
+            checked_at_ms,
             limits,
             plan,
             confirmed,
             error,
             source,
+            cli_attempted_at_ms,
         }
     }
 
     fn from_persisted(p: PersistedQuota) -> Option<Self> {
         if p.checked_at_ms <= 0
+            || p.cli_attempted_at_ms < 0
+            || p.cli_attempted_at_ms > p.checked_at_ms
             || !p.root.is_absolute()
             || (p.confirmed && p.limits.is_empty())
             || p.limits.len() > 16
@@ -417,6 +537,7 @@ impl Cached {
             confirmed: p.confirmed,
             error: p.error,
             source,
+            cli_attempted_at_ms: p.cli_attempted_at_ms,
         })
     }
 
@@ -429,6 +550,7 @@ impl Cached {
             confirmed: self.confirmed,
             error: self.error.clone(),
             source: Some(self.source.into()),
+            cli_attempted_at_ms: self.cli_attempted_at_ms,
         }
     }
 
@@ -443,6 +565,15 @@ impl Cached {
                 && self.checked_at_ms <= now
                 && now.saturating_sub(self.checked_at_ms) < interval_ms
         }
+    }
+
+    fn within_cli_backoff(&self, now: i64) -> bool {
+        let backoff_ms = i64::try_from(CLI_RETRY_BACKOFF_SECS)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000);
+        self.cli_attempted_at_ms > 0
+            && self.cli_attempted_at_ms <= now
+            && now.saturating_sub(self.cli_attempted_at_ms) < backoff_ms
     }
 }
 fn is_strict_descendant(path: &Path, container: &Path) -> bool {
@@ -482,12 +613,35 @@ fn cache_key(is_private: bool, account_key: &str) -> String {
         account_key.to_string()
     }
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum RefreshFilter<'a> {
+    #[default]
+    All,
+    OnlyKey(&'a str),
+    StandbyOrUnconfirmed,
+}
+
+#[derive(Clone, Copy)]
 pub struct RefreshOptions<'a> {
     pub store_root: Option<&'a Path>,
     pub force: bool,
     pub allow_cli_fallback: bool,
     pub only_key: Option<&'a str>,
+    pub filter: RefreshFilter<'a>,
+    pub standby_quota_secs: u64,
+}
+
+impl Default for RefreshOptions<'_> {
+    fn default() -> Self {
+        Self {
+            store_root: None,
+            force: false,
+            allow_cli_fallback: false,
+            only_key: None,
+            filter: RefreshFilter::All,
+            standby_quota_secs: INACTIVE_QUOTA_SECS,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -568,14 +722,29 @@ impl Collector {
             .store_root
             .map(|r| r.join("profiles"))
             .and_then(|p| p.canonicalize().ok());
-        // CLI subprocess fallback is strictly limited to explicit single-account checks.
-        let cli_fallback = opts.allow_cli_fallback && opts.only_key.is_some();
-        let mut jobs = tokio::task::JoinSet::new();
+        let effective_filter = match opts.only_key {
+            Some(key) => RefreshFilter::OnlyKey(key),
+            None => opts.filter,
+        };
+        let mut http_jobs = tokio::task::JoinSet::new();
         for account in snapshot.accounts.iter().take(200) {
-            if let Some(target) = opts.only_key
-                && account.key != target
-            {
-                continue;
+            let ckey = cache_key(is_private, &account.key);
+            match effective_filter {
+                RefreshFilter::All => {}
+                RefreshFilter::OnlyKey(target) => {
+                    if account.key != target {
+                        continue;
+                    }
+                }
+                RefreshFilter::StandbyOrUnconfirmed => {
+                    let needs_check = !is_active_account(account, now)
+                        || self.cache.get(&ckey).is_none_or(|c| {
+                            !c.confirmed || c.limits.is_empty() || has_elapsed_reset(&c.limits, now)
+                        });
+                    if !needs_check {
+                        continue;
+                    }
+                }
             }
             let harness = account.harness.as_str();
             let Ok(root) = account.root.canonicalize() else {
@@ -584,17 +753,37 @@ impl Collector {
             if !allowed_root(&home_canon, store_profiles_canon.as_deref(), harness, &root) {
                 continue;
             }
-            let ckey = cache_key(is_private, &account.key);
             let base_interval = settings.get(harness).quota_secs;
-            let interval = interval_secs(account, settings, now);
+            let interval =
+                interval_secs_with_standby(account, settings, opts.standby_quota_secs, now);
             if self.cache.get(&ckey).is_some_and(|cached| {
-                // Failed probes use the base retry interval instead of blocking for 24h.
-                let effective = if cached.confirmed {
+                if opts.force || cached.root != root {
+                    return false;
+                }
+                // After a failed CLI fallback, skip re-probing and idle SQLite writes for the
+                // full 15-minute backoff window while preserving the CLI failure message.
+                if !cached.confirmed && cached.within_cli_backoff(now) {
+                    return true;
+                }
+                // Trigger an immediate recheck once when a confirmed reset boundary passes,
+                // but if we already checked at/after that reset_at, throttle via base_interval.
+                let unchecked_elapsed_reset = cached.confirmed
+                    && cached.limits.iter().any(|l| {
+                        !l.local_budget
+                            && !l.unconfirmed
+                            && l.reset_at
+                                .is_some_and(|r| r <= now && cached.checked_at_ms < r)
+                    });
+                if unchecked_elapsed_reset {
+                    return false;
+                }
+                // Failed probes or lagging elapsed resets use base_interval instead of 24h.
+                let effective = if cached.confirmed && !has_elapsed_reset(&cached.limits, now) {
                     interval
                 } else {
                     base_interval
                 };
-                !opts.force && cached.root == root && cached.within_interval(effective, now)
+                cached.within_interval(effective, now)
             }) {
                 continue;
             }
@@ -602,16 +791,9 @@ impl Collector {
                 !is_private && (account.id == "local" || account.id == format!("{harness}-local"));
             let requested = account.root.clone();
             let harness = harness.to_string();
-            jobs.spawn(async move {
+            http_jobs.spawn(async move {
                 let result = if let Ok(provider) = harness.parse::<Provider>() {
-                    probe_with_fallback_checked(
-                        provider,
-                        &requested,
-                        Some(&root),
-                        native,
-                        cli_fallback,
-                    )
-                    .await
+                    probe_http_checked(provider, &requested, Some(&root), native).await
                 } else {
                     let res = other::probe(&harness, &root).await.map(|p| (p, SOURCE));
                     if requested.canonicalize().ok().as_deref() != Some(root.as_path()) {
@@ -620,18 +802,83 @@ impl Collector {
                         res
                     }
                 };
-                (ckey, root, result)
+                (ckey, root, requested, native, harness, result)
             });
         }
+
+        // Phase 1: Drain ALL fast HTTPS probes first so CLI subprocesses never starve HTTPS.
         let mut dirty = false;
-        while let Some(Ok((ckey, root, result))) = jobs.join_next().await {
+        let mut cli_queue: Vec<(String, PathBuf, PathBuf, bool, Provider)> = Vec::new();
+        while let Some(joined) = http_jobs.join_next().await {
+            let Ok((ckey, root, requested, native, harness, result)) = joined else {
+                continue;
+            };
+            match result {
+                Ok(ok) => {
+                    let prior = self.cache.remove(&ckey);
+                    self.cache.insert(
+                        ckey,
+                        Cached::update_with_cli(root, prior, Ok(ok), now, false),
+                    );
+                    dirty = true;
+                }
+                Err(http_err) => {
+                    let provider_opt = harness.parse::<Provider>().ok();
+                    let in_cli_backoff = !opts.force
+                        && self
+                            .cache
+                            .get(&ckey)
+                            .is_some_and(|c| c.root == root && c.within_cli_backoff(now));
+                    let eligible = opts.allow_cli_fallback
+                        && !in_cli_backoff
+                        && http::is_fallback_eligible(&http_err)
+                        && provider_opt.is_some_and(|p| profiles::executable(p).is_ok());
+                    let preserve_cli_confirmed = in_cli_backoff
+                        && http::is_fallback_eligible(&http_err)
+                        && self.cache.get(&ckey).is_some_and(|c| {
+                            c.root == root && c.confirmed && c.source == SOURCE_CLI
+                        });
+                    if let (true, Some(provider)) = (eligible, provider_opt) {
+                        cli_queue.push((ckey, root, requested, native, provider));
+                    } else if preserve_cli_confirmed {
+                        if let Some(c) = self.cache.get_mut(&ckey) {
+                            c.checked = Some(Instant::now());
+                        }
+                    } else {
+                        let prior = self.cache.remove(&ckey);
+                        self.cache.insert(
+                            ckey,
+                            Cached::update_with_cli(root, prior, Err(http_err), now, false),
+                        );
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Spawn bounded isolated CLI fallbacks only after Phase 1 HTTPS completes
+        // (`CLI_PROBES(2) -> PROBES(4)`).
+        let mut cli_jobs = tokio::task::JoinSet::new();
+        for (ckey, root, requested, native, provider) in cli_queue {
+            cli_jobs.spawn(async move {
+                let res = probe_cli_checked(provider, &requested, Some(&root), native).await;
+                (ckey, root, res)
+            });
+        }
+        while let Some(joined) = cli_jobs.join_next().await {
+            let Ok((ckey, root, result)) = joined else {
+                continue;
+            };
+            let cli_now = crate::now_ms();
             let prior = self.cache.remove(&ckey);
-            self.cache
-                .insert(ckey, Cached::update(root, prior, result, now));
+            self.cache.insert(
+                ckey,
+                Cached::update_with_cli(root, prior, result, cli_now, true),
+            );
             dirty = true;
         }
 
-        if opts.only_key.is_none() {
+        if matches!(effective_filter, RefreshFilter::All) {
             let before = self.cache.len();
             self.cache.retain(|key, _| {
                 if key.starts_with("private:") != is_private {
@@ -646,6 +893,7 @@ impl Collector {
                 dirty = true;
             }
         }
+        let proj_now = crate::now_ms();
         for a in &mut snapshot.accounts {
             let ckey = cache_key(is_private, &a.key);
             if let Some(cached) = self.cache.get(&ckey).filter(|c| {
@@ -674,10 +922,13 @@ impl Collector {
                 a.limits = cached.limits.clone();
                 a.plan_type = cached.plan.clone();
                 a.vendor_source = cached.source.into();
+                a.quota_checked_at = cached.checked_at_ms;
                 a.quota_status = if cached.confirmed && !cached.limits.is_empty() {
-                    if cached.limits.iter().all(|l| l.fresh(now)) {
+                    if cached.limits.iter().all(|l| l.fresh(proj_now)) {
                         "fresh".into()
-                    } else if !is_active_account(a, now) {
+                    } else if !is_active_account(a, proj_now)
+                        && !has_elapsed_reset(&cached.limits, proj_now)
+                    {
                         "standby_daily".into()
                     } else {
                         "stale".into()
@@ -898,6 +1149,7 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: SOURCE,
+                cli_attempted_at_ms: 0,
             },
         );
         store.save_quota_cache(&first.export_persisted()).unwrap();
@@ -969,6 +1221,7 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: None,
+                cli_attempted_at_ms: 0,
             })
             .is_none()
         );
@@ -982,6 +1235,7 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: None,
+                cli_attempted_at_ms: 0,
             })
             .is_none()
         );
@@ -995,6 +1249,7 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: None,
+                cli_attempted_at_ms: 0,
             })
             .is_none()
         );
@@ -1010,6 +1265,7 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: None,
+                cli_attempted_at_ms: 0,
             })
             .is_none()
         );
@@ -1023,6 +1279,7 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: None,
+                cli_attempted_at_ms: 0,
             })
             .is_none()
         );
@@ -1039,6 +1296,7 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: None,
+                cli_attempted_at_ms: 0,
             },
         );
         collector.load_persisted(entries);
@@ -1054,9 +1312,26 @@ mod tests {
                 confirmed: false,
                 error: Some("failed".into()),
                 source: Some(SOURCE.into()),
+                cli_attempted_at_ms: 0,
             })
             .is_none()
         );
+        // Reject poisoned cli_attempted_at_ms (> checked_at_ms or negative)
+        for bad_cli_ts in [-1, now] {
+            assert!(
+                Cached::from_persisted(PersistedQuota {
+                    root: abs.clone(),
+                    checked_at_ms: now - 10_000,
+                    limits: vec![valid_limit(now - 10_000)],
+                    plan: None,
+                    confirmed: true,
+                    error: None,
+                    source: Some(SOURCE.into()),
+                    cli_attempted_at_ms: bad_cli_ts,
+                })
+                .is_none()
+            );
+        }
 
         // Cached::update sanitizes multiline/oversized errors so persistence always survives restart.
         let noisy_err = anyhow::anyhow!(format!("line1\n\t{}\x07", "x".repeat(600)));
@@ -1103,6 +1378,7 @@ mod tests {
             confirmed: true,
             error: None,
             source,
+            cli_attempted_at_ms: 0,
         };
 
         let mut collector = Collector::default();
@@ -1193,5 +1469,314 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn grok_reset_timestamp_parsing_handles_allowlisted_formats_and_never_fabricates() {
+        let rfc = other::parse_grok(&json!({
+            "config": {
+                "creditUsagePercent": 12.5,
+                "resetAt": "2027-01-15T00:00:00Z"
+            },
+            "subscription_tier": "SuperGrok"
+        }))
+        .unwrap();
+        assert!(rfc.windows[0].resets_at_ms.is_some());
+        assert_eq!(rfc.plan.as_deref(), Some("SuperGrok"));
+
+        // Root-level epoch seconds fallback
+        let epoch_s = other::parse_grok(&json!({
+            "creditUsagePercent": 5.0,
+            "billing_cycle_end": 1_800_000_000
+        }))
+        .unwrap();
+        assert_eq!(epoch_s.windows[0].resets_at_ms, Some(1_800_000_000_000));
+
+        // Epoch ms inside config
+        let epoch_ms = other::parse_grok(&json!({
+            "config": {
+                "creditUsagePercent": 1.0,
+                "periodEnd": 1_800_000_000_000i64
+            }
+        }))
+        .unwrap();
+        assert_eq!(epoch_ms.windows[0].resets_at_ms, Some(1_800_000_000_000));
+
+        // Absent or hostile values stay None (never fabricated)
+        for bad in [
+            json!({"creditUsagePercent": 1.0}),
+            json!({"creditUsagePercent": 1.0, "resetAt": "1970-01-01T00:00:00Z"}),
+            json!({"creditUsagePercent": 1.0, "resetAt": 42}),
+            json!({"creditUsagePercent": 1.0, "resetAt": 99_999_999_999_999i64}),
+            json!({"creditUsagePercent": 1.0, "resetAt": "not-a-date"}),
+        ] {
+            let parsed = other::parse_grok(&bad).unwrap();
+            assert_eq!(parsed.windows[0].resets_at_ms, None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn standby_interval_and_fallback_eligibility_are_strictly_bounded() {
+        let now = crate::now_ms();
+        let settings = crate::refresh::Settings::default();
+        let mut standby_acc = crate::crew::Account {
+            harness: "claude".into(),
+            active: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            interval_secs_with_standby(&standby_acc, &settings, 900, now),
+            900
+        );
+        assert_eq!(
+            interval_secs_with_standby(&standby_acc, &settings, 3_600, now),
+            3_600
+        );
+        // Out-of-range values clamp safely into 15m..=24h
+        assert_eq!(
+            interval_secs_with_standby(&standby_acc, &settings, 10, now),
+            crate::model::MIN_STANDBY_QUOTA_SECS
+        );
+        assert_eq!(
+            interval_secs_with_standby(&standby_acc, &settings, 999_999, now),
+            crate::model::MAX_STANDBY_QUOTA_SECS
+        );
+        standby_acc.active = true;
+        assert_eq!(
+            interval_secs_with_standby(&standby_acc, &settings, 3_600, now),
+            settings.get("claude").quota_secs
+        );
+
+        // Typed FallbackEligible accepts only KeychainLocked and TokenUnauthorized(401/403).
+        assert!(http::is_fallback_eligible(&anyhow::Error::new(
+            http::FallbackEligible::KeychainLocked("locked".into())
+        )));
+        assert!(http::is_fallback_eligible(&anyhow::Error::new(
+            http::FallbackEligible::TokenUnauthorized { status: 401 }
+        )));
+        assert!(!http::is_fallback_eligible(&anyhow::anyhow!(
+            "Provider quota unavailable (HTTP 429)."
+        )));
+        assert!(!http::is_fallback_eligible(&anyhow::anyhow!(
+            "Provider quota unavailable (HTTP 500)."
+        )));
+    }
+
+    #[tokio::test]
+    async fn elapsed_reset_degrades_standby_and_standby_filter_preserves_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let active_root = home.join(".codex-active");
+        let standby_root = home.join(".codex-standby");
+        std::fs::create_dir(&active_root).unwrap();
+        std::fs::create_dir(&standby_root).unwrap();
+        let now = crate::now_ms();
+        let four_hours_ago = now - 4 * 3_600 * 1_000;
+
+        let mut collector = Collector::default();
+        // Active account with fresh quota
+        collector.cache.insert(
+            "codex:active".into(),
+            Cached {
+                root: active_root.clone(),
+                checked: Some(Instant::now()),
+                checked_at_ms: now - 5_000,
+                limits: vec![crate::usage::Limit {
+                    label: "Weekly".into(),
+                    used_pct: 18.0,
+                    reset_at: Some(now + 86_400_000),
+                    observed_at: now - 5_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                plan: None,
+                confirmed: true,
+                error: None,
+                source: SOURCE,
+                cli_attempted_at_ms: 0,
+            },
+        );
+        // Standby account whose reset_at has already elapsed (past now)
+        collector.cache.insert(
+            "codex:standby".into(),
+            Cached {
+                root: standby_root.clone(),
+                checked: None,
+                checked_at_ms: four_hours_ago,
+                limits: vec![crate::usage::Limit {
+                    label: "Weekly".into(),
+                    used_pct: 55.0,
+                    reset_at: Some(now - 60_000),
+                    observed_at: four_hours_ago,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                plan: None,
+                confirmed: true,
+                error: None,
+                source: SOURCE,
+                cli_attempted_at_ms: 0,
+            },
+        );
+        assert!(has_elapsed_reset(
+            &collector.cache["codex:standby"].limits,
+            now
+        ));
+
+        // Running StandbyOrUnconfirmed with only standby in snapshot must NOT evict codex:active.
+        let mut snap = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "codex:standby".into(),
+                id: "standby".into(),
+                harness: "codex".into(),
+                active: false,
+                root: standby_root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default();
+        let dirty = collector
+            .refresh_with_options(
+                &mut snap,
+                &home,
+                &settings,
+                RefreshOptions {
+                    filter: RefreshFilter::StandbyOrUnconfirmed,
+                    standby_quota_secs: 86_400,
+                    ..Default::default()
+                },
+            )
+            .await;
+        // Elapsed reset triggered a recheck (which fails with no creds in temp dir), marking dirty=true
+        // and preserving codex:active in cache.
+        assert!(dirty);
+        assert!(collector.cache.contains_key("codex:active"));
+        assert!(snap.accounts[0].quota_checked_at >= now);
+        assert!(snap.accounts[0].quota_status.starts_with("stale"));
+
+        // Second poll right away MUST NOT re-probe or mark dirty (zero 5s poll storm!).
+        let dirty_second = collector
+            .refresh_with_options(
+                &mut snap,
+                &home,
+                &settings,
+                RefreshOptions {
+                    filter: RefreshFilter::StandbyOrUnconfirmed,
+                    standby_quota_secs: 86_400,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!dirty_second);
+    }
+
+    #[tokio::test]
+    async fn lagging_elapsed_reset_and_cli_backoff_prevent_idle_storms_and_handle_clock_skew() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let lag_root = home.join(".codex-lag");
+        let cli_root = home.join(".claude-locked");
+        std::fs::create_dir(&lag_root).unwrap();
+        std::fs::create_dir(&cli_root).unwrap();
+        let now = crate::now_ms();
+
+        let mut collector = Collector::default();
+        // Confirmed entry just checked at `now`, whose provider reset_at still lags `now`.
+        collector.cache.insert(
+            "codex:lag".into(),
+            Cached {
+                root: lag_root.clone(),
+                checked: Some(Instant::now()),
+                checked_at_ms: now,
+                limits: vec![crate::usage::Limit {
+                    label: "Weekly".into(),
+                    used_pct: 10.0,
+                    reset_at: Some(now - 5_000),
+                    observed_at: now,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                plan: None,
+                confirmed: true,
+                error: None,
+                source: SOURCE,
+                cli_attempted_at_ms: 0,
+            },
+        );
+        // Failed CLI fallback within 900s CLI_RETRY_BACKOFF_SECS window, even though checked >45s ago.
+        collector.cache.insert(
+            "claude:locked".into(),
+            Cached {
+                root: cli_root.clone(),
+                checked: Some(Instant::now() - Duration::from_secs(120)),
+                checked_at_ms: now - 120_000,
+                limits: vec![],
+                plan: None,
+                confirmed: false,
+                error: Some("Isolated CLI probe timed out.".into()),
+                source: SOURCE_CLI,
+                cli_attempted_at_ms: now - 120_000,
+            },
+        );
+
+        let mut snap = crate::crew::Snapshot {
+            accounts: vec![
+                crate::crew::Account {
+                    key: "codex:lag".into(),
+                    id: "lag".into(),
+                    harness: "codex".into(),
+                    active: false,
+                    root: lag_root,
+                    ..Default::default()
+                },
+                crate::crew::Account {
+                    key: "claude:locked".into(),
+                    id: "locked".into(),
+                    harness: "claude".into(),
+                    active: false,
+                    root: cli_root.clone(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default(); // base_interval = 45s
+        let dirty = collector
+            .refresh_with_options(
+                &mut snap,
+                &home,
+                &settings,
+                RefreshOptions {
+                    allow_cli_fallback: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        // Neither lagging reset (checked at `now`) nor CLI-backed-off account may trigger probes/writes.
+        assert!(!dirty);
+        assert_eq!(
+            collector.cache["claude:locked"].error.as_deref(),
+            Some("Isolated CLI probe timed out.")
+        );
+
+        // Backward wall-clock jump (NTP step back) must still produce a valid PersistedQuota.
+        let first = Cached::update_with_cli(
+            cli_root.clone(),
+            None,
+            Err(anyhow::anyhow!("cli failed")),
+            20_000,
+            true,
+        );
+        let second = Cached::update_with_cli(
+            cli_root,
+            Some(first),
+            Err(anyhow::anyhow!("http failed")),
+            18_000,
+            false,
+        );
+        let persisted = second.to_persisted();
+        assert!(persisted.cli_attempted_at_ms <= persisted.checked_at_ms);
+        assert!(Cached::from_persisted(persisted).is_some());
     }
 }

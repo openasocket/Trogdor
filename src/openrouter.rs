@@ -178,7 +178,9 @@ fn assignment(line: &str, user: &str) -> Option<Assignment> {
     }
 }
 fn keychain(service: &str, account: &str) -> Result<Option<String>, String> {
-    crate::credentials::keychain(service, account).map(|v| v.map(|s| s.to_string()))
+    crate::credentials::keychain(service, account)
+        .map(|v| v.map(|s| s.to_string()))
+        .map_err(|e| e.to_string())
 }
 fn resolve(home: &Path) -> Result<Option<Credential>, String> {
     match std::env::var("OPENROUTER_API_KEY") {

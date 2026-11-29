@@ -132,25 +132,54 @@ impl App {
         if let Err(err) = &valid {
             controls = controls.push(text(err.clone()).size(12).color(c.negative));
         }
-        controls = controls.push(Space::new().height(Fill)).push(
-            row![
-                button(
-                    text("Save provider rates")
-                        .size(13)
-                        .font(appearance::font_semibold())
-                )
-                .padding([9, 14])
-                .style(primary)
-                .on_press_maybe(
-                    (valid.is_ok() && !self.preferences_saving).then_some(Message::SaveRefresh)
-                ),
-                button("Use defaults")
-                    .padding([9, 14])
-                    .style(secondary)
-                    .on_press(Message::ResetRefresh)
-            ]
-            .spacing(8),
+        let standby_switcher = appearance::chart_switcher(
+            trogdor::model::STANDBY_QUOTA_PRESETS,
+            self.standby_quota_secs,
+            Message::StandbyQuotaInterval,
+            c,
         );
+        controls = controls
+            .push(appearance::sub_card(
+                column![
+                    row![
+                        column![
+                            text("Standby account checks")
+                                .size(13)
+                                .font(appearance::font_semibold()),
+                            text("Inactive accounts · read-only overage readiness")
+                                .size(11)
+                                .color(c.muted),
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        standby_switcher,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(4),
+                c,
+            ))
+            .push(Space::new().height(Fill))
+            .push(
+                row![
+                    button(
+                        text("Save provider rates")
+                            .size(13)
+                            .font(appearance::font_semibold())
+                    )
+                    .padding([9, 14])
+                    .style(primary)
+                    .on_press_maybe(
+                        (valid.is_ok() && !self.preferences_saving).then_some(Message::SaveRefresh)
+                    ),
+                    button("Use defaults")
+                        .padding([9, 14])
+                        .style(secondary)
+                        .on_press(Message::ResetRefresh)
+                ]
+                .spacing(8),
+            );
 
         // Right panel: interactive all-9-providers schedule matrix (eliminates empty right void!)
         let mut matrix = column![
@@ -241,12 +270,15 @@ impl App {
             );
         }
 
+        let standby_cadence = monitoring::standby_cadence_label(self.standby_quota_secs);
         matrix = matrix.push(Space::new().height(Fill)).push(
             appearance::well_box(
                 text(if self.preferences_saving {
-                    "Saving preferences…"
+                    "Saving preferences…".into()
                 } else {
-                    "Active accounts use these intervals; inactive standby accounts run a daily read-only check for overage readiness."
+                    format!(
+                        "Active accounts use these intervals; inactive standby accounts check every {standby_cadence} (read-only) for overage readiness."
+                    )
                 })
                 .size(11)
                 .color(c.muted),
@@ -279,8 +311,8 @@ impl App {
     pub(super) fn settings_view(&self) -> Element<'_, Message> {
         let c = appearance::colors(self.theme);
 
-        // Theme visual swatch cards (clickable 1-click switching!)
-        let mut theme_swatches = row![].spacing(8);
+        // Theme visual swatch cards (5-up single-row 1-click switching!)
+        let mut theme_swatches = row![].spacing(6);
         for choice in DesktopTheme::ALL {
             let tc = appearance::colors(choice);
             let active = choice == self.theme;
@@ -308,7 +340,7 @@ impl App {
                 container(Space::new().width(Fill).height(8))
                     .width(Length::FillPortion(2))
                     .style(move |_| container::Style {
-                        background: Some(tc.accent.into()),
+                        background: Some(tc.primary_bg.into()),
                         border: Border {
                             radius: 3.into(),
                             ..Default::default()
@@ -316,13 +348,14 @@ impl App {
                         ..Default::default()
                     }),
             ]
-            .spacing(3);
+            .spacing(2);
             theme_swatches = theme_swatches.push(
                 button(
                     column![
                         swatch_bar,
                         text(choice.to_string())
-                            .size(12)
+                            .size(11)
+                            .wrapping(iced::widget::text::Wrapping::None)
                             .font(if active {
                                 appearance::font_semibold()
                             } else {
@@ -330,9 +363,9 @@ impl App {
                             })
                             .color(c.ink),
                     ]
-                    .spacing(6),
+                    .spacing(5),
                 )
-                .padding([8, 10])
+                .padding([7, 6])
                 .width(Length::FillPortion(1))
                 .style(move |_, status| {
                     let hovered = matches!(status, button::Status::Hovered);

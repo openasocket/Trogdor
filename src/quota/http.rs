@@ -4,6 +4,31 @@ use super::*;
 use base64::Engine;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Typed failure classes that are eligible for an isolated, zero-inference CLI fallback.
+/// Never wrap rate limits (429), 5xx, timeouts, network errors, symlink rejections, or
+/// missing credential files in this type.
+#[derive(Debug)]
+pub(super) enum FallbackEligible {
+    KeychainLocked(String),
+    TokenUnauthorized { status: u16 },
+}
+impl std::fmt::Display for FallbackEligible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::KeychainLocked(msg) => f.write_str(msg),
+            Self::TokenUnauthorized { status } => write!(
+                f,
+                "Provider quota unavailable (HTTP {status}). Open the native provider to refresh sign-in if needed."
+            ),
+        }
+    }
+}
+impl std::error::Error for FallbackEligible {}
+
+pub(super) fn is_fallback_eligible(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<FallbackEligible>().is_some()
+}
+
 pub(super) struct SecretJson(Value);
 impl Drop for SecretJson {
     fn drop(&mut self) {
@@ -40,7 +65,12 @@ pub(super) fn file(path: &Path) -> Result<SecretJson> {
 }
 fn saved(service: &str, account: &str) -> Result<Option<SecretJson>> {
     crate::credentials::keychain(service, account)
-        .map_err(anyhow::Error::msg)?
+        .map_err(|err| match err {
+            crate::credentials::KeychainError::Locked(msg) => {
+                anyhow::Error::new(FallbackEligible::KeychainLocked(msg))
+            }
+            crate::credentials::KeychainError::Invalid(msg) => anyhow::Error::msg(msg),
+        })?
         .map(|bytes| {
             if let Some(encoded) = bytes.strip_prefix("go-keyring-base64:") {
                 let decoded = Zeroizing::new(
@@ -81,11 +111,17 @@ pub(super) async fn response(request: reqwest::RequestBuilder) -> Result<Value> 
         .send()
         .await
         .context("Provider quota request failed.")?;
-    ensure!(
-        r.status().is_success(),
-        "Provider quota unavailable (HTTP {}). Open the native provider to refresh sign-in if needed.",
-        r.status().as_u16()
-    );
+    if !r.status().is_success() {
+        let status = r.status().as_u16();
+        if matches!(status, 401 | 403) {
+            return Err(anyhow::Error::new(FallbackEligible::TokenUnauthorized {
+                status,
+            }));
+        }
+        anyhow::bail!(
+            "Provider quota unavailable (HTTP {status}). Open the native provider to refresh sign-in if needed."
+        );
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = r.chunk().await? {
         ensure!(
@@ -112,33 +148,8 @@ pub struct CredentialMetadata {
     pub expires_at_ms: Option<i64>,
 }
 
-const MAX_REASONABLE_EXPIRY_MS: i64 = 32_503_680_000_000; // year 3000 UTC
-
 fn parse_expiry_value(v: &Value) -> Option<i64> {
-    match v {
-        Value::Number(n) => {
-            let raw = n.as_i64().or_else(|| {
-                let f = n.as_f64()?;
-                (f.is_finite() && f >= 0.0 && f <= MAX_REASONABLE_EXPIRY_MS as f64)
-                    .then_some(f as i64)
-            })?;
-            let ms = if raw <= 0 {
-                return None;
-            } else if raw >= 100_000_000_000 {
-                raw
-            } else if raw >= 1_000_000_000 {
-                raw.checked_mul(1_000)?
-            } else {
-                return None;
-            };
-            (ms <= MAX_REASONABLE_EXPIRY_MS).then_some(ms)
-        }
-        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s.trim())
-            .ok()
-            .map(|dt| dt.timestamp_millis())
-            .filter(|&ms| ms > 86_400_000 && ms <= MAX_REASONABLE_EXPIRY_MS),
-        _ => None,
-    }
+    super::parse_timestamp_ms(v)
 }
 
 fn jwt_exp_ms(raw_token: &str) -> Option<i64> {

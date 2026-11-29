@@ -123,6 +123,26 @@ fn palette(theme: DesktopTheme) -> IconFirePalette {
             pin_mid: [38.0, 120.0, 232.0],
             pin_hot: [114.0, 214.0, 255.0],
         },
+        DesktopTheme::DreSynth => IconFirePalette {
+            inferno_bg: [58.0, 12.0, 96.0],
+            halo: [42.0, 8.0, 74.0],
+            band1: [216.0, 36.0, 200.0],
+            band2: [38.0, 196.0, 255.0],
+            band3: [0.0, 255.0, 204.0],
+            band4: [224.0, 255.0, 248.0],
+            pin_mid: [255.0, 68.0, 238.0],
+            pin_hot: [0.0, 255.0, 204.0],
+        },
+        DesktopTheme::Pedurple => IconFirePalette {
+            inferno_bg: [48.0, 22.0, 102.0],
+            halo: [34.0, 16.0, 76.0],
+            band1: [112.0, 40.0, 214.0],
+            band2: [145.0, 70.0, 255.0],
+            band3: [194.0, 148.0, 255.0],
+            band4: [244.0, 234.0, 255.0],
+            pin_mid: [145.0, 70.0, 255.0],
+            pin_hot: [204.0, 162.0, 255.0],
+        },
     }
 }
 
@@ -446,8 +466,11 @@ fn remap_breath_pixel(rgb: [f32; 3], intensity: f32, theme: DesktopTheme) -> [f3
     } else {
         pal.band1
     };
-    let mix = if theme == DesktopTheme::Midnight {
-        0.72 + 0.28 * intensity
+    let mix = if matches!(
+        theme,
+        DesktopTheme::Midnight | DesktopTheme::DreSynth | DesktopTheme::Pedurple
+    ) {
+        0.76 + 0.24 * intensity
     } else {
         0.18 + 0.32 * intensity
     };
@@ -1283,6 +1306,8 @@ mod tests {
             .collect();
         let midnight = pixels(0.0, 1.0, DesktopTheme::Midnight);
         let paper = pixels(0.0, 1.0, DesktopTheme::Paper);
+        let dre_synth = pixels(0.0, 1.0, DesktopTheme::DreSynth);
+        let pedurple = pixels(0.0, 1.0, DesktopTheme::Pedurple);
 
         // INV-ICON-01: exact 256×256 RGBA length + hostile NaN/Inf/extreme sanitization.
         assert_eq!(calm.len(), sz * sz * 4);
@@ -1337,7 +1362,10 @@ mod tests {
         }
 
         // INV-ICON-02: transparent corners, identical alpha across stages, immutable outer frame.
-        for frame in g_frames.iter().chain([&midnight, &paper]) {
+        for frame in g_frames
+            .iter()
+            .chain([&midnight, &paper, &dre_synth, &pedurple])
+        {
             for &(cx, cy) in &[(0, 0), (sz - 1, 0), (0, sz - 1), (sz - 1, sz - 1)] {
                 assert_eq!(frame[(cy * sz + cx) * 4 + 3], 0);
             }
@@ -1498,13 +1526,38 @@ mod tests {
             "Expected bold Midnight blue upper flame spires, got {upper_blue}"
         );
 
-        // Optional visual proof dump: 3 themes × 5 stages (256×256) + 64×64 actual Dock-size row.
+        // Dre-Synth renders unmistakable neon magenta/cyan upper flame spires.
+        let upper_synth = (32..80)
+            .flat_map(|y| (32..224).map(move |x| (y * sz + x) * 4))
+            .filter(|&i| {
+                dre_synth[i + 3] > 200
+                    && dre_synth[i + 2] > 160
+                    && (dre_synth[i] > 170 || dre_synth[i + 1] > 170)
+            })
+            .count();
+        assert!(
+            upper_synth > 2_400,
+            "Expected bold Dre-Synth magenta/cyan upper flame spires, got {upper_synth}"
+        );
+
+        // Pedurple renders unmistakable royal purple/violet upper flame spires.
+        let upper_purple = (32..80)
+            .flat_map(|y| (32..224).map(move |x| (y * sz + x) * 4))
+            .filter(|&i| {
+                pedurple[i + 3] > 200
+                    && pedurple[i + 2] > 180
+                    && pedurple[i] > 90
+                    && u16::from(pedurple[i + 2]) > u16::from(pedurple[i + 1]) + 40
+            })
+            .count();
+        assert!(
+            upper_purple > 2_400,
+            "Expected bold Pedurple violet upper flame spires, got {upper_purple}"
+        );
+
+        // Optional visual proof dump: 5 themes × 5 stages (256×256) + 64×64 actual Dock-size row.
         if let Ok(path) = std::env::var("TROGDOR_DUMP_ICON_STRIP") {
-            let themes = [
-                DesktopTheme::Graphite,
-                DesktopTheme::Midnight,
-                DesktopTheme::Paper,
-            ];
+            let themes = DesktopTheme::ALL;
             let gap = 16usize;
             let thumb = 64usize;
             let w = stages.len() * sz + (stages.len() + 1) * gap;

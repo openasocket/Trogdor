@@ -120,6 +120,8 @@ fn theme_mode(theme: DesktopTheme) -> f32 {
         DesktopTheme::Graphite => 0.0,
         DesktopTheme::Midnight => 1.0,
         DesktopTheme::Paper => 2.0,
+        DesktopTheme::DreSynth => 3.0,
+        DesktopTheme::Pedurple => 4.0,
     }
 }
 

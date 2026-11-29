@@ -97,7 +97,7 @@ fn theme_blackbody_hdr(temp_norm: f32, theme_mode: f32) -> vec3f {
         return col * max(lum, 0.05);
     }
 
-    if (theme_mode >= 1.5) {
+    if (theme_mode >= 1.5 && theme_mode < 2.5) {
         // Paper — sculptural studio blackbody with rich dark cherry curls -> crimson -> fiery orange -> gold -> cream.
         let lum = safe_pow(t * 0.96, 3.1);
         let c0 = vec3f(0.16, 0.008, 0.010);
@@ -110,6 +110,36 @@ fn theme_blackbody_hdr(temp_norm: f32, theme_mode: f32) -> vec3f {
         col = mix(col, c3, smoothstep(0.70, 1.02, t));
         col = mix(col, c4, smoothstep(1.00, 1.38, t));
         return col * max(lum, 0.14);
+    }
+
+    if (theme_mode >= 2.5 && theme_mode < 3.5) {
+        // Dre-Synth — cyber-plasma dragon fire (deep violet -> hot magenta -> electric cyan -> neon mint -> white-cyan core).
+        let lum = safe_pow(t * 0.88, 3.4);
+        let c0 = vec3f(0.42, 0.02, 0.55);
+        let c1 = vec3f(1.48, 0.06, 1.18);
+        let c2 = vec3f(0.22, 1.15, 1.85);
+        let c3 = vec3f(0.06, 2.35, 1.72);
+        let c4 = vec3f(1.75, 3.15, 2.80);
+        var col = mix(c0, c1, smoothstep(0.18, 0.46, t));
+        col = mix(col, c2, smoothstep(0.44, 0.76, t));
+        col = mix(col, c3, smoothstep(0.74, 1.08, t));
+        col = mix(col, c4, smoothstep(1.06, 1.40, t));
+        return col * max(lum, 0.05);
+    }
+
+    if (theme_mode >= 3.5) {
+        // Pedurple — royal ultraviolet dragon fire (indigo-plum -> #9146FF -> bright violet -> orchid -> lavender-white core).
+        let lum = safe_pow(t * 0.88, 3.4);
+        let c0 = vec3f(0.18, 0.02, 0.62);
+        let c1 = vec3f(0.62, 0.12, 1.65);
+        let c2 = vec3f(1.08, 0.42, 2.30);
+        let c3 = vec3f(1.78, 1.02, 2.75);
+        let c4 = vec3f(2.65, 2.15, 3.25);
+        var col = mix(c0, c1, smoothstep(0.18, 0.46, t));
+        col = mix(col, c2, smoothstep(0.44, 0.76, t));
+        col = mix(col, c3, smoothstep(0.74, 1.08, t));
+        col = mix(col, c4, smoothstep(1.06, 1.40, t));
+        return col * max(lum, 0.05);
     }
 
     // Graphite — pure physical Planckian blackbody dragon fire!

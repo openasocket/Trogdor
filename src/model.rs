@@ -23,9 +23,19 @@ pub enum DesktopTheme {
     Graphite,
     Paper,
     Midnight,
+    DreSynth,
+    #[serde(alias = "purdurple")]
+    #[value(alias = "purdurple")]
+    Pedurple,
 }
 impl DesktopTheme {
-    pub const ALL: [Self; 3] = [Self::Graphite, Self::Paper, Self::Midnight];
+    pub const ALL: [Self; 5] = [
+        Self::Graphite,
+        Self::Paper,
+        Self::Midnight,
+        Self::DreSynth,
+        Self::Pedurple,
+    ];
 }
 impl std::fmt::Display for DesktopTheme {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -33,6 +43,8 @@ impl std::fmt::Display for DesktopTheme {
             Self::Graphite => "Graphite",
             Self::Paper => "Paper",
             Self::Midnight => "Midnight",
+            Self::DreSynth => "Dre-Synth",
+            Self::Pedurple => "Pedurple",
         })
     }
 }
@@ -96,6 +108,28 @@ impl ChartPreferences {
     }
 }
 
+pub const MIN_STANDBY_QUOTA_SECS: u64 = 900;
+pub const DEFAULT_STANDBY_QUOTA_SECS: u64 = 86_400;
+pub const MAX_STANDBY_QUOTA_SECS: u64 = 86_400;
+pub const STANDBY_QUOTA_PRESETS: &[(u64, &str)] =
+    &[(900, "15m"), (3_600, "1h"), (21_600, "6h"), (86_400, "24h")];
+
+pub fn validate_standby_quota_secs(secs: u64) -> Result<()> {
+    ensure!(
+        (MIN_STANDBY_QUOTA_SECS..=MAX_STANDBY_QUOTA_SECS).contains(&secs),
+        "Standby quota interval must be between 15 minutes and 24 hours."
+    );
+    Ok(())
+}
+
+fn default_standby_quota_secs() -> u64 {
+    DEFAULT_STANDBY_QUOTA_SECS
+}
+
+fn is_default_standby_quota_secs(secs: &u64) -> bool {
+    *secs == DEFAULT_STANDBY_QUOTA_SECS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPreferences {
     pub theme: DesktopTheme,
@@ -110,6 +144,11 @@ pub struct DesktopPreferences {
     pub burnination_splash: bool,
     #[serde(default)]
     pub refresh: crate::refresh::Settings,
+    #[serde(
+        default = "default_standby_quota_secs",
+        skip_serializing_if = "is_default_standby_quota_secs"
+    )]
+    pub standby_quota_secs: u64,
     #[serde(default, skip_serializing_if = "ChartPreferences::is_default")]
     pub charts: ChartPreferences,
 }
@@ -123,6 +162,7 @@ impl Default for DesktopPreferences {
             menu_bar: true,
             burnination_splash: true,
             refresh: Default::default(),
+            standby_quota_secs: DEFAULT_STANDBY_QUOTA_SECS,
             charts: ChartPreferences::default(),
         }
     }

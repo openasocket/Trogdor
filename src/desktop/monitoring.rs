@@ -49,8 +49,49 @@ pub(super) fn reset(at: Option<i64>, now: i64) -> String {
         Some(t) if t <= now => "Reset due · awaiting refresh".into(),
         Some(t) => {
             let mins = t.saturating_sub(now) / 60_000;
-            format!("Resets in {}h {}m", mins / 60, mins % 60)
+            if mins >= 24 * 60 {
+                let days = mins / (24 * 60);
+                let hours = (mins % (24 * 60)) / 60;
+                if hours > 0 {
+                    format!("Resets in {days}d {hours}h")
+                } else {
+                    format!("Resets in {days}d")
+                }
+            } else if mins >= 60 {
+                format!("Resets in {}h {}m", mins / 60, mins % 60)
+            } else if mins > 0 {
+                format!("Resets in {mins}m")
+            } else {
+                "Resets in <1m".into()
+            }
         }
+    }
+}
+pub(super) fn next_check(checked_at: i64, interval_secs: u64, now: i64) -> Option<String> {
+    if checked_at <= 0 {
+        return None;
+    }
+    let interval_ms = i64::try_from(interval_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000);
+    let due_at = checked_at.saturating_add(interval_ms);
+    if due_at <= now {
+        return Some("Next check due".into());
+    }
+    let mins = due_at.saturating_sub(now) / 60_000;
+    if mins >= 60 {
+        Some(format!("Next check in {}h {}m", mins / 60, mins % 60))
+    } else if mins > 0 {
+        Some(format!("Next check in {mins}m"))
+    } else {
+        Some("Next check in <1m".into())
+    }
+}
+pub(super) fn standby_cadence_label(secs: u64) -> String {
+    if secs.is_multiple_of(3_600) {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}m", (secs / 60).max(1))
     }
 }
 fn change_styled(current: u64, prior: u64, c: Colors) -> (String, Color) {

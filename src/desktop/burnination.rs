@@ -749,6 +749,8 @@ fn theme_mode(theme: DesktopTheme) -> f32 {
         DesktopTheme::Graphite => 0.0,
         DesktopTheme::Midnight => 1.0,
         DesktopTheme::Paper => 2.0,
+        DesktopTheme::DreSynth => 3.0,
+        DesktopTheme::Pedurple => 4.0,
     }
 }
 
@@ -1424,6 +1426,36 @@ fn palette(theme: DesktopTheme) -> ThemePalette {
             callout_bg: Color::from_rgb8(23, 32, 45),
             callout_text: Color::from_rgb8(255, 255, 255),
         },
+        DesktopTheme::DreSynth => ThemePalette {
+            veil: Color::from_rgba8(13, 2, 33, 0.76),
+            pill_bg: Color::from_rgb8(21, 5, 48),
+            pill_border: Color::from_rgb8(0, 212, 170),
+            pill_text: Color::from_rgb8(240, 230, 255),
+            flash_bg: Color::from_rgb8(224, 255, 248),
+            flash_border: Color::from_rgb8(0, 255, 204),
+            cinder_bg: Color::from_rgb8(24, 4, 46),
+            crack_hot: Color::from_rgb8(0, 255, 204),
+            crack_mid: Color::from_rgb8(255, 68, 238),
+            ash: Color::from_rgb8(42, 14, 72),
+            spark: Color::from_rgb8(255, 68, 238),
+            callout_bg: Color::from_rgb8(224, 255, 248),
+            callout_text: Color::from_rgb8(13, 2, 33),
+        },
+        DesktopTheme::Pedurple => ThemePalette {
+            veil: Color::from_rgba8(20, 20, 26, 0.76),
+            pill_bg: Color::from_rgb8(43, 39, 53),
+            pill_border: Color::from_rgb8(125, 104, 173),
+            pill_text: Color::from_rgb8(244, 243, 247),
+            flash_bg: Color::from_rgb8(242, 234, 255),
+            flash_border: Color::from_rgb8(176, 124, 255),
+            cinder_bg: Color::from_rgb8(30, 22, 46),
+            crack_hot: Color::from_rgb8(208, 166, 255),
+            crack_mid: Color::from_rgb8(145, 70, 255),
+            ash: Color::from_rgb8(50, 42, 68),
+            spark: Color::from_rgb8(194, 148, 255),
+            callout_bg: Color::from_rgb8(242, 234, 255),
+            callout_text: Color::from_rgb8(26, 20, 38),
+        },
     }
 }
 
@@ -1957,6 +1989,8 @@ pub fn overlay_view<'a>(
         DesktopTheme::Graphite => Color::from_rgba8(17, 21, 27, hud_alpha),
         DesktopTheme::Midnight => Color::from_rgba8(13, 21, 38, hud_alpha),
         DesktopTheme::Paper => Color::from_rgba8(255, 255, 255, hud_alpha),
+        DesktopTheme::DreSynth => Color::from_rgba8(18, 4, 43, hud_alpha),
+        DesktopTheme::Pedurple => Color::from_rgba8(31, 31, 38, hud_alpha),
     };
     let lockup: Element<'a, Message> = container(lockup_inner)
         .padding([12, 16])
@@ -1980,6 +2014,8 @@ pub fn overlay_view<'a>(
         DesktopTheme::Graphite => Color::from_rgba8(27, 33, 42, 0.98),
         DesktopTheme::Midnight => Color::from_rgba8(21, 34, 57, 0.98),
         DesktopTheme::Paper => Color::from_rgba8(255, 255, 255, 0.98),
+        DesktopTheme::DreSynth => Color::from_rgba8(21, 5, 48, 0.98),
+        DesktopTheme::Pedurple => Color::from_rgba8(43, 39, 53, 0.98),
     };
     let control_dock = container(
         row![
@@ -2059,6 +2095,16 @@ fn rate_pill<'a>(label: &'a str, theme: DesktopTheme, alpha: f32) -> Element<'a,
             Color::from_rgb8(253, 242, 236),
             Color::from_rgb8(164, 61, 18),
             Color::from_rgb8(124, 38, 7),
+        ),
+        DesktopTheme::DreSynth => (
+            Color::from_rgb8(28, 6, 62),
+            Color::from_rgb8(0, 255, 204),
+            Color::from_rgb8(216, 255, 244),
+        ),
+        DesktopTheme::Pedurple => (
+            Color::from_rgb8(42, 30, 66),
+            Color::from_rgb8(176, 124, 255),
+            Color::from_rgb8(236, 224, 255),
         ),
     };
     container(
