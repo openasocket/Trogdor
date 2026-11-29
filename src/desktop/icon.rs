@@ -28,6 +28,73 @@ pub fn mark() -> iced::widget::image::Handle {
     let (w, h, pixels) = decode(MARK);
     iced::widget::image::Handle::from_rgba(w, h, pixels)
 }
+/// Downscale the Burninator Ink dragon mark to a square RGBA tray icon with subtle fire warmth.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn tray_rgba(size: u32, intensity: f32) -> Vec<u8> {
+    static SOURCE: OnceLock<(u32, u32, Vec<u8>)> = OnceLock::new();
+    let (sw, sh, src) = SOURCE.get_or_init(|| decode(MARK));
+    let size = size.max(1);
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    let intensity = intensity.clamp(0., 1.);
+    for y in 0..size {
+        let y0 = (y as u64 * *sh as u64 / size as u64) as u32;
+        let y1 = (((y + 1) as u64 * *sh as u64).div_ceil(size as u64) as u32)
+            .max(y0 + 1)
+            .min(*sh);
+        for x in 0..size {
+            let x0 = (x as u64 * *sw as u64 / size as u64) as u32;
+            let x1 = (((x + 1) as u64 * *sw as u64).div_ceil(size as u64) as u32)
+                .max(x0 + 1)
+                .min(*sw);
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let idx = ((sy * *sw + sx) * 4) as usize;
+                    let a = src[idx + 3] as u64;
+                    for c in 0..3 {
+                        sum[c] += src[idx + c] as u64 * a;
+                    }
+                    sum[3] += a;
+                    count += 1;
+                }
+            }
+            let dst = ((y * size + x) * 4) as usize;
+            let alpha = (sum[3] / count.max(1)) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let mut rgb = [
+                sum[0].checked_div(sum[3]).unwrap_or(0) as u8,
+                sum[1].checked_div(sum[3]).unwrap_or(0) as u8,
+                sum[2].checked_div(sum[3]).unwrap_or(0) as u8,
+            ];
+            // Keep the green dragon silhouette crisp while warming flame accents as burn rises.
+            if intensity > 0. && rgb[0] as f32 > rgb[1] as f32 * 1.1 {
+                let mix = intensity * 0.45;
+                let hot = [255., 112., 24.];
+                for c in 0..3 {
+                    rgb[c] = (rgb[c] as f32 * (1. - mix) + hot[c] * mix) as u8;
+                }
+            }
+            out[dst] = rgb[0];
+            out[dst + 1] = rgb[1];
+            out[dst + 2] = rgb[2];
+            out[dst + 3] = alpha;
+        }
+    }
+    out
+}
+/// Convert the square tray icon to big-endian ARGB32 bytes for KDE/Ubuntu StatusNotifierItem.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn tray_argb32(size: u32, intensity: f32) -> Vec<u8> {
+    let rgba = tray_rgba(size, intensity);
+    let mut argb = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
+        argb.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+    }
+    argb
+}
 pub fn pixels(time: f32, intensity: f32) -> Vec<u8> {
     static BASE: OnceLock<Vec<u8>> = OnceLock::new();
     let base = BASE.get_or_init(|| {
@@ -147,5 +214,24 @@ mod tests {
         assert_eq!(calm[3], 0);
         assert_eq!(burning[3], 0);
         assert_ne!(calm, burning);
+    }
+
+    #[test]
+    fn tray_icons_preserve_size_alpha_and_argb_byte_order() {
+        let rgba = super::tray_rgba(32, 0.5);
+        let argb = super::tray_argb32(32, 0.5);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        assert_eq!(argb.len(), rgba.len());
+        // Corner pixel stays transparent while the dragon silhouette has solid alpha.
+        assert_eq!(rgba[3], 0);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
+        for (r, a) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(argb.as_chunks::<4>().0.iter())
+        {
+            assert_eq!(*a, [r[3], r[0], r[1], r[2]]);
+        }
     }
 }

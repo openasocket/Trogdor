@@ -1,0 +1,531 @@
+//! Native Windows system tray icon (Shell_NotifyIconW) with Burninator Ink dragon HICON.
+//! Callbacks only queue navigation/panel actions; routing never runs on the Win32 tray thread.
+use super::{Action, Dashboard};
+use crate::icon;
+use std::{
+    collections::VecDeque,
+    ffi::c_void,
+    ptr,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicIsize, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject, HBITMAP,
+    },
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Shell::{
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+            Shell_NotifyIconW,
+        },
+        WindowsAndMessaging::{
+            AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+            DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+            HICON, HWND_MESSAGE, ICON_BIG, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+            PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+            SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+            TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+            WM_RBUTTONUP, WM_SETICON, WNDCLASSW,
+        },
+    },
+};
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_UPDATE_TRAY: u32 = WM_APP + 2;
+const WM_STOP_TRAY: u32 = WM_APP + 3;
+const TRAY_ID: u32 = 1;
+
+const CMD_TOGGLE: usize = 1001;
+const CMD_ACCOUNTS: usize = 1002;
+const CMD_ROUTING: usize = 1003;
+const CMD_HANDOFFS: usize = 1004;
+const CMD_SETTINGS: usize = 1005;
+const CMD_REFRESH: usize = 1006;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Desired {
+    tooltip: String,
+    heat: u8,
+}
+
+struct Shared {
+    desired: Mutex<Desired>,
+    actions: Mutex<VecDeque<Action>>,
+    hwnd: AtomicIsize,
+    taskbar_created: AtomicIsize,
+}
+
+fn shared() -> &'static Shared {
+    static SHARED: OnceLock<Shared> = OnceLock::new();
+    SHARED.get_or_init(|| Shared {
+        desired: Mutex::new(Desired {
+            tooltip: "Trogdor · account graphs and routing status".into(),
+            heat: 0,
+        }),
+        actions: Mutex::new(VecDeque::new()),
+        hwnd: AtomicIsize::new(0),
+        taskbar_created: AtomicIsize::new(0),
+    })
+}
+
+struct Handle {
+    thread: Option<JoinHandle<()>>,
+    last: Desired,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let raw = shared().hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_STOP_TRAY, 0, 0);
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+static TRAY: Mutex<Option<Handle>> = Mutex::new(None);
+static TASKBAR_ICON: Mutex<isize> = Mutex::new(0);
+
+fn push_action(action: Action) {
+    if let Ok(mut queue) = shared().actions.lock()
+        && queue.len() < 16
+    {
+        queue.push_back(action);
+    }
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16()
+        .filter(|&u| u != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn fill_tip(dst: &mut [u16; 128], text: &str) {
+    dst.fill(0);
+    for (slot, unit) in dst.iter_mut().take(127).zip(
+        text.chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .encode_utf16(),
+    ) {
+        *slot = unit;
+    }
+}
+
+unsafe fn create_hicon_from_rgba(size: i32, rgba: &[u8]) -> HICON {
+    if size <= 0 || rgba.len() != (size as usize) * (size as usize) * 4 {
+        return ptr::null_mut();
+    }
+    let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = size;
+    // Negative height selects a top-down 32-bit DIB.
+    info.bmiHeader.biHeight = -size;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut c_void = ptr::null_mut();
+    let color_bmp: HBITMAP = unsafe {
+        CreateDIBSection(
+            ptr::null_mut(),
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if color_bmp.is_null() || bits.is_null() {
+        return ptr::null_mut();
+    }
+    let bgra =
+        unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (size * size * 4) as usize) };
+    for (dst, src) in bgra
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rgba.as_chunks::<4>().0.iter())
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    let mask_bmp: HBITMAP = unsafe { CreateBitmap(size, size, 1, 1, ptr::null()) };
+    if mask_bmp.is_null() {
+        unsafe {
+            DeleteObject(color_bmp);
+        }
+        return ptr::null_mut();
+    }
+    let icon_info = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let hicon = unsafe { CreateIconIndirect(&icon_info) };
+    unsafe {
+        DeleteObject(color_bmp);
+        DeleteObject(mask_bmp);
+    }
+    hicon
+}
+
+unsafe fn create_hicon(heat: u8) -> HICON {
+    let size = 32i32;
+    let rgba = icon::tray_rgba(size as u32, heat.min(4) as f32 / 4.0);
+    unsafe { create_hicon_from_rgba(size, &rgba) }
+}
+
+struct TrayRuntime {
+    hicon: HICON,
+    heat: u8,
+    added: bool,
+}
+
+impl TrayRuntime {
+    unsafe fn apply(&mut self, hwnd: HWND, add: bool) {
+        let desired = shared()
+            .desired
+            .lock()
+            .map(|d| d.clone())
+            .unwrap_or(Desired {
+                tooltip: "Trogdor".into(),
+                heat: 0,
+            });
+        if self.hicon.is_null() || self.heat != desired.heat {
+            let next = unsafe { create_hicon(desired.heat) };
+            if !next.is_null() {
+                if !self.hicon.is_null() {
+                    unsafe {
+                        DestroyIcon(self.hicon);
+                    }
+                }
+                self.hicon = next;
+                self.heat = desired.heat;
+            }
+        }
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ID;
+        nid.uFlags = NIF_MESSAGE | NIF_TIP | if !self.hicon.is_null() { NIF_ICON } else { 0 };
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = self.hicon;
+        fill_tip(&mut nid.szTip, &desired.tooltip);
+        let op = if add || !self.added {
+            NIM_ADD
+        } else {
+            NIM_MODIFY
+        };
+        if unsafe { Shell_NotifyIconW(op, &nid) } != 0 {
+            self.added = true;
+        }
+    }
+
+    unsafe fn remove(&mut self, hwnd: HWND) {
+        if self.added {
+            let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_ID;
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            self.added = false;
+        }
+        if !self.hicon.is_null() {
+            unsafe {
+                DestroyIcon(self.hicon);
+            }
+            self.hicon = ptr::null_mut();
+        }
+    }
+}
+
+thread_local! {
+    static RUNTIME: std::cell::RefCell<TrayRuntime> = const {
+        std::cell::RefCell::new(TrayRuntime {
+            hicon: ptr::null_mut(),
+            heat: 255,
+            added: false,
+        })
+    };
+}
+
+unsafe fn show_context_menu(hwnd: HWND) {
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    for (id, label) in [
+        (CMD_TOGGLE, "Show / Hide Status Panel"),
+        (0, ""),
+        (CMD_ACCOUNTS, "Open Accounts"),
+        (CMD_ROUTING, "Routing & transfers"),
+        (CMD_HANDOFFS, "Handoff activity"),
+        (CMD_SETTINGS, "Settings"),
+        (0, ""),
+        (CMD_REFRESH, "Refresh now"),
+    ] {
+        if id == 0 {
+            unsafe {
+                AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            }
+        } else {
+            let text = wide_null(label);
+            unsafe {
+                AppendMenuW(menu, MF_STRING, id, text.as_ptr());
+            }
+        }
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+    }
+    let chosen = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            hwnd,
+            ptr::null(),
+        )
+    } as usize;
+    unsafe {
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
+    let action = match chosen {
+        CMD_TOGGLE => Some(Action::TogglePanel),
+        CMD_ACCOUNTS => Some(Action::Accounts),
+        CMD_ROUTING => Some(Action::Routing),
+        CMD_HANDOFFS => Some(Action::Handoffs),
+        CMD_SETTINGS => Some(Action::Settings),
+        CMD_REFRESH => Some(Action::Refresh),
+        _ => None,
+    };
+    if let Some(action) = action {
+        push_action(action);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let handled = std::panic::catch_unwind(|| {
+        let taskbar = shared().taskbar_created.load(Ordering::Relaxed) as u32;
+        if taskbar != 0 && msg == taskbar {
+            RUNTIME.with(|rt| {
+                if let Ok(mut rt) = rt.try_borrow_mut() {
+                    unsafe {
+                        rt.apply(hwnd, true);
+                    }
+                }
+            });
+            return Some(0);
+        }
+        match msg {
+            WM_UPDATE_TRAY => {
+                RUNTIME.with(|rt| {
+                    if let Ok(mut rt) = rt.try_borrow_mut() {
+                        unsafe {
+                            rt.apply(hwnd, false);
+                        }
+                    }
+                });
+                Some(0)
+            }
+            WM_STOP_TRAY => {
+                RUNTIME.with(|rt| {
+                    if let Ok(mut rt) = rt.try_borrow_mut() {
+                        unsafe {
+                            rt.remove(hwnd);
+                        }
+                    }
+                });
+                unsafe {
+                    DestroyWindow(hwnd);
+                    PostQuitMessage(0);
+                }
+                Some(0)
+            }
+            WM_TRAY => {
+                let event = (lparam as u32) & 0xFFFF;
+                if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                    push_action(Action::TogglePanel);
+                } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                    unsafe {
+                        show_context_menu(hwnd);
+                    }
+                }
+                Some(0)
+            }
+            _ => None,
+        }
+    });
+    match handled {
+        Ok(Some(res)) => res,
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn spawn_tray() -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("trogdor-win-tray".into())
+        .spawn(|| unsafe {
+            let hinst = GetModuleHandleW(ptr::null());
+            let class_name = wide_null("TrogdorTrayWindow");
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: ptr::null_mut(),
+                hCursor: ptr::null_mut(),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let taskbar_msg = wide_null("TaskbarCreated");
+            shared().taskbar_created.store(
+                RegisterWindowMessageW(taskbar_msg.as_ptr()) as isize,
+                Ordering::Relaxed,
+            );
+            let title = wide_null("Trogdor Tray");
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            shared().hwnd.store(hwnd as isize, Ordering::Release);
+            RUNTIME.with(|rt| {
+                if let Ok(mut rt) = rt.try_borrow_mut() {
+                    rt.apply(hwnd, true);
+                }
+            });
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            RUNTIME.with(|rt| {
+                if let Ok(mut rt) = rt.try_borrow_mut() {
+                    rt.remove(hwnd);
+                }
+            });
+            shared().hwnd.store(0, Ordering::Release);
+        })
+        .ok()
+}
+
+pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
+    let Ok(mut guard) = TRAY.lock() else {
+        return;
+    };
+    if !enabled {
+        guard.take();
+        return;
+    }
+    let desired = Desired {
+        tooltip: format!("Trogdor · {}", model.summary),
+        heat: heat.min(4),
+    };
+    if let Ok(mut slot) = shared().desired.lock() {
+        *slot = desired.clone();
+    }
+    if let Some(handle) = guard.as_mut() {
+        if handle.last != desired {
+            handle.last = desired;
+            let raw = shared().hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    PostMessageW(raw as HWND, WM_UPDATE_TRAY, 0, 0);
+                }
+            }
+        }
+        return;
+    }
+    if let Some(thread) = spawn_tray() {
+        *guard = Some(Handle {
+            thread: Some(thread),
+            last: desired,
+        });
+    }
+}
+
+pub(super) fn take_action() -> Option<Action> {
+    shared().actions.lock().ok()?.pop_front()
+}
+
+/// Update the Windows taskbar icon (`WM_SETICON` / `ICON_BIG`) with the live Burninator Ink icon.
+pub(crate) fn set_taskbar_icon(hwnd: *mut c_void, rgba_128: &[u8]) {
+    if hwnd.is_null() {
+        return;
+    }
+    let next = unsafe { create_hicon_from_rgba(128, rgba_128) };
+    if next.is_null() {
+        return;
+    }
+    unsafe {
+        SendMessageW(hwnd as HWND, WM_SETICON, ICON_BIG as WPARAM, next as LPARAM);
+    }
+    if let Ok(mut prev) = TASKBAR_ICON.lock() {
+        if *prev != 0 {
+            unsafe {
+                DestroyIcon(*prev as HICON);
+            }
+        }
+        *prev = next as isize;
+    } else {
+        unsafe {
+            DestroyIcon(next);
+        }
+    }
+}
+
+pub(super) fn shutdown() {
+    if let Ok(mut guard) = TRAY.lock() {
+        guard.take();
+    }
+    if let Ok(mut prev) = TASKBAR_ICON.lock()
+        && *prev != 0
+    {
+        unsafe {
+            DestroyIcon(*prev as HICON);
+        }
+        *prev = 0;
+    }
+}
