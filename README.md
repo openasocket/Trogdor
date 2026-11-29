@@ -41,7 +41,11 @@ Crew detection checks its config/desktop ledgers and registry metadata before st
 
 **Usage** provides account/provider filters, a 60-minute burn chart, seven daily buckets, prior-period comparisons, token composition, cache hit/savings, model totals and clearly labeled API-equivalent estimates. **Accounts** puts Crew and private Trogdor accounts on one searchable, paged grid. Each tile has basic usage and a small graph; clicking it expands Usage, Limits, Models and Details on the same page. Both inventories remain visible in either routing mode. **Routing** and **Handoffs** observe Crew’s existing decisions. Shared usage without confirmed ownership stays at provider level, counted once.
 
-**OpenRouter** appears first in Accounts. Trogdor reads the existing Crew/environment
+**OpenRouter** appears first in Accounts with its account credit balance on the tile.
+Click it to open **Balance & models**, which shows account credit, the API key budget
+and a searchable model list together. A verified null key limit is labeled **No key cap**;
+account credits remain a separate, shared balance. Public-catalog fallbacks are marked
+unconfirmed for the configured key. Trogdor reads the existing Crew/environment
 credential for current-key spend, account credit balance, limits and a searchable
 model catalog with prices and context lengths. Metadata refreshes every minute;
 live spend intervals appear after two successful observations. Historical model

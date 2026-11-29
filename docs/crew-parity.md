@@ -82,7 +82,9 @@ Linux/Windows runtime and notarized distribution remain unverified.
 Accounts is the initial desktop page in both modes. Crew/private accounts have
 separate stable identity prefixes; both remain visible when the routing toggle
 changes. Tiles show provider, owner, recorded use, pace and seven-day burn. Expansion
-stays on the same page with Usage, Limits, Models and Details tabs. Search and
+stays on the same page with Usage, Limits, Models and Details tabs. OpenRouter opens
+on Balance & models with account credit, key budget and the catalog visible together.
+An explicitly null key cap is distinct from an unknown limit or unavailable credits. Search and
 pagination bound the visible collection. Crew mode ON/OFF is always in the header;
 the existing saved transition/rollback mechanism still owns engine changes.
 
@@ -104,7 +106,7 @@ retain their own observation timestamps. No cloud cache is written to disk.
 
 - [Current-key metadata](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key): lifetime/daily/weekly/monthly key usage, limits, tier and expiry.
 - [Credits](https://openrouter.ai/docs/api/api-reference/credits/get-remaining-credits): account-level balance, kept separate from a key's budget.
-- `/models/user`, falling back to `/models`: searchable model availability and per-million input/output pricing. A public fallback is labeled; availability is never counted as measured use.
+- `/models/user`, falling back to `/models`: searchable model availability and per-million input/output pricing. A public fallback is labeled in the model list itself; an empty key-specific catalog remains empty instead of being replaced with public availability. Availability is never counted as measured use.
 - [Activity](https://openrouter.ai/docs/api/api-reference/analytics/get-user-activity-grouped-by-endpoint): optional management-key analytics; seven completed UTC days, across account keys, explicitly separate from current-key spend.
 
 Where management analytics is unavailable, existing Crew `usage_attempts` metadata

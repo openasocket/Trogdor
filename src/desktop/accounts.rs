@@ -52,6 +52,30 @@ impl Account<'_> {
 fn dollars(n: Option<f64>) -> String {
     n.map_or("Not reported".into(), |n| format!("${n:.4}"))
 }
+fn key_budget(o: &openrouter::Overview) -> String {
+    if o.remaining.is_some() {
+        dollars(o.remaining)
+    } else if o.key_has_no_cap() {
+        "No key cap".into()
+    } else {
+        "Not reported".into()
+    }
+}
+fn model_count(o: &openrouter::Overview) -> String {
+    if o.catalog_at == 0 {
+        "Models unavailable".into()
+    } else {
+        format!(
+            "{} {}",
+            o.models.len(),
+            match o.catalog_scope {
+                openrouter::CatalogScope::Key => "available models",
+                openrouter::CatalogScope::Public => "public models",
+                openrouter::CatalogScope::Unknown => "unconfirmed models",
+            }
+        )
+    }
+}
 fn stat<'a>(label: &str, value: String, c: Colors) -> Element<'a, Message> {
     column![
         text(label.to_string()).size(11).color(c.muted),
@@ -108,7 +132,7 @@ impl App {
     }
 
     pub(super) fn load_openrouter(&mut self) -> Task<Message> {
-        if self.args.capture.is_some()
+        if (self.args.capture.is_some() && !self.args.capture_live_openrouter)
             || self.args.demo
             || self.openrouter_polling
             || self
@@ -252,12 +276,22 @@ impl App {
             .align_y(Alignment::Center)
             .spacing(12);
             let mut tabs = row![].spacing(6);
-            for (detail, label) in [
-                (Detail::Usage, "Usage & burn"),
-                (Detail::Limits, "Limits & balance"),
-                (Detail::Models, "Models"),
-                (Detail::Routing, "Details & controls"),
-            ] {
+            let choices = if matches!(a, Account::Cloud) {
+                [
+                    (Detail::Models, "Balance & models"),
+                    (Detail::Usage, "Usage & burn"),
+                    (Detail::Limits, "Limits"),
+                    (Detail::Routing, "Connection"),
+                ]
+            } else {
+                [
+                    (Detail::Usage, "Usage & burn"),
+                    (Detail::Limits, "Limits & balance"),
+                    (Detail::Models, "Models"),
+                    (Detail::Routing, "Details & controls"),
+                ]
+            };
+            for (detail, label) in choices {
                 let active = detail == self.account_tab;
                 tabs = tabs.push(
                     button(label)
@@ -304,14 +338,16 @@ impl App {
             }
             body = body.push(Space::new().height(Fill));
         }
-        body.push(super::views::pager_for_monitor(
-            page,
-            rows.len(),
-            PER_PAGE,
-            Message::AccountsPage,
-            c,
-        ))
-        .into()
+        if selected.is_none() {
+            body = body.push(super::views::pager_for_monitor(
+                page,
+                rows.len(),
+                PER_PAGE,
+                Message::AccountsPage,
+                c,
+            ));
+        }
+        body.into()
     }
     fn account_tile<'a>(&'a self, a: Account<'a>, c: Colors) -> Element<'a, Message> {
         let mut content = column![
@@ -367,12 +403,10 @@ impl App {
             }
             Account::Cloud => {
                 content = content.push(row![
-                    text(format!("{} today", dollars(self.openrouter.daily)))
+                    text(format!("{} credit", dollars(self.openrouter.balance())))
                         .size(13)
                         .width(Fill),
-                    text(format!("{} models", self.openrouter.models.len()))
-                        .size(12)
-                        .color(c.accent)
+                    text(model_count(&self.openrouter)).size(12).color(c.accent)
                 ]);
                 if !self.openrouter.spend_deltas().is_empty() {
                     content = content.push(usd_bars(&self.openrouter.spend_deltas(), 30., c));
@@ -546,8 +580,16 @@ impl App {
                 body = body.push(
                     row![
                         stat("Account balance", dollars(o.balance()), c),
-                        stat("Key budget left", dollars(o.remaining), c),
-                        stat("Key limit", dollars(o.limit), c)
+                        stat("Key budget left", key_budget(o), c),
+                        stat(
+                            "Key limit",
+                            if o.key_has_no_cap() {
+                                "No key cap".into()
+                            } else {
+                                dollars(o.limit)
+                            },
+                            c
+                        )
                     ]
                     .spacing(12),
                 );
@@ -593,62 +635,87 @@ impl App {
                     })
                     .collect();
                 let range = page_range(self.model_page, models.len(), 4);
+                let summary = row![
+                    stat(
+                        "Account credit balance",
+                        o.balance()
+                            .map_or("Unavailable".into(), |n| format!("${n:.2}")),
+                        c
+                    ),
+                    stat("API key budget left", key_budget(o), c),
+                    stat("Key spend today", dollars(o.daily), c)
+                ]
+                .spacing(12);
+                let status = format!(
+                    "Shared account credits · observed {} · key {}{}",
+                    age(o.credits_at, now_ms()),
+                    age(o.observed_at, now_ms()),
+                    if o.credits_at > 0 && now_ms() - o.credits_at >= 120_000 {
+                        " · balance is stale"
+                    } else {
+                        ""
+                    }
+                );
                 let search = row![
-                    text_input("Find a model…", &self.model_filter)
+                    text_input("Search available models…", &self.model_filter)
                         .on_input(Message::ModelFilter)
                         .padding(10),
-                    text(format!(
-                        "{} models · {}",
-                        models.len(),
-                        age(o.catalog_at, now_ms())
-                    ))
-                    .size(12)
-                    .width(210)
+                    text(model_count(o)).size(12).width(165)
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center);
-                let mut rows = column![].spacing(12);
+                let mut rows = column![].spacing(4);
                 for m in models.iter().skip(range.start).take(range.len()) {
                     rows = rows.push(
                         row![
-                            column![
-                                hint(compact(&m.name, 44), &m.name, c),
-                                hint(compact(&m.id, 60), &m.id, Colors { ink: c.muted, ..c })
-                            ]
-                            .spacing(3)
+                            container(hint(
+                                compact(&m.id, 57),
+                                format!("{} · {}", m.name, m.id),
+                                c
+                            ))
                             .width(Fill),
-                            text(format!("{} context", m.context.map_or("—".into(), amount)))
+                            text(format!("{} ctx", m.context.map_or("—".into(), amount)))
                                 .size(12)
-                                .width(130),
+                                .width(100),
                             text(format!(
                                 "{} in / {} out",
                                 dollars(m.input_usd_per_million),
                                 dollars(m.output_usd_per_million)
                             ))
                             .size(12)
-                            .width(260)
+                            .width(250)
                         ]
                         .spacing(12),
                     );
                 }
                 if models.is_empty() {
-                    rows = rows.push(
-                        text(if o.models.is_empty() {
-                            "Catalog unavailable. Open Details for the connection status."
-                        } else {
-                            "No models match this filter."
-                        })
-                        .size(13),
-                    );
+                    rows = rows.push(text(if self.openrouter_polling {"Loading models for the configured API key…"}
+                        else if o.catalog_at == 0 {"Model lookup failed. Open Connection for the reason and refresh to retry."}
+                        else if !filter.is_empty() {"No models match this search."}
+                        else {"OpenRouter reports no available models for this API key."}).size(13));
                 }
-                let caption = if o.catalog_at > 0 && now_ms() - o.catalog_at < 120_000 {
-                    "Available catalog · USD per million tokens · usage is shown separately"
-                } else {
-                    "Catalog stale or unavailable · refresh to retry · USD per million tokens"
+                let scope = match o.catalog_scope {
+                    openrouter::CatalogScope::Key => "Available to this API key",
+                    openrouter::CatalogScope::Public => {
+                        "Public catalog · access for this key is unconfirmed"
+                    }
+                    openrouter::CatalogScope::Unknown => {
+                        "Model availability has not been confirmed"
+                    }
                 };
-                return column![
+                let caption = format!(
+                    "{scope} · USD / million tokens{}",
+                    if o.catalog_at == 0 || now_ms() - o.catalog_at >= 120_000 {
+                        " · stale / unavailable"
+                    } else {
+                        ""
+                    }
+                );
+                let mut content = column![
+                    summary,
+                    text(status).size(11).color(c.muted),
                     search,
-                    text(caption).size(12).color(c.muted),
+                    text(caption).size(11).color(c.muted),
                     scrollable(rows).width(Fill).height(Fill),
                     super::views::pager_for_monitor(
                         range.start / 4,
@@ -658,9 +725,16 @@ impl App {
                         c
                     )
                 ]
-                .spacing(10)
-                .height(Fill)
-                .into();
+                .spacing(6)
+                .height(Fill);
+                if o.balance().is_none() && !self.openrouter_polling {
+                    content = content.push(
+                        button("Balance unavailable · view connection details")
+                            .style(button::text)
+                            .on_press(Message::AccountTab(Detail::Routing)),
+                    );
+                }
+                return content.into();
             }
             Detail::Routing => {
                 body=body.push(text("OpenRouter · shared cloud API account").size(20))
@@ -861,6 +935,30 @@ fn bars_for_cloud_tile<'a>(values: &[f64], c: Colors) -> Element<'a, Message> {
 mod tests {
     use super::*;
     #[test]
+    fn capture_cloud_access_requires_explicit_opt_in_and_cannot_mix_fixtures() {
+        let base = ["app", "--capture", "test.png", "--data-dir", "private"];
+        assert!(!Args::try_parse_from(base).unwrap().capture_live_openrouter);
+        assert!(Args::try_parse_from(["app", "--capture-live-openrouter"]).is_err());
+        assert!(
+            Args::try_parse_from(base.into_iter().chain(["--capture-live-openrouter"]))
+                .unwrap()
+                .capture_live_openrouter
+        );
+        for extra in [
+            ["--capture-home", "fixture"],
+            ["--capture-openrouter", "fixture.json"],
+        ] {
+            assert!(
+                Args::try_parse_from(
+                    base.into_iter()
+                        .chain(["--capture-live-openrouter"])
+                        .chain(extra)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
     fn inventory_keeps_both_owners_and_selection_survives_background_refresh() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("private")).unwrap();
@@ -897,8 +995,14 @@ mod tests {
             keys,
             vec!["openrouter", "crew:codex:work", "private:codex:work"]
         );
+        let _ = app.update(Message::Inspect("openrouter".into()));
+        assert_eq!(app.account_tab, Detail::Models);
+        assert_eq!(app.inspected.as_deref(), Some("openrouter"));
+        let _ = app.update(Message::ModelFilter("vendor/model".into()));
         let _ = app.update(Message::Inspect("crew:codex:work".into()));
         assert_eq!(app.inspected.as_deref(), Some("crew:codex:work"));
+        assert_eq!(app.account_tab, Detail::Usage);
+        assert!(app.model_filter.is_empty());
         let _ = app.update(Message::InventoryLoaded(
             true,
             Ok(snapshot.clone()),

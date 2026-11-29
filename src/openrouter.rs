@@ -18,6 +18,14 @@ pub struct Model {
     pub input_usd_per_million: Option<f64>,
     pub output_usd_per_million: Option<f64>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogScope {
+    #[default]
+    Unknown,
+    Key,
+    Public,
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Overview {
@@ -34,12 +42,14 @@ pub struct Overview {
     pub monthly: Option<f64>,
     pub byok: Option<f64>,
     pub limit: Option<f64>,
+    pub limit_known: bool,
     pub remaining: Option<f64>,
     pub total_credits: Option<f64>,
     pub total_usage: Option<f64>,
     pub free_tier: Option<bool>,
     pub expires: Option<String>,
     pub models: Vec<Model>,
+    pub catalog_scope: CatalogScope,
     pub api_activity: Option<Activity>,
     pub spend_samples: Vec<SpendSample>,
     pub notices: Vec<String>,
@@ -50,6 +60,10 @@ pub struct SpendSample {
     pub lifetime_usd: f64,
 }
 impl Overview {
+    pub fn key_has_no_cap(&self) -> bool {
+        self.observed_at > 0 && self.limit_known && self.limit.is_none()
+    }
+
     pub fn spend_deltas(&self) -> Vec<f64> {
         self.spend_samples
             .windows(2)
@@ -283,6 +297,9 @@ fn parse_key(body: &Value, out: &mut Overview, now: i64) -> Result<(), String> {
     out.monthly = usd(&d["usage_monthly"]);
     out.byok = usd(&d["byok_usage"]);
     out.limit = usd(&d["limit"]);
+    out.limit_known = d
+        .get("limit")
+        .is_some_and(|v| v.is_null() || usd(v).is_some());
     out.remaining = usd(&d["limit_remaining"]);
     out.free_tier = d["is_free_tier"].as_bool();
     out.expires = clean(&d["expires_at"], 64);
@@ -439,17 +456,19 @@ pub async fn refresh(home: std::path::PathBuf, previous: Overview) -> Overview {
         Err(e) => out.notices.push(e),
     }
     let models = match models.and_then(|v| parse_models(&v)) {
-        Ok(m) if !m.is_empty() => Ok(m),
+        Ok(m) => Ok((m, CatalogScope::Key)),
         _ => {
             out.notices.push("Showing the public model catalog; key-specific availability could not be confirmed.".into());
             get(&client, &cred.key, "models")
                 .await
                 .and_then(|v| parse_models(&v))
+                .map(|m| (m, CatalogScope::Public))
         }
     };
     match models {
-        Ok(m) => {
+        Ok((m, scope)) => {
             out.models = m;
+            out.catalog_scope = scope;
             out.catalog_at = now;
         }
         Err(e) => out.notices.push(e),
@@ -640,6 +659,40 @@ pub fn activity(locations: &crew::Locations, now: i64) -> Activity {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn key_cap_requires_valid_explicit_limit_and_never_means_account_credit() {
+        let mut o = Overview::default();
+        assert!(!o.key_has_no_cap());
+        for value in [
+            serde_json::json!({"usage":0.}),
+            serde_json::json!({"usage":0.,"limit":"broken"}),
+            serde_json::json!({"usage":0.,"limit":-1}),
+        ] {
+            parse_key(&json!({"data":value}), &mut o, 100).unwrap();
+            assert!(!o.key_has_no_cap());
+        }
+        parse_key(
+            &json!({"data":{"usage":7.,"limit":null,"limit_remaining":null}}),
+            &mut o,
+            200,
+        )
+        .unwrap();
+        assert!(o.key_has_no_cap());
+        assert_eq!(o.balance(), None);
+        o.total_credits = Some(50.);
+        o.total_usage = Some(9.);
+        assert_eq!(o.balance(), Some(41.));
+        parse_key(
+            &json!({"data":{"usage":7.,"limit":10.,"limit_remaining":3.}}),
+            &mut o,
+            300,
+        )
+        .unwrap();
+        assert!(!o.key_has_no_cap());
+        assert_eq!(o.remaining, Some(3.));
+        assert_eq!(o.balance(), Some(41.));
+        assert!(parse_models(&json!({"data":[]})).unwrap().is_empty());
+    }
     #[test]
     fn live_spend_intervals_do_not_bridge_outages_resets_or_clock_reversals() {
         let mut o = Overview::default();

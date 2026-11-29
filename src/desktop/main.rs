@@ -35,6 +35,9 @@ struct Args {
     capture_home: Option<PathBuf>,
     #[arg(long, hide = true, requires = "capture")]
     capture_openrouter: Option<PathBuf>,
+    /// Explicit read-only cloud access through the real desktop task path during capture.
+    #[arg(long, hide = true, requires = "capture", conflicts_with_all = ["capture_openrouter", "capture_home", "demo"])]
+    capture_live_openrouter: bool,
     #[arg(long, hide = true, requires = "capture")]
     capture_account: Option<String>,
     #[arg(long, value_enum, hide = true, requires = "capture")]
@@ -48,7 +51,7 @@ struct Args {
     /// Show sample accounts in a separate, empty data directory.
     #[arg(long, requires = "data_dir")]
     demo: bool,
-    /// Render a hidden window to PNG, then exit (no provider calls).
+    /// Render a hidden window to PNG, then exit (offline unless cloud access is explicitly enabled).
     #[arg(long, requires = "data_dir")]
     capture: Option<PathBuf>,
     #[arg(long, requires = "capture", hide = true)]
@@ -386,9 +389,13 @@ impl App {
             openrouter_activity: Default::default(),
             openrouter_polling: false,
             openrouter_polled: None,
-            account_tab: args
-                .capture_account_detail
-                .unwrap_or(accounts::Detail::Usage),
+            account_tab: args.capture_account_detail.unwrap_or(
+                if args.capture_account.as_deref() == Some("openrouter") {
+                    accounts::Detail::Models
+                } else {
+                    accounts::Detail::Usage
+                },
+            ),
             model_filter: String::new(),
             model_page: 0,
             usage_polling: false,
@@ -822,7 +829,11 @@ impl App {
                 self.error = None;
             }
             Message::Inspect(id) => {
-                self.account_tab = accounts::Detail::Usage;
+                self.account_tab = if id == "openrouter" {
+                    accounts::Detail::Models
+                } else {
+                    accounts::Detail::Usage
+                };
                 self.model_page = 0;
                 self.model_filter.clear();
                 self.inspected = if self.inspected.as_deref() == Some(id.as_str()) {
@@ -1376,13 +1387,33 @@ impl App {
             }
             Message::Event(_) => {}
             Message::Capture => {
-                if self.polling {
+                if self.polling || (self.args.capture_live_openrouter && self.openrouter_polling) {
+                    if self.started.elapsed() > Duration::from_secs(35) {
+                        eprintln!("Capture timed out waiting for observations.");
+                        std::process::exit(2);
+                    }
                     return Task::perform(
                         async {
                             tokio::time::sleep(Duration::from_millis(500)).await;
                         },
                         |_| Message::Capture,
                     );
+                }
+                if self.args.capture_live_openrouter {
+                    println!(
+                        "OpenRouter live task: key_observed={} balance_observed={} models={} scope={:?}",
+                        self.openrouter.observed_at > 0,
+                        self.openrouter.balance().is_some(),
+                        self.openrouter.models.len(),
+                        self.openrouter.catalog_scope
+                    );
+                    if self.openrouter.observed_at == 0 || self.openrouter.catalog_at == 0 {
+                        eprintln!(
+                            "OpenRouter live observation incomplete: {}",
+                            self.openrouter.notices.join(" ")
+                        );
+                        std::process::exit(2);
+                    }
                 }
                 return iced::advanced::widget::operate(layout::Audit::default())
                     .map(Message::LayoutChecked);
