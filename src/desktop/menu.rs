@@ -445,10 +445,7 @@ impl App {
                 return Task::none();
             }
             let dashboard = self.menu_dashboard();
-            let heat = (self
-                .fire
-                .intensity(dashboard.burn_breakdown.total_live_velocity)
-                * 4.) as u8;
+            let heat = (self.fire.intensity(self.live_burn()) * 4.) as u8;
             native::update(true, &dashboard, heat);
             if let Some(action) = native::take_action() {
                 return self.handle_tray_action(action);

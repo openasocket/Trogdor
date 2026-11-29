@@ -1,4 +1,5 @@
-//! Volumetric blackbody WGSL fire renderer with premultiplied alpha and theme calibration.
+//! Photorealistic 3D volumetric raymarched WGSL fire renderer with premultiplied alpha,
+//! physical Retina resolution, and per-theme fire color calibration.
 use iced::{Rectangle, mouse, wgpu, widget::shader};
 use trogdor::model::DesktopTheme;
 
@@ -18,7 +19,8 @@ struct BurnUniform {
     height: f32,
     theme_mode: f32,
     is_srgb: f32,
-    _pad: [f32; 2],
+    scale_factor: f32,
+    _pad: f32,
 }
 
 fn sanitize_intensity(v: f32) -> f32 {
@@ -37,6 +39,14 @@ fn sanitize_time(t: f32) -> f32 {
     }
 }
 
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    }
+}
+
 fn theme_mode(theme: DesktopTheme) -> f32 {
     match theme {
         DesktopTheme::Graphite => 0.0,
@@ -46,23 +56,27 @@ fn theme_mode(theme: DesktopTheme) -> f32 {
 }
 
 impl Flame {
-    fn uniform(&self, bounds: Rectangle, is_srgb: bool) -> BurnUniform {
+    fn uniform(&self, bounds: Rectangle, scale_factor: f32, is_srgb: bool) -> BurnUniform {
+        let scale = sanitize_scale(scale_factor);
+        let phys_w = if bounds.width.is_finite() {
+            (bounds.width * scale).clamp(1.0, 16384.0)
+        } else {
+            1.0
+        };
+        let phys_h = if bounds.height.is_finite() {
+            (bounds.height * scale).clamp(1.0, 16384.0)
+        } else {
+            1.0
+        };
         BurnUniform {
             time: sanitize_time(self.time),
             intensity: sanitize_intensity(self.intensity),
-            width: if bounds.width.is_finite() {
-                bounds.width.clamp(1.0, 16384.0)
-            } else {
-                1.0
-            },
-            height: if bounds.height.is_finite() {
-                bounds.height.clamp(1.0, 16384.0)
-            } else {
-                1.0
-            },
+            width: phys_w,
+            height: phys_h,
             theme_mode: theme_mode(self.theme),
             is_srgb: if is_srgb { 1.0 } else { 0.0 },
-            _pad: [0.0; 2],
+            scale_factor: scale,
+            _pad: 0.0,
         }
     }
 
@@ -94,7 +108,7 @@ pub struct Pipeline {
 impl shader::Pipeline for Pipeline {
     fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Trogdor volumetric flame"),
+            label: Some("Trogdor 3D volumetric flame"),
             source: wgpu::ShaderSource::Wgsl(include_str!("flame.wgsl").into()),
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -130,7 +144,7 @@ impl shader::Pipeline for Pipeline {
             push_constant_ranges: &[],
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Procedural volumetric fire"),
+            label: Some("Procedural 3D volumetric fire"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
@@ -172,13 +186,13 @@ impl shader::Primitive for Flame {
         _: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
-        _: &shader::Viewport,
+        viewport: &shader::Viewport,
     ) {
         pipeline.draw_active = self.should_draw(*bounds);
         if !pipeline.draw_active {
             return;
         }
-        let u = self.uniform(*bounds, pipeline.is_srgb);
+        let u = self.uniform(*bounds, viewport.scale_factor(), pipeline.is_srgb);
         queue.write_buffer(&pipeline.uniform, 0, bytemuck::bytes_of(&u));
     }
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -206,6 +220,7 @@ mod tests {
         };
         let u = hostile.uniform(
             Rectangle::new(iced::Point::ORIGIN, iced::Size::new(0.0, -5.0)),
+            f32::NAN,
             true,
         );
         assert_eq!(u.time, 0.0);
@@ -214,6 +229,7 @@ mod tests {
         assert_eq!(u.height, 1.0);
         assert_eq!(u.theme_mode, 2.0);
         assert_eq!(u.is_srgb, 1.0);
+        assert_eq!(u.scale_factor, 1.0);
         assert!(!hostile.should_draw(Rectangle::new(
             iced::Point::ORIGIN,
             iced::Size::new(100.0, 50.0),
@@ -222,15 +238,19 @@ mod tests {
         let active = Flame {
             time: 1205.5,
             intensity: 1.5,
-            theme: DesktopTheme::Graphite,
+            theme: DesktopTheme::Midnight,
         };
         let u2 = active.uniform(
-            Rectangle::new(iced::Point::ORIGIN, iced::Size::new(1e20, 52.0)),
+            Rectangle::new(iced::Point::ORIGIN, iced::Size::new(280.0, 114.0)),
+            2.0,
             false,
         );
         assert!((u2.time - 5.5).abs() < 1e-4);
         assert_eq!(u2.intensity, 1.0);
-        assert_eq!(u2.width, 16384.0);
+        assert_eq!(u2.width, 560.0);
+        assert_eq!(u2.height, 228.0);
+        assert_eq!(u2.theme_mode, 1.0);
+        assert_eq!(u2.scale_factor, 2.0);
         assert!(active.should_draw(Rectangle::new(
             iced::Point::ORIGIN,
             iced::Size::new(116.0, 52.0),

@@ -1,5 +1,6 @@
-//! Burninator Ink with discrete heat levels; unchanged Dock frames are never redrawn.
+//! Burninator Ink with discrete heat levels and per-theme fire palettes; unchanged Dock frames are never redrawn.
 use std::{io::Cursor, sync::OnceLock};
+use trogdor::model::DesktopTheme;
 
 pub fn decode(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let mut reader = png::Decoder::new(Cursor::new(bytes))
@@ -38,44 +39,51 @@ fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
 }
 
 #[inline]
-fn hash2(ix: i32, iy: i32) -> f32 {
+fn hash_grad2(ix: i32, iy: i32) -> (f32, f32) {
     let mut n = (ix.wrapping_mul(374_761_393))
         .wrapping_add(iy.wrapping_mul(668_265_263))
         .wrapping_add(1_442_695_041);
     n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
     let bits = (n ^ (n >> 16)) as u32;
-    (bits & 0x00FF_FFFF) as f32 / 16_777_215.0
+    let angle = ((bits & 0x00FF_FFFF) as f32 / 16_777_215.0) * std::f32::consts::TAU;
+    (angle.cos(), angle.sin())
 }
 
+/// Smooth C2 quintic 2D gradient noise (zero blocky value-noise artifacts).
 #[inline]
 fn value_noise(x: f32, y: f32) -> f32 {
     let ix = x.floor() as i32;
     let iy = y.floor() as i32;
     let fx = x - x.floor();
     let fy = y - y.floor();
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let a = hash2(ix, iy);
-    let b = hash2(ix.wrapping_add(1), iy);
-    let c = hash2(ix, iy.wrapping_add(1));
-    let d = hash2(ix.wrapping_add(1), iy.wrapping_add(1));
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+    let (g00x, g00y) = hash_grad2(ix, iy);
+    let (g10x, g10y) = hash_grad2(ix.wrapping_add(1), iy);
+    let (g01x, g01y) = hash_grad2(ix, iy.wrapping_add(1));
+    let (g11x, g11y) = hash_grad2(ix.wrapping_add(1), iy.wrapping_add(1));
+    let a = g00x * fx + g00y * fy;
+    let b = g10x * (fx - 1.0) + g10y * fy;
+    let c = g01x * fx + g01y * (fy - 1.0);
+    let d = g11x * (fx - 1.0) + g11y * (fy - 1.0);
     let ab = a + (b - a) * ux;
     let cd = c + (d - c) * ux;
-    ab + (cd - ab) * uy
+    ((ab + (cd - ab) * uy) * 0.5 + 0.5).clamp(0.0, 1.0)
 }
 
-/// 4-octave rotated ridged turbulence for roaring flame curtains in the 128x128 app icon.
+/// 4-octave rotated soft-creased turbulence for roaring silky flame curtains in the 128x128 app icon.
 fn ridged_fire(mut x: f32, mut y: f32) -> f32 {
     let mut val = 0.0;
     let mut amp = 0.54;
     let mut weight = 1.0;
     for _ in 0..4 {
-        let n = 1.0 - (value_noise(x, y) * 2.0 - 1.0).abs();
-        let r = n * n * weight;
+        let centered = value_noise(x, y) * 2.0 - 1.0;
+        let n = (1.0 - (centered * centered + 0.04).sqrt()).clamp(0.0, 1.0);
+        let r = n * n * (3.0 - 2.0 * n) * weight;
         weight = (r * 1.4).clamp(0.2, 1.0);
         val += amp * r;
-        let nx = (0.80 * x - 0.60 * y) * 2.05 + 7.3;
-        let ny = (0.60 * x + 0.80 * y) * 2.05 + 11.7;
+        let nx = (0.80 * x - 0.60 * y) * 2.02 + 7.3;
+        let ny = (0.60 * x + 0.80 * y) * 2.02 + 11.7;
         x = nx;
         y = ny;
         amp *= 0.50;
@@ -83,16 +91,32 @@ fn ridged_fire(mut x: f32, mut y: f32) -> f32 {
     val.clamp(0.0, 1.2)
 }
 
-/// Photographic blackbody ramp in sRGB [0..255] for icon flames.
-fn fire_srgb(temp: f32) -> [f32; 3] {
+/// Theme-matched photographic fire ramp in sRGB [0..255] for Dock & tray icon flames.
+fn fire_srgb(temp: f32, theme: DesktopTheme) -> [f32; 3] {
     let t = temp.clamp(0.0, 1.0);
-    let stops: [(f32, [f32; 3]); 5] = [
-        (0.00, [52.0, 6.0, 3.0]),
-        (0.28, [186.0, 26.0, 6.0]),
-        (0.56, [246.0, 96.0, 12.0]),
-        (0.80, [255.0, 198.0, 48.0]),
-        (1.00, [255.0, 250.0, 224.0]),
-    ];
+    let stops: [(f32, [f32; 3]); 5] = match theme {
+        DesktopTheme::Graphite => [
+            (0.00, [52.0, 6.0, 3.0]),
+            (0.28, [186.0, 26.0, 6.0]),
+            (0.56, [246.0, 96.0, 12.0]),
+            (0.80, [255.0, 198.0, 48.0]),
+            (1.00, [255.0, 250.0, 224.0]),
+        ],
+        DesktopTheme::Midnight => [
+            (0.00, [8.0, 18.0, 64.0]),
+            (0.28, [22.0, 82.0, 214.0]),
+            (0.56, [48.0, 162.0, 255.0]),
+            (0.80, [138.0, 224.0, 255.0]),
+            (1.00, [232.0, 248.0, 255.0]),
+        ],
+        DesktopTheme::Paper => [
+            (0.00, [56.0, 10.0, 16.0]),
+            (0.28, [148.0, 24.0, 20.0]),
+            (0.56, [206.0, 68.0, 24.0]),
+            (0.80, [244.0, 156.0, 52.0]),
+            (1.00, [255.0, 236.0, 196.0]),
+        ],
+    };
     for pair in stops.windows(2) {
         let (t0, c0) = pair[0];
         let (t1, c1) = pair[1];
@@ -108,9 +132,9 @@ fn fire_srgb(temp: f32) -> [f32; 3] {
     stops[4].1
 }
 
-/// Downscale the Burninator Ink dragon mark to a square RGBA tray icon with fiery burn glow.
+/// Downscale the Burninator Ink dragon mark to a square RGBA tray icon with theme-matched burn glow.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-pub fn tray_rgba(size: u32, intensity: f32) -> Vec<u8> {
+pub fn tray_rgba(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
     static SOURCE: OnceLock<(u32, u32, Vec<u8>)> = OnceLock::new();
     let (sw, sh, src) = SOURCE.get_or_init(|| decode(MARK));
     let size = size.clamp(1, 512);
@@ -147,41 +171,63 @@ pub fn tray_rgba(size: u32, intensity: f32) -> Vec<u8> {
             let dst = ((y * size + x) * 4) as usize;
             let alpha = (sum[3] / count.max(1)) as u8;
             let u = x as f32 / (size.max(2) - 1) as f32;
-            if alpha == 0 {
-                // Keep outer corners transparent while adding a blazing inferno halo behind the mark at high heat.
-                if intensity > 0.30 {
-                    let dx = (u - 0.50) * 2.0;
-                    let dy = (h - 0.45) * 2.0;
-                    let radial = (1.0 - (dx * dx + dy * dy * 0.85)).max(0.0);
-                    let turb = ridged_fire(u * 5.2, h * 4.8);
-                    let aura = smoothstep(0.18, 0.82, radial * (0.55 + 0.75 * turb))
-                        * smoothstep(0.30, 1.0, intensity);
-                    if aura > 0.08 {
-                        let col = fire_srgb((0.35 + aura * 0.58) * intensity);
-                        out[dst] = col[0].clamp(0.0, 255.0) as u8;
-                        out[dst + 1] = col[1].clamp(0.0, 255.0) as u8;
-                        out[dst + 2] = col[2].clamp(0.0, 255.0) as u8;
-                        out[dst + 3] = (aura * 225.0).clamp(0.0, 255.0) as u8;
-                    }
+            let mut halo_rgba = [0.0f32; 4];
+            if alpha < 255 && intensity > 0.30 {
+                let dx = (u - 0.50) * 2.0;
+                let dy = (h - 0.45) * 2.0;
+                let radial = (1.0 - (dx * dx + dy * dy * 0.85)).max(0.0);
+                let turb = ridged_fire(u * 5.2, h * 4.8);
+                let aura = smoothstep(0.18, 0.82, radial * (0.55 + 0.75 * turb))
+                    * smoothstep(0.30, 1.0, intensity);
+                if aura > 0.08 {
+                    let col = fire_srgb((0.35 + aura * 0.58) * intensity, theme);
+                    halo_rgba = [
+                        col[0].clamp(0.0, 255.0),
+                        col[1].clamp(0.0, 255.0),
+                        col[2].clamp(0.0, 255.0),
+                        (aura * 225.0).clamp(0.0, 255.0),
+                    ];
                 }
+            }
+            if alpha == 0 {
+                out[dst] = halo_rgba[0] as u8;
+                out[dst + 1] = halo_rgba[1] as u8;
+                out[dst + 2] = halo_rgba[2] as u8;
+                out[dst + 3] = halo_rgba[3] as u8;
                 continue;
             }
             let mut rgb = [
-                sum[0].checked_div(sum[3]).unwrap_or(0) as u8,
-                sum[1].checked_div(sum[3]).unwrap_or(0) as u8,
-                sum[2].checked_div(sum[3]).unwrap_or(0) as u8,
+                sum[0].checked_div(sum[3]).unwrap_or(0) as f32,
+                sum[1].checked_div(sum[3]).unwrap_or(0) as f32,
+                sum[2].checked_div(sum[3]).unwrap_or(0) as f32,
             ];
-            // Supercharge Trogdor's breath flames and add hot orange rim at full blaze.
-            if intensity > 0. && rgb[0] as f32 > rgb[1] as f32 * 1.1 {
+            // Supercharge Trogdor's breath flames to match the active theme fire palette.
+            if intensity > 0. && rgb[0] > rgb[1] * 1.1 {
                 let mix = intensity * 0.65;
-                let hot = [255., 210., 84.];
+                let hot = fire_srgb(0.84, theme);
                 for c in 0..3 {
-                    rgb[c] = (rgb[c] as f32 * (1. - mix) + hot[c] * mix) as u8;
+                    rgb[c] = rgb[c] * (1. - mix) + hot[c] * mix;
                 }
             }
-            out[dst] = rgb[0];
-            out[dst + 1] = rgb[1];
-            out[dst + 2] = rgb[2];
+            // Composite semi-transparent dragon edge pixels over the fire aura (src_over) for zero dark seam.
+            if alpha < 255 && halo_rgba[3] > 0.5 {
+                let fa = alpha as f32 / 255.0;
+                let ba = halo_rgba[3] / 255.0;
+                let out_a = fa + ba * (1.0 - fa);
+                if out_a > 1e-4 {
+                    for c in 0..3 {
+                        rgb[c] = (rgb[c] * fa + halo_rgba[c] * ba * (1.0 - fa)) / out_a;
+                    }
+                    out[dst] = rgb[0].clamp(0.0, 255.0) as u8;
+                    out[dst + 1] = rgb[1].clamp(0.0, 255.0) as u8;
+                    out[dst + 2] = rgb[2].clamp(0.0, 255.0) as u8;
+                    out[dst + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
+                    continue;
+                }
+            }
+            out[dst] = rgb[0].clamp(0.0, 255.0) as u8;
+            out[dst + 1] = rgb[1].clamp(0.0, 255.0) as u8;
+            out[dst + 2] = rgb[2].clamp(0.0, 255.0) as u8;
             out[dst + 3] = alpha;
         }
     }
@@ -189,8 +235,8 @@ pub fn tray_rgba(size: u32, intensity: f32) -> Vec<u8> {
 }
 /// Convert the square tray icon to big-endian ARGB32 bytes for KDE/Ubuntu StatusNotifierItem.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-pub fn tray_argb32(size: u32, intensity: f32) -> Vec<u8> {
-    let rgba = tray_rgba(size, intensity);
+pub fn tray_argb32(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
+    let rgba = tray_rgba(size, intensity, theme);
     let mut argb = Vec::with_capacity(rgba.len());
     for px in rgba.as_chunks::<4>().0 {
         argb.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
@@ -315,7 +361,7 @@ fn base_icon() -> &'static BaseIcon {
     })
 }
 
-pub fn pixels(time: f32, intensity: f32) -> Vec<u8> {
+pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
     let base = base_icon();
     let intensity = if intensity.is_finite() {
         intensity.clamp(0.0, 1.0)
@@ -398,8 +444,8 @@ pub fn pixels(time: f32, intensity: f32) -> Vec<u8> {
             ];
 
             if kind == 0 {
-                // Background squircle: deep crimson embers + roaring multi-tongue photographic flames.
-                let fire_col = fire_srgb(bg_temp * (0.52 + 0.44 * intensity));
+                // Background squircle: theme-matched embers + roaring multi-tongue flames.
+                let fire_col = fire_srgb(bg_temp * (0.52 + 0.44 * intensity), theme);
                 let ember_floor = intensity * intensity * (0.28 + 0.30 * (1.0 - h));
                 let mix_amt = (bg_density * (0.76 + 0.24 * intensity))
                     .max(ember_floor)
@@ -408,34 +454,41 @@ pub fn pixels(time: f32, intensity: f32) -> Vec<u8> {
                     rgb[c] = rgb[c] * (1.0 - mix_amt) + fire_col[c] * mix_amt;
                 }
             } else if kind == 2 {
-                // Trogdor's own flame breath supercharges incandescent orange-gold as intensity climbs!
-                let hot_breath = fire_srgb((0.58 + 0.34 * turb_b) * (0.68 + 0.30 * intensity));
-                let boost = 0.22 + 0.48 * intensity;
+                // Trogdor's own flame breath supercharges in the active theme's fire palette!
+                let hot_breath =
+                    fire_srgb((0.58 + 0.34 * turb_b) * (0.68 + 0.30 * intensity), theme);
+                let boost = if theme == DesktopTheme::Midnight {
+                    0.55 + 0.42 * intensity
+                } else {
+                    0.22 + 0.48 * intensity
+                };
                 for c in 0..3 {
                     rgb[c] = rgb[c] * (1.0 - boost) + hot_breath[c] * boost;
                 }
             } else {
-                // Trogdor's green scales: warm orange-gold fire rim-lighting while dark outlines stay crisp!
+                // Trogdor's green scales: theme-matched fire rim-lighting while dark outlines stay crisp!
                 let rim = base.rim[idx];
                 if rim > 0.01 && intensity > 0.25 {
                     let rim_amt = rim * smoothstep(0.25, 1.0, intensity) * (0.42 + 0.26 * turb_a);
-                    let rim_col = fire_srgb(0.56 + 0.26 * intensity);
+                    let rim_col = fire_srgb(0.56 + 0.26 * intensity, theme);
                     for c in 0..3 {
                         rgb[c] = rgb[c] * (1.0 - rim_amt) + rim_col[c] * rim_amt;
                     }
                 }
-                // Subtle warm fire bounce across lower green scales only (never washing out dark ink).
+                // Subtle fire bounce across lower green scales only (never washing out dark ink).
                 if base.rgba[i + 1] as f32 > base.rgba[i] as f32 * 1.10 {
                     let bounce = smoothstep(0.55, 1.0, intensity) * (0.08 + 0.12 * (1.0 - h));
-                    rgb[0] = (rgb[0] + 75.0 * bounce).min(255.0);
-                    rgb[1] = (rgb[1] + 24.0 * bounce).min(255.0);
+                    let bounce_col = fire_srgb(0.58, theme);
+                    for c in 0..3 {
+                        rgb[c] = (rgb[c] + bounce_col[c] * 0.30 * bounce).min(255.0);
+                    }
                 }
             }
 
             // Foreground licking flames ENGULFING Trogdor at high heat (0.5..1.0)!
             if fg_power > 0.01 {
                 // Protect a clear readable hero window around Trogdor's angry face & flexing beefy arm
-                // while rich crimson/orange/gold flames roar across his tail, flanks, bottom, and corners!
+                // while rich theme-matched flames roar across his tail, flanks, bottom, and corners!
                 let face_d = (((u - 0.43) / 0.14).powi(2) + ((v - 0.29) / 0.12).powi(2)).sqrt();
                 let arm_d = (((u - 0.70) / 0.17).powi(2) + ((v - 0.31) / 0.15).powi(2)).sqrt();
                 let hero_protect =
@@ -459,8 +512,10 @@ pub fn pixels(time: f32, intensity: f32) -> Vec<u8> {
                 let outline_damp = if is_dark_outline { 0.58 } else { 1.0 };
                 let fg_alpha = smoothstep(0.10, 0.56, fg_field) * fg_power * 0.88 * outline_damp;
                 if fg_alpha > 0.01 {
-                    let fg_col =
-                        fire_srgb((0.36 + 0.44 * fg_turb + 0.14 * (1.0 - h)).clamp(0.0, 0.92));
+                    let fg_col = fire_srgb(
+                        (0.36 + 0.44 * fg_turb + 0.14 * (1.0 - h)).clamp(0.0, 0.92),
+                        theme,
+                    );
                     for c in 0..3 {
                         rgb[c] = rgb[c] * (1.0 - fg_alpha) + fg_col[c] * fg_alpha;
                     }
@@ -469,15 +524,16 @@ pub fn pixels(time: f32, intensity: f32) -> Vec<u8> {
 
             // Crisp flying glowing sparks across the upper half at high burn!
             if spark_scale > 0.0 {
+                let spark_col = fire_srgb(0.88, theme);
                 for &(sx, sy, life) in &sparks {
                     let dx = u - sx;
                     let dy = (h - sy) * 0.65;
                     let d = (dx * dx + dy * dy).sqrt();
                     if d < 0.022 {
                         let glow = (1.0 - smoothstep(0.004, 0.022, d)) * life;
-                        rgb[0] = (rgb[0] + 255.0 * glow).min(255.0);
-                        rgb[1] = (rgb[1] + 225.0 * glow).min(255.0);
-                        rgb[2] = (rgb[2] + 135.0 * glow).min(255.0);
+                        for c in 0..3 {
+                            rgb[c] = (rgb[c] + spark_col[c] * glow).min(255.0);
+                        }
                     }
                 }
             }
@@ -551,13 +607,16 @@ pub fn prepare_capture() {
 mod tests {
     #[test]
     fn selected_brand_renders_transparent_mark_and_animated_icon() {
+        use trogdor::model::DesktopTheme;
         let _ = super::mark();
-        let calm = super::pixels(0., 0.);
-        let burning = super::pixels(1., 1.);
+        let calm = super::pixels(0., 0., DesktopTheme::Graphite);
+        let burning = super::pixels(1., 1., DesktopTheme::Graphite);
+        let midnight = super::pixels(1., 1., DesktopTheme::Midnight);
         assert_eq!(calm.len(), 128 * 128 * 4);
         assert_eq!(calm[3], 0);
         assert_eq!(burning[3], 0);
         assert_ne!(calm, burning);
+        assert_ne!(burning, midnight);
         // At full fire (1.0), flames must reach the upper interior of the squircle (engulfed).
         let upper_fiery = (16..40)
             .flat_map(|y| (24..104).map(move |x| (y * 128 + x) * 4))
@@ -571,6 +630,19 @@ mod tests {
             upper_fiery > 500,
             "Expected upper icon interior to be engulfed in flames, got {upper_fiery} fiery pixels"
         );
+        // Midnight theme must render unmistakably blue-dominant flames in the upper interior.
+        let upper_blue = (16..40)
+            .flat_map(|y| (24..104).map(move |x| (y * 128 + x) * 4))
+            .filter(|&i| {
+                midnight[i + 3] > 200
+                    && midnight[i + 2] > 170
+                    && u16::from(midnight[i + 2]) > u16::from(midnight[i]) + 60
+            })
+            .count();
+        assert!(
+            upper_blue > 500,
+            "Expected Midnight upper icon interior to be engulfed in blue flames, got {upper_blue} blue pixels"
+        );
         if let Ok(path) = std::env::var("TROGDOR_DUMP_ICON_STRIP") {
             let stages = [0.0f32, 0.25, 0.50, 0.75, 1.0];
             let gap = 12usize;
@@ -581,7 +653,7 @@ mod tests {
                 *px = [24, 24, 28, 255];
             }
             for (idx, &stage) in stages.iter().enumerate() {
-                let frame = super::pixels(2.7, stage);
+                let frame = super::pixels(2.7, stage, DesktopTheme::Graphite);
                 let ox = gap + idx * (128 + gap);
                 for y in 0..128 {
                     for x in 0..128 {
@@ -608,8 +680,9 @@ mod tests {
 
     #[test]
     fn tray_icons_preserve_size_alpha_and_argb_byte_order() {
-        let rgba = super::tray_rgba(32, 0.5);
-        let argb = super::tray_argb32(32, 0.5);
+        use trogdor::model::DesktopTheme;
+        let rgba = super::tray_rgba(32, 0.5, DesktopTheme::Graphite);
+        let argb = super::tray_argb32(32, 0.5, DesktopTheme::Graphite);
         assert_eq!(rgba.len(), 32 * 32 * 4);
         assert_eq!(argb.len(), rgba.len());
         // Corner pixel stays transparent while the dragon silhouette has solid alpha.
@@ -624,7 +697,7 @@ mod tests {
             assert_eq!(*a, [r[3], r[0], r[1], r[2]]);
         }
         // Hostile huge size must clamp cleanly without u32 overflow or OOM.
-        let clamped = super::tray_rgba(u32::MAX, f32::NAN);
+        let clamped = super::tray_rgba(u32::MAX, f32::NAN, DesktopTheme::Midnight);
         assert_eq!(clamped.len(), 512 * 512 * 4);
     }
 }

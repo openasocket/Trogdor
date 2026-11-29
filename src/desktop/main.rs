@@ -312,7 +312,7 @@ struct App {
     provider_page: usize,
     usage_account: String,
     usage_detail: monitoring::Detail,
-    dock_heat: Option<u8>,
+    dock_heat: Option<(u8, DesktopTheme)>,
     main_window: iced::window::Id,
     tray_window: Option<iced::window::Id>,
     tray_page: usize,
@@ -399,7 +399,8 @@ fn main_window_settings(args: &Args) -> iced::window::Settings {
         }),
         visible: !hidden,
         exit_on_close_request: false,
-        icon: iced::window::icon::from_rgba(icon::pixels(0., 0.), 128, 128).ok(),
+        icon: iced::window::icon::from_rgba(icon::pixels(0., 0., DesktopTheme::Graphite), 128, 128)
+            .ok(),
         #[cfg(target_os = "linux")]
         platform_specific: iced::window::settings::PlatformSpecific {
             application_id: "dev.trogdor.Trogdor".into(),
@@ -416,7 +417,8 @@ fn tray_panel_settings() -> iced::window::Settings {
         decorations: false,
         level: iced::window::Level::AlwaysOnTop,
         exit_on_close_request: false,
-        icon: iced::window::icon::from_rgba(icon::pixels(0., 0.), 128, 128).ok(),
+        icon: iced::window::icon::from_rgba(icon::pixels(0., 0., DesktopTheme::Graphite), 128, 128)
+            .ok(),
         #[cfg(target_os = "windows")]
         platform_specific: iced::window::settings::PlatformSpecific {
             skip_taskbar: true,
@@ -1244,10 +1246,11 @@ impl App {
                 }
             }
             Message::Appearance(choice) => {
-                if !self.preferences_saving {
-                    self.theme = choice;
-                    return self.save_appearance();
-                }
+                self.theme = choice;
+                self.dock_heat = None;
+                let icon_task = self.update(Message::Icon);
+                let save_task = self.persist_preferences();
+                return Task::batch([icon_task, save_task]);
             }
             Message::AppearanceSaved(result) => {
                 self.preferences_saving = false;
@@ -1906,12 +1909,12 @@ impl App {
             Message::Icon => {
                 if self.args.capture.is_none() {
                     let heat = (self.fire.intensity(self.live_burn()) * 4.) as u8;
-                    if self.dock_heat == Some(heat) {
+                    if self.dock_heat == Some((heat, self.theme)) {
                         return Task::none();
                     }
-                    self.dock_heat = Some(heat);
+                    self.dock_heat = Some((heat, self.theme));
                     let intensity = heat as f32 / 4.;
-                    let rgba = icon::pixels(0., intensity);
+                    let rgba = icon::pixels(0., intensity, self.theme);
                     #[cfg(target_os = "macos")]
                     icon::dock(&rgba);
                     #[cfg(target_os = "linux")]
@@ -2327,10 +2330,8 @@ impl App {
                 _ => self.error = Some("Build the CLI alongside the desktop first.".into()),
             },
             Message::Motion(v) => {
-                if !self.preferences_saving {
-                    self.motion = v;
-                    return self.save_appearance();
-                }
+                self.motion = v;
+                return self.persist_preferences();
             }
             Message::Event(
                 id,
@@ -2533,15 +2534,18 @@ impl App {
             |s| s.burn(now_ms()),
         )
     }
-    fn music_changed(&mut self) -> Task<Message> {
-        if let Some(player) = &self.player {
-            player.update(self.music);
-        }
+    fn persist_preferences(&mut self) -> Task<Message> {
         if self.preferences_saving {
             self.preferences_dirty = true;
             return Task::none();
         }
         self.save_appearance()
+    }
+    fn music_changed(&mut self) -> Task<Message> {
+        if let Some(player) = &self.player {
+            player.update(self.music);
+        }
+        self.persist_preferences()
     }
     fn save_appearance(&mut self) -> Task<Message> {
         self.preferences_saving = true;
@@ -3081,5 +3085,31 @@ mod ux_tests {
         });
         app.tray_page = 99; // Clamped safely by page_range.
         let _ = app.status_panel_view();
+    }
+
+    #[test]
+    fn rapid_appearance_and_motion_toggles_coalesce_and_invalidate_dock_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        app.dock_heat = Some((3, DesktopTheme::Graphite));
+        app.preferences_saving = true;
+        app.preferences_dirty = false;
+
+        let _ = app.update(Message::Appearance(DesktopTheme::Midnight));
+        assert_eq!(app.theme, DesktopTheme::Midnight);
+        assert!(app.preferences_dirty);
+        assert_ne!(app.dock_heat, Some((3, DesktopTheme::Graphite)));
+
+        let prev_motion = app.motion;
+        let _ = app.update(Message::Motion(!prev_motion));
+        assert_eq!(app.motion, !prev_motion);
+        assert!(app.preferences_dirty);
+
+        let _ = app.update(Message::AppearanceSaved(Ok(())));
+        assert!(app.preferences_saving);
+        assert!(!app.preferences_dirty);
+
+        let _ = app.update(Message::AppearanceSaved(Ok(())));
+        assert!(!app.preferences_saving);
     }
 }

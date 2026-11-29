@@ -8,7 +8,7 @@ use std::{
     ptr,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -27,10 +27,10 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-            HICON, HWND_MESSAGE, ICON_BIG, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-            PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-            SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-            TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+            HICON, ICON_BIG, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+            RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
+            TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage,
+            WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
             WM_RBUTTONUP, WM_SETICON, WNDCLASSW,
         },
     },
@@ -52,6 +52,7 @@ const CMD_REFRESH: usize = 1006;
 struct Desired {
     tooltip: String,
     heat: u8,
+    theme: trogdor::model::DesktopTheme,
 }
 
 struct Shared {
@@ -59,6 +60,7 @@ struct Shared {
     actions: Mutex<VecDeque<Action>>,
     hwnd: AtomicIsize,
     taskbar_created: AtomicIsize,
+    stop_requested: AtomicBool,
 }
 
 fn shared() -> &'static Shared {
@@ -67,10 +69,12 @@ fn shared() -> &'static Shared {
         desired: Mutex::new(Desired {
             tooltip: "Trogdor · account graphs and routing status".into(),
             heat: 0,
+            theme: trogdor::model::DesktopTheme::Graphite,
         }),
         actions: Mutex::new(VecDeque::new()),
         hwnd: AtomicIsize::new(0),
         taskbar_created: AtomicIsize::new(0),
+        stop_requested: AtomicBool::new(false),
     })
 }
 
@@ -81,7 +85,8 @@ struct Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        let raw = shared().hwnd.load(Ordering::Acquire);
+        shared().stop_requested.store(true, Ordering::SeqCst);
+        let raw = shared().hwnd.load(Ordering::SeqCst);
         if raw != 0 {
             unsafe {
                 PostMessageW(raw as HWND, WM_STOP_TRAY, 0, 0);
@@ -113,13 +118,15 @@ fn wide_null(s: &str) -> Vec<u16> {
 
 fn fill_tip(dst: &mut [u16; 128], text: &str) {
     dst.fill(0);
-    for (slot, unit) in dst.iter_mut().take(127).zip(
-        text.chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>()
-            .encode_utf16(),
-    ) {
-        *slot = unit;
+    let mut pos = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in text.chars().filter(|c| !c.is_control()) {
+        let encoded = ch.encode_utf16(&mut buf);
+        if pos + encoded.len() > 127 {
+            break;
+        }
+        dst[pos..pos + encoded.len()].copy_from_slice(encoded);
+        pos += encoded.len();
     }
 }
 
@@ -162,7 +169,9 @@ unsafe fn create_hicon_from_rgba(size: i32, rgba: &[u8]) -> HICON {
         dst[2] = src[0];
         dst[3] = src[3];
     }
-    let mask_bmp: HBITMAP = unsafe { CreateBitmap(size, size, 1, 1, ptr::null()) };
+    let row_bytes = (size as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0u8; row_bytes * size as usize];
+    let mask_bmp: HBITMAP = unsafe { CreateBitmap(size, size, 1, 1, mask_bits.as_ptr().cast()) };
     if mask_bmp.is_null() {
         unsafe {
             DeleteObject(color_bmp);
@@ -184,15 +193,16 @@ unsafe fn create_hicon_from_rgba(size: i32, rgba: &[u8]) -> HICON {
     hicon
 }
 
-unsafe fn create_hicon(heat: u8) -> HICON {
+unsafe fn create_hicon(heat: u8, theme: trogdor::model::DesktopTheme) -> HICON {
     let size = 32i32;
-    let rgba = icon::tray_rgba(size as u32, heat.min(4) as f32 / 4.0);
+    let rgba = icon::tray_rgba(size as u32, heat.min(4) as f32 / 4.0, theme);
     unsafe { create_hicon_from_rgba(size, &rgba) }
 }
 
 struct TrayRuntime {
     hicon: HICON,
     heat: u8,
+    theme: trogdor::model::DesktopTheme,
     added: bool,
 }
 
@@ -205,9 +215,10 @@ impl TrayRuntime {
             .unwrap_or(Desired {
                 tooltip: "Trogdor".into(),
                 heat: 0,
+                theme: trogdor::model::DesktopTheme::Graphite,
             });
-        if self.hicon.is_null() || self.heat != desired.heat {
-            let next = unsafe { create_hicon(desired.heat) };
+        if self.hicon.is_null() || self.heat != desired.heat || self.theme != desired.theme {
+            let next = unsafe { create_hicon(desired.heat, desired.theme) };
             if !next.is_null() {
                 if !self.hicon.is_null() {
                     unsafe {
@@ -216,6 +227,7 @@ impl TrayRuntime {
                 }
                 self.hicon = next;
                 self.heat = desired.heat;
+                self.theme = desired.theme;
             }
         }
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -261,6 +273,7 @@ thread_local! {
         std::cell::RefCell::new(TrayRuntime {
             hicon: ptr::null_mut(),
             heat: 255,
+            theme: trogdor::model::DesktopTheme::Graphite,
             added: false,
         })
     };
@@ -368,6 +381,12 @@ unsafe extern "system" fn wnd_proc(
                 }
                 Some(0)
             }
+            WM_DESTROY => {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                Some(0)
+            }
             WM_TRAY => {
                 let event = (lparam as u32) & 0xFFFF;
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
@@ -389,9 +408,13 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn spawn_tray() -> Option<JoinHandle<()>> {
+    shared().stop_requested.store(false, Ordering::SeqCst);
     thread::Builder::new()
         .name("trogdor-win-tray".into())
         .spawn(|| unsafe {
+            if shared().stop_requested.load(Ordering::SeqCst) {
+                return;
+            }
             let hinst = GetModuleHandleW(ptr::null());
             let class_name = wide_null("TrogdorTrayWindow");
             let wc = WNDCLASSW {
@@ -413,6 +436,8 @@ fn spawn_tray() -> Option<JoinHandle<()>> {
                 Ordering::Relaxed,
             );
             let title = wide_null("Trogdor Tray");
+            // Invisible top-level window (never shown) receives TaskbarCreated broadcasts
+            // and supports SetForegroundWindow for TrackPopupMenuEx dismissal.
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
@@ -422,7 +447,7 @@ fn spawn_tray() -> Option<JoinHandle<()>> {
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                ptr::null_mut(),
                 ptr::null_mut(),
                 hinst,
                 ptr::null(),
@@ -430,14 +455,21 @@ fn spawn_tray() -> Option<JoinHandle<()>> {
             if hwnd.is_null() {
                 return;
             }
-            shared().hwnd.store(hwnd as isize, Ordering::Release);
+            shared().hwnd.store(hwnd as isize, Ordering::SeqCst);
+            if shared().stop_requested.load(Ordering::SeqCst) {
+                shared().hwnd.store(0, Ordering::SeqCst);
+                DestroyWindow(hwnd);
+                return;
+            }
             RUNTIME.with(|rt| {
                 if let Ok(mut rt) = rt.try_borrow_mut() {
                     rt.apply(hwnd, true);
                 }
             });
             let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            while !shared().stop_requested.load(Ordering::SeqCst)
+                && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0
+            {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -446,7 +478,8 @@ fn spawn_tray() -> Option<JoinHandle<()>> {
                     rt.remove(hwnd);
                 }
             });
-            shared().hwnd.store(0, Ordering::Release);
+            shared().hwnd.store(0, Ordering::SeqCst);
+            DestroyWindow(hwnd);
         })
         .ok()
 }
@@ -462,6 +495,7 @@ pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
     let desired = Desired {
         tooltip: format!("Trogdor · {}", model.summary),
         heat: heat.min(4),
+        theme: model.theme,
     };
     if let Ok(mut slot) = shared().desired.lock() {
         *slot = desired.clone();

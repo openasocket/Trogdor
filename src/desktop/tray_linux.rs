@@ -34,6 +34,7 @@ const ID_REFRESH: i32 = 9;
 struct TrayState {
     summary: String,
     heat: u8,
+    theme: trogdor::model::DesktopTheme,
     revision: u32,
 }
 
@@ -55,6 +56,7 @@ fn shared() -> &'static Arc<Shared> {
             state: Mutex::new(TrayState {
                 summary: "Trogdor · account graphs and routing status".into(),
                 heat: 0,
+                theme: trogdor::model::DesktopTheme::Graphite,
                 revision: 1,
             }),
             actions: Mutex::new(VecDeque::new()),
@@ -112,11 +114,16 @@ impl StatusItem {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        let heat = self.shared.state.lock().map(|s| s.heat).unwrap_or(0);
+        let (heat, theme) = self
+            .shared
+            .state
+            .lock()
+            .map(|s| (s.heat, s.theme))
+            .unwrap_or((0, trogdor::model::DesktopTheme::Graphite));
         let intensity = heat.min(4) as f32 / 4.0;
         vec![
-            (32, 32, icon::tray_argb32(32, intensity)),
-            (64, 64, icon::tray_argb32(64, intensity)),
+            (32, 32, icon::tray_argb32(32, intensity, theme)),
+            (64, 64, icon::tray_argb32(64, intensity, theme)),
         ]
     }
 
@@ -390,15 +397,17 @@ impl Drop for Handle {
 static TRAY: Mutex<Option<Handle>> = Mutex::new(None);
 
 async fn register_watcher(conn: &Connection) {
-    let _ = conn
-        .call_method(
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        conn.call_method(
             Some("org.kde.StatusNotifierWatcher"),
             "/StatusNotifierWatcher",
             Some("org.kde.StatusNotifierWatcher"),
             "RegisterStatusNotifierItem",
             &(SNI_PATH,),
-        )
-        .await;
+        ),
+    )
+    .await;
 }
 
 async fn emit_launcher_progress(conn: &Connection, progress: f64) {
@@ -453,7 +462,11 @@ async fn run_dbus_tray(shared: Arc<Shared>, mut rx: tokio::sync::mpsc::Unbounded
     let mut recheck = tokio::time::interval(std::time::Duration::from_secs(30));
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     recheck.tick().await;
-    let mut last_heat = shared.state.lock().map(|s| s.heat).unwrap_or(0);
+    let (mut last_heat, mut last_theme) = shared
+        .state
+        .lock()
+        .map(|s| (s.heat, s.theme))
+        .unwrap_or((0, trogdor::model::DesktopTheme::Graphite));
     loop {
         tokio::select! {
             _ = recheck.tick() => {
@@ -470,15 +483,16 @@ async fn run_dbus_tray(shared: Arc<Shared>, mut rx: tokio::sync::mpsc::Unbounded
                         emit_launcher_progress(&conn, progress).await;
                     }
                     Some(Command::Update(next)) => {
-                        let heat_changed = next.heat != last_heat;
+                        let icon_changed = next.heat != last_heat || next.theme != last_theme;
                         last_heat = next.heat;
+                        last_theme = next.theme;
                         let rev = next.revision;
                         if let Ok(mut s) = shared.state.lock() {
                             *s = next;
                         }
                         if let Ok(iface) = conn.object_server().interface::<_, StatusItem>(SNI_PATH).await {
                             let emitter = iface.signal_emitter();
-                            if heat_changed {
+                            if icon_changed {
                                 let _ = StatusItem::new_icon(emitter).await;
                             }
                             let _ = StatusItem::new_tool_tip(emitter).await;
@@ -521,12 +535,15 @@ pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
     }
     let summary = model.summary.clone();
     let heat = heat.min(4);
+    let theme = model.theme;
     if let Some(handle) = guard.as_mut() {
-        if handle.last.summary != summary || handle.last.heat != heat {
+        if handle.last.summary != summary || handle.last.heat != heat || handle.last.theme != theme
+        {
             let revision = handle.last.revision.wrapping_add(1).max(1);
             let next = TrayState {
                 summary,
                 heat,
+                theme,
                 revision,
             };
             handle.last = next.clone();
@@ -537,6 +554,7 @@ pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
     let initial = TrayState {
         summary,
         heat,
+        theme,
         revision: 1,
     };
     if let Ok(mut s) = shared().state.lock() {
