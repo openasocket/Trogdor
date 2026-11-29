@@ -200,14 +200,14 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
     let px_x = 1.0 / w;
     let is_paper = area.theme_mode == 2u;
 
-    // Subtle horizontal reference lines at 50% and 90% height (strict low < high smoothstep).
-    let g50 = 1.0 - smoothstep(0.0, px_y * 1.1, abs(y - 0.46));
-    let g90 = 1.0 - smoothstep(0.0, px_y * 1.1, abs(y - 0.88));
+    // Subtle horizontal reference lines aligned symmetrically to 0%, 50%, and 100% of curve band [0.08, 0.92].
+    let g50 = 1.0 - smoothstep(0.0, px_y * 1.1, abs(y - 0.50));
+    let g100 = 1.0 - smoothstep(0.0, px_y * 1.1, abs(y - 0.92));
     let dash = step(0.45, fract(uv.x * w / 10.0));
-    let grid_alpha = (g50 * 0.28 + g90 * 0.20) * dash;
+    let grid_alpha = (g50 * 0.28 + g100 * 0.22) * dash;
 
-    // Baseline rule at bottom.
-    let base_line = 1.0 - smoothstep(0.0, px_y * 1.4, abs(y - 0.04));
+    // Baseline rule at 0% (y = 0.08).
+    let base_line = 1.0 - smoothstep(0.0, px_y * 1.4, abs(y - 0.08));
 
     if (area.has_data == 0u) {
         let base_dash = step(0.35, fract(uv.x * w / 12.0));
@@ -215,25 +215,25 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
         return vec4f(area.line_color.rgb, clamp(alpha, 0.0, 1.0));
     }
 
-    // Map smooth spline into [0.05, 0.90] vertical band for crisp top headroom.
+    // Map smooth spline into symmetric [0.08, 0.92] vertical band matching Y-axis labels at any height.
     let curve_val = eval_curve(uv.x);
-    let curve_y = 0.05 + curve_val * 0.84;
+    let curve_y = 0.08 + curve_val * 0.84;
 
     // Pure under-curve thermal fill — strictly bounded beneath the spline (ZERO bars or 90-deg boxes).
     let under = (1.0 - smoothstep(curve_y - px_y * 1.1, curve_y + px_y * 0.6, y))
-        * smoothstep(0.035, 0.05, y);
-    let rel_h = clamp((y - 0.04) / max(curve_y - 0.04, 0.04), 0.0, 1.0);
-    let abs_heat = clamp((y - 0.05) / 0.84, 0.0, 1.0);
+        * smoothstep(0.065, 0.08, y);
+    let rel_h = clamp((y - 0.07) / max(curve_y - 0.07, 0.04), 0.0, 1.0);
+    let abs_heat = clamp((y - 0.08) / 0.84, 0.0, 1.0);
     // Blend absolute vertical elevation (cool bottom -> fiery top) with local crest heat.
     let fill_heat = clamp(abs_heat * 0.82 + curve_val * rel_h * 0.28, 0.0, 1.0);
     let fill_col = thermal_color(fill_heat, is_paper);
-    let fill_grad = pow(rel_h, 1.25);
+    let fill_grad = select(0.0, pow(max(rel_h, 1e-6), 1.25), rel_h > 0.0);
     let fill_alpha = under * mix(0.06, select(0.42, 0.26, is_paper), fill_grad)
         * mix(0.70, 1.12, curve_val);
 
     // Estimate curve slope for uniform-thickness anti-aliased stroke.
-    let y_l = 0.05 + eval_curve(max(uv.x - px_x * 1.25, 0.0)) * 0.84;
-    let y_r = 0.05 + eval_curve(min(uv.x + px_x * 1.25, 1.0)) * 0.84;
+    let y_l = 0.08 + eval_curve(max(uv.x - px_x * 1.25, 0.0)) * 0.84;
+    let y_r = 0.08 + eval_curve(min(uv.x + px_x * 1.25, 1.0)) * 0.84;
     let slope = (y_r - y_l) / max(2.5 * px_x, 1e-4) * (h / w);
     let clamped_slope = clamp(slope, -4.5, 4.5);
     let dist_px = abs(y - curve_y) * h / sqrt(1.0 + clamped_slope * clamped_slope);
@@ -248,7 +248,7 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
         * select(1.0, 0.34, is_paper);
     let inside_bias = select(0.45, 1.0, y <= curve_y);
     let halo = exp(-(halo_dist * halo_dist) * 0.11) * flare_strength * inside_bias * upper_cap
-        * smoothstep(0.035, 0.055, y);
+        * smoothstep(0.065, 0.085, y);
 
     let line_col = thermal_color(curve_val, is_paper);
     let bright_line = mix(
@@ -258,9 +258,9 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
     );
 
     // Peak beacon dot aligned exactly with eval_curve's i / (n - 1) domain.
-    let n_f = f32(max(area.count, 1u));
+    let n_f = f32(clamp(area.count, 1u, 60u));
     let peak_x = select(0.5, f32(area.peak_idx) / max(n_f - 1.0, 1.0), area.count > 1u);
-    let peak_y = 0.05 + sample_at(i32(area.peak_idx)) * 0.84;
+    let peak_y = 0.08 + sample_at(i32(area.peak_idx)) * 0.84;
     let pd = length(vec2f((uv.x - peak_x) * w, (y - peak_y) * h));
     let dot_core = 1.0 - smoothstep(2.2, 3.8, pd);
     let dot_ring = (1.0 - smoothstep(3.4, 7.0, pd)) * (1.0 - dot_core) * 0.48;

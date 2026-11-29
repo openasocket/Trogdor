@@ -44,12 +44,26 @@ pub(super) fn format_account_display(harness: Harness, label: &str, max_chars: u
     }
 }
 
-fn format_kb(bytes: usize) -> String {
+pub(super) fn format_kb(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     }
+}
+
+fn same_config_root(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn preview_matches(ctx: &trogdor::harvest::HarvestedContext, session: &LiveSession) -> bool {
+    ctx.source_account_key == session.account_key && ctx.session_id == session.session_id
 }
 
 fn env_home_for_account(a: &trogdor::crew::Account, harness: Harness) -> PathBuf {
@@ -260,6 +274,7 @@ impl App {
         };
         let sources = self.profile_sources();
         let epoch = self.mode_epoch;
+        let acct_key = session.account_key.clone();
         let session_id = session.session_id.clone();
         Task::perform(
             async move {
@@ -268,9 +283,9 @@ impl App {
                 })
                 .await
                 .unwrap_or_else(|_| Err("Context reader stopped.".into()));
-                (epoch, session_id, res)
+                (epoch, acct_key, session_id, res)
             },
-            |(epoch, sid, res)| Message::HandoffPreviewReady(epoch, sid, res),
+            |(epoch, acct, sid, res)| Message::HandoffPreviewReady(epoch, acct, sid, res),
         )
     }
 
@@ -286,7 +301,7 @@ impl App {
                 &c.account_key == chosen_key
                     && c.enabled
                     && !c.removed
-                    && c.config_root != session.source_config_root
+                    && !same_config_root(&c.config_root, &session.source_config_root)
             })
         {
             return (Some(c), c.is_verified_ready(policy, now));
@@ -313,7 +328,12 @@ impl App {
             self.handoff_status = Some((false, "Pick a recent chat first.".into()));
             return Task::none();
         };
-        let Some(reviewed_context) = self.handoff_preview.clone() else {
+        let Some(reviewed_context) = self
+            .handoff_preview
+            .as_ref()
+            .filter(|ctx| preview_matches(ctx, &session))
+            .cloned()
+        else {
             self.handoff_status = Some((
                 false,
                 "Still loading chat context — try again in a second.".into(),
@@ -378,7 +398,15 @@ impl App {
     }
 
     pub(super) fn copy_selected_handoff(&mut self) -> Task<Message> {
-        if let Some(ctx) = &self.handoff_preview {
+        let Some(session) = self.selected_session().cloned() else {
+            self.handoff_status = Some((false, "Pick a recent chat first.".into()));
+            return Task::none();
+        };
+        if let Some(ctx) = self
+            .handoff_preview
+            .as_ref()
+            .filter(|ctx| preview_matches(ctx, &session))
+        {
             let bytes = format_kb(ctx.markdown.len());
             self.handoff_status = Some((
                 true,
@@ -389,10 +417,6 @@ impl App {
             self.notice = Some(format!("Handoff context copied ({bytes})."));
             return iced::clipboard::write(ctx.markdown.clone());
         }
-        let Some(session) = self.selected_session().cloned() else {
-            self.handoff_status = Some((false, "Pick a recent chat first.".into()));
-            return Task::none();
-        };
         // Off-thread harvest fallback so the UI thread never blocks on disk I/O.
         let sources = self.profile_sources();
         let epoch = self.mode_epoch;
@@ -715,7 +739,7 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text("Pick a recent chat — no paths or pasting needed.")
+                text("Pick a session to transfer its full working context (git, rules, files & history).")
                     .size(12)
                     .color(c.muted),
                 scrollable(container(session_list).padding(iced::padding::right(10))).height(Fill),
@@ -765,7 +789,7 @@ impl App {
                 .iter()
                 .filter(|cand| {
                     cand.account_key != sess.account_key
-                        && cand.config_root != sess.source_config_root
+                        && !same_config_root(&cand.config_root, &sess.source_config_root)
                         && cand.enabled
                         && !cand.removed
                 })
@@ -901,50 +925,97 @@ impl App {
                 .align_y(Alignment::Center),
             );
 
-            // Context ready card + inline collapsible preview
-            let ctx_summary = match &self.handoff_preview {
-                Some(ctx) => format!(
-                    "{} {} ready · {}{}",
-                    ctx.included_turns,
-                    if ctx.included_turns == 1 {
-                        "exchange"
+            // Full operating-context summary card + inline collapsible preview
+            let matching_preview = self
+                .handoff_preview
+                .as_ref()
+                .filter(|ctx| preview_matches(ctx, sess));
+            let (ctx_headline, ctx_layers_line) = match matching_preview {
+                Some(ctx) => {
+                    let headline = format!(
+                        "Full context · {} {} · {}",
+                        ctx.included_turns,
+                        if ctx.included_turns == 1 {
+                            "turn"
+                        } else {
+                            "turns"
+                        },
+                        format_kb(ctx.markdown.len())
+                    );
+                    let mut layers = Vec::new();
+                    if ctx.has_checkpoint {
+                        layers.push("Checkpoint".to_string());
+                    }
+                    if ctx.has_git_state {
+                        layers.push("Git".to_string());
+                    }
+                    if !ctx.project_docs.is_empty() {
+                        layers.push(ctx.project_docs.join("+"));
+                    }
+                    if !ctx.artifacts_included.is_empty() {
+                        layers.push(format!(
+                            "{} {}",
+                            ctx.artifacts_included.len(),
+                            if ctx.artifacts_included.len() == 1 {
+                                "artifact"
+                            } else {
+                                "artifacts"
+                            }
+                        ));
+                    }
+                    if !ctx.files_touched.is_empty() {
+                        layers.push(format!(
+                            "{} {}",
+                            ctx.files_touched.len(),
+                            if ctx.files_touched.len() == 1 {
+                                "file"
+                            } else {
+                                "files"
+                            }
+                        ));
+                    }
+                    let layers_str = if layers.is_empty() {
+                        "Includes: full conversation history".to_string()
                     } else {
-                        "exchanges"
-                    },
-                    format_kb(ctx.markdown.len()),
-                    if ctx.truncated { " (recent tail)" } else { "" }
-                ),
-                None => format!(
-                    "Reading {} chat ({})…",
-                    sess.harness.display_name(),
-                    format_kb(sess.file_bytes as usize)
+                        format!("Includes: {}", layers.join(" · "))
+                    };
+                    (headline, layers_str)
+                }
+                None => (
+                    format!(
+                        "Harvesting {} operating context ({})…",
+                        sess.harness.display_name(),
+                        format_kb(sess.file_bytes as usize)
+                    ),
+                    "Reading git state, project rules, checkpoint & history…".to_string(),
                 ),
             };
-            let ws_full = sess
-                .workspace
-                .as_ref()
+            let effective_ws = matching_preview
+                .and_then(|ctx| ctx.workspace.as_ref())
+                .or(sess.workspace.as_ref());
+            let ws_full = effective_ws
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "Project folder not recorded in chat log".into());
             let cross_note = match dest_opt {
                 Some(d) if d.harness != sess.harness => format!(
                     "Folder: {} · Switches {} → {} · Original stays untouched",
-                    compact(&sess.project_name, 18),
+                    compact(&sess.project_name, 16),
                     sess.harness.display_name(),
                     d.harness.display_name()
                 ),
                 _ => format!(
                     "Folder: {} · Original chat stays untouched",
-                    compact(&sess.project_name, 22)
+                    compact(&sess.project_name, 20)
                 ),
             };
 
             let mut ctx_card_col = column![
                 row![
-                    text(ctx_summary)
+                    text(ctx_headline)
                         .size(12)
                         .font(Font::MONOSPACE)
-                        .color(c.ink),
-                    Space::new().width(Fill),
+                        .color(c.ink)
+                        .width(Fill),
                     button(if self.handoff_preview_expanded {
                         "Hide preview ▾"
                     } else {
@@ -954,15 +1025,23 @@ impl App {
                     .style(button::text)
                     .on_press(Message::ToggleHandoffPreview),
                 ]
+                .spacing(6)
                 .align_y(Alignment::Center),
-                hint(cross_note, ws_full, Colors { ink: c.muted, ..c },),
+                hint(
+                    compact(&ctx_layers_line, 62),
+                    ctx_layers_line,
+                    Colors { ink: c.accent, ..c },
+                ),
+                hint(
+                    compact(&cross_note, 62),
+                    ws_full,
+                    Colors { ink: c.muted, ..c }
+                ),
             ]
             .spacing(4);
 
             if self.handoff_preview_expanded {
-                let preview_text = self
-                    .handoff_preview
-                    .as_ref()
+                let preview_text = matching_preview
                     .map(|p| p.markdown.as_str())
                     .unwrap_or("Loading chat context preview…");
                 ctx_card_col = ctx_card_col.push(
@@ -1031,9 +1110,9 @@ impl App {
             // Primary & secondary action stack directly below context card (tight Gestalt proximity).
             let can_launch = !self.handoff_busy
                 && !self.args.demo
-                && self.handoff_preview.is_some()
+                && matching_preview.is_some()
                 && dest_opt.is_some_and(|d| d.cli_installed)
-                && sess.workspace.is_some();
+                && effective_ws.is_some();
 
             if can_launch {
                 right_col = right_col
@@ -1067,7 +1146,7 @@ impl App {
                 // Explain cleanly why Terminal launch isn't available and promote Copy to Primary.
                 let reason = if dest_opt.is_none() {
                     "No other account has verified capacity right now — copy the context to paste anywhere."
-                } else if sess.workspace.is_none() {
+                } else if effective_ws.is_none() {
                     "This chat didn't record a project folder — copy the context to continue in a desktop app."
                 } else if dest_opt.is_some_and(|d| !d.cli_installed) {
                     "Destination CLI isn't installed on PATH — copy the context for its desktop app."

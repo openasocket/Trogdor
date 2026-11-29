@@ -222,6 +222,7 @@ enum Message {
     HandoffPreviewReady(
         u64,
         String,
+        String,
         Result<trogdor::harvest::HarvestedContext, String>,
     ),
     LaunchHandoff,
@@ -858,7 +859,7 @@ impl App {
                     | Message::AppearanceSaved(_)
                     | Message::SessionsScanned(_, _)
                     | Message::CliInstalledChecked(_)
-                    | Message::HandoffPreviewReady(_, _, _)
+                    | Message::HandoffPreviewReady(_, _, _, _)
                     | Message::HandoffLaunched(_, _)
                     | Message::HandoffCopyReady(_, _)
                     | Message::Capture
@@ -1547,14 +1548,20 @@ impl App {
                 }
                 self.sessions_scanning = false;
                 self.sessions_scanned_once = true;
-                let prev_id = self.selected_session().map(|s| s.session_id.clone());
+                let prev_key = self
+                    .selected_session()
+                    .map(|s| (s.account_key.clone(), s.session_id.clone()));
                 self.live_sessions = sessions;
-                if let Some(prev) = prev_id
-                    && let Some(pos) = self.live_sessions.iter().position(|s| s.session_id == prev)
+                if let Some((prev_acct, prev_id)) = prev_key
+                    && let Some(pos) = self
+                        .live_sessions
+                        .iter()
+                        .position(|s| s.account_key == prev_acct && s.session_id == prev_id)
                 {
                     self.selected_session_idx = pos;
                 } else {
                     self.selected_session_idx = 0;
+                    self.handoff_preview = None;
                 }
                 return self.load_selected_handoff_preview();
             }
@@ -1577,11 +1584,14 @@ impl App {
             Message::ToggleHandoffPreview => {
                 self.handoff_preview_expanded = !self.handoff_preview_expanded;
             }
-            Message::HandoffPreviewReady(epoch, sid, result) => {
+            Message::HandoffPreviewReady(epoch, acct_key, sid, result) => {
                 if epoch != self.mode_epoch {
                     return Task::none();
                 }
-                if self.selected_session().is_some_and(|s| s.session_id == sid) {
+                if self
+                    .selected_session()
+                    .is_some_and(|s| s.account_key == acct_key && s.session_id == sid)
+                {
                     match result {
                         Ok(ctx) => self.handoff_preview = Some(ctx),
                         Err(e) => {
@@ -1601,11 +1611,7 @@ impl App {
                 }
                 match result {
                     Ok(trogdor::handoff::LaunchOutcome::TerminalLaunched { terminal, handoff }) => {
-                        let kb = if handoff.clipboard_text.len() < 1024 {
-                            format!("{} B", handoff.clipboard_text.len())
-                        } else {
-                            format!("{:.1} KB", handoff.clipboard_text.len() as f64 / 1024.0)
-                        };
+                        let kb = handoff::format_kb(handoff.clipboard_text.len());
                         let dest_display = handoff::format_account_display(
                             handoff.destination_harness,
                             &handoff.destination_label,
@@ -1640,11 +1646,7 @@ impl App {
                 }
                 match result {
                     Ok(md) => {
-                        let kb = if md.len() < 1024 {
-                            format!("{} B", md.len())
-                        } else {
-                            format!("{:.1} KB", md.len() as f64 / 1024.0)
-                        };
+                        let kb = handoff::format_kb(md.len());
                         self.handoff_status = Some((
                             true,
                             format!(
@@ -1663,11 +1665,15 @@ impl App {
                 self.handoff_status = None;
             }
             Message::BannerSwitch(source_key, source_harness, dest_key) => {
+                if self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+                    return Task::none();
+                }
                 self.page = Page::Conversation;
                 self.advanced_runner = false;
                 self.setup = None;
                 self.selected_handoff_dest = Some(dest_key);
                 self.handoff_status = None;
+                self.handoff_preview = None;
                 if let Some(pos) = self
                     .live_sessions
                     .iter()

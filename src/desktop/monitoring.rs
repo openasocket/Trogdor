@@ -690,7 +690,7 @@ impl App {
                 .height(Fill),
             )
             .padding([6, 8])
-            .height(Length::FillPortion(2))
+            .height(Fill)
             .width(Fill)
             .style(move |_| container::Style {
                 background: Some(c.background.into()),
@@ -701,6 +701,47 @@ impl App {
                 },
                 ..Default::default()
             });
+            let (y_top, y_mid) = if peak_1h >= 2 {
+                (amount(peak_1h), amount(peak_1h / 2))
+            } else if peak_1h == 1 {
+                (amount(1), String::new())
+            } else {
+                ("—".into(), String::new())
+            };
+            let y_axis = container(
+                column![
+                    Space::new().height(Length::FillPortion(8)),
+                    text(y_top)
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(c.muted)
+                        .width(Fill)
+                        .align_x(Alignment::End),
+                    Space::new().height(Length::FillPortion(42)),
+                    text(y_mid)
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(c.muted)
+                        .width(Fill)
+                        .align_x(Alignment::End),
+                    Space::new().height(Length::FillPortion(42)),
+                    text("0")
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(c.muted)
+                        .width(Fill)
+                        .align_x(Alignment::End),
+                    Space::new().height(Length::FillPortion(8)),
+                ]
+                .height(Fill),
+            )
+            .padding([6, 0])
+            .width(44)
+            .height(Fill);
+            let burn_plot = row![y_axis, area_well]
+                .spacing(6)
+                .height(Length::FillPortion(2))
+                .width(Fill);
             panel(
                 column![
                     header_bar,
@@ -708,9 +749,9 @@ impl App {
                     totals,
                     row![
                         text(if s.notices.is_empty() {
-                            "TOKEN BURN · LAST HOUR"
+                            "TOKEN BURN · LAST HOUR (TOK/M)"
                         } else {
-                            "TOKEN BURN · LAST HOUR · PARTIAL HISTORY"
+                            "TOKEN BURN · LAST HOUR (TOK/M) · PARTIAL"
                         })
                         .size(10)
                         .color(c.muted),
@@ -724,8 +765,9 @@ impl App {
                         .font(Font::MONOSPACE)
                         .color(c.muted)
                     ],
-                    area_well,
+                    burn_plot,
                     row![
+                        Space::new().width(50),
                         text("60m ago").size(10).color(c.muted),
                         Space::new().width(Fill),
                         text("30m").size(10).color(c.muted),
