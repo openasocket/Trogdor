@@ -171,8 +171,18 @@ pub fn start(store: &Store) -> Result<()> {
 pub fn stop(store: &Store) -> Result<()> {
     store.request_monitor_stop(true)?;
     for _ in 0..40 {
-        if !store.snapshot(now_ms())?.service_running() {
-            return Ok(());
+        // Heartbeats can outlive a closed/crashed desktop or lag a newly started one.
+        // Only the ownership lock proves that the previous monitor has stopped.
+        match lock(store) {
+            Ok(_owner) => {
+                store.heartbeat(0)?;
+                return Ok(());
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) => {}
+            Err(error) => return Err(error),
         }
         std::thread::sleep(Duration::from_millis(100));
     }

@@ -315,7 +315,7 @@ cargo clippy --locked --all-targets --features desktop -- -D warnings
 
 Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retention, no-op previews, lease recovery, hostile paths, log parsers, detached monitor lifecycle, and fake CLI argument/exit behavior. See [architecture and Crew decisions](docs/architecture.md) and [verification evidence](docs/verification.md).
 
-Local validation is on macOS. The Linux/macOS/Windows CI matrix is configured but has not yet run remotely. Real provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and Windows/Linux tray menus remain follow-up work. The macOS status menu and reviewed managed-turn handoffs are implemented; live provider continuity still needs validation.
+Local validation is on macOS. The Linux/macOS/Windows CI matrix is configured but has not yet run remotely. Remaining-provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and Windows/Linux tray runtime checks remain follow-up work. Native tray/status views and reviewed managed-turn handoffs are implemented; live provider continuity still needs validation.
 
 ## Removing accounts and Antigravity handoffs
 

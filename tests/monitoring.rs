@@ -829,3 +829,40 @@ fn native_log_symlink_and_unscanned_provider_do_not_break_usage_freshness_or_att
     let claude = s.providers.iter().find(|p| p.harness == "claude").unwrap();
     assert_eq!(claude.unassigned_tokens_24h, 60);
 }
+
+#[test]
+fn monitor_stop_uses_actual_ownership_even_when_heartbeat_disagrees() {
+    let t = temp();
+    let store = Store::open(t.path().join("state")).unwrap();
+    // A closed/crashed process can leave a recent heartbeat but no owner.
+    store.heartbeat(now_ms()).unwrap();
+    service::stop(&store).unwrap();
+    assert!(!store.snapshot(now_ms()).unwrap().service_running());
+    // A newly started owner can hold the lock before its first heartbeat.
+    let owner = service::lock(&store).unwrap();
+    let other = store.clone();
+    let (sent, received) = std::sync::mpsc::channel();
+    let stopper = std::thread::spawn(move || sent.send(service::stop(&other)).unwrap());
+    assert!(
+        received
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
+    );
+    drop(owner);
+    received
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    stopper.join().unwrap();
+    let monitor = service::Embedded::start(store.clone()).unwrap();
+    for _ in 0..100 {
+        if store.snapshot(now_ms()).unwrap().service_running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(store.snapshot(now_ms()).unwrap().service_running());
+    service::stop(&store).unwrap();
+    drop(monitor);
+    assert!(!store.snapshot(now_ms()).unwrap().service_running());
+}
