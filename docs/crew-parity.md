@@ -1,12 +1,10 @@
 # Crew compatibility and telemetry parity
 
-The Trogdor implementation is complete for local account monitoring, visual analysis,
-embedded monitoring, single-executable packaging and bundled music. Detailed quota
-parity has one external dependency: Crew must publish its in-memory vendor windows.
-The proposed export patch is included here but has not been applied to Crew.
-
-Baseline inspected: Crew `2cbfad48468216edfc395ff179aea8cf85e865ad`, principally
-`crates/crew-core/src/harness/registry.rs`, `telemetry.rs` and `harness/mod.rs`.
+Trogdor now consumes the same zero-secret account telemetry returned by Crew’s UI.
+The integration is implemented and built in the registered Crew worktree
+`fix/trogdor-telemetry-export`, implemented in Crew `69498ce`, based on `0493177` (0.3.4). Activating its
+updated desktop process is required for continuous publication; an older running
+Crew process continues to provide the existing metadata/log fallback.
 
 | Capability | Trogdor behavior | Evidence / remaining limitation |
 |---|---|---|
@@ -18,11 +16,11 @@ Baseline inspected: Crew `2cbfad48468216edfc395ff179aea8cf85e865ad`, principally
 | Original usage sources | Codex, Claude, Grok, Antigravity, Gemini; private/native/approved shared paths | Five-schema fixture and real local-source reads |
 | Attribution | Each physical log counted once; shared Claude uses private history/session assignments; ambiguous ownership remains provider-level | Shared-source rotation and ambiguous-owner regression |
 | Analysis | 1m/1h/5h/24h previous-period comparisons; 7d totals/buckets; 5m tok/s and 15m tok/min active-span averages | Rolling-window, future-clock, cache and duplicate-stream tests |
-| Economics | Input/output/cache/reasoning, cache-hit and savings, all observed models (paged per account; dashboard shows four), session/turn counts, API-equivalent estimates | Crew pricing-rule snapshot dated 2026-11-28; unpriced models reported, not billed at a fabricated rate |
+| Economics | Input/output/cache/reasoning, cache-hit and savings, observed models (up to 100 per exported account, paged; dashboard shows four), session/turn counts, API-equivalent estimates | Crew pricing-rule snapshot dated 2026-11-28; unpriced models reported, not billed at a fabricated rate |
 | Visualizations | Per-provider/account charts, ranked velocity bars, minute burn, daily burn, expandable tiles, limits, models, source coverage | 20-account/eight-provider native captures in Graphite, Paper and Midnight at 980×640 |
-| Provider quota | Crew cached aggregate plus account-owned Codex log windows; optional detailed export consumed with original timestamps | Claude/Grok/Antigravity live window parity awaits Crew export; no competing provider probes |
+| Provider quota | Versioned Crew ledger snapshots contain the original vendor windows, status, plan and observation time | Real Claude, Codex and Antigravity reads verified; missing windows are not fabricated; Trogdor launches no competing probes |
 | OpenRouter | Read existing Crew/environment credentials in process; key spend, credits, limits, catalog, minute spend differences, optional model history | Real key/credit/catalog GETs succeeded; this key received HTTP 403 for management analytics. No inference, key writes or shell subprocesses |
-| Other providers | OpenCode/Pi/Copilot account and ledger summaries remain visible | Live token/quota adapters absent in the inspected Crew collector, not fabricated here |
+| Other providers | All registered account summaries remain visible; Crew’s supported collectors publish their actual capability/status | Unsupported, pending, unavailable and sign-in-required states remain distinct |
 | Music | Both supplied MP3s compiled into the executable; enable, track and volume saved; looping Grove defaults to 20% | Full decode/loop tests plus silent real-device start/switch/stop test |
 
 ## Ownership and data integrity
@@ -47,33 +45,42 @@ refreshes. Warm reads skip unchanged bytes; every refresh recomputes time window
 
 A failed, missing or older detailed quota export cannot freshen or erase the cached
 window observation. Snapshot freshness and source quota age are distinct.
-No token runway is invented from subscription percentages. The five-minute tok/s rate
-becomes zero after five quiet minutes, rather than inheriting Crew’s older 15-minute
-rate fallback; the separate 15-minute pace remains explicitly labeled.
+No token runway is invented from subscription percentages. Published rates match Crew’s reported analysis; local-log fallback retains its own
+explicit five-minute tok/s and 15-minute pace calculations. Stale published rates
+are not presented as current.
 
-## Detailed quota bridge awaiting Crew authorization
+## Shared telemetry contract
 
-The provider overview does not close this integration gap. A live metadata read on
-2026-11-29 found cached aggregates but no detailed windows for Claude or Antigravity,
-and only an older weekly Codex window. No live window parity is claimed for these
-observed Crew accounts. The Limits tab now states the missing source explicitly.
-Standalone Codex supports a provider probe; older account log windows no longer
-overwrite its newer observation. Claude standalone still has local-budget support
-only, and Antigravity is observed rather than a standalone routing adapter.
+Crew writes `account_telemetry_cache` in its existing private WAL ledger, with
+schema version 1 and one bounded JSON DTO per account. Publication is transactional,
+limited to 200 rows / 64 KiB per row / 2 MiB per batch. Filtered refreshes preserve
+other accounts; older collections cannot replace newer observations; removed
+profiles are not resurrected. The desktop collects sequentially every 15 seconds
+after each pass, sharing the existing 45-second quota cache and four-probe limit.
+There is no new daemon, port or credential migration.
 
-[crew-telemetry-export.patch](crew-telemetry-export.patch) adds a bounded private
-atomic JSON export after Crew’s existing telemetry collector. It does not start
-additional probes or change routing. Trogdor consumes schema version 1 from
-`CREW_CONFIG_DIR/active-accounts/telemetry-cache.json`, preserving each observation’s
-time and rejecting malformed identities/windows. The proposed patch currently
-publishes to Crew’s standard home-based active-accounts directory; custom config
-placement must be reconciled during Crew integration.
+Trogdor reads private DB/WAL copies, validates the envelope and account identity,
+and retains original usage and quota timestamps. It uses Crew account totals only
+when every account for a provider is covered; otherwise provider totals stay on
+local logs with an explicit partial-coverage message. Logs and their published
+counters are never added together. Five-hour composition/model/value analysis and
+minute graphs are explicit DTO fields, independent of provider quota windows.
 
-`git apply --check` passes against the inspected Crew checkout. This is **not** a
-compiled, installed or running Crew integration. Applying it is outside the current
-Maestro write grant; Crew must be authorized and tested separately before claiming
-full live vendor-window parity. The current Trogdor app remains useful without it:
-original local token burn, analysis, account metadata and ledger summaries work.
+The native Claude probe now preserves the default macOS Keychain namespace.
+Explicitly setting `CLAUDE_CONFIG_DIR` to the default path had selected a different
+namespace and falsely reported sign-in required. Managed profiles retain their
+own concrete paths and credentials. A directory identity change invalidates the
+short native probe; running sessions are untouched.
+
+Real read-only checks returned native Claude weekly limits, Codex weekly limits,
+and both Antigravity accounts’ five-hour/weekly model-group windows. Claude’s
+`five_hour` response was null; Codex supplied only a weekly window. The UI explains
+unreported five-hour windows. Two separate Claude profiles reported sign-in
+required. No provider inference or login was performed.
+
+The legacy optional `active-accounts/telemetry-cache.json` reader remains for
+compatibility. The earlier JSON-only patch has been superseded by the ledger
+integration in [crew-telemetry-export.patch](crew-telemetry-export.patch).
 
 ## Verification limits
 

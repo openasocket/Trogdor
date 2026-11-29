@@ -134,7 +134,11 @@ impl App {
                                     "{name} · {} / 24h · {} /min{}",
                                     amount(p.metrics.tokens_24h),
                                     rate(p.metrics.velocity),
-                                    if s.fresh(now_ms()) { "" } else { " · stale" }
+                                    if s.fresh(now_ms()) && p.metrics.fresh(now_ms()) {
+                                        ""
+                                    } else {
+                                        " · stale"
+                                    }
                                 )
                             }
                         }))
@@ -236,10 +240,10 @@ impl App {
                         column![
                             row![
                                 text(*name).size(16).width(Fill),
-                                text(if s.fresh(now_ms()) {
-                                    "Current scan"
+                                text(if s.fresh(now_ms()) && p.metrics.fresh(now_ms()) {
+                                    "Current telemetry"
                                 } else {
-                                    "Stale scan"
+                                    "Stale telemetry"
                                 })
                                 .size(11)
                                 .color(c.muted)
@@ -249,7 +253,7 @@ impl App {
                                 stat("7d tokens", value(m.tokens_7d), c),
                                 stat(
                                     "Tokens / min",
-                                    if known && s.fresh(now_ms()) {
+                                    if known && s.fresh(now_ms()) && p.metrics.fresh(now_ms()) {
                                         rate(m.velocity)
                                     } else {
                                         "—".into()
@@ -273,11 +277,15 @@ impl App {
                                 .width(Fill)
                             ]
                             .spacing(18),
-                            text(format!(
-                                "{} · {} unassigned tokens / 24h",
-                                p.coverage,
-                                amount(p.unassigned_tokens_24h)
-                            ))
+                            text(if m.from_crew {
+                                p.coverage.clone()
+                            } else {
+                                format!(
+                                    "{} · {} unassigned tokens / 24h",
+                                    p.coverage,
+                                    amount(p.unassigned_tokens_24h)
+                                )
+                            })
                             .size(11)
                             .color(c.muted)
                         ]

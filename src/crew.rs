@@ -23,6 +23,7 @@ const HARNESSES: [&str; 8] = [
     "pi",
     "copilot",
 ];
+mod telemetry;
 
 /// Process presence is a UI hint, never evidence that a routing decision is safe.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -177,6 +178,10 @@ pub struct Account {
     pub limits: Vec<Limit>,
     pub vendor_source: String,
     pub plan_type: Option<String>,
+    #[serde(default)]
+    pub quota_status: String,
+    #[serde(default)]
+    pub quota_summary: Option<String>,
     pub metrics: Metrics,
     pub coverage: String,
     #[serde(skip)]
@@ -217,7 +222,7 @@ impl Snapshot {
         self.observed_at > 0 && now >= self.observed_at && now - self.observed_at < 15_000
     }
     pub fn burn(&self, now: i64) -> f64 {
-        if self.fresh(now) {
+        if self.fresh(now) && self.metrics.fresh(now) {
             self.metrics.velocity
         } else {
             0.
@@ -386,6 +391,7 @@ pub struct Observer {
     scanner: Scanner,
     vendor_path: Option<PathBuf>,
     vendor_cache: BTreeMap<String, (Option<String>, Vec<Limit>)>,
+    telemetry_cache: BTreeMap<String, telemetry::Observation>,
 }
 impl Observer {
     pub fn standalone(&mut self, store: &crate::store::Store, now: i64) -> Result<Snapshot> {
@@ -463,6 +469,12 @@ impl Observer {
     }
     pub fn read(&mut self, l: &Locations, now: i64) -> Result<Snapshot> {
         let started = Instant::now();
+        let export = l.config.join("active-accounts/telemetry-cache.json");
+        if self.vendor_path.as_ref() != Some(&export) {
+            self.vendor_cache.clear();
+            self.telemetry_cache.clear();
+            self.vendor_path = Some(export.clone());
+        }
         let mut result = Snapshot {
             observed_at: now,
             ..Default::default()
@@ -552,6 +564,9 @@ impl Observer {
                     {
                         accounts.insert(a.key.clone(), a);
                     }
+                }
+                if telemetry::read(c, now, &mut self.telemetry_cache).is_err() {
+                    result.notices.push("Crew telemetry could not be read safely. Last observations keep their original timestamps.".into());
                 }
                 if table(c, "session_account_assignments") {
                     let mut stmt=c.prepare("SELECT substr(profile_id,1,65),substr(harness_session_ref,1,161),active FROM session_account_assignments ORDER BY assignment_id DESC LIMIT 2001")?;
@@ -711,11 +726,6 @@ impl Observer {
         if !scan.partial.is_empty() {
             result.notices.push("Some history is still indexing or could not be read. Totals show observed usage; quota and routing stay with Crew.".into());
         }
-        let export = l.config.join("active-accounts/telemetry-cache.json");
-        if self.vendor_path.as_ref() != Some(&export) {
-            self.vendor_cache.clear();
-            self.vendor_path = Some(export.clone());
-        }
         if export.exists() {
             match read_vendor_export(&export, now) {
                 Ok(rows) => for (key, plan, limits) in rows {
@@ -739,6 +749,7 @@ impl Observer {
                 }
             }
         }
+        telemetry::apply(&mut result, &mut self.telemetry_cache);
         result.scan_ms = started.elapsed().as_millis() as u64;
         Ok(result)
     }

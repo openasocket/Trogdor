@@ -1,0 +1,428 @@
+//! Crew's versioned, zero-secret ledger cache. The ledger is already a private read-only copy.
+use super::*;
+use crate::analytics::{ModelUsage, Tokens};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Observation {
+    harness: String,
+    profile_id: String,
+    data_source: String,
+    quota_status: String,
+    quota_observed_at_ms: Option<i64>,
+    plan_type: Option<String>,
+    vendor_unit_summary: Option<String>,
+    vendor_limits: Vec<Window>,
+    tokens_1m: u64,
+    tokens_prev_1m: u64,
+    tokens_1h: u64,
+    tokens_prev_1h: u64,
+    tokens_5h: u64,
+    tokens_prev_5h: u64,
+    tokens_24h: u64,
+    tokens_prev_24h: u64,
+    tokens_7d: u64,
+    daily_burn_7d: Vec<u64>,
+    minute_burn_1h: Vec<u64>,
+    five_hour_analysis: Analysis,
+    burn_tokens_per_sec: f64,
+    burn_velocity_tokens_per_min: f64,
+    est_api_value_7d_usd: f64,
+    last_activity_at_ms: Option<i64>,
+    observed_at_ms: i64,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Window {
+    group: String,
+    window_label: String,
+    used_pct: f64,
+    reset_at_ms: Option<i64>,
+}
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Analysis {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    reasoning: u64,
+    turns: usize,
+    sessions: usize,
+    estimated_api_usd: f64,
+    cache_savings_usd: f64,
+    models: Vec<ModelUsage>,
+}
+
+impl Observation {
+    fn validate(&self, id: &str, harness: &str, at: i64, now: i64) -> Result<()> {
+        ensure!(
+            self.profile_id == id
+                && self.harness == harness
+                && identifier(id)
+                && HARNESSES.contains(&harness),
+            "Mismatched telemetry identity"
+        );
+        ensure!(
+            self.observed_at_ms == at && at > 0 && at <= now.saturating_add(5_000),
+            "Invalid observation time"
+        );
+        ensure!(
+            self.quota_observed_at_ms.is_none_or(|t| t > 0 && t <= at)
+                && self.last_activity_at_ms.is_none_or(|t| t > 0 && t <= at),
+            "Invalid source time"
+        );
+        ensure!(
+            [
+                "fresh",
+                "stale",
+                "unavailable",
+                "unsupported",
+                "cli_missing",
+                "pending",
+                "auth_required",
+                "not_applicable"
+            ]
+            .contains(&self.quota_status.as_str()),
+            "Unknown quota status"
+        );
+        ensure!(
+            self.daily_burn_7d.len() == 7
+                && self.minute_burn_1h.len() == 60
+                && self.vendor_limits.len() <= 64
+                && self.five_hour_analysis.models.len() <= 100,
+            "Unbounded telemetry arrays"
+        );
+        ensure!(
+            self.data_source.len() <= 80
+                && self.plan_type.as_ref().is_none_or(|s| s.len() <= 160)
+                && self
+                    .vendor_unit_summary
+                    .as_ref()
+                    .is_none_or(|s| s.len() <= 512),
+            "Unbounded telemetry labels"
+        );
+        for window in &self.vendor_limits {
+            ensure!(
+                window.group.len() <= 160
+                    && window.window_label.len() <= 160
+                    && window.used_pct.is_finite()
+                    && (0.0..=100.).contains(&window.used_pct)
+                    && window.reset_at_ms.is_none_or(|t| t > 0),
+                "Invalid quota window"
+            );
+        }
+        for model in &self.five_hour_analysis.models {
+            ensure!(
+                !model.model.is_empty() && model.model.len() <= 256,
+                "Invalid model label"
+            );
+        }
+        for n in [
+            self.burn_tokens_per_sec,
+            self.burn_velocity_tokens_per_min,
+            self.est_api_value_7d_usd,
+            self.five_hour_analysis.estimated_api_usd,
+            self.five_hour_analysis.cache_savings_usd,
+        ] {
+            ensure!(
+                n.is_finite() && (0.0..=1e18).contains(&n),
+                "Invalid analysis number"
+            );
+        }
+        Ok(())
+    }
+
+    fn metrics(&self) -> Metrics {
+        let a = &self.five_hour_analysis;
+        Metrics {
+            observed_at: self.observed_at_ms,
+            from_crew: true,
+            tokens_1m: self.tokens_1m,
+            previous_1m: self.tokens_prev_1m,
+            tokens_1h: self.tokens_1h,
+            previous_1h: self.tokens_prev_1h,
+            tokens_5h: self.tokens_5h,
+            previous_5h: self.tokens_prev_5h,
+            tokens_24h: self.tokens_24h,
+            previous_24h: self.tokens_prev_24h,
+            tokens_7d: self.tokens_7d,
+            composition_5h: Tokens {
+                input: a.input,
+                output: a.output,
+                cache_read: a.cache_read,
+                cache_write: a.cache_write,
+                reasoning: a.reasoning,
+            },
+            velocity: self.burn_velocity_tokens_per_min,
+            tokens_per_second: self.burn_tokens_per_sec,
+            minute_burn: self.minute_burn_1h.clone(),
+            daily_burn: self.daily_burn_7d.clone(),
+            estimated_api_5h: a.estimated_api_usd,
+            estimated_api_7d: self.est_api_value_7d_usd,
+            cache_savings_5h: a.cache_savings_usd,
+            turns_5h: a.turns,
+            sessions_5h: a.sessions,
+            last_activity: self.last_activity_at_ms,
+            top_models: a
+                .models
+                .iter()
+                .map(|m| ModelUsage {
+                    model: safe_text(&m.model, 160),
+                    ..m.clone()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
+pub(super) fn read(
+    c: &Connection,
+    now: i64,
+    cache: &mut BTreeMap<String, Observation>,
+) -> Result<()> {
+    if !table(c, "account_telemetry_cache") {
+        return Ok(());
+    }
+    let mut stmt = c.prepare("SELECT substr(profile_id,1,65),substr(harness_type,1,32),schema_version,observed_at_ms,substr(body,1,65537) FROM account_telemetry_cache LIMIT 201")?;
+    let mut batch = BTreeMap::new();
+    let mut bytes = 0usize;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, u32>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })? {
+        let (id, harness, version, at, body) = row?;
+        bytes = bytes.saturating_add(body.len());
+        ensure!(
+            version == 1 && body.len() <= 65_536 && bytes <= 2 * 1024 * 1024 && batch.len() < 200,
+            "Invalid telemetry cache envelope"
+        );
+        let observation: Observation = serde_json::from_str(&body)?;
+        observation.validate(&id, &harness, at, now)?;
+        ensure!(
+            batch
+                .insert(format!("{harness}:{id}"), observation)
+                .is_none(),
+            "Duplicate telemetry identity"
+        );
+    }
+    // A malformed or partially readable batch never replaces the last complete observations.
+    for (key, row) in batch {
+        if cache
+            .get(&key)
+            .is_none_or(|previous| row.observed_at_ms >= previous.observed_at_ms)
+        {
+            cache.insert(key, row);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn apply(result: &mut Snapshot, cache: &mut BTreeMap<String, Observation>) {
+    cache.retain(|key, _| result.accounts.iter().any(|a| &a.key == key));
+    for account in &mut result.accounts {
+        let Some(observation) = cache.get(&account.key) else {
+            continue;
+        };
+        account.metrics = observation.metrics();
+        account.plan_type = observation.plan_type.as_ref().map(|s| safe_text(s, 100));
+        account.quota_status = observation.quota_status.clone();
+        account.quota_summary = observation
+            .vendor_unit_summary
+            .as_ref()
+            .map(|s| safe_text(s, 512));
+        account.coverage = format!(
+            "Crew telemetry · {}",
+            match observation.data_source.as_str() {
+                "provider_rate_limits" => "provider quota and local history",
+                "local_session_logs" => "local session history",
+                _ => "Crew ledger",
+            }
+        );
+        account.vendor_source = "Crew live collector".into();
+        account.limits = observation
+            .vendor_limits
+            .iter()
+            .map(|w| Limit {
+                label: safe_text(&format!("{} · {}", w.group, w.window_label), 160),
+                used_pct: w.used_pct,
+                reset_at: w.reset_at_ms,
+                observed_at: observation.quota_observed_at_ms.unwrap_or(0),
+                local_budget: false,
+                unconfirmed: observation.quota_status != "fresh",
+            })
+            .collect();
+    }
+    for provider in &mut result.providers {
+        let accounts: Vec<_> = result
+            .accounts
+            .iter()
+            .filter(|a| a.harness == provider.harness)
+            .collect();
+        let published = accounts.iter().filter(|a| a.metrics.from_crew).count();
+        if published == accounts.len() && published > 0 {
+            provider.metrics = Metrics::combine(accounts.iter().map(|a| &a.metrics));
+            provider.unassigned_tokens_24h = 0;
+            provider.coverage = "Crew collector · all registered accounts".into();
+        } else if published > 0 {
+            provider.coverage = format!(
+                "Local logs · Crew feed covers {published}/{} accounts; totals use logs only",
+                accounts.len()
+            );
+        }
+    }
+    result.metrics = Metrics::combine(result.providers.iter().map(|p| &p.metrics));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn observation(id: &str) -> serde_json::Value {
+        json!({"harness":"codex", "profileId":id, "dataSource":"local_session_logs",
+            "quotaStatus":"fresh", "quotaObservedAtMs":NOW - 90_000,
+            "planType":"pro", "vendorUnitSummary":"Provider subscription windows",
+            "vendorLimits":[{"group":"Codex", "windowLabel":"5 hours", "usedPct":25.0, "resetAtMs":NOW + 3_600_000},
+                {"group":"Codex", "windowLabel":"Weekly", "usedPct":65.0, "resetAtMs":NOW + 86_400_000}],
+            "tokens1m":10, "tokensPrev1m":5, "tokens1h":30, "tokensPrev1h":20,
+            "tokens5h":100, "tokensPrev5h":50, "tokens24h":200, "tokensPrev24h":300,
+            "tokens7d":700, "dailyBurn7d":[100,100,100,100,100,100,100], "minuteBurn1h":vec![1;60],
+            "fiveHourAnalysis":{"input":40,"output":20,"cacheRead":30,"cacheWrite":10,"reasoning":5,
+                "turns":2,"sessions":1,"estimatedApiUsd":0.4,"cacheSavingsUsd":0.2,
+                "models":[{"model":"test-model","tokens":100,"turns":2}]},
+            "burnTokensPerSec":1.0, "burnVelocityTokensPerMin":10.0, "estApiValue7dUsd":2.0,
+            "lastActivityAtMs":NOW - 1_000, "observedAtMs":NOW})
+    }
+    fn database() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE account_telemetry_cache(profile_id TEXT, harness_type TEXT, schema_version INTEGER, observed_at_ms INTEGER, body TEXT)").unwrap();
+        db
+    }
+    fn put(db: &Connection, id: &str, body: serde_json::Value) {
+        db.execute(
+            "INSERT INTO account_telemetry_cache VALUES (?1,'codex',1,?2,?3)",
+            rusqlite::params![id, body["observedAtMs"].as_i64().unwrap(), body.to_string()],
+        )
+        .unwrap();
+    }
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            observed_at: NOW,
+            accounts: ["alpha", "beta"]
+                .into_iter()
+                .map(|id| Account {
+                    key: format!("codex:{id}"),
+                    id: id.into(),
+                    harness: "codex".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            providers: vec![ProviderUsage {
+                harness: "codex".into(),
+                accounts: 2,
+                metrics: Metrics {
+                    tokens_24h: 999,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn same_account_metrics_and_original_quota_timestamp_without_double_counting() {
+        let db = database();
+        for id in ["alpha", "beta"] {
+            put(&db, id, observation(id));
+        }
+        let mut cache = BTreeMap::new();
+        read(&db, NOW, &mut cache).unwrap();
+        let mut result = snapshot();
+        apply(&mut result, &mut cache);
+        assert_eq!(result.accounts[0].metrics.tokens_24h, 200);
+        assert_eq!(result.accounts[0].metrics.composition_5h.total(), 100);
+        assert_eq!(result.accounts[0].limits.len(), 2);
+        assert_eq!(result.accounts[0].limits[0].observed_at, NOW - 90_000);
+        assert!(result.accounts[0].limits[0].fresh(NOW));
+        assert_eq!(result.providers[0].metrics.tokens_24h, 400);
+        assert_eq!(result.metrics.tokens_24h, 400); // not 999+400
+        assert_eq!(result.metrics.top_models[0].tokens, 200);
+        assert_eq!(result.metrics.minute_burn, vec![2; 60]);
+        assert_eq!(result.metrics.estimated_api_7d, 4.);
+        apply(&mut result, &mut cache);
+        assert!(!result.accounts[0].limits[0].fresh(NOW + 180_000));
+        assert!(!result.metrics.fresh(NOW + 180_000));
+        assert_eq!(result.metrics.observed_at, NOW);
+    }
+    #[test]
+    fn partial_feed_does_not_replace_provider_totals_with_partial_account_sum() {
+        let db = database();
+        put(&db, "alpha", observation("alpha"));
+        let mut cache = BTreeMap::new();
+        read(&db, NOW, &mut cache).unwrap();
+        let mut result = snapshot();
+        apply(&mut result, &mut cache);
+        assert_eq!(result.accounts[0].metrics.tokens_24h, 200);
+        assert_eq!(result.providers[0].metrics.tokens_24h, 999);
+        assert!(result.providers[0].coverage.contains("1/2"));
+    }
+    #[test]
+    fn malformed_batch_is_atomic_and_stale_status_cannot_freshen_quota() {
+        let db = database();
+        put(&db, "alpha", observation("alpha"));
+        let mut cache = BTreeMap::new();
+        read(&db, NOW, &mut cache).unwrap();
+        let mut bad = observation("beta");
+        bad["vendorLimits"][0]["usedPct"] = json!(101.);
+        put(&db, "beta", bad);
+        assert!(read(&db, NOW, &mut cache).is_err());
+        assert_eq!(cache.len(), 1);
+        let mut row = cache["codex:alpha"].clone();
+        row.quota_status = "stale".into();
+        row.quota_observed_at_ms = Some(NOW);
+        cache.insert("codex:alpha".into(), row);
+        let mut result = snapshot();
+        apply(&mut result, &mut cache);
+        assert!(!result.accounts[0].limits[0].fresh(NOW));
+    }
+    #[test]
+    fn hostile_envelopes_and_out_of_order_updates_cannot_replace_observations() {
+        let db = database();
+        put(&db, "alpha", observation("alpha"));
+        let mut cache = BTreeMap::new();
+        read(&db, NOW, &mut cache).unwrap();
+        let mut older = observation("alpha");
+        older["observedAtMs"] = json!(NOW - 1);
+        older["lastActivityAtMs"] = json!(NOW - 1000);
+        older["tokens24h"] = json!(9999);
+        let old_db = database();
+        put(&old_db, "alpha", older);
+        read(&old_db, NOW, &mut cache).unwrap();
+        assert_eq!(cache["codex:alpha"].tokens_24h, 200);
+        for (field, value) in [
+            ("profileId", json!("different")),
+            ("quotaStatus", json!("unknown")),
+            ("observedAtMs", json!(NOW + 10_000)),
+            ("quotaObservedAtMs", json!(NOW + 1)),
+            ("minuteBurn1h", json!([1, 2])),
+            ("planType", json!("x".repeat(65_537))),
+        ] {
+            let db = database();
+            let mut hostile = observation("alpha");
+            hostile[field] = value;
+            put(&db, "alpha", hostile);
+            assert!(read(&db, NOW, &mut cache).is_err(), "{field}");
+            assert_eq!(cache["codex:alpha"].tokens_24h, 200);
+        }
+        put(&db, "alpha", observation("alpha"));
+        assert!(read(&db, NOW, &mut cache).is_err());
+    }
+}

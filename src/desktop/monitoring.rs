@@ -327,7 +327,16 @@ impl App {
         let main = panel(
             column![
                 row![
-                    text(title).size(22),
+                    column![
+                        text(title).size(22),
+                        text(format!(
+                            "Usage observed {}{}",
+                            age(m.observed_at, now_ms()),
+                            if m.fresh(now_ms()) { "" } else { " · stale" }
+                        ))
+                        .size(11)
+                        .color(c.muted)
+                    ],
                     Space::new().width(Fill),
                     pick_list(
                         accounts,
@@ -418,7 +427,7 @@ impl App {
                         Space::new().width(Fill),
                         shader(flame::Flame {
                             time: self.elapsed,
-                            intensity: if s.fresh(now_ms()) {
+                            intensity: if s.fresh(now_ms()) && m.fresh(now_ms()) {
                                 (m.velocity / 25000.).clamp(0., 1.) as f32
                             } else {
                                 0.
@@ -431,7 +440,7 @@ impl App {
                 )
                 .push(
                     row![
-                        text(if s.fresh(now_ms()) {
+                        text(if s.fresh(now_ms()) && m.fresh(now_ms()) {
                             rate(m.velocity)
                         } else {
                             "—".into()
@@ -498,7 +507,7 @@ impl App {
                     );
                 }
             }
-            detail=detail.push(text(format!("API equivalent · 5h  ${:.2}",m.estimated_api_5h)).size(14)).push(text(format!("API equivalent · 7d  ${:.2}",m.estimated_api_7d)).size(14)).push(text(format!("Cache savings · 5h  ${:.2}",m.cache_savings_5h)).size(14)).push(text(format!("{} of {} tokens priced",amount(m.priced_tokens_7d),amount(m.tokens_7d))).size(11).color(c.muted)).push(text("Estimates use Crew’s pricing rules from Nov 28, 2026. They are not a bill or live vendor prices; unknown models are unpriced.").size(11).color(c.muted));
+            detail=detail.push(text(format!("API equivalent · 5h  ${:.2}",m.estimated_api_5h)).size(14)).push(text(format!("API equivalent · 7d  ${:.2}",m.estimated_api_7d)).size(14)).push(text(format!("Cache savings · 5h  ${:.2}",m.cache_savings_5h)).size(14)).push(text(if m.from_crew { "Estimates reported by Crew; pricing coverage is not supplied.".into() } else { format!("{} of {} tokens priced",amount(m.priced_tokens_7d),amount(m.tokens_7d)) }).size(11).color(c.muted)).push(text("Estimates use Crew’s pricing rules from Nov 28, 2026. They are not a bill or live vendor prices; unknown models are unpriced.").size(11).color(c.muted));
         }
         let unassigned: u64 = s
             .providers

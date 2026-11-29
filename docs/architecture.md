@@ -129,3 +129,14 @@ global routing-enabled switch; the UI deliberately describes integration ownersh
 Crew presence is inspected through bounded OS process metadata, without launching
 `ps`, `tasklist` or a discovered Crew executable. Runtime presence is a display hint,
 not quota freshness, routing authority or proof of account eligibility.
+
+## Crew telemetry publication
+
+Updated Crew publishes its zero-secret account DTO into `account_telemetry_cache`
+in the existing ledger. Trogdor reads private DB/WAL copies and maps the same
+usage, vendor windows, original timestamps and analysis into account/provider
+views. Complete provider coverage uses exported account totals; partial coverage
+keeps local-log provider totals. Sources are never added twice. The fixed five-hour
+analysis fields avoid conflating model usage with a provider's quota window.
+Crew owns periodic publication and quota probes; Trogdor remains an observer in
+compatibility mode. See `crew-parity.md` for the contract and runtime activation.

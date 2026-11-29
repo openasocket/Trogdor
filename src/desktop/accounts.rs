@@ -463,7 +463,8 @@ impl App {
                     &self.private_inventory
                 }
                 .as_ref()
-                .is_some_and(|s| s.fresh(now_ms()));
+                .is_some_and(|s| s.fresh(now_ms()))
+                    && a.metrics.fresh(now_ms());
                 let observed = a.metrics.last_activity.is_some();
                 content = content
                     .push(row![
@@ -848,7 +849,17 @@ impl App {
         c: Colors,
     ) -> Element<'a, Message> {
         let m = &a.metrics;
-        let mut body = column![].spacing(12);
+        let mut body = column![
+            text(format!(
+                "{} · Usage observed {}{}",
+                a.coverage,
+                age(m.observed_at, now_ms()),
+                if m.fresh(now_ms()) { "" } else { " · stale" }
+            ))
+            .size(11)
+            .color(c.muted)
+        ]
+        .spacing(12);
         match self.account_tab {
             Detail::Usage => {
                 body = body.push(
@@ -865,12 +876,33 @@ impl App {
                         "Not reported".into()
                     }
                 };
-                body=body.push(row![stat("Last 5 hours",value(m.tokens_5h),c),stat("Last 24 hours",value(m.tokens_24h),c),stat("Last 7 days",value(m.tokens_7d),c),stat("Tokens / minute",if known {rate(m.velocity)} else {"—".into()},c)].spacing(12))
+                body=body.push(row![stat("Last 5 hours",value(m.tokens_5h),c),stat("Last 24 hours",value(m.tokens_24h),c),stat("Last 7 days",value(m.tokens_7d),c),stat("Tokens / minute",if known && m.fresh(now_ms()) {rate(m.velocity)} else {"—".into()},c)].spacing(12))
                     .push(row![column![text("Last hour · tokens per minute").size(12),bars(&m.minute_burn,50.,c,"minutes")].spacing(6).width(Fill),column![text("Seven-day token burn").size(12),bars(&m.daily_burn,50.,c,"days")].spacing(6).width(Fill)].spacing(24))
                     .push(text(format!("5h input {} · output {} · cached {} · reasoning {} · {} turns · {} sessions",amount(m.composition_5h.input),amount(m.composition_5h.output),amount(m.composition_5h.cache_read),amount(m.composition_5h.reasoning),m.turns_5h,m.sessions_5h)).size(12))
                     .push(text(format!("7d API-value estimate ${:.4} · cache savings (5h) ${:.4}. Estimates are not provider bills.",m.estimated_api_7d,m.cache_savings_5h)).size(12).color(c.muted));
             }
             Detail::Limits => {
+                if !a.quota_status.is_empty() {
+                    body = body.push(text(quota_state(a)).size(13).color(c.muted));
+                }
+                if let Some(summary) = &a.quota_summary {
+                    body = body.push(text(summary).size(12));
+                }
+                if a.quota_status == "fresh"
+                    && matches!(a.harness.as_str(), "claude" | "codex")
+                    && !a.limits.iter().any(|l| {
+                        let label = l.label.to_lowercase();
+                        ["5-hour", "5 hour", "five hour", "5h"]
+                            .iter()
+                            .any(|s| label.contains(s))
+                    })
+                {
+                    body = body.push(
+                        text("The provider did not report a five-hour window for this account.")
+                            .size(12)
+                            .color(c.muted),
+                    );
+                }
                 body = body.push(
                     text(format!(
                         "Plan: {} · {}",
@@ -890,7 +922,7 @@ impl App {
                         _ => "Provider allowance windows have not been observed.",
                     };
                     body = body.push(text(missing).size(16)).push(text(if owner {
-                        "Crew’s detailed quota feed is not available. Local token burn does not establish remaining allowance."
+                        if a.quota_status.is_empty() { "Crew’s detailed quota feed is not available. Local token burn does not establish remaining allowance." } else { "Crew is reporting this account’s quota status. Local token burn does not establish remaining allowance." }
                     } else if a.harness == "claude" {
                         "Claude live subscription quota is not connected. A local token budget is a separate limit."
                     } else {
@@ -964,7 +996,7 @@ impl App {
                     .collect();
                 let range = page_range(self.model_page, models.len(), 4);
                 body = body
-                    .push(text("Models in recorded seven-day usage").size(18))
+                    .push(text("Models in recorded five-hour usage").size(18))
                     .push(
                         text_input("Find a model…", &self.model_filter)
                             .on_input(Message::ModelFilter)
@@ -1056,6 +1088,19 @@ impl App {
             .into()
     }
 }
+fn quota_state(a: &crew::Account) -> &'static str {
+    match a.quota_status.as_str() {
+        "fresh" => "Provider quota received; each window shows its observation age.",
+        "stale" => "Latest quota refresh failed. Previous windows are retained as stale.",
+        "auth_required" => "Sign-in required in Crew for this account.",
+        "cli_missing" => "Provider CLI not found by Crew.",
+        "pending" => "Crew quota refresh is queued.",
+        "unsupported" => "This provider does not expose subscription quota through Crew.",
+        "not_applicable" => "No subscription quota applies to this account.",
+        _ => "Crew could not retrieve quota for this account. Usage history remains available.",
+    }
+}
+
 pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
     let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
     if limits.is_empty() {

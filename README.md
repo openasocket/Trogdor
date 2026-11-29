@@ -76,7 +76,7 @@ attempts can supply model history. The UI labels missing permissions, stale data
 credential source and the difference between available models and measured use.
 No inference requests or credential writes are made by this observer.
 
-Reads run every five seconds off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. The ledger provides aggregate quota; detailed vendor windows are available from account-owned Codex logs or an optional Crew telemetry export. The current Crew build does not publish that export; [parity status](docs/crew-parity.md) describes the remaining integration. Trogdor does not launch competing vendor probes in compatibility mode.
+Reads run every five seconds off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Updated Crew publishes detailed account observations in its existing ledger, including provider windows, usage, minute/day charts, models and cost analysis. Trogdor preserves the original quota and usage timestamps. Older Crew builds retain local-log fallback; [parity status](docs/crew-parity.md) describes deployment and provider limits. Trogdor does not launch competing vendor probes in compatibility mode.
 
 ```sh
 target/debug/trogdor-desktop crew-status

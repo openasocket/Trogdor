@@ -50,6 +50,11 @@ pub struct ModelUsage {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Metrics {
+    /// Time represented by the rolling windows, not the observer's latest poll.
+    #[serde(default)]
+    pub observed_at: i64,
+    #[serde(default)]
+    pub from_crew: bool,
     pub tokens_1m: u64,
     pub previous_1m: u64,
     pub tokens_1h: u64,
@@ -76,6 +81,7 @@ pub struct Metrics {
 impl Metrics {
     pub fn from_samples<'a>(samples: impl Iterator<Item = &'a Sample>, now: i64) -> Self {
         let mut m = Self {
+            observed_at: now,
             minute_burn: vec![0; 60],
             daily_burn: vec![0; 7],
             ..Self::default()
@@ -173,5 +179,69 @@ impl Metrics {
             .saturating_add(t.cache_read)
             .saturating_add(t.cache_write);
         (all > 0).then(|| 100. * t.cache_read as f64 / all as f64)
+    }
+
+    pub fn fresh(&self, now: i64) -> bool {
+        self.observed_at > 0 && now >= self.observed_at && now - self.observed_at < 120_000
+    }
+
+    /// Combine disjoint account/provider observations, never logs plus their exported counters.
+    pub fn combine<'a>(parts: impl Iterator<Item = &'a Self>) -> Self {
+        let mut total = Self::default();
+        let mut models: BTreeMap<String, ModelUsage> = BTreeMap::new();
+        for m in parts {
+            total.observed_at = if total.observed_at == 0 {
+                m.observed_at
+            } else {
+                total.observed_at.min(m.observed_at)
+            };
+            total.from_crew |= m.from_crew;
+            macro_rules! add { ($($field:ident),*) => { $(total.$field = total.$field.saturating_add(m.$field);)* }; }
+            add!(
+                tokens_1m,
+                previous_1m,
+                tokens_1h,
+                previous_1h,
+                tokens_5h,
+                previous_5h,
+                tokens_24h,
+                previous_24h,
+                tokens_7d,
+                priced_tokens_7d,
+                turns_5h,
+                sessions_5h
+            );
+            total.composition_5h.add(&m.composition_5h);
+            total.velocity += m.velocity;
+            total.tokens_per_second += m.tokens_per_second;
+            total.estimated_api_5h += m.estimated_api_5h;
+            total.estimated_api_7d += m.estimated_api_7d;
+            total.cache_savings_5h += m.cache_savings_5h;
+            total.last_activity = total.last_activity.max(m.last_activity);
+            for (to, from) in [
+                (&mut total.minute_burn, &m.minute_burn),
+                (&mut total.daily_burn, &m.daily_burn),
+            ] {
+                to.resize(to.len().max(from.len()), 0);
+                for (a, b) in to.iter_mut().zip(from) {
+                    *a = a.saturating_add(*b);
+                }
+            }
+            for model in &m.top_models {
+                let entry = models
+                    .entry(model.model.clone())
+                    .or_insert_with(|| ModelUsage {
+                        model: model.model.clone(),
+                        ..Default::default()
+                    });
+                entry.tokens = entry.tokens.saturating_add(model.tokens);
+                entry.turns = entry.turns.saturating_add(model.turns);
+            }
+        }
+        total.top_models = models.into_values().collect();
+        total
+            .top_models
+            .sort_by_key(|m| std::cmp::Reverse(m.tokens));
+        total
     }
 }
