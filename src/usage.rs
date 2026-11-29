@@ -183,7 +183,7 @@ impl Parsed {
                 self.bad = true;
                 return;
             };
-            if at > now {
+            if at > now.saturating_add(5_000) {
                 self.bad = true;
                 return;
             }
@@ -212,10 +212,6 @@ impl Parsed {
                 self.bad = true;
                 return;
             };
-            if at > now {
-                self.bad = true;
-                return;
-            }
             // A reset is a new cumulative segment, not negative consumption.
             let reset = n[0] < self.prior[0] || n[1] < self.prior[1];
             let delta = std::array::from_fn(|i| {
@@ -313,7 +309,7 @@ impl Parsed {
             self.bad = true;
             return;
         };
-        if at > now {
+        if at > now.saturating_add(5_000) {
             self.bad = true;
             return;
         }
@@ -322,6 +318,9 @@ impl Parsed {
             return;
         };
         if h == "claude" {
+            if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
+                self.session = clean(s, 160);
+            }
             if usage.get("cache_creation_input_tokens").is_none() {
                 n[3] = usage
                     .pointer("/cache_creation/ephemeral_5m_input_tokens")
@@ -339,9 +338,27 @@ impl Parsed {
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
         }
+        let fallback_model = (h == "grok").then(|| {
+            usage
+                .get("modelUsage")
+                .and_then(Value::as_object)
+                .and_then(|map| {
+                    map.iter()
+                        .max_by_key(|(_, entry)| {
+                            entry
+                                .get("totalTokens")
+                                .or_else(|| entry.get("inputTokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                        })
+                        .map(|(name, _)| name.as_str())
+                })
+        });
         self.model = model
             .and_then(Value::as_str)
+            .or(fallback_model.flatten())
             .map(|m| clean(m, 64))
+            .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "Unreported model".into());
         self.insert(id, at, tokens(n, inclusive), now, h == "claude");
     }
@@ -473,6 +490,14 @@ impl Scanner {
                             continue;
                         }
                         if meta.is_dir() {
+                            if source.harness == "antigravity"
+                                && matches!(
+                                    e.file_name().to_str(),
+                                    Some("steps" | "scratch" | "browser_recordings" | "artifacts")
+                                )
+                            {
+                                continue;
+                            }
                             if depth < 8 {
                                 pending.push((e.path(), depth + 1));
                             } else {

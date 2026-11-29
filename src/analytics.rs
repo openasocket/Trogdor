@@ -93,8 +93,11 @@ impl Metrics {
         let mut oldest_15 = now;
         let mut oldest_5 = now;
         for s in samples {
-            let age = now.saturating_sub(s.at);
-            if s.at > now || age >= 7 * DAY {
+            if s.at > now.saturating_add(5_000) {
+                continue;
+            }
+            let age = now.saturating_sub(s.at).max(0);
+            if age >= 7 * DAY {
                 continue;
             }
             let n = s.tokens.total();
@@ -190,11 +193,13 @@ impl Metrics {
         let mut total = Self::default();
         let mut models: BTreeMap<String, ModelUsage> = BTreeMap::new();
         for m in parts {
-            total.observed_at = if total.observed_at == 0 {
-                m.observed_at
-            } else {
-                total.observed_at.min(m.observed_at)
-            };
+            if m.observed_at > 0 {
+                total.observed_at = if total.observed_at == 0 {
+                    m.observed_at
+                } else {
+                    total.observed_at.min(m.observed_at)
+                };
+            }
             total.from_crew |= m.from_crew;
             macro_rules! add { ($($field:ident),*) => { $(total.$field = total.$field.saturating_add(m.$field);)* }; }
             add!(

@@ -1818,6 +1818,7 @@ impl App {
             Message::Event(_) => {}
             Message::Capture => {
                 if self.polling
+                    || (self.page == Page::Usage && (self.inventory_polling || self.usage_polling))
                     || (self.args.capture_live_openrouter && self.openrouter_polling)
                     || (self.args.capture_live_quotas
                         && (self.inventory_polling || self.quota_polling))
@@ -1946,7 +1947,10 @@ impl App {
         Subscription::batch(subscriptions)
     }
     fn live_burn(&self) -> f64 {
-        self.crew_snapshot.as_ref().map_or_else(
+        if self.args.demo {
+            return self.snapshot.as_ref().map_or(0., Snapshot::burn);
+        }
+        self.usage_snapshot().map_or_else(
             || self.snapshot.as_ref().map_or(0., Snapshot::burn),
             |s| s.burn(now_ms()),
         )

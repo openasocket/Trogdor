@@ -359,7 +359,8 @@ fn log_name(h: &str) -> &str {
     }
 }
 /// Resolve only known native/profile/shared locations; never a path obtained from a transcript.
-fn source_root(l: &Locations, a: &Account) -> Result<PathBuf> {
+/// Returns `(canonical_path, shared_alias)`.
+fn source_root(l: &Locations, a: &Account) -> Result<(PathBuf, bool)> {
     let requested = a.root.join(log_name(&a.harness));
     let canonical = requested.canonicalize()?;
     let home = l.home.canonicalize()?;
@@ -376,8 +377,11 @@ fn source_root(l: &Locations, a: &Account) -> Result<PathBuf> {
         native_target_valid,
         "Profile alias left the expected provider directories."
     );
+    let own = profile.join(log_name(&a.harness));
+    let native_logs = native_root.join(log_name(&a.harness));
     let allowed = [
-        profile.join(log_name(&a.harness)),
+        own.clone(),
+        native_logs.clone(),
         l.config
             .join("shared-state")
             .join(&a.harness)
@@ -391,7 +395,8 @@ fn source_root(l: &Locations, a: &Account) -> Result<PathBuf> {
         "Usage alias left the expected shared directory."
     );
     no_links(&canonical)?;
-    Ok(canonical)
+    let shared = canonical != own;
+    Ok((canonical, shared))
 }
 #[derive(Default)]
 pub struct Observer {
@@ -691,6 +696,7 @@ impl Observer {
         }
         let mut sources = vec![];
         let mut roots: BTreeMap<(String, PathBuf), Vec<String>> = BTreeMap::new();
+        let mut shared_roots: BTreeSet<(String, PathBuf)> = BTreeSet::new();
         for a in accounts.values_mut() {
             if !matches!(
                 a.harness.as_str(),
@@ -699,12 +705,18 @@ impl Observer {
                 continue;
             }
             match source_root(l, a) {
-                Ok(r) => {
-                    roots
-                        .entry((a.harness.clone(), r))
-                        .or_default()
-                        .push(a.key.clone());
-                    a.coverage = "Local logs".into();
+                Ok((r, shared_alias)) => {
+                    let entry = roots.entry((a.harness.clone(), r.clone())).or_default();
+                    if shared_alias {
+                        shared_roots.insert((a.harness.clone(), r));
+                    } else {
+                        entry.push(a.key.clone());
+                    }
+                    a.coverage = if shared_alias {
+                        "Shared local logs".into()
+                    } else {
+                        "Local logs".into()
+                    };
                 }
                 Err(_) => a.coverage = "Usage source unavailable".into(),
             }
@@ -739,12 +751,13 @@ impl Observer {
                 root: l.home.join(native(h)),
                 ..Default::default()
             };
-            if let Ok(path) = source_root(l, &native_account) {
+            if let Ok((path, _)) = source_root(l, &native_account) {
                 roots.entry((h.into(), path)).or_default();
             }
         }
         for ((h, root), owners) in roots {
-            let shared = root.starts_with(l.config.join("shared-state"))
+            let shared = shared_roots.contains(&(h.clone(), root.clone()))
+                || root.starts_with(l.config.join("shared-state"))
                 || root.starts_with(l.home.join(".config/crew/shared-state"));
             sources.push(Source {
                 root,
@@ -883,8 +896,9 @@ fn aggregate(
         .providers
         .iter()
         .map(|p| p.metrics.observed_at)
+        .filter(|&t| t > 0)
         .min()
-        .unwrap_or(now);
+        .unwrap_or(if result.providers.is_empty() { now } else { 0 });
     result.accounts = accounts.into_values().collect();
 }
 
