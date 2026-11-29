@@ -1,25 +1,16 @@
+mod appearance;
 mod flame;
 mod icon;
+mod layout;
 mod setup;
+mod views;
 use clap::Parser;
-use iced::{
-    Alignment, Color, Element, Fill, Subscription, Task, Theme,
-    widget::{
-        button, checkbox, column, container, pick_list, progress_bar, row, scrollable, shader,
-        text, text_input,
-    },
-};
+use iced::{Element, Subscription, Task, widget::text_editor};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
 use trogdor::{conversation, model::*, now_ms, profiles, service, store::Store};
-
-const INK: Color = Color::from_rgb8(242, 236, 228);
-const MUTED: Color = Color::from_rgb8(166, 155, 144);
-const COPPER: Color = Color::from_rgb8(200, 118, 67);
-const GREEN: Color = Color::from_rgb8(139, 191, 157);
-const RED: Color = Color::from_rgb8(236, 135, 112);
 
 #[derive(Parser, Clone)]
 #[command(version, about = "Trogdor account control")]
@@ -34,25 +25,58 @@ struct Args {
     capture: Option<PathBuf>,
     #[arg(long, requires = "capture", hide = true)]
     capture_view: Option<CaptureView>,
+    #[arg(long, value_enum)]
+    theme: Option<DesktopTheme>,
+    #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(980..=3840))]
+    capture_width: u16,
+    #[arg(long, requires = "capture", default_value_t = 720, value_parser = clap::value_parser!(u16).range(640..=2160))]
+    capture_height: u16,
 }
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum CaptureView {
+    Dashboard,
+    Inspector,
+    BudgetEditor,
+    Discover,
+    Policy,
+    Activity,
     Accounts,
     Routing,
     Conversation,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Accounts,
+    Conversation,
+    Routing,
+    Activity,
+}
 #[derive(Debug, Clone)]
 enum Message {
+    Navigate(Page),
+    Appearance(DesktopTheme),
+    AppearanceSaved(Result<(), String>),
+    AccountsPage(usize),
+    EventsPage(usize),
+    Filter(String),
+    Inspect(String),
+    CloseInspector,
+    CancelBudget,
+    ResetRouting,
+    Dismiss,
+    CopyNotice,
+    ChatInput(text_editor::Action),
+    ChatTurnPage(usize),
     EditBudget(String),
     BudgetValue(String),
     SaveBudget,
     OpenSetup,
+    ConfigureProviders,
     Setup(setup::Message),
     OpenChat,
     ChatId(String),
     ChatWorkspace(String),
     ChatProvider(Provider),
-    ChatRequest(String),
     ChatSend,
     ChatReview,
     ChatRecover,
@@ -66,10 +90,6 @@ enum Message {
     Loaded(Result<Snapshot, String>),
     Finished(Result<String, String>),
     AddForm,
-    Name(String),
-    Budget(String),
-    Provider(Provider),
-    Add,
     Refresh,
     Start,
     Stop,
@@ -85,20 +105,28 @@ enum Message {
     Motion(bool),
     Event(iced::Event),
     Capture,
+    LayoutChecked(Result<(), String>),
     Captured(iced::window::Screenshot),
 }
 struct App {
+    page: Page,
+    theme: DesktopTheme,
+    preferences_saving: bool,
+    account_page: usize,
+    event_page: usize,
+    account_filter: String,
+    inspected: Option<String>,
     budget_edit: Option<(String, String)>,
     setup: Option<setup::Setup>,
     setup_checked: bool,
     wordmark: iced::widget::image::Handle,
-    chat_open: bool,
     chat_id: String,
     chat_workspace: String,
     chat_provider: Provider,
-    chat_request: String,
+    chat_request: text_editor::Content,
     chat_saved: Option<conversation::Conversation>,
     chat_review: bool,
+    chat_turn_page: usize,
     store: Store,
     snapshot: Option<Snapshot>,
     error: Option<String>,
@@ -106,10 +134,6 @@ struct App {
     busy: bool,
     pending: Option<Pending>,
     polling: bool,
-    add_form: bool,
-    name: String,
-    budget: String,
-    provider: Provider,
     threshold: String,
     strategy: Strategy,
     window: String,
@@ -121,7 +145,9 @@ struct App {
     args: Args,
 }
 enum Pending {
-    Add,
+    ChatUpdate,
+    Recovery,
+    Budget,
     Save,
 }
 fn main() -> anyhow::Result<()> {
@@ -137,6 +163,11 @@ fn main() -> anyhow::Result<()> {
     }
     args.demo = store.is_demo()?;
     let hidden = args.capture.is_some();
+    let size = if hidden {
+        iced::Size::new(args.capture_width as f32, args.capture_height as f32)
+    } else {
+        iced::Size::new(1100., 720.)
+    };
     iced::application(
         move || App::new(store.clone(), args.clone()),
         App::update,
@@ -147,23 +178,11 @@ fn main() -> anyhow::Result<()> {
         default_text_size: 14.into(),
         ..Default::default()
     })
-    .theme(|_: &App| {
-        Theme::custom(
-            "Ember",
-            iced::theme::Palette {
-                background: Color::from_rgb8(20, 18, 16),
-                text: INK,
-                primary: COPPER,
-                success: GREEN,
-                danger: RED,
-                warning: COPPER,
-            },
-        )
-    })
+    .theme(|app: &App| appearance::theme(app.theme))
     .subscription(App::subscription)
     .window(iced::window::Settings {
-        size: iced::Size::new(1280., 850.),
-        min_size: Some(iced::Size::new(980., 720.)),
+        size,
+        min_size: Some(iced::Size::new(980., 640.)),
         visible: !hidden,
         icon: iced::window::icon::from_rgba(icon::pixels(0., 0.), 128, 128).ok(),
         ..Default::default()
@@ -174,37 +193,50 @@ fn main() -> anyhow::Result<()> {
 impl App {
     fn new(store: Store, args: Args) -> (Self, Task<Message>) {
         let capture = args.capture.is_some();
+        let (preferences, preference_error) = match store.desktop_preferences() {
+            Ok(p) => (p, None),
+            Err(_) => (
+                DesktopPreferences::default(),
+                Some(
+                    "Appearance could not be loaded. Choose a theme to save fresh preferences."
+                        .into(),
+                ),
+            ),
+        };
         let mut app = Self {
+            page: Page::Accounts,
+            theme: args.theme.unwrap_or(preferences.theme),
+            preferences_saving: false,
+            account_page: 0,
+            event_page: 0,
+            account_filter: String::new(),
+            inspected: None,
             budget_edit: None,
             setup: None,
             setup_checked: false,
-            wordmark: icon::wordmark(),
-            chat_open: false,
+            wordmark: icon::mark(),
             chat_provider: Provider::Codex,
             chat_id: "work".into(),
             chat_workspace: std::env::current_dir()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            chat_request: String::new(),
+            chat_request: text_editor::Content::new(),
             chat_saved: None,
             chat_review: false,
+            chat_turn_page: 0,
             store,
             snapshot: None,
-            error: None,
+            error: preference_error,
             notice: None,
             busy: false,
             pending: None,
             polling: false,
-            add_form: false,
-            name: String::new(),
-            budget: String::new(),
-            provider: Provider::Codex,
             threshold: "90".into(),
             strategy: Strategy::FillThenSwitch,
             window: "All windows".into(),
             policy_edited: false,
-            motion: true,
+            motion: preferences.motion,
             focused: true,
             started: Instant::now(),
             elapsed: 2.5,
@@ -261,6 +293,79 @@ impl App {
     }
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Navigate(page) => {
+                if !self.setup.as_ref().is_some_and(|s| s.busy) {
+                    self.page = page;
+                    self.setup = None;
+                }
+            }
+            Message::Appearance(choice) => {
+                if !self.preferences_saving {
+                    self.theme = choice;
+                    return self.save_appearance();
+                }
+            }
+            Message::AppearanceSaved(result) => {
+                self.preferences_saving = false;
+                if let Err(e) = result {
+                    self.error = Some(format!(
+                        "Theme applied for this window, but could not be saved: {e}"
+                    ));
+                }
+            }
+            Message::AccountsPage(page) => self.account_page = page,
+            Message::EventsPage(page) => self.event_page = page,
+            Message::Filter(value) => {
+                self.account_filter = value;
+                self.account_page = 0;
+            }
+            Message::CloseInspector => {
+                self.inspected = None;
+                self.budget_edit = None;
+            }
+            Message::CancelBudget => self.budget_edit = None,
+            Message::ResetRouting => {
+                self.policy_edited = false;
+                if let Some(s) = &self.snapshot {
+                    self.threshold = format!(
+                        "{:.0}",
+                        if self.window == "All windows" {
+                            s.policy.threshold_pct
+                        } else {
+                            s.policy.threshold(&self.window)
+                        }
+                    );
+                    self.strategy = s.policy.strategy;
+                }
+                self.error = None;
+            }
+            Message::Inspect(id) => {
+                self.inspected = if self.inspected.as_deref() == Some(id.as_str()) {
+                    None
+                } else {
+                    Some(id)
+                };
+                self.budget_edit = None;
+            }
+            Message::Dismiss => {
+                self.error = None;
+                self.notice = None;
+            }
+            Message::CopyNotice => {
+                return iced::clipboard::write(
+                    self.error
+                        .as_ref()
+                        .or(self.notice.as_ref())
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+            }
+            Message::ChatTurnPage(page) => self.chat_turn_page = page,
+            Message::ChatInput(action) => {
+                if !self.busy {
+                    self.chat_request.perform(action);
+                }
+            }
             Message::EditBudget(id) => {
                 if let Some(a) = self
                     .snapshot
@@ -282,11 +387,12 @@ impl App {
                 }
             }
             Message::SaveBudget => {
+                self.pending = Some(Pending::Budget);
                 if let Some((id, value)) = self.budget_edit.clone() {
                     return self.action(move |s| {
                         s.set_budget(
                             &id,
-                            value.parse().map_err(|_| {
+                            value.trim().parse().map_err(|_| {
                                 anyhow::anyhow!("Enter a whole-number daily token budget.")
                             })?,
                         )?;
@@ -294,8 +400,18 @@ impl App {
                     });
                 }
             }
+            Message::ConfigureProviders => {
+                if !self.busy && !self.args.demo && !self.setup.as_ref().is_some_and(|s| s.busy) {
+                    let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
+                    setup.step = 2;
+                    self.setup = Some(setup);
+                }
+            }
             Message::OpenSetup => {
-                if self.busy || self.args.demo {
+                if self.setup.is_some() {
+                    return Task::none();
+                }
+                if self.busy || self.args.demo || self.setup.as_ref().is_some_and(|s| s.busy) {
                     return Task::none();
                 }
                 let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
@@ -306,8 +422,16 @@ impl App {
                 return task;
             }
             Message::Setup(message) => {
+                if matches!(message, setup::Message::Cancel) {
+                    if !self.setup.as_ref().is_some_and(|s| s.busy) {
+                        self.setup = None;
+                        self.page = Page::Accounts;
+                    }
+                    return Task::none();
+                }
                 if matches!(message, setup::Message::Closed) {
                     self.setup = None;
+                    self.page = Page::Accounts;
                     self.notice =
                         Some("Setup saved. Monitoring runs independently of this window.".into());
                     return self.load();
@@ -323,13 +447,8 @@ impl App {
                 }
             }
             Message::OpenChat => {
-                if !self.busy && !self.setup.as_ref().is_some_and(|s| s.busy) {
-                    self.chat_open = !self.chat_open;
-                    self.chat_provider = self
-                        .snapshot
-                        .as_ref()
-                        .and_then(|s| s.policy.provider_order.first().copied())
-                        .unwrap_or(Provider::Codex);
+                if !self.setup.as_ref().is_some_and(|s| s.busy) {
+                    self.page = Page::Conversation;
                     self.setup = None;
                 }
             }
@@ -349,11 +468,6 @@ impl App {
                     self.chat_provider = v;
                 }
             }
-            Message::ChatRequest(v) => {
-                if !self.busy {
-                    self.chat_request = v;
-                }
-            }
             Message::ChatSend => {
                 if self.busy || self.args.demo {
                     return Task::none();
@@ -364,7 +478,7 @@ impl App {
                     self.store.clone(),
                     self.chat_id.clone(),
                     PathBuf::from(&self.chat_workspace),
-                    self.chat_request.clone(),
+                    self.chat_request.text(),
                 );
                 let provider = self.chat_provider;
                 return Task::perform(
@@ -384,7 +498,7 @@ impl App {
                             "{} · {} · context checkpoint saved",
                             turn.provider, turn.account
                         ));
-                        self.chat_request.clear();
+                        self.chat_request = text_editor::Content::new();
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -410,15 +524,22 @@ impl App {
             Message::ChatLoaded(result) => {
                 self.busy = false;
                 match result {
-                    Ok(saved) => self.chat_saved = saved,
+                    Ok(saved) => {
+                        self.chat_turn_page = saved.as_ref().map_or(0, |s| {
+                            (s.turns.len() + usize::from(s.pending.is_some())).saturating_sub(1)
+                        });
+                        self.chat_saved = saved;
+                    }
                     Err(e) => self.error = Some(e),
                 }
             }
             Message::ChatRecover => {
-                let (id, summary) = (self.chat_id.clone(), self.chat_request.clone());
+                self.pending = Some(Pending::Recovery);
+                let (id, summary) = (self.chat_id.clone(), self.chat_request.text());
                 return self.action(move|s|{conversation::recover(&s,&id,&summary)?;Ok("Recovery summary recorded. Review saved context before sending the next request.".into())});
             }
             Message::ChatApprove => {
+                self.pending = Some(Pending::ChatUpdate);
                 let id = self.chat_id.clone();
                 return self.action(move|s|{let p=s.policy()?;let allowed=if p.provider_order.is_empty(){vec![Provider::Codex]}else{p.provider_order};conversation::approve_providers(&s,&id,allowed)?;Ok("Conversation approved for the providers shown in routing policy. Review saved context to refresh this view.".into())});
             }
@@ -437,7 +558,14 @@ impl App {
                         .snapshot
                         .as_ref()
                         .map_or(0., |s| (s.burn() / 25000.).min(1.) as f32);
-                    let rgba = icon::pixels(if self.motion { self.elapsed } else { 0. }, intensity);
+                    let rgba = icon::pixels(
+                        if self.motion {
+                            self.started.elapsed().as_secs_f32()
+                        } else {
+                            0.
+                        },
+                        intensity,
+                    );
                     #[cfg(target_os = "macos")]
                     icon::dock(&rgba);
                     if let Ok(icon) = iced::window::icon::from_rgba(rgba, 128, 128) {
@@ -461,6 +589,14 @@ impl App {
                             );
                             self.strategy = s.policy.strategy;
                         }
+                        if !self.setup_checked {
+                            self.chat_provider = s
+                                .policy
+                                .provider_order
+                                .first()
+                                .copied()
+                                .unwrap_or(Provider::Codex);
+                        }
                         let first_empty =
                             !self.setup_checked && s.accounts.is_empty() && !self.args.demo;
                         let preview = self.args.capture_view.take();
@@ -468,7 +604,30 @@ impl App {
                         self.snapshot = Some(s);
                         if let Some(preview) = preview {
                             match preview {
-                                CaptureView::Conversation => self.chat_open = true,
+                                CaptureView::Dashboard => self.page = Page::Accounts,
+                                CaptureView::Inspector | CaptureView::BudgetEditor => {
+                                    self.inspected = self
+                                        .snapshot
+                                        .as_ref()
+                                        .and_then(|s| {
+                                            s.accounts
+                                                .iter()
+                                                .find(|a| a.account.provider == Provider::Codex)
+                                        })
+                                        .map(|a| a.account.id.clone());
+                                    if matches!(preview, CaptureView::BudgetEditor)
+                                        && let Some(id) = self.inspected.clone()
+                                    {
+                                        return self.update(Message::EditBudget(id));
+                                    }
+                                }
+                                CaptureView::Policy => self.page = Page::Routing,
+                                CaptureView::Activity => self.page = Page::Activity,
+                                CaptureView::Discover => return self.update(Message::OpenSetup),
+                                CaptureView::Conversation => {
+                                    self.page = Page::Conversation;
+                                    return self.update(Message::ChatReview);
+                                }
                                 CaptureView::Accounts | CaptureView::Routing => {
                                     let mut setup = setup::Setup::new(
                                         self.snapshot.as_ref().map(|s| &s.policy),
@@ -493,11 +652,16 @@ impl App {
                 match result {
                     Ok(n) => {
                         match self.pending.take() {
-                            Some(Pending::Add) => {
-                                self.add_form = false;
-                                self.name.clear();
-                                self.budget.clear();
+                            Some(Pending::Recovery) => {
+                                self.chat_request = text_editor::Content::new();
+                                self.notice = Some(n);
+                                return self.update(Message::ChatReview);
                             }
+                            Some(Pending::ChatUpdate) => {
+                                self.notice = Some(n);
+                                return self.update(Message::ChatReview);
+                            }
+                            Some(Pending::Budget) => self.budget_edit = None,
                             Some(Pending::Save) => self.policy_edited = false,
                             None => {}
                         }
@@ -511,25 +675,12 @@ impl App {
                 }
                 return self.load();
             }
-            Message::AddForm => self.add_form = !self.add_form,
-            Message::Name(v) => self.name = v,
-            Message::Budget(v) => self.budget = v,
-            Message::Provider(v) => self.provider = v,
-            Message::Add => {
-                self.pending = Some(Pending::Add);
-                let (id, provider, budget) =
-                    (self.name.clone(), self.provider, self.budget.clone());
-                return self.action(move |s| {
-                    let limit = if budget.trim().is_empty() {
-                        None
-                    } else {
-                        Some(budget.parse::<u64>()?)
-                    };
-                    s.add(provider, &id, limit)?;
-                    Ok(format!(
-                        "Created {id}. Use ‘Copy sign-in’ and run the command in your terminal."
-                    ))
-                });
+            Message::AddForm => {
+                if !self.busy && !self.setup.as_ref().is_some_and(|s| s.busy) && !self.args.demo {
+                    let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
+                    setup.step = 1;
+                    self.setup = Some(setup);
+                }
             }
             Message::Refresh => {
                 if self.args.demo || self.busy {
@@ -571,6 +722,13 @@ impl App {
                 self.policy_edited = true;
             }
             Message::Window(v) => {
+                if self.policy_edited {
+                    self.error = Some(
+                        "Save or reset your routing changes before selecting another allowance."
+                            .into(),
+                    );
+                    return Task::none();
+                }
                 self.window = v;
                 if let Some(s) = &self.snapshot {
                     self.threshold = format!(
@@ -588,7 +746,7 @@ impl App {
                     (self.threshold.clone(), self.strategy, self.window.clone());
                 self.pending = Some(Pending::Save);
                 return self.action(move |s| {
-                    let n = threshold.parse::<f64>()?;
+                    let n = threshold.trim().parse::<f64>()?;
                     s.update_policy(|p| {
                         if window == "All windows" {
                             p.threshold_pct = n;
@@ -656,7 +814,25 @@ impl App {
                 }
                 _ => self.error = Some("Build the CLI alongside the desktop first.".into()),
             },
-            Message::Motion(v) => self.motion = v,
+            Message::Motion(v) => {
+                if !self.preferences_saving {
+                    self.motion = v;
+                    return self.save_appearance();
+                }
+            }
+            Message::Event(iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            })) => {
+                if !self.setup.as_ref().is_some_and(|s| s.busy) {
+                    self.setup = None;
+                    if self.budget_edit.is_some() {
+                        self.budget_edit = None;
+                    } else {
+                        self.inspected = None;
+                    }
+                }
+            }
             Message::Event(iced::Event::Window(iced::window::Event::Unfocused)) => {
                 self.focused = false
             }
@@ -665,6 +841,14 @@ impl App {
             }
             Message::Event(_) => {}
             Message::Capture => {
+                return iced::advanced::widget::operate(layout::Audit::default())
+                    .map(Message::LayoutChecked);
+            }
+            Message::LayoutChecked(result) => {
+                if let Err(error) = result {
+                    eprintln!("Layout failed: {error}");
+                    std::process::exit(2);
+                }
                 return iced::window::latest()
                     .and_then(iced::window::screenshot)
                     .map(Message::Captured);
@@ -714,6 +898,9 @@ impl App {
         }
         if self.motion
             && self.focused
+            && self.page == Page::Accounts
+            && self.setup.is_none()
+            && self.inspected.is_none()
             && self.args.capture.is_none()
             && self.snapshot.as_ref().is_some_and(|s| s.burn() > 0.)
         {
@@ -722,421 +909,88 @@ impl App {
         }
         Subscription::batch(subscriptions)
     }
-    fn view(&self) -> Element<'_, Message> {
-        let status = if self.args.demo {
-            "DEMO · SAMPLE ACCOUNTS"
-        } else if self
-            .snapshot
-            .as_ref()
-            .is_some_and(Snapshot::service_running)
-        {
-            "MONITOR RUNNING"
-        } else {
-            "MONITOR STOPPED"
+    fn save_appearance(&mut self) -> Task<Message> {
+        self.preferences_saving = true;
+        let store = self.store.clone();
+        let preferences = DesktopPreferences {
+            theme: self.theme,
+            motion: self.motion,
         };
-        let mut header = row![
-            column![
-                iced::widget::image(self.wordmark.clone())
-                    .width(190)
-                    .height(55),
-                text("ACCOUNT CONTROL").size(10).color(MUTED)
-            ]
-            .spacing(3),
-            iced::widget::Space::new().width(Fill),
-            text(status)
-                .size(11)
-                .color(if self.args.demo { COPPER } else { MUTED }),
-            button("Add account")
-                .on_press(Message::AddForm)
-                .padding([10, 18])
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
-        if !self.args.demo {
-            header = header
-                .push(
-                    button("Setup / import")
-                        .on_press_maybe(
-                            (!self.busy && !self.setup.as_ref().is_some_and(|s| s.busy))
-                                .then_some(Message::OpenSetup),
-                        )
-                        .style(button::secondary),
-                )
-                .push(
-                    button("Conversation")
-                        .on_press_maybe(
-                            (!self.busy && !self.setup.as_ref().is_some_and(|s| s.busy))
-                                .then_some(Message::OpenChat),
-                        )
-                        .style(button::secondary),
-                );
-            let running = self
-                .snapshot
-                .as_ref()
-                .is_some_and(Snapshot::service_running);
-            header = header.push(
-                button(if running {
-                    "Stop monitor"
-                } else {
-                    "Start monitor"
-                })
-                .style(button::secondary)
-                .padding([10, 14])
-                .on_press_maybe((!self.busy).then_some(if running {
-                    Message::Stop
-                } else {
-                    Message::Start
-                })),
-            );
-        }
-        let mut body = column![header]
-            .spacing(20)
-            .width(Fill)
-            .padding(iced::padding::right(14));
-        if let Some(e) = &self.error {
-            body = body.push(panel(
-                text(format!("Something needs attention: {e}"))
-                    .color(RED)
-                    .size(13),
-            ));
-        } else if let Some(n) = &self.notice {
-            body = body.push(text(n).size(13).color(GREEN));
-        }
-        if let Some(setup) = &self.setup {
-            body = body.push(panel(
-                setup.view(self.snapshot.as_ref()).map(Message::Setup),
-            ));
-            return container(scrollable(body).width(Fill))
-                .padding(28)
-                .height(Fill)
-                .into();
-        }
-        if self.chat_open {
-            let mut chat=column![text("Keep context across accounts").size(24),text("Each turn uses an available account in your approved provider order. Saved history travels with the next turn; failed work is never replayed automatically.").color(MUTED),
-                row![pick_list(Provider::ALL,Some(self.chat_provider),Message::ChatProvider),text_input("Conversation name",&self.chat_id).on_input(Message::ChatId).width(200),text_input("Workspace directory",&self.chat_workspace).on_input(Message::ChatWorkspace)].spacing(12),
-                text_input("Next request, or a reviewed recovery summary",&self.chat_request).on_input(Message::ChatRequest),
-                row![button(if self.busy {"Working…"}else{"Send next turn"}).on_press_maybe((!self.busy).then_some(Message::ChatSend)),button("Review saved context").on_press_maybe((!self.busy).then_some(Message::ChatReview)).style(button::secondary)].spacing(12)].spacing(12);
-            if let Some(saved) = &self.chat_saved {
-                let approved = saved
-                    .allowed_providers
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let requested = self
-                    .snapshot
-                    .as_ref()
-                    .map(|s| {
-                        s.policy
-                            .provider_order
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "codex".into());
-                chat = chat
-                    .push(text(format!("This conversation may use: {approved}")))
-                    .push(
-                        row![
-                            button(text(format!("Approve context sharing with: {requested}")))
-                                .on_press_maybe(
-                                    (!self.busy && saved.pending.is_none())
-                                        .then_some(Message::ChatApprove)
-                                ),
-                            button("Copy saved context")
-                                .on_press(Message::ChatCopy)
-                                .style(button::secondary)
-                        ]
-                        .spacing(12),
-                    );
-                if saved.pending.is_some() {
-                    chat=chat.push(text("Interrupted turn: review the activity and workspace. Enter a summary of what actually happened before continuing.").color(RED)).push(button("Record reviewed recovery").on_press_maybe((!self.busy).then_some(Message::ChatRecover)));
-                }
-                if let Some(last) = saved.turns.last() {
-                    chat = chat.push(text(&last.response));
-                }
-                if self.chat_review {
-                    chat = chat.push(
-                        scrollable(
-                            text(serde_json::to_string_pretty(saved).unwrap_or_default()).size(12),
-                        )
-                        .height(240),
-                    );
-                }
-            }
-            body = body.push(panel(chat));
-        }
-        if self.add_form {
-            body=body.push(panel(column![text("Add an isolated account").size(20),row![pick_list(Provider::ALL,Some(self.provider),Message::Provider),text_input("Account name, e.g. personal",&self.name).on_input(Message::Name),text_input(if self.provider==Provider::Claude{"Budget for auto-routing (24h tokens)"}else{"Extra token budget (optional)"},&self.budget).on_input(Message::Budget),button("Create profile").on_press_maybe((!self.busy).then_some(Message::Add))].spacing(12),text("Sign in separately for each profile. Claude auto-routing requires a local token budget.").size(12).color(MUTED)].spacing(12)));
-        }
-        let Some(s) = &self.snapshot else {
-            return container(body.push(text("Loading your account store…").size(28)))
-                .padding(32)
-                .into();
-        };
-        let ready = s
-            .accounts
-            .iter()
-            .filter(|a| a.readiness == Readiness::Ready)
-            .count();
-        let sessions: usize = s.accounts.iter().map(|a| a.sessions).sum();
-        body = body.push(
-            row![
-                column![
-                    text(if s.accounts.is_empty() {
-                        "Add your first account."
-                    } else if s.policy.paused {
-                        "Routing paused."
-                    } else if ready == 0 {
-                        "Waiting for capacity."
-                    } else {
-                        "Keep working."
-                    })
-                    .size(34),
-                    text(if s.policy.paused {
-                        "Resume routing to choose accounts automatically."
-                    } else if ready == 0 && !s.accounts.is_empty() {
-                        "Refresh readings or wait for an allowance to reset."
-                    } else {
-                        "Route each new session to an account with room to spare."
-                    })
-                    .size(15)
-                    .color(MUTED)
-                ]
-                .spacing(8),
-                iced::widget::Space::new().width(Fill),
-                column![
-                    text(format!("{ready} / {}", s.accounts.len())).size(32),
-                    text("ACCOUNTS READY").size(10).color(MUTED)
-                ]
-                .spacing(6),
-                column![
-                    text(sessions.to_string()).size(32),
-                    text("PINNED SESSIONS").size(10).color(MUTED)
-                ]
-                .spacing(6)
-            ]
-            .spacing(30)
-            .align_y(Alignment::Center),
-        );
-        let mut accounts = column![
-            row![
-                text("Accounts").size(22),
-                iced::widget::Space::new().width(Fill),
-                button(if self.busy { "Working…" } else { "Refresh" })
-                    .on_press_maybe((!self.busy && !self.args.demo).then_some(Message::Refresh))
-                    .style(button::secondary)
-            ]
-            .align_y(Alignment::Center)
-        ]
-        .spacing(12);
-        if s.accounts.is_empty() {
-            accounts=accounts.push(panel(column![text("Start with one account.").size(24),text("Trogdor creates a private profile and uses the provider’s own sign-in. Add another account when you’re ready to rotate.").color(MUTED).width(Fill),button("Add your first account").on_press(Message::AddForm)].spacing(16)));
-        }
-        for a in &s.accounts {
-            accounts = accounts.push(self.account_view(a));
-        }
-        let fire: Element<'_, Message> = if s.burn() > 0.0 {
-            shader(flame::Flame {
-                time: self.elapsed,
-                intensity: (s.burn() / 25000.).min(1.) as f32,
-            })
-            .width(Fill)
-            .height(120)
-            .into()
-        } else {
-            container(text("No recent token activity").size(13).color(MUTED))
-                .width(Fill)
-                .height(120)
-                .center_x(Fill)
-                .center_y(120)
-                .into()
-        };
-        let burn = panel(
-            column![
-                text("TOKEN BURN").size(10).color(MUTED),
-                row![
-                    text(format!("{:.1}k", s.burn() / 1000.)).size(40),
-                    text("tokens / min").color(MUTED).size(12)
-                ]
-                .align_y(Alignment::End)
-                .spacing(10),
-                fire,
-                text("5-minute average · observed local usage")
-                    .size(11)
-                    .color(MUTED),
-                checkbox(self.motion)
-                    .label("Animate fire")
-                    .on_toggle(Message::Motion)
-                    .size(14)
-            ]
-            .spacing(8),
-        );
-        let paused = s.policy.paused;
-        let policy=panel(column![text("Automatic routing").size(20),text("Switch when any allowance reaches").size(12).color(MUTED),row![text_input("90",&self.threshold).on_input(Message::Threshold).width(70),text("% used").size(13)].spacing(8).align_y(Alignment::Center),pick_list(vec!["All windows".to_string(),"five-hour".into(),"weekly".into(),"local-daily".into()],Some(self.window.clone()),Message::Window).width(Fill),pick_list([Strategy::FillThenSwitch,Strategy::LeastUsed,Strategy::RoundRobin],Some(self.strategy),Message::Strategy).width(Fill),row![button("Save policy").on_press_maybe((!self.busy).then_some(Message::Save)),button(if paused{"Resume routing"}else{"Pause routing"}).on_press_maybe((!self.busy).then_some(Message::Pause)).style(button::secondary)].spacing(8),text(if paused{"Routing is paused. Explicit launches remain available."}else{"Unknown or stale allowance waits for a fresh reading. Running sessions stay pinned."}).size(12).color(MUTED)].spacing(12));
-        let sidebar = column![burn, policy].spacing(16);
-        body = body.push(
-            row![accounts.width(Fill), sidebar.width(320)]
-                .spacing(24)
-                .width(Fill),
-        );
-        let mut events = column![text("Recent routing").size(16)].spacing(8);
-        for e in s.events.iter().take(3) {
-            events = events.push(
-                row![
-                    text(
-                        chrono::DateTime::from_timestamp_millis(e.at_ms)
-                            .map(|d| d.format("%H:%M UTC").to_string())
-                            .unwrap_or_default()
-                    )
-                    .size(11)
-                    .color(MUTED)
-                    .width(95),
-                    text(format!(
-                        "{} → {}",
-                        e.provider,
-                        e.to.as_deref().unwrap_or("waiting")
-                    ))
-                    .size(13),
-                    iced::widget::Space::new().width(Fill),
-                    text(&e.reason).size(11).color(MUTED)
-                ]
-                .spacing(12),
-            );
-        }
-        if s.events.is_empty() {
-            events = events.push(
-                text("New routing decisions will appear here.")
-                    .color(MUTED)
-                    .size(12),
-            );
-        }
-        body=body.push(panel(events)).push(text("Launch through trogdor run · Closing this window leaves the background monitor running").size(11).color(MUTED));
-        container(scrollable(body).width(Fill))
-            .padding(28)
-            .height(Fill)
-            .into()
-    }
-    fn account_view<'a>(&'a self, a: &'a AccountView) -> Element<'a, Message> {
-        let color = match a.readiness {
-            Readiness::Ready => GREEN,
-            Readiness::Limited => RED,
-            _ => MUTED,
-        };
-        let mut content = column![
-            row![
-                text(&a.account.id).size(20),
-                text(a.account.provider.to_string().to_uppercase())
-                    .size(10)
-                    .color(MUTED),
-                iced::widget::Space::new().width(Fill),
-                text(a.readiness.to_string()).color(color).size(12)
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center)
-        ]
-        .spacing(10);
-        if let Some(o) = &a.observation {
-            for w in &o.windows {
-                content = content.push(
-                    column![
-                        row![
-                            text(&w.label).size(11).color(MUTED),
-                            iced::widget::Space::new().width(Fill),
-                            text(format!("{:.0}%", w.used_pct)).size(11).color(color)
-                        ],
-                        progress_bar(0.0..=100.0, w.used_pct as f32).girth(4)
-                    ]
-                    .spacing(5),
-                );
-            }
-        }
-        if !self.args.demo
-            && let Some(note) = a.observation.as_ref().and_then(|o| o.note.as_ref())
-        {
-            content = content.push(text(note).size(11).color(MUTED));
-        }
-        if a.observation.as_ref().is_none_or(|o| o.windows.is_empty()) {
-            content = content.push(
-                text("No allowance reading yet. Sign in, then refresh.")
-                    .size(12)
-                    .color(MUTED),
-            );
-        }
-        let can_select = a.readiness == Readiness::Ready && !self.busy && !a.active;
-        let select_label = if a.active {
-            "Selected"
-        } else if a.readiness == Readiness::Ready {
-            "Use next"
-        } else if a.readiness == Readiness::Limited {
-            "At limit"
-        } else if a.readiness == Readiness::Disabled {
-            "Paused"
-        } else {
-            "Copy explicit launch"
-        };
-        content = content.push(
-            row![
-                button(select_label)
-                    .on_press_maybe(if can_select {
-                        Some(Message::Select(a.account.id.clone()))
-                    } else if !self.args.demo
-                        && matches!(a.readiness, Readiness::Unknown | Readiness::Stale)
-                    {
-                        Some(Message::Launch(a.account.id.clone()))
-                    } else {
-                        None
-                    })
-                    .style(button::secondary),
-                button("Copy sign-in")
-                    .on_press_maybe((!self.args.demo).then(|| Message::Login(a.account.id.clone())))
-                    .style(button::text),
-                button("Daily budget")
-                    .on_press_maybe((!self.busy).then(|| Message::EditBudget(a.account.id.clone())))
-                    .style(button::text),
-                iced::widget::Space::new().width(Fill),
-                text(format!("{} sessions", a.sessions))
-                    .size(11)
-                    .color(MUTED),
-                button(if a.account.enabled { "Pause" } else { "Enable" })
-                    .on_press_maybe(
-                        (!self.busy)
-                            .then(|| Message::Toggle(a.account.id.clone(), !a.account.enabled))
-                    )
-                    .style(button::text)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        );
-        if let Some((id, value)) = &self.budget_edit
-            && *id == a.account.id
-        {
-            content = content.push(
-                row![
-                    text_input("Rolling 24-hour tokens", value).on_input(Message::BudgetValue),
-                    button("Save budget")
-                        .on_press_maybe((!self.busy).then_some(Message::SaveBudget))
-                ]
-                .spacing(12),
-            );
-        }
-        panel(content)
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || store.save_desktop_preferences(&preferences))
+                    .await
+                    .map_err(|_| "Preference task could not finish.".to_string())?
+                    .map_err(|e| e.to_string())
+            },
+            Message::AppearanceSaved,
+        )
     }
 }
-fn panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .padding(18)
-        .width(Fill)
-        .style(|_| container::Style {
-            background: Some(Color::from_rgb8(29, 26, 23).into()),
-            border: iced::Border {
-                radius: 10.into(),
-                width: 1.,
-                color: Color::from_rgb8(54, 48, 43),
-            },
-            ..Default::default()
-        })
-        .into()
+
+#[cfg(test)]
+mod ux_tests {
+    use super::*;
+    fn app(store: Store) -> App {
+        let args = Args::try_parse_from(["trogdor-desktop"]).unwrap();
+        App::new(store, args).0
+    }
+    #[test]
+    fn navigation_cannot_drop_a_running_setup_or_unsaved_routing_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        let mut setup = setup::Setup::new(None);
+        setup.busy = true;
+        app.setup = Some(setup);
+        let _ = app.update(Message::Navigate(Page::Activity));
+        assert!(app.setup.is_some());
+        assert_eq!(app.page, Page::Accounts);
+        let _ = app.update(Message::Setup(setup::Message::Cancel));
+        assert!(app.setup.is_some());
+        let _ = app.update(Message::Threshold("83".into()));
+        let _ = app.update(Message::Window("weekly".into()));
+        assert_eq!(app.threshold, "83");
+        assert_eq!(app.window, "All windows");
+        assert!(app.error.is_some());
+        app.setup.as_mut().unwrap().busy = false;
+        let _ = app.update(Message::Setup(setup::Message::Cancel));
+        assert!(app.setup.is_none());
+    }
+    #[test]
+    fn a_saved_budget_closes_its_editor_and_conversation_navigation_keeps_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        app.pending = Some(Pending::Budget);
+        app.budget_edit = Some(("work".into(), "20000".into()));
+        let _ = app.update(Message::Finished(Ok("Budget saved".into())));
+        assert!(app.budget_edit.is_none());
+        app.chat_request = text_editor::Content::with_text("Keep this request");
+        app.chat_provider = Provider::Claude;
+        let _ = app.update(Message::Navigate(Page::Routing));
+        let _ = app.update(Message::OpenChat);
+        assert_eq!(app.chat_request.text(), "Keep this request");
+        assert_eq!(app.chat_provider, Provider::Claude);
+        assert_eq!(app.page, Page::Conversation);
+    }
+    #[test]
+    fn inspector_reset_and_recovery_have_safe_return_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut app = app(store.clone());
+        app.snapshot = Some(store.snapshot(now_ms()).unwrap());
+        let _ = app.update(Message::Inspect("work".into()));
+        assert_eq!(app.inspected.as_deref(), Some("work"));
+        let _ = app.update(Message::Inspect("work".into()));
+        assert!(app.inspected.is_none());
+        let _ = app.update(Message::Threshold("83".into()));
+        let _ = app.update(Message::ResetRouting);
+        assert!(!app.policy_edited);
+        assert_eq!(app.threshold, "90");
+        let _ = app.update(Message::Window("weekly".into()));
+        assert_eq!(app.window, "weekly");
+        app.chat_request = text_editor::Content::with_text("Reviewed the interrupted workspace");
+        app.pending = Some(Pending::Recovery);
+        let _ = app.update(Message::Finished(Ok("Recovery saved".into())));
+        assert!(app.chat_request.text().is_empty());
+    }
 }

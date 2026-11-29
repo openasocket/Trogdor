@@ -121,6 +121,30 @@ impl Store {
             |r| r.get(0),
         )?)
     }
+    pub fn desktop_preferences(&self) -> Result<DesktopPreferences> {
+        let raw: Option<String> = self
+            .connect()?
+            .query_row(
+                "SELECT substr(value,1,4097) FROM metadata WHERE name='desktop-preferences'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            None => Ok(DesktopPreferences::default()),
+            Some(raw) => {
+                ensure!(raw.len() <= 4096, "Appearance preferences are too large.");
+                serde_json::from_str(&raw).context("Appearance preferences could not be read.")
+            }
+        }
+    }
+    pub fn save_desktop_preferences(&self, preferences: &DesktopPreferences) -> Result<()> {
+        self.connect()?.execute(
+            "INSERT INTO metadata(name,value) VALUES('desktop-preferences',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+            [serde_json::to_string(preferences)?],
+        )?;
+        Ok(())
+    }
     pub fn mark_demo(&self) -> Result<()> {
         self.connect()?
             .execute("INSERT OR REPLACE INTO metadata VALUES('demo','true')", [])?;

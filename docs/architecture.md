@@ -83,3 +83,26 @@ Native protocol references: [Codex exec event schema](https://github.com/openai/
 Installed `codex exec --help` and `claude --help` were also inspected. Process fixtures
 exercise these interfaces without claiming live-model continuity or identical native
 permission behavior across harnesses.
+
+## Desktop layout and appearance
+
+`src/desktop/views.rs` renders one bounded workspace below fixed navigation.
+Account/discovery/activity collections use bounded pagination rather than adding
+widgets to a whole-window scroll. `setup.rs` owns its three-step state and fixed
+footer. A busy setup cannot be replaced by navigation, re-opening setup or Escape.
+The conversation composer retains its draft when views change; its history uses
+one turn per page with a bounded reading area.
+
+`appearance.rs` supplies semantic colors for Graphite, Paper and Midnight.
+`DesktopPreferences` is separate from routing policy and persists atomically in
+the existing metadata table. Unknown/oversized serialized preferences fail
+validation; the desktop reports the failure and uses Graphite until the user
+saves a valid choice. UI saving runs on a blocking worker, with one pending
+appearance write per window. Multiple windows sharing a store use last-writer
+appearance semantics; preferences contain no account secrets.
+
+`layout.rs` traverses the actual Iced widget tree during hidden captures. It
+checks named shell regions, widget containers and focusable controls against
+the viewport, checks pagination height, and excludes intentional long-text
+contents inside the bounded transcript scroller. Geometry checks supplement
+visual inspection; they are not mouse/keyboard or accessibility certification.

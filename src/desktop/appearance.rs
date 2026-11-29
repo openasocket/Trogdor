@@ -1,0 +1,206 @@
+use iced::{
+    Color, Element, Fill, Theme,
+    widget::{button, container, text, tooltip},
+};
+use trogdor::model::DesktopTheme;
+
+#[derive(Clone, Copy)]
+pub struct Colors {
+    pub background: Color,
+    pub surface: Color,
+    pub raised: Color,
+    pub ink: Color,
+    pub muted: Color,
+    pub line: Color,
+    pub accent: Color,
+    pub positive: Color,
+    pub negative: Color,
+}
+const fn hex(n: u32) -> Color {
+    Color::from_rgb8((n >> 16) as u8, (n >> 8) as u8, n as u8)
+}
+pub fn colors(choice: DesktopTheme) -> Colors {
+    match choice {
+        DesktopTheme::Graphite => Colors {
+            background: hex(0x11151B),
+            surface: hex(0x1B212A),
+            raised: hex(0x272F3A),
+            ink: hex(0xF1F4F8),
+            muted: hex(0xA8B5C6),
+            line: hex(0x394655),
+            accent: hex(0xFFB078),
+            positive: hex(0x87D5AE),
+            negative: hex(0xFF9B9B),
+        },
+        DesktopTheme::Paper => Colors {
+            background: hex(0xEEF1F5),
+            surface: hex(0xFFFFFF),
+            raised: hex(0xE3E9F0),
+            ink: hex(0x17202D),
+            muted: hex(0x536174),
+            line: hex(0xA6B2C2),
+            accent: hex(0xA43D12),
+            positive: hex(0x216540),
+            negative: hex(0xAE2735),
+        },
+        DesktopTheme::Midnight => Colors {
+            background: hex(0x0D1424),
+            surface: hex(0x152239),
+            raised: hex(0x20334F),
+            ink: hex(0xEFF4FF),
+            muted: hex(0xAABBD7),
+            line: hex(0x3E5576),
+            accent: hex(0x9CBFFF),
+            positive: hex(0x87D8B9),
+            negative: hex(0xFFA4AD),
+        },
+    }
+}
+pub fn theme(choice: DesktopTheme) -> Theme {
+    let c = colors(choice);
+    Theme::custom(
+        choice.to_string(),
+        iced::theme::Palette {
+            background: c.background,
+            text: c.ink,
+            primary: c.accent,
+            success: c.positive,
+            danger: c.negative,
+            warning: c.accent,
+        },
+    )
+}
+pub fn panel<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    c: Colors,
+) -> iced::widget::Container<'a, M> {
+    container(content)
+        .padding(16)
+        .width(Fill)
+        .style(move |_| container::Style {
+            background: Some(c.surface.into()),
+            text_color: Some(c.ink),
+            border: iced::Border {
+                radius: 10.into(),
+                width: 1.,
+                color: c.line,
+            },
+            ..Default::default()
+        })
+}
+fn themed_colors(theme: &Theme) -> Colors {
+    let background = theme.palette().background;
+    colors(if background == colors(DesktopTheme::Paper).background {
+        DesktopTheme::Paper
+    } else if background == colors(DesktopTheme::Midnight).background {
+        DesktopTheme::Midnight
+    } else {
+        DesktopTheme::Graphite
+    })
+}
+pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
+    let c = themed_colors(theme);
+    let disabled = matches!(status, button::Status::Disabled);
+    button::Style {
+        background: Some(if disabled { c.surface } else { c.raised }.into()),
+        text_color: if disabled { c.muted } else { c.ink },
+        border: iced::Border {
+            radius: 6.into(),
+            width: 1.,
+            color: if matches!(status, button::Status::Hovered) {
+                c.accent
+            } else {
+                c.line
+            },
+        },
+        ..Default::default()
+    }
+}
+pub fn primary(theme: &Theme, status: button::Status) -> button::Style {
+    if matches!(status, button::Status::Disabled) {
+        secondary(theme, status)
+    } else {
+        let mut style = button::primary(theme, status);
+        style.border.radius = 6.into();
+        style
+    }
+}
+pub fn compact(value: &str, limit: usize) -> String {
+    let flat = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= limit {
+        flat
+    } else {
+        format!(
+            "{}…",
+            flat.chars()
+                .take(limit.saturating_sub(1))
+                .collect::<String>()
+        )
+    }
+}
+pub fn hint<'a, M: 'a>(
+    label: impl Into<String>,
+    full: impl Into<String>,
+    c: Colors,
+) -> Element<'a, M> {
+    tooltip(
+        text(label.into()).size(13).color(c.ink),
+        container(text(full.into()).size(13))
+            .padding(10)
+            .max_width(650)
+            .style(move |_| container::Style {
+                background: Some(c.raised.into()),
+                text_color: Some(c.ink),
+                border: iced::Border {
+                    radius: 6.into(),
+                    width: 1.,
+                    color: c.line,
+                },
+                ..Default::default()
+            }),
+        tooltip::Position::FollowCursor,
+    )
+    .into()
+}
+pub const PAGE_SIZE: usize = 5;
+pub fn page_range(page: usize, len: usize, size: usize) -> std::ops::Range<usize> {
+    let page = page.min(len.saturating_sub(1) / size);
+    let start = page * size;
+    start..(start + size).min(len)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn luminance(c: Color) -> f32 {
+        let channel = |n: f32| {
+            if n <= 0.04045 {
+                n / 12.92
+            } else {
+                ((n + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    }
+    #[test]
+    fn themes_keep_text_and_status_legible_on_every_surface() {
+        for theme in DesktopTheme::ALL {
+            let c = colors(theme);
+            for foreground in [c.ink, c.muted, c.accent, c.positive, c.negative] {
+                for background in [c.background, c.surface, c.raised] {
+                    let (a, b) = (luminance(foreground), luminance(background));
+                    assert!(
+                        (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,
+                        "{theme}: {foreground:?} on {background:?}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn shrinking_or_empty_collections_keep_pagination_in_bounds() {
+        assert_eq!(page_range(99, 0, 5), 0..0);
+        assert_eq!(page_range(3, 20, 5), 15..20);
+        assert_eq!(page_range(3, 6, 5), 5..6);
+        assert_eq!(compact("工作账户abcdef", 5), "工作账户…");
+    }
+}

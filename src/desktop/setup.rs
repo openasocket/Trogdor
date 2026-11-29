@@ -1,6 +1,6 @@
 use iced::{
-    Element, Task,
-    widget::{button, checkbox, column, pick_list, row, text, text_input},
+    Alignment, Element, Fill, Task,
+    widget::{Space, button, checkbox, column, container, pick_list, row, text, text_input},
 };
 use std::collections::BTreeSet;
 use trogdor::{
@@ -12,6 +12,10 @@ use trogdor::{
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Cancel,
+    Page(usize),
+    AccountsPage(usize),
+    CopyStatus,
     Scan,
     Scanned(Result<Discovery, String>),
     Choose(String, bool),
@@ -32,6 +36,10 @@ pub enum Message {
 pub struct Setup {
     pub step: usize,
     pub busy: bool,
+    page: usize,
+    account_page: usize,
+    creating: bool,
+    importing: bool,
     report: Option<Discovery>,
     selected: BTreeSet<String>,
     name: String,
@@ -47,6 +55,10 @@ impl Setup {
         Self {
             step: 0,
             busy: false,
+            page: 0,
+            account_page: 0,
+            creating: false,
+            importing: false,
             report: None,
             selected: BTreeSet::new(),
             name: String::new(),
@@ -82,6 +94,12 @@ impl Setup {
     }
     pub fn update(&mut self, message: Message, store: &Store) -> Task<Message> {
         match message {
+            Message::Cancel => {}
+            Message::Page(page) => self.page = page,
+            Message::AccountsPage(page) => self.account_page = page,
+            Message::CopyStatus => {
+                return iced::clipboard::write(self.error.as_ref().unwrap_or(&self.notice).clone());
+            }
             Message::Scan => {
                 if self.busy {
                     return Task::none();
@@ -104,6 +122,7 @@ impl Setup {
                     Ok(r) => {
                         self.report = Some(r);
                         self.selected.clear();
+                        self.page = 0;
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -121,10 +140,14 @@ impl Setup {
             Message::Fallback(v) => self.fallback = v,
             Message::Threshold(v) => self.threshold = v,
             Message::Import => {
+                if self.busy || self.selected.is_empty() {
+                    return Task::none();
+                }
+                self.importing = true;
                 let keys = self.selected.clone();
                 let budget = self.budget.clone();
                 return self.work(store.clone(),move|s|{
-                    let budget=if budget.trim().is_empty(){None}else{Some(budget.parse::<u64>().map_err(|_|anyhow::anyhow!("Enter a whole-number daily token budget."))?)};
+                    let budget=if budget.trim().is_empty(){None}else{Some(budget.trim().parse::<u64>().map_err(|_|anyhow::anyhow!("Enter a whole-number daily token budget."))?)};
                     let mut imported=0; let mut errors=vec![];
                     for key in keys {match discovery::import_default(&s,&key,None,budget) {Ok(_)=>imported+=1,Err(e)=>errors.push(e.to_string())}}
                     if !errors.is_empty(){anyhow::bail!("Imported {imported} accounts. Remaining accounts: {}",errors.join(" "));}
@@ -132,11 +155,15 @@ impl Setup {
                 });
             }
             Message::Create => {
+                if self.busy {
+                    return Task::none();
+                }
+                self.creating = true;
                 let (name, provider, budget) =
                     (self.name.clone(), self.provider, self.budget.clone());
                 return self.work(store.clone(),move|s|{
                     profiles::executable(provider)?;
-                    let budget=if budget.trim().is_empty(){None}else{Some(budget.parse::<u64>().map_err(|_|anyhow::anyhow!("Enter a whole-number daily token budget."))?)};
+                    let budget=if budget.trim().is_empty(){None}else{Some(budget.trim().parse::<u64>().map_err(|_|anyhow::anyhow!("Enter a whole-number daily token budget."))?)};
                     anyhow::ensure!(provider!=Provider::Claude || budget.is_some(),"Claude needs a daily token budget for automatic routing.");
                     s.add(provider,&name,budget)?; Ok(format!("Created {name}. Copy its sign-in command below, run it in your terminal, then return here. Add another account to rotate within this provider."))
                 });
@@ -168,7 +195,7 @@ impl Setup {
                 let (provider, fallback, threshold) =
                     (self.provider, self.fallback, self.threshold.clone());
                 return self.work(store.clone(),move|s|{
-                    let n=threshold.parse::<f64>().map_err(|_|anyhow::anyhow!("Enter a switch threshold from 1 to 100."))?;
+                    let n=threshold.trim().parse::<f64>().map_err(|_|anyhow::anyhow!("Enter a switch threshold from 1 to 100."))?;
                     let mut order=vec![provider];if fallback {order.extend(Provider::ALL.into_iter().filter(|p|*p!=provider));}
                     for p in &order {profiles::executable(*p)?; anyhow::ensure!(s.accounts()?.iter().any(|a|a.provider==*p),"Add an account for {p} before enabling it.");}
                     s.update_policy(|p|{p.provider_order=order;p.threshold_pct=n;Ok(())})?;
@@ -181,177 +208,453 @@ impl Setup {
                 match result {
                     Ok(n) => {
                         let done = n.starts_with("Setup saved.");
+                        if self.creating {
+                            self.name.clear();
+                            self.budget.clear();
+                        }
+                        if self.importing {
+                            self.selected.clear();
+                            self.step = 1;
+                        }
+                        self.creating = false;
+                        self.importing = false;
                         self.notice = n;
                         self.error = None;
                         if done {
                             return Task::done(Message::Closed);
                         }
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.creating = false;
+                        self.importing = false;
+                    }
                 }
             }
             Message::Closed => {}
         }
         Task::none()
     }
-    pub fn view<'a>(&'a self, snapshot: Option<&'a Snapshot>) -> Element<'a, Message> {
-        let mut body = column![
-            text("Set up account routing").size(30),
-            text(match self.step {
-                0 => "1 · Discover accounts",
-                1 => "2 · Add accounts and sign in",
-                _ => "3 · Choose routing and context sharing",
+    pub fn view<'a>(
+        &'a self,
+        snapshot: Option<&'a Snapshot>,
+        c: super::appearance::Colors,
+    ) -> Element<'a, Message> {
+        use super::appearance::{compact, hint, page_range, panel, primary, secondary};
+        let header = row![
+            text("Set up Trogdor").size(22),
+            Space::new().width(Fill),
+            text(if self.step == 0 { "1  Discover" } else { "1" }).color(if self.step == 0 {
+                c.accent
+            } else {
+                c.muted
+            }),
+            text(" / ").color(c.muted),
+            text(if self.step == 1 { "2  Accounts" } else { "2" }).color(if self.step == 1 {
+                c.accent
+            } else {
+                c.muted
+            }),
+            text(" / ").color(c.muted),
+            text(if self.step == 2 { "3  Routing" } else { "3" }).color(if self.step == 2 {
+                c.accent
+            } else {
+                c.muted
             })
-            .size(18)
         ]
-        .spacing(16);
-        if let Some(e) = &self.error {
-            body = body.push(text(e).color(super::RED));
-        }
-        if !self.notice.is_empty() {
-            body = body.push(text(&self.notice).color(super::GREEN));
-        }
-        match self.step {
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .height(34);
+        let content: Element<'a, Message> = match self.step {
             0 => {
-                body=body.push(text("Find existing Crew profiles or native CLI accounts. Discovery reads metadata; importing copies only the accounts you select.").color(super::MUTED));
-                body = body.push(
+                let mut tools = column![
+                    text("Find your setup").size(18),
+                    text("Scan for Crew accounts and compatible command-line tools.")
+                        .size(13)
+                        .color(c.muted),
                     button(if self.busy {
                         "Scanning…"
                     } else {
-                        "Scan this computer"
+                        "Scan again"
                     })
-                    .on_press_maybe((!self.busy).then_some(Message::Scan)),
-                );
+                    .padding(12)
+                    .style(secondary)
+                    .on_press_maybe((!self.busy).then_some(Message::Scan))
+                ]
+                .spacing(10);
                 if let Some(r) = &self.report {
-                    for h in &r.harnesses {
-                        body = body.push(text(format!(
-                            "{} · {}",
-                            h.name,
-                            if !h.supported {
-                                "detected · adapter not supported yet"
-                            } else if h.installed {
-                                "installed · compatible"
+                    for h in r.harnesses.iter().filter(|h| h.supported) {
+                        tools = tools.push(
+                            text(format!(
+                                "{} · {}",
+                                h.name,
+                                if h.installed {
+                                    "installed"
+                                } else {
+                                    "not installed"
+                                }
+                            ))
+                            .size(12)
+                            .color(if h.installed {
+                                c.positive
                             } else {
-                                "not installed · install its native CLI to continue"
-                            }
-                        )));
+                                c.muted
+                            }),
+                        );
                     }
-                    for n in &r.notices {
-                        body = body.push(text(n).color(super::MUTED));
-                    }
-                    if r.accounts.is_empty() {
-                        body = body.push(text(
-                            "No accounts found. Continue to create isolated profiles and sign in.",
+                    let other = r
+                        .harnesses
+                        .iter()
+                        .filter(|h| !h.supported)
+                        .map(|h| h.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if !other.is_empty() {
+                        tools = tools.push(hint(
+                            "Other tools detected",
+                            format!("{other}: adapters not supported yet."),
+                            c,
                         ));
                     }
-                    for a in &r.accounts {
-                        let key = a.key.clone();
-                        body = body.push(
-                            checkbox(self.selected.contains(&a.key))
-                                .label(format!(
-                                    "{} · {} · {}",
-                                    a.suggested_name,
-                                    a.origin,
-                                    if a.credentials_present {
-                                        "credential file found"
-                                    } else {
-                                        "sign-in needed"
-                                    }
-                                ))
-                                .on_toggle(move |v| Message::Choose(key.clone(), v)),
-                        );
-                    }
-                    if !r.accounts.is_empty() {
-                        body = body
-                            .push(
-                                text_input(
-                                    "Daily token budget for imports (required for Claude routing)",
-                                    &self.budget,
-                                )
-                                .on_input(Message::Budget),
-                            )
-                            .push(
-                                button("Import selected accounts").on_press_maybe(
-                                    (!self.busy && !self.selected.is_empty())
-                                        .then_some(Message::Import),
-                                ),
-                            );
+                    if !r.notices.is_empty() {
+                        tools = tools.push(hint("Discovery details", r.notices.join("\n"), c));
                     }
                 }
+                tools = tools
+                    .push(Space::new().height(Fill))
+                    .push(
+                        text("Daily token budget (optional)")
+                            .size(12)
+                            .color(c.muted),
+                    )
+                    .push(
+                        text_input("e.g. 100000", &self.budget)
+                            .on_input(Message::Budget)
+                            .padding(12),
+                    );
+                let mut found = column![text("Choose accounts to import").size(18)].spacing(6);
+                if let Some(r) = &self.report {
+                    let range = page_range(self.page, r.accounts.len(), 4);
+                    let page = range.start / 4;
+                    for a in &r.accounts[range] {
+                        let key = a.key.clone();
+                        let cleaned = display_name(&a.suggested_name);
+                        let label = if r
+                            .accounts
+                            .iter()
+                            .filter(|other| display_name(&other.suggested_name) == cleaned)
+                            .count()
+                            > 1
+                        {
+                            a.key
+                                .rsplit(':')
+                                .next()
+                                .unwrap_or(&a.suggested_name)
+                                .replace('-', " ")
+                        } else {
+                            cleaned
+                        };
+                        found = found.push(
+                            container(
+                                row![
+                                    checkbox(self.selected.contains(&a.key))
+                                        .on_toggle(move |v| Message::Choose(key.clone(), v))
+                                        .size(18),
+                                    container(
+                                        column![
+                                            hint(
+                                                compact(&label, 31),
+                                                format!("{} · {}", a.suggested_name, a.origin),
+                                                c
+                                            ),
+                                            text(compact(
+                                                &format!(
+                                                    "{} · {}",
+                                                    a.key,
+                                                    if a.credentials_present {
+                                                        "credentials found"
+                                                    } else {
+                                                        "sign-in needed"
+                                                    }
+                                                ),
+                                                63
+                                            ))
+                                            .size(11)
+                                            .color(c.muted)
+                                        ]
+                                        .spacing(3)
+                                    )
+                                    .width(Fill)
+                                ]
+                                .spacing(10)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([3, 8])
+                            .height(44),
+                        );
+                    }
+                    if r.accounts.is_empty() {
+                        found = found.push(
+                            text("No accounts found. Continue to connect your first account.")
+                                .size(14)
+                                .color(c.muted),
+                        );
+                    }
+                    found = found
+                        .push(Space::new().height(Fill))
+                        .push(super::views::pager(
+                            page,
+                            r.accounts.len(),
+                            4,
+                            Message::Page,
+                            c,
+                        ));
+                } else {
+                    found = found.push(
+                        text(if self.busy {
+                            "Looking for existing accounts…"
+                        } else {
+                            "Scan this computer to find existing accounts."
+                        })
+                        .size(14)
+                        .color(c.muted),
+                    );
+                }
+                row![
+                    tools.width(245),
+                    container(found)
+                        .padding(iced::padding::left(20))
+                        .width(Fill)
+                        .height(Fill)
+                ]
+                .spacing(16)
+                .height(Fill)
+                .into()
             }
             1 => {
-                body=body.push(text("One profile per account. Add two accounts under the same provider to rotate, or add both providers to enable fallback.").color(super::MUTED));
-                body = body.push(
+                let valid = validate_id(&self.name).is_ok()
+                    && valid_budget(&self.budget, self.provider == Provider::Claude);
+                let mut accounts = column![
+                    text("Connect accounts").size(18),
+                    text("One profile per account. Add another to rotate within a provider.")
+                        .size(13)
+                        .color(c.muted),
                     row![
-                        pick_list(Provider::ALL, Some(self.provider), Message::Provider),
-                        text_input("Account name, e.g. work", &self.name).on_input(Message::Name),
-                        text_input("Daily token budget (Claude requires this)", &self.budget)
-                            .on_input(Message::Budget),
-                        button("Create account")
-                            .on_press_maybe((!self.busy).then_some(Message::Create))
+                        pick_list(Provider::ALL, Some(self.provider), Message::Provider)
+                            .padding(12),
+                        text_input("Account name (e.g. work)", &self.name)
+                            .on_input(Message::Name)
+                            .padding(12),
+                        text_input(
+                            if self.provider == Provider::Claude {
+                                "24h token budget (required)"
+                            } else {
+                                "24h token budget (optional)"
+                            },
+                            &self.budget
+                        )
+                        .on_input(Message::Budget)
+                        .padding(12)
+                        .width(245),
+                        button("Create")
+                            .padding(12)
+                            .style(primary)
+                            .on_press_maybe((!self.busy && valid).then_some(Message::Create))
                     ]
-                    .spacing(12),
-                );
-                if let Some(s) = snapshot {
-                    for a in &s.accounts {
-                        body = body.push(
-                            row![
-                                text(format!(
-                                    "{} · {} · {}",
-                                    a.account.id, a.account.provider, a.readiness
-                                )),
-                                button("Copy sign-in")
-                                    .on_press(Message::Login(a.account.id.clone()))
-                            ]
-                            .spacing(14),
-                        );
-                    }
+                    .spacing(8)
+                ]
+                .spacing(4);
+                let items = snapshot.map_or(&[][..], |s| s.accounts.as_slice());
+                let range = page_range(self.account_page, items.len(), 3);
+                let page = range.start / 3;
+                for a in &items[range] {
+                    accounts = accounts.push(
+                        row![
+                            container(hint(compact(&a.account.id, 32), &a.account.id, c))
+                                .width(Fill),
+                            text(a.account.provider.to_string())
+                                .size(12)
+                                .color(c.muted)
+                                .width(65),
+                            text(a.readiness.to_string())
+                                .size(12)
+                                .color(c.muted)
+                                .width(110),
+                            button("Copy sign-in")
+                                .padding(12)
+                                .style(secondary)
+                                .on_press_maybe(
+                                    (!self.busy).then(|| Message::Login(a.account.id.clone()))
+                                )
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .height(44),
+                    );
                 }
+                accounts
+                    .push(Space::new().height(Fill))
+                    .push(super::views::pager(
+                        page,
+                        items.len(),
+                        3,
+                        Message::AccountsPage,
+                        c,
+                    ))
+                    .into()
             }
             _ => {
-                body=body.push(text("Use available accounts within your preferred provider first. Enable fallback only if this conversation may be sent to the other provider.").color(super::MUTED));
-                body = body.push(
-                    row![
-                        text("Preferred provider"),
-                        pick_list(Provider::ALL, Some(self.provider), Message::Provider)
-                    ]
-                    .spacing(12),
-                );
-                body = body.push(
-                    checkbox(self.fallback)
-                        .label("Allow context to move between Codex and Claude")
-                        .on_toggle(Message::Fallback),
-                );
-                body = body.push(
-                    row![
-                        text("Switch at allowance used (%)"),
-                        text_input("90", &self.threshold)
-                            .on_input(Message::Threshold)
-                            .width(100)
-                    ]
-                    .spacing(12),
-                );
-                body=body.push(text("Managed conversations carry saved requests, responses and reported tool activity into the next turn. In-flight work stays pinned; interrupted turns need review. Ordinary CLI launches do not transfer conversation context.").color(super::MUTED));
+                let valid = self
+                    .threshold
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && (1.0..=100.0).contains(&n));
+                row![column![text("Choose your routing").size(18),text("Preferred provider").size(12).color(c.muted),
+                    pick_list(Provider::ALL,Some(self.provider),Message::Provider).padding(12).width(Fill),
+                    checkbox(self.fallback).label("Allow Codex ↔ Claude context sharing").on_toggle(Message::Fallback),
+                    row![text("Switch at % used").size(14),text_input("90",&self.threshold).padding(12).on_input(Message::Threshold).width(90)].spacing(16).align_y(Alignment::Center),
+                    text(if valid{"Leave headroom for the current turn to finish."}else{"Enter a threshold between 1 and 100."}).size(12).color(if valid{c.muted}else{c.negative})
+                ].spacing(16).width(Fill),
+                panel(column![text("What moves with you").size(18),text("Saved requests, responses and reported tool activity follow each managed turn.").size(14),
+                    text("Running work stays on its account. Interrupted turns require review before continuing.").size(13).color(c.muted),
+                    text("Sign in to each account, then refresh. Routing waits for a fresh capacity reading.").size(13).color(c.muted)
+                ].spacing(18),c).width(320)].spacing(28).height(Fill).into()
             }
-        }
-        let mut nav = row![
-            button("Back").on_press_maybe((self.step > 0 && !self.busy).then_some(Message::Back))
-        ]
-        .spacing(12);
-        nav = if self.step < 2 {
-            nav.push(
-                button("Continue").on_press_maybe(
-                    (!self.busy
-                        && (self.step == 0 || snapshot.is_some_and(|s| !s.accounts.is_empty())))
-                    .then_some(Message::Next),
-                ),
+        };
+        let status = self.error.as_ref().unwrap_or(&self.notice);
+        let statusrow: Element<'a, Message> = if status.is_empty() {
+            Space::new().height(24).into()
+        } else {
+            row![
+                container(hint(
+                    compact(status, 100),
+                    status,
+                    if self.error.is_some() {
+                        super::appearance::Colors {
+                            ink: c.negative,
+                            ..c
+                        }
+                    } else {
+                        c
+                    }
+                ))
+                .width(Fill),
+                button("Copy details")
+                    .style(button::text)
+                    .on_press(Message::CopyStatus)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .height(24)
+            .into()
+        };
+        let finish_ready = can_finish(snapshot, self.provider, self.fallback, &self.threshold);
+        let (label, message, enabled) = if self.step == 0 && !self.selected.is_empty() {
+            (
+                format!("Import {} & continue", self.selected.len()),
+                Message::Import,
+                valid_budget(&self.budget, false),
+            )
+        } else if self.step < 2 {
+            (
+                "Continue".into(),
+                Message::Next,
+                self.step == 0 || snapshot.is_some_and(|s| !s.accounts.is_empty()),
             )
         } else {
-            nav.push(
-                button("Save and start monitoring")
-                    .on_press_maybe((!self.busy).then_some(Message::Finish)),
+            (
+                "Save & start monitoring".into(),
+                Message::Finish,
+                finish_ready,
             )
         };
-        body.push(nav).into()
+        let footer = row![
+            button("Close setup")
+                .padding(12)
+                .style(secondary)
+                .on_press_maybe((!self.busy).then_some(Message::Cancel)),
+            text(format!("Step {} of 3", self.step + 1))
+                .size(12)
+                .color(c.muted),
+            Space::new().width(Fill),
+            button("Back")
+                .padding(12)
+                .style(secondary)
+                .on_press_maybe((self.step > 0 && !self.busy).then_some(Message::Back)),
+            button(text(if self.busy {
+                "Working…".into()
+            } else {
+                label
+            }))
+            .padding(12)
+            .style(primary)
+            .on_press_maybe((enabled && !self.busy).then_some(message))
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .height(44);
+        panel(
+            column![
+                header,
+                container(content).height(Fill),
+                statusrow,
+                container(footer).id("wizard-footer")
+            ]
+            .spacing(10),
+            c,
+        )
+        .height(Fill)
+        .into()
+    }
+}
+fn valid_budget(value: &str, required: bool) -> bool {
+    if value.trim().is_empty() {
+        !required
+    } else {
+        value
+            .trim()
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0 && n <= i64::MAX as u64)
+    }
+}
+fn can_finish(
+    snapshot: Option<&Snapshot>,
+    provider: Provider,
+    fallback: bool,
+    threshold: &str,
+) -> bool {
+    threshold
+        .trim()
+        .parse::<f64>()
+        .is_ok_and(|n| n.is_finite() && (1.0..=100.0).contains(&n))
+        && snapshot.is_some_and(|s| {
+            s.accounts.iter().any(|a| a.account.provider == provider)
+                && (!fallback
+                    || Provider::ALL
+                        .iter()
+                        .all(|p| s.accounts.iter().any(|a| a.account.provider == *p)))
+        })
+}
+fn display_name(name: &str) -> String {
+    let mut name = name.strip_prefix("crew-").unwrap_or(name);
+    for prefix in ["codex-", "claude-"] {
+        while let Some(rest) = name.strip_prefix(prefix) {
+            name = rest;
+        }
+    }
+    name.replace('-', " ")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn setup_rejects_unusable_budgets_and_cleans_only_display_names() {
+        assert!(!valid_budget("NaN", false));
+        assert!(!valid_budget("0", true));
+        assert!(!valid_budget("", true));
+        assert!(valid_budget("", false));
+        assert!(valid_budget("100000", true));
+        assert_eq!(display_name("crew-claude-claude-work"), "work");
+        assert!(!can_finish(None, Provider::Codex, true, "90"));
     }
 }

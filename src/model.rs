@@ -1,5 +1,39 @@
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopTheme {
+    #[default]
+    Graphite,
+    Paper,
+    Midnight,
+}
+impl DesktopTheme {
+    pub const ALL: [Self; 3] = [Self::Graphite, Self::Paper, Self::Midnight];
+}
+impl std::fmt::Display for DesktopTheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Graphite => "Graphite",
+            Self::Paper => "Paper",
+            Self::Midnight => "Midnight",
+        })
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopPreferences {
+    pub theme: DesktopTheme,
+    pub motion: bool,
+}
+impl Default for DesktopPreferences {
+    fn default() -> Self {
+        Self {
+            theme: DesktopTheme::default(),
+            motion: true,
+        }
+    }
+}
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 #[derive(

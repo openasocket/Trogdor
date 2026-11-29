@@ -130,20 +130,43 @@ behavior and **does not transfer conversation context**.
 
 Monitoring polls about every 45 seconds, with at most four probes in parallel. The desktop refreshes cached state every two seconds. Limits govern routing decisions, not hard termination or guaranteed spend caps: in-flight work can continue past a threshold. Up to 20 accounts and 20 fresh session reservations are supported. After a machine sleeps, session accounting recovers without killing healthy processes; the count can temporarily omit a process whose reservation could not be restored.
 
+## Desktop workflow and themes
+
+The desktop opens at **1100 × 720** and supports **980 × 640**. Accounts,
+Conversation, Routing, and Activity are separate views, with fixed navigation and
+status controls. Account lists, discovery results, and activity are paginated;
+there is no whole-window scroll. Only long conversation text scrolls inside its
+reading pane. Select an account row to inspect allowances, copy sign-in, set its
+budget, pause it, or choose it for the next turn. Account search covers names,
+providers, and statuses.
+
+**Setup / import** opens a three-step workspace: discover and select existing
+accounts, create/sign in to isolated profiles, then choose routing and context
+sharing. Back, Continue, and Close setup stay visible. Import and continue is one
+action. Setup cannot be dismissed while an import/create operation is running.
+Switching views preserves the conversation draft. Routing edits must be saved
+before changing the allowance being edited.
+
+Choose **Graphite** (default dark), **Paper** (light), or **Midnight** (blue dark)
+in the header. Theme and animation preferences persist in the selected account
+store, independently of routing policy. `--theme graphite|paper|midnight` provides
+a one-launch override; changing the picker saves the new choice. Existing account
+stores without appearance settings start with Graphite.
+
 ## Rendering
 
 The dashboard uses Iced 0.14 and wgpu. Fire is a custom WGSL shader driven by the five-minute average token rate, reaching full intensity at 25,000 observed tokens/minute. It is separate from quota pressure. Turning off **Animate fire** freezes both animations. Window animation pauses when unfocused.
 
-The selected identity is **Burninator Ink (option 2)**. Its delivered wordmark appears in the header, and its dragon icon receives a burn-driven animated glow. Original artwork is in `assets/brand/options/02-burninator-ink/`. OS icons use small generated bitmaps at up to four frames/second: AppKit updates the macOS Dock icon; Iced updates the Windows/X11 window icon. Wayland launcher icons and desktop-specific docks may remain static. Those shell integrations need validation on each target desktop; they are not a portable GPU canvas.
+The selected identity is **Burninator Ink (option 2)**. Its transparent dragon mark appears beside the theme-colored title, and its icon receives a burn-driven animated glow. The original opaque wordmark assets remain available for other uses. Original artwork is in `assets/brand/options/02-burninator-ink/`. OS icons use small generated bitmaps at up to four frames/second: AppKit updates the macOS Dock icon; Iced updates the Windows/X11 window icon. Wayland launcher icons and desktop-specific docks may remain static. Those shell integrations need validation on each target desktop; they are not a portable GPU canvas.
 
 For an isolated sample with no provider activity:
 
 ```sh
 target/debug/trogdor-desktop --data-dir .local/demo --demo
-target/debug/trogdor-desktop --data-dir .local/capture-demo --demo --capture .local/preview.png
+target/debug/trogdor-desktop --data-dir .local/capture-demo --demo --capture .local/preview.png --theme paper --capture-width 980 --capture-height 640
 ```
 
-Capture renders an actual hidden Iced/wgpu window, saves PNG, and exits. Demo stores are permanently marked and cannot launch providers, log in, or start monitoring. Use another directory for real accounts. Reusing a demo preserves its cached values, including their age; use a new demo directory for fresh sample data.
+Capture renders an actual hidden Iced/wgpu window, audits the native layout for off-window controls and collapsed pagination, saves PNG, and exits. Capture-only view selectors are available for developer verification; they do not simulate mouse/keyboard interaction. Demo stores are permanently marked and cannot launch providers, log in, or start monitoring. Use another directory for real accounts. Reusing a demo preserves its cached values, including their age; use a new demo directory for fresh sample data.
 
 ## Storage and verification
 

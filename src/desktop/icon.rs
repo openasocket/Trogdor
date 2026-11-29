@@ -22,9 +22,9 @@ pub fn decode(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     }
     (info.width, info.height, out)
 }
-pub fn wordmark() -> iced::widget::image::Handle {
+pub fn mark() -> iced::widget::image::Handle {
     let (w, h, pixels) = decode(include_bytes!(
-        "../../assets/brand/options/02-burninator-ink/wordmark-dark.png"
+        "../../assets/brand/options/02-burninator-ink/mark-transparent.png"
     ));
     iced::widget::image::Handle::from_rgba(w, h, pixels)
 }
@@ -111,8 +111,8 @@ pub fn dock(rgba: &[u8]) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn selected_brand_renders_rgb_wordmark_and_transparent_rgba_icon() {
-        let _ = super::wordmark();
+    fn selected_brand_renders_transparent_mark_and_animated_icon() {
+        let _ = super::mark();
         let calm = super::pixels(0., 0.);
         let burning = super::pixels(1., 1.);
         assert_eq!(calm.len(), 128 * 128 * 4);
