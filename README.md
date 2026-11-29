@@ -49,6 +49,13 @@ Crew detection checks its config/desktop ledgers and registry metadata before st
 
 **Usage** provides account/provider filters, a 60-minute burn chart, seven daily buckets, prior-period comparisons, token composition, cache hit/savings, model totals and clearly labeled API-equivalent estimates. **Accounts** puts Crew and private Trogdor accounts on one searchable, paged grid. Each tile has basic usage and a small graph; clicking it expands Usage, Limits, Models and Details on the same page. Both inventories remain visible in either routing mode. **Routing** and **Handoffs** observe Crew’s existing decisions. Shared usage without confirmed ownership stays at provider level, counted once.
 
+**Providers** groups the complete account inventory by provider in either routing mode.
+Select a provider to see burn, velocity, source coverage and account allowance links.
+Crew/native and private Trogdor totals stay separate because imported histories can
+overlap. Provider colors follow Crew’s brand-inspired palette, adjusted for readable
+contrast in Graphite, Paper and Midnight. Quota tiles distinguish current, stale and
+unavailable readings; local budgets never appear as provider subscription allowance.
+
 With Crew mode off, **Handoffs** shows Trogdor's own context transfers and account
 decisions. Each transfer records the source/destination account and provider,
 conversation, prior-turn count, context bytes and outcome. **Review context** opens

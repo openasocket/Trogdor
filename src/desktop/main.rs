@@ -6,6 +6,7 @@ mod icon;
 mod layout;
 mod monitoring;
 mod music;
+mod providers;
 mod routing;
 mod settings;
 mod setup;
@@ -46,6 +47,10 @@ struct Args {
     capture_account_detail: Option<accounts::Detail>,
     #[arg(long, hide = true, requires = "capture")]
     capture_account_page: Option<usize>,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_provider: Option<String>,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_provider_page: Option<usize>,
     #[arg(long, value_enum, hide = true, requires = "capture")]
     capture_crew_status: Option<CaptureCrewStatus>,
     #[arg(long, value_enum, hide = true, requires = "capture")]
@@ -74,6 +79,7 @@ enum CaptureCrewStatus {
 }
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum CaptureView {
+    Providers,
     Settings,
     Usage,
     Dashboard,
@@ -88,6 +94,7 @@ enum CaptureView {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Providers,
     Settings,
     Usage,
     Accounts,
@@ -97,6 +104,10 @@ enum Page {
 }
 #[derive(Debug, Clone)]
 enum Message {
+    ProviderInspect(Option<String>),
+    ProvidersPage(usize),
+    ProviderAccounts(String),
+    ProviderAccountLimits(String),
     InventoryLoaded(
         bool,
         Result<trogdor::crew::Snapshot, String>,
@@ -203,6 +214,8 @@ struct App {
     usage_polling: bool,
     embedded: Option<service::Embedded>,
     usage_provider: String,
+    provider_selected: Option<String>,
+    provider_page: usize,
     usage_account: String,
     usage_detail: monitoring::Detail,
     dock_heat: Option<u8>,
@@ -409,6 +422,8 @@ impl App {
             usage_polling: false,
             embedded,
             usage_provider: "All providers".into(),
+            provider_selected: args.capture_provider.clone(),
+            provider_page: args.capture_provider_page.unwrap_or(0),
             usage_account: "All accounts".into(),
             usage_detail: monitoring::Detail::Usage,
             dock_heat: None,
@@ -723,6 +738,29 @@ impl App {
                     Err(e) => self.error = Some(e),
                 }
             }
+            Message::ProviderInspect(id) => {
+                self.provider_selected = id.filter(|id| self.provider_ids().contains(id));
+            }
+            Message::ProvidersPage(page) => self.provider_page = page,
+            Message::ProviderAccounts(id) => {
+                if self.provider_ids().contains(&id) {
+                    let _ = self.update(Message::UsageProvider(id));
+                    self.account_filter.clear();
+                    self.page = Page::Accounts;
+                    self.setup = None;
+                }
+            }
+            Message::ProviderAccountLimits(key) => {
+                if self.all_accounts().iter().any(|a| a.key() == key) {
+                    self.usage_provider = "All providers".into();
+                    self.account_filter.clear();
+                    self.page = Page::Accounts;
+                    self.setup = None;
+                    self.inspected = None;
+                    let _ = self.update(Message::Inspect(key));
+                    self.account_tab = accounts::Detail::Limits;
+                }
+            }
             Message::UsageProvider(p) => {
                 self.usage_provider = p;
                 self.budget_edit = None;
@@ -765,6 +803,7 @@ impl App {
                         self.crew_snapshot = Some(s);
                         if let Some(preview) = self.args.capture_view.take() {
                             self.page = match preview {
+                                CaptureView::Providers => Page::Providers,
                                 CaptureView::Policy | CaptureView::Routing => Page::Routing,
                                 CaptureView::Settings => Page::Settings,
                                 CaptureView::Activity => Page::Activity,
@@ -1187,6 +1226,7 @@ impl App {
                         self.snapshot = Some(s);
                         if let Some(preview) = preview {
                             match preview {
+                                CaptureView::Providers => self.page = Page::Providers,
                                 CaptureView::Dashboard | CaptureView::Accounts => {
                                     self.page = Page::Accounts
                                 }
@@ -1424,6 +1464,7 @@ impl App {
                         self.budget_edit = None;
                     } else {
                         self.inspected = None;
+                        self.provider_selected = None;
                     }
                 }
             }

@@ -404,3 +404,131 @@ fn quota_only_codex_events_update_limits_without_inventing_usage() {
     assert!(scan.samples.is_empty());
     assert_eq!(scan.limits["codex:one"][0].used_pct, 79.);
 }
+
+#[test]
+fn account_logs_cannot_replace_a_newer_provider_quota_or_drop_local_budget() {
+    use trogdor::model::{Observation, Provider, QuotaWindow};
+    let dir = temp();
+    let now = now_ms();
+    let store = Store::open(dir.path().join("private")).unwrap();
+    store.add(Provider::Codex, "work", Some(1000)).unwrap();
+    store
+        .observe(
+            "work",
+            &Observation {
+                observed_at_ms: now,
+                source: "provider_rate_limits".into(),
+                windows: vec![
+                    QuotaWindow {
+                        key: "weekly".into(),
+                        label: "Weekly".into(),
+                        used_pct: 88.,
+                        resets_at_ms: Some(now + 60000),
+                    },
+                    QuotaWindow {
+                        key: "local-daily".into(),
+                        label: "Your rolling 24h token budget".into(),
+                        used_pct: 10.,
+                        resets_at_ms: None,
+                    },
+                ],
+                tokens_24h: 100,
+                tokens_per_minute: 0.,
+                usage_complete: true,
+                quota_complete: true,
+                note: None,
+            },
+        )
+        .unwrap();
+    let log = |at, pct| {
+        format!(
+            "{}\n",
+            json!({"timestamp":iso(at),"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"secondary":{"used_percent":pct,"window_minutes":10080,"resets_at":(now+60000)/1000}}}})
+        )
+    };
+    let path = store.root.join("profiles/work/sessions/one.jsonl");
+    write(&path, &log(now - 60000, 20));
+    let mut observer = Observer::default();
+    let s = observer.standalone(&store, now).unwrap();
+    assert_eq!(s.accounts[0].limits[0].used_pct, 88.);
+    assert_eq!(s.accounts[0].vendor_source, "Provider quota probe");
+    assert!(s.accounts[0].limits[1].local_budget);
+    write(
+        &path,
+        &format!("{}{}", log(now - 60000, 20), log(now + 1000, 90)),
+    );
+    let s = observer.standalone(&store, now + 2000).unwrap();
+    assert_eq!(s.accounts[0].limits[0].used_pct, 90.);
+    assert_eq!(s.accounts[0].vendor_source, "Account-owned session log");
+    assert!(s.accounts[0].limits[1].local_budget);
+    assert!(s.accounts[0].limits[0].fresh(now + 2000));
+    assert!(!s.accounts[0].limits[0].fresh(now + 60000));
+    // Display-only observations never rewrite routing's provider probe.
+    assert_eq!(
+        store.snapshot(now).unwrap().accounts[0]
+            .observation
+            .as_ref()
+            .unwrap()
+            .windows[0]
+            .used_pct,
+        88.
+    );
+    store
+        .observe(
+            "work",
+            &Observation::unknown(now + 3000, "Quota probe failed"),
+        )
+        .unwrap();
+    let failed = observer.standalone(&store, now + 3000).unwrap();
+    let retained = failed.accounts[0]
+        .limits
+        .iter()
+        .find(|l| !l.local_budget)
+        .unwrap();
+    assert_eq!(retained.used_pct, 88.);
+    assert!(retained.unconfirmed);
+    assert!(!retained.fresh(now + 3000));
+}
+
+#[test]
+fn exported_vendor_windows_keep_identity_and_do_not_become_fresh_after_reset() {
+    let dir = temp();
+    let l = loc(&dir);
+    let now = now_ms();
+    fs::create_dir_all(&l.home).unwrap();
+    let c = registry(&l.config);
+    for h in ["claude", "codex", "antigravity"] {
+        add(&c, &format!("{h}-local"), h);
+    }
+    let rows:Vec<_>=["claude","codex","antigravity"].into_iter().enumerate().map(|(i,h)|json!({
+        "profileId":format!("{h}-local"),"harness":h,"observedAtMs":now-1000,"vendorLimits":[
+            {"group":if h=="antigravity" {"Gemini Pro"}else{"All models"},"windowLabel":"5-Hour","usedPct":20+i*10,"resetAtMs":now+5000},
+            {"group":"All models","windowLabel":"Weekly","usedPct":50+i*10,"resetAtMs":now+86400000}
+        ]})).collect();
+    let path = l.config.join("active-accounts/telemetry-cache.json");
+    write(
+        &path,
+        &json!({"schemaVersion":1,"accounts":rows}).to_string(),
+    );
+    let mut observer = Observer::default();
+    let s = observer.read(&l, now).unwrap();
+    for a in &s.accounts {
+        assert_eq!(a.limits.len(), 2);
+        assert!(a.limits.iter().all(|l| l.fresh(now)));
+        assert_eq!(a.vendor_source, "Crew telemetry export");
+    }
+    let after = observer.read(&l, now + 6000).unwrap();
+    for a in &after.accounts {
+        assert!(a.limits.iter().any(|l| !l.fresh(now + 6000)));
+        assert!(a.limits.iter().all(|l| l.observed_at == now - 1000));
+    }
+    let mut hostile = rows.clone();
+    hostile.push(rows[0].clone());
+    write(
+        &path,
+        &json!({"schemaVersion":1,"accounts":hostile}).to_string(),
+    );
+    let denied = Observer::default().read(&l, now).unwrap();
+    assert!(denied.accounts.iter().all(|a| a.limits.is_empty()));
+    assert!(!denied.notices.is_empty());
+}

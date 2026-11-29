@@ -416,6 +416,8 @@ impl Observer {
                             used_pct: w.used_pct,
                             reset_at: w.resets_at_ms,
                             observed_at: o.observed_at_ms,
+                            local_budget: w.key == "local-daily",
+                            unconfirmed: !o.quota_complete || w.key == "crew-cached",
                         })
                         .collect()
                 })
@@ -433,6 +435,12 @@ impl Observer {
                     active_sessions: view.sessions,
                     updated_at: observation.map_or(0, |o| o.observed_at_ms),
                     limits,
+                    vendor_source: observation.map_or_else(String::new, |o| {
+                        match o.source.as_str() {
+                            "provider_rate_limits" => "Provider quota probe".into(),
+                            _ => "Local observation".into(),
+                        }
+                    }),
                     root,
                     coverage: "Private profile logs".into(),
                     ..Default::default()
@@ -768,8 +776,26 @@ fn aggregate(
     for a in accounts.values_mut() {
         a.metrics =
             Metrics::from_samples(by_account.get(&a.key).into_iter().flatten().copied(), now);
-        if let Some(limits) = scan.limits.get(&a.key) {
+        if let Some(limits) = scan.limits.get(&a.key)
+            && limits.first().is_some_and(|l| {
+                l.observed_at
+                    > a.limits
+                        .iter()
+                        .filter(|l| !l.local_budget)
+                        .map(|l| l.observed_at)
+                        .max()
+                        .unwrap_or(0)
+            })
+        {
+            let local: Vec<_> = a
+                .limits
+                .iter()
+                .filter(|l| l.local_budget)
+                .cloned()
+                .collect();
             a.limits = limits.clone();
+            a.limits.extend(local);
+            a.vendor_source = "Account-owned session log".into();
         }
         if scan.partial.contains(&a.harness) {
             a.coverage = "Partial local history".into();
@@ -789,7 +815,7 @@ fn aggregate(
         } else if by_provider.contains_key(h) {
             "Local session logs"
         } else {
-            "Crew summary / no local activity"
+            "No local activity observed"
         };
         result.providers.push(ProviderUsage {
             harness: h.into(),
@@ -870,6 +896,8 @@ fn read_vendor_export(path: &Path, now: i64) -> Result<VendorExport> {
                 used_pct: pct,
                 reset_at: reset,
                 observed_at: at,
+                local_budget: false,
+                unconfirmed: false,
             });
         }
         let plan = row

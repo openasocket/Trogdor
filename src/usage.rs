@@ -22,6 +22,20 @@ pub struct Limit {
     pub used_pct: f64,
     pub reset_at: Option<i64>,
     pub observed_at: i64,
+    #[serde(default)]
+    pub local_budget: bool,
+    /// A failed refresh may retain a previous percentage, but cannot renew its freshness.
+    #[serde(default)]
+    pub unconfirmed: bool,
+}
+impl Limit {
+    pub fn fresh(&self, now: i64) -> bool {
+        !self.unconfirmed
+            && self.observed_at > 0
+            && self.observed_at <= now
+            && now.saturating_sub(self.observed_at) <= 120_000
+            && self.reset_at.is_none_or(|reset| reset > now)
+    }
 }
 #[derive(Default)]
 struct Parsed {
@@ -127,6 +141,8 @@ fn limit(v: &Value, at: i64) -> Option<Limit> {
         used_pct: pct.min(100.),
         reset_at: v.get("resets_at").and_then(timestamp),
         observed_at: at,
+        local_budget: false,
+        unconfirmed: false,
     })
 }
 impl Parsed {

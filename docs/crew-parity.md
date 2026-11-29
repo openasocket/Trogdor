@@ -53,6 +53,14 @@ rate fallback; the separate 15-minute pace remains explicitly labeled.
 
 ## Detailed quota bridge awaiting Crew authorization
 
+The provider overview does not close this integration gap. A live metadata read on
+2026-11-29 found cached aggregates but no detailed windows for Claude or Antigravity,
+and only an older weekly Codex window. No live window parity is claimed for these
+observed Crew accounts. The Limits tab now states the missing source explicitly.
+Standalone Codex supports a provider probe; older account log windows no longer
+overwrite its newer observation. Claude standalone still has local-budget support
+only, and Antigravity is observed rather than a standalone routing adapter.
+
 [crew-telemetry-export.patch](crew-telemetry-export.patch) adds a bounded private
 atomic JSON export after Crew’s existing telemetry collector. It does not start
 additional probes or change routing. Trogdor consumes schema version 1 from
@@ -79,6 +87,19 @@ No live sign-in, credential import or paid model inference was performed.
 Linux/Windows runtime and notarized distribution remain unverified.
 
 ## Unified accounts and OpenRouter
+
+Providers is a separate top-level page in both routing modes. It includes every
+provider present in either inventory, plus the OpenRouter connection entry. Detail
+shows each source’s 24h/7d token totals, minute velocity, hour/day charts, unassigned
+usage and links to account limits. Source totals are not added together across
+Crew and private profiles. The same provider hue identifies grid cards, expanded
+accounts, graphs and quota bars; status semantics remain separate.
+
+The palette is adapted from Crew’s `ProviderAccountColors.css`: Claude clay,
+Codex sage, Antigravity blue, Copilot violet, Gemini iris, Grok graphite, OpenCode
+stone, Pi honey and OpenRouter olive. These are brand-inspired accents, not claims
+of official brand hex values. Theme-aware text and accents meet 4.5:1 contrast on
+normal, tinted and hovered surfaces. Provider names remain visible identifiers.
 
 Accounts is the initial desktop page in both modes. Crew/private accounts have
 separate stable identity prefixes; both remain visible when the routing toggle

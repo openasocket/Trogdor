@@ -56,6 +56,92 @@ pub fn colors(choice: DesktopTheme) -> Colors {
         },
     }
 }
+pub fn provider_name(id: &str) -> &str {
+    match id {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "gemini" => "Gemini",
+        "copilot" => "Copilot",
+        "grok" => "Grok",
+        "opencode" => "OpenCode",
+        "openrouter" => "OpenRouter",
+        "pi" => "Pi",
+        _ => id,
+    }
+}
+fn mix(a: Color, b: Color, amount: f32) -> Color {
+    Color::from_rgb(
+        a.r + (b.r - a.r) * amount,
+        a.g + (b.g - a.g) * amount,
+        a.b + (b.b - a.b) * amount,
+    )
+}
+fn luminance(c: Color) -> f32 {
+    let channel = |n: f32| {
+        if n <= 0.04045 {
+            n / 12.92
+        } else {
+            ((n + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+}
+fn contrast(a: Color, b: Color) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+/// Crew's brand-inspired hue families, adapted to the current native theme.
+/// Health keeps its semantic colors and labels; color never replaces the provider name.
+pub fn provider_colors(provider: &str, mut c: Colors) -> Colors {
+    let brand = hex(match provider {
+        "claude" => 0xD97757,
+        "codex" => 0x5B9A83,
+        "antigravity" => 0x4D8CEC,
+        "gemini" => 0x7A7BD0,
+        "copilot" => 0x9A78C8,
+        "grok" => 0x737C88,
+        "opencode" => 0x918A7E,
+        "pi" => 0xD6AA50,
+        "openrouter" => 0x96A83A,
+        _ => 0x85858B,
+    });
+    c.surface = mix(c.surface, brand, 0.12);
+    c.raised = mix(c.raised, brand, 0.12);
+    let readable = |color| {
+        (0..=100)
+            .map(|i| mix(color, c.ink, i as f32 / 100.))
+            .find(|fg| {
+                [c.background, c.surface, c.raised]
+                    .iter()
+                    .all(|bg| contrast(*fg, *bg) >= 4.5)
+            })
+            .unwrap_or(c.ink)
+    };
+    c.accent = readable(brand);
+    c.muted = readable(c.muted);
+    c.line = mix(c.line, brand, 0.35);
+    c
+}
+pub fn provider_button(c: Colors, status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(
+            if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                c.raised
+            } else {
+                c.surface
+            }
+            .into(),
+        ),
+        text_color: c.ink,
+        border: iced::Border {
+            radius: 8.into(),
+            width: 1.,
+            color: c.accent,
+        },
+        ..Default::default()
+    }
+}
 pub fn theme(choice: DesktopTheme) -> Theme {
     let c = colors(choice);
     Theme::custom(
@@ -170,15 +256,31 @@ pub fn page_range(page: usize, len: usize, size: usize) -> std::ops::Range<usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn luminance(c: Color) -> f32 {
-        let channel = |n: f32| {
-            if n <= 0.04045 {
-                n / 12.92
-            } else {
-                ((n + 0.055) / 1.055).powf(2.4)
+    #[test]
+    fn provider_palette_keeps_text_contrast_across_themes_and_states() {
+        for theme in DesktopTheme::ALL {
+            for id in [
+                "claude",
+                "codex",
+                "antigravity",
+                "gemini",
+                "copilot",
+                "grok",
+                "opencode",
+                "pi",
+                "openrouter",
+                "unknown",
+            ] {
+                let c = provider_colors(id, colors(theme));
+                for fg in [c.ink, c.muted, c.accent] {
+                    for bg in [c.background, c.surface, c.raised] {
+                        assert!(contrast(fg, bg) >= 4.5, "{theme} {id}: {fg:?} on {bg:?}");
+                    }
+                }
+                assert_eq!(c.positive, colors(theme).positive);
+                assert_eq!(c.negative, colors(theme).negative);
             }
-        };
-        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+        }
     }
     #[test]
     fn themes_keep_text_and_status_legible_on_every_surface() {

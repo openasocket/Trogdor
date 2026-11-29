@@ -149,6 +149,7 @@ impl App {
         for (page, label) in [
             (Page::Usage, "Usage"),
             (Page::Accounts, "Accounts"),
+            (Page::Providers, "Providers"),
             (Page::Routing, "Routing"),
             (Page::Activity, "Handoffs"),
             (Page::Settings, "Settings"),
@@ -171,7 +172,7 @@ impl App {
         if let Some(s) = snap {
             providers.extend(s.providers.iter().map(|p| p.harness.clone()));
         }
-        if self.page != Page::Accounts {
+        if !matches!(self.page, Page::Accounts | Page::Providers) {
             nav = nav.push(Space::new().width(Fill)).push(
                 pick_list(
                     providers,
@@ -186,6 +187,8 @@ impl App {
             self.settings_view()
         } else if self.page == Page::Accounts {
             self.account_tiles(c)
+        } else if self.page == Page::Providers {
+            self.providers_view(c)
         } else if self.page == Page::Routing {
             self.crew_routing(snap, c)
         } else {
@@ -194,6 +197,7 @@ impl App {
                     Page::Settings => self.settings_view(),
                     Page::Usage => self.usage_view(s, c),
                     Page::Accounts => self.account_tiles(c),
+                    Page::Providers => self.providers_view(c),
                     Page::Routing | Page::Conversation => self.crew_routing(Some(s), c),
                     Page::Activity => self.crew_activity(s, c),
                 },
@@ -271,6 +275,17 @@ impl App {
         s: &'a crew::Snapshot,
         c: Colors,
     ) -> Element<'a, Message> {
+        let provider = s
+            .accounts
+            .iter()
+            .find(|a| a.key == self.usage_account)
+            .map(|a| a.harness.as_str())
+            .unwrap_or(&self.usage_provider);
+        let c = if provider == "All providers" {
+            c
+        } else {
+            appearance::provider_colors(provider, c)
+        };
         let m = self.selected_metrics(s);
         let mut accounts = vec!["All accounts".into()];
         accounts.extend(

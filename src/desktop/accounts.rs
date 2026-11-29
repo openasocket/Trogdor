@@ -1,5 +1,8 @@
 use super::*;
-use appearance::{Colors, compact, hint, page_range, panel, primary, secondary};
+use appearance::{
+    Colors, compact, hint, page_range, panel, primary, provider_button, provider_colors,
+    provider_name, secondary,
+};
 use iced::{
     Alignment, Fill, Length,
     widget::{
@@ -69,30 +72,30 @@ impl ModelPicker {
     }
 }
 #[derive(Clone, Copy)]
-enum Account<'a> {
+pub(super) enum Account<'a> {
     Local(bool, &'a crew::Account),
     Cloud,
 }
 impl Account<'_> {
-    fn key(self) -> String {
+    pub(super) fn key(self) -> String {
         match self {
             Self::Local(crew, a) => format!("{}:{}", if crew { "crew" } else { "private" }, a.key),
             Self::Cloud => "openrouter".into(),
         }
     }
-    fn provider(self) -> String {
+    pub(super) fn provider(self) -> String {
         match self {
             Self::Local(_, a) => a.harness.clone(),
             Self::Cloud => "openrouter".into(),
         }
     }
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         match self {
             Self::Local(_, a) => a.label.clone(),
             Self::Cloud => "OpenRouter".into(),
         }
     }
-    fn owner(self) -> &'static str {
+    pub(super) fn owner(self) -> &'static str {
         match self {
             Self::Local(true, _) => "Crew",
             Self::Local(false, _) => "Trogdor",
@@ -100,7 +103,7 @@ impl Account<'_> {
         }
     }
 }
-fn dollars(n: Option<f64>) -> String {
+pub(super) fn dollars(n: Option<f64>) -> String {
     n.map_or("Not reported".into(), |n| format!("${n:.4}"))
 }
 fn key_budget(o: &openrouter::Overview) -> String {
@@ -112,7 +115,7 @@ fn key_budget(o: &openrouter::Overview) -> String {
         "Not reported".into()
     }
 }
-fn model_count(o: &openrouter::Overview) -> String {
+pub(super) fn model_count(o: &openrouter::Overview) -> String {
     if o.catalog_at == 0 {
         "Models unavailable".into()
     } else {
@@ -127,7 +130,7 @@ fn model_count(o: &openrouter::Overview) -> String {
         )
     }
 }
-fn stat<'a>(label: &str, value: String, c: Colors) -> Element<'a, Message> {
+pub(super) fn stat<'a>(label: &str, value: String, c: Colors) -> Element<'a, Message> {
     column![
         text(label.to_string()).size(11).color(c.muted),
         text(value).size(20)
@@ -136,7 +139,7 @@ fn stat<'a>(label: &str, value: String, c: Colors) -> Element<'a, Message> {
     .width(Fill)
     .into()
 }
-fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a, Message> {
+pub(super) fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a, Message> {
     let peak = values.iter().copied().fold(0.001, f64::max);
     let mut chart = row![].spacing(8).height(height);
     for (i, value) in values.iter().copied().enumerate() {
@@ -158,6 +161,23 @@ fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a, Message> 
     chart.into()
 }
 impl App {
+    pub(super) fn cloud_burn(&self) -> Option<(&'static str, Vec<f64>)> {
+        let deltas = self.openrouter.spend_deltas();
+        if !deltas.is_empty() {
+            return Some(("Key spend · recent intervals (USD)", deltas));
+        }
+        let activity = self
+            .openrouter
+            .api_activity
+            .as_ref()
+            .unwrap_or(&self.openrouter_activity);
+        activity.last_activity.map(|_| {
+            (
+                "Recorded spend · seven days (USD)",
+                activity.daily_usd.clone(),
+            )
+        })
+    }
     pub(super) fn select_capture_model(&mut self) {
         if self.args.capture.is_some()
             && let Some(id) = &self.args.capture_openrouter_model
@@ -243,7 +263,7 @@ impl App {
             |(crew, s, a)| Message::InventoryLoaded(crew, s, a),
         )
     }
-    fn all_accounts(&self) -> Vec<Account<'_>> {
+    pub(super) fn all_accounts(&self) -> Vec<Account<'_>> {
         let mut rows = Vec::new();
         for (owner, snapshot) in [
             (true, &self.crew_inventory),
@@ -335,10 +355,11 @@ impl App {
                 || matches!(a,Account::Local(false,v) if self.inspected.as_deref()==Some(&v.id))
         });
         if let Some(a) = selected {
+            let c = provider_colors(&a.provider(), c);
             let title = row![
                 column![
                     hint(compact(&a.label(), 64), a.label(), c),
-                    text(format!("{} · {}", a.provider(), a.owner()))
+                    text(format!("{} · {}", provider_name(&a.provider()), a.owner()))
                         .size(11)
                         .color(c.muted)
                 ]
@@ -426,11 +447,12 @@ impl App {
         body.into()
     }
     fn account_tile<'a>(&'a self, a: Account<'a>, c: Colors) -> Element<'a, Message> {
+        let c = provider_colors(&a.provider(), c);
         let mut content = column![
             text(compact(&a.label(), 30)).size(17),
-            text(format!("{} · {}", a.provider(), a.owner()))
+            text(format!("{} · {}", provider_name(&a.provider()), a.owner()))
                 .size(11)
-                .color(c.muted)
+                .color(c.accent)
         ]
         .spacing(5);
         match a {
@@ -461,21 +483,7 @@ impl App {
                         .color(c.accent)
                     ])
                     .push(bars(&a.metrics.daily_burn, 30., c, "days"))
-                    .push(
-                        text(format!(
-                            "{} · {}",
-                            compact(&a.health, 24),
-                            if !fresh {
-                                "stale observation"
-                            } else if a.active {
-                                "active · 7d burn"
-                            } else {
-                                "7d burn · expand"
-                            }
-                        ))
-                        .size(10)
-                        .color(c.muted),
-                    );
+                    .push(text(quota_summary(a, now_ms())).size(10).color(c.muted));
             }
             Account::Cloud => {
                 content = content.push(row![
@@ -484,25 +492,8 @@ impl App {
                         .width(Fill),
                     text(model_count(&self.openrouter)).size(12).color(c.accent)
                 ]);
-                if !self.openrouter.spend_deltas().is_empty() {
-                    content = content.push(usd_bars(&self.openrouter.spend_deltas(), 30., c));
-                } else if self
-                    .openrouter
-                    .api_activity
-                    .as_ref()
-                    .unwrap_or(&self.openrouter_activity)
-                    .last_activity
-                    .is_some()
-                {
-                    content = content.push(bars_for_cloud_tile(
-                        &self
-                            .openrouter
-                            .api_activity
-                            .as_ref()
-                            .unwrap_or(&self.openrouter_activity)
-                            .daily_usd,
-                        c,
-                    ));
+                if let Some((_, values)) = self.cloud_burn() {
+                    content = content.push(usd_bars(&values, 30., c));
                 } else {
                     content = content.push(
                         container(
@@ -536,11 +527,11 @@ impl App {
             .padding(14)
             .width(Length::FillPortion(1))
             .height(Fill)
-            .style(secondary)
+            .style(move |_, status| provider_button(c, status))
             .on_press(Message::Inspect(a.key()))
             .into()
     }
-    fn cloud_detail(&self, c: Colors) -> Element<'_, Message> {
+    pub(super) fn cloud_detail(&self, c: Colors) -> Element<'_, Message> {
         let o = &self.openrouter;
         let activity = o.api_activity.as_ref().unwrap_or(&self.openrouter_activity);
         let mut body = column![].spacing(12);
@@ -860,6 +851,12 @@ impl App {
         let mut body = column![].spacing(12);
         match self.account_tab {
             Detail::Usage => {
+                body = body.push(
+                    button(text(format!("{} · View limits", quota_summary(a, now_ms()))).size(12))
+                        .on_press(Message::AccountTab(Detail::Limits))
+                        .style(secondary)
+                        .padding(8),
+                );
                 let known = m.last_activity.is_some();
                 let value = |n| {
                     if known {
@@ -878,36 +875,78 @@ impl App {
                     text(format!(
                         "Plan: {} · {}",
                         a.plan_type.as_deref().unwrap_or("Not reported"),
-                        a.vendor_source
+                        if a.vendor_source.is_empty() {
+                            "Quota source unavailable"
+                        } else {
+                            &a.vendor_source
+                        }
                     ))
                     .size(14),
                 );
-                if a.limits.is_empty() {
+                if !a.limits.iter().any(|l| !l.local_budget) {
+                    let missing = match a.harness.as_str() {
+                        "claude" | "codex" => "5-hour and weekly limits have not been observed.",
+                        "antigravity" => "Model allowance windows have not been observed.",
+                        _ => "Provider allowance windows have not been observed.",
+                    };
+                    body = body.push(text(missing).size(16)).push(text(if owner {
+                        "Crew’s detailed quota feed is not available. Local token burn does not establish remaining allowance."
+                    } else if a.harness == "claude" {
+                        "Claude live subscription quota is not connected. A local token budget is a separate limit."
+                    } else {
+                        "Refresh to request provider quota. Check account sign-in if it remains unavailable."
+                    }).size(13).color(c.muted));
                     body = body.push(
-                        text(a.cached_quota.map_or(
-                            "Provider allowance is not published in this source.".into(),
-                            |p| {
-                                format!(
-                                    "Cached aggregate: {p:.1}% used · {}",
-                                    reset(a.reset_at, now_ms())
-                                )
-                            },
-                        ))
+                        text(
+                            a.cached_quota
+                                .map_or("No cached aggregate available.".into(), |p| {
+                                    format!(
+                                        "Cached aggregate: {p:.1}% used · {}",
+                                        reset(a.reset_at, now_ms())
+                                    )
+                                }),
+                        )
                         .size(14),
                     );
                 }
                 for limit in &a.limits {
+                    let fresh = limit.fresh(now_ms());
                     body = body.push(
                         column![
                             row![
                                 text(&limit.label).size(14).width(Fill),
-                                text(format!("{:.1}% used", limit.used_pct)).size(14)
+                                text(format!(
+                                    "{:.1}% used{}",
+                                    limit.used_pct,
+                                    if fresh { "" } else { " · last known" }
+                                ))
+                                .size(14)
                             ],
-                            progress_bar(0.0..=100., limit.used_pct as f32).girth(5),
+                            progress_bar(0.0..=100., limit.used_pct as f32)
+                                .girth(5)
+                                .style(move |_| progress_bar::Style {
+                                    background: c.line.into(),
+                                    bar: if fresh { c.accent } else { c.muted }.into(),
+                                    border: iced::Border {
+                                        radius: 3.into(),
+                                        ..Default::default()
+                                    }
+                                }),
                             text(format!(
-                                "{} · observed {}",
+                                "{} · observed {}{}",
                                 reset(limit.reset_at, now_ms()),
-                                age(limit.observed_at, now_ms())
+                                if limit.unconfirmed {
+                                    "time unavailable; last check did not confirm quota".into()
+                                } else {
+                                    age(limit.observed_at, now_ms())
+                                },
+                                if limit.local_budget {
+                                    " · your local budget"
+                                } else if fresh {
+                                    ""
+                                } else {
+                                    " · refresh needed"
+                                }
                             ))
                             .size(11)
                             .color(c.muted)
@@ -1017,11 +1056,19 @@ impl App {
             .into()
     }
 }
-fn bars_for_cloud_tile<'a>(values: &[f64], c: Colors) -> Element<'a, Message> {
-    // Dollar bars keep their own unit and precision; never feed currency through token charts.
-    usd_bars(values, 30., c)
+pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
+    let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+    if limits.is_empty() {
+        return "Provider quota unavailable".into();
+    }
+    let stale = limits.iter().any(|l| !l.fresh(now));
+    let peak = limits.iter().map(|l| l.used_pct).fold(0.0, f64::max);
+    format!(
+        "Quota {:.0}% peak · {}",
+        peak,
+        if stale { "last known" } else { "current" }
+    )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

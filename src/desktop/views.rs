@@ -63,6 +63,7 @@ impl App {
         for (page, label) in [
             (Page::Usage, "Usage"),
             (Page::Accounts, "Accounts"),
+            (Page::Providers, "Providers"),
             (Page::Conversation, "Conversation"),
             (Page::Routing, "Routing"),
             (Page::Activity, "Handoffs"),
@@ -101,6 +102,8 @@ impl App {
             self.settings_view()
         } else if self.page == Page::Accounts {
             self.account_tiles(c)
+        } else if self.page == Page::Providers {
+            self.providers_view(c)
         } else if let Some(s) = &self.snapshot {
             match self.page {
                 Page::Settings => self.settings_view(),
@@ -109,6 +112,7 @@ impl App {
                     |usage| self.usage_view(usage, c),
                 ),
                 Page::Accounts => self.account_tiles(c),
+                Page::Providers => self.providers_view(c),
                 Page::Conversation => self.conversation_view(c),
                 Page::Routing => self.routing_view(s, c),
                 Page::Activity => self.activity_view(s, c),
