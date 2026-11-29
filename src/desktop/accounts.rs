@@ -35,7 +35,7 @@ pub(super) enum Detail {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ModelChoice {
-    id: String,
+    pub(super) id: String,
     name: String,
 }
 impl std::fmt::Display for ModelChoice {
@@ -49,7 +49,7 @@ impl std::fmt::Display for ModelChoice {
 }
 #[derive(Default)]
 pub(super) struct ModelPicker {
-    options: combo_box::State<ModelChoice>,
+    pub(super) options: combo_box::State<ModelChoice>,
     selected: Option<ModelChoice>,
 }
 impl ModelPicker {
@@ -1548,6 +1548,17 @@ impl App {
                         .padding(8),
                 );
                 let known = m.last_activity.is_some();
+                let tf = self.usage_timeframe;
+                let now = now_ms();
+                let win = m.window(tf);
+                let series = m.series(tf);
+                let (labels, raw_unobs, x_l, x_m, x_r, unit_short) =
+                    monitoring::timeframe_chart_meta(tf, m, now);
+                let first_data = series.iter().position(|&v| v > 0).unwrap_or(series.len());
+                let unobs = raw_unobs.min(first_data);
+                let peak = series.iter().copied().max().unwrap_or(0);
+                let obs_buckets = series.len().saturating_sub(unobs).max(1) as u64;
+                let avg = series.iter().copied().fold(0u64, u64::saturating_add) / obs_buckets;
                 let value = |n| {
                     if known {
                         amount(n)
@@ -1555,17 +1566,130 @@ impl App {
                         "Not reported".into()
                     }
                 };
-                body=body.push(row![stat("Last 5 hours",value(m.tokens_5h),c),stat("Last 24 hours",value(m.tokens_24h),c),stat("Last 7 days",value(m.tokens_7d),c),stat("Tokens / minute",if known && m.fresh(now_ms()) {rate(m.velocity)} else {"—".into()},c)].spacing(12))
-                    .push(row![column![text("Last hour · tokens per minute").size(12),bars(&m.minute_burn,50.,c,"minutes")].spacing(6).width(Fill),column![text("Seven-day token burn").size(12),bars(&m.daily_burn,50.,c,"days")].spacing(6).width(Fill)].spacing(24))
-                    .push(text(format!("5h input {} · output {} · cached {} · reasoning {} · {} turns · {} sessions",amount(m.composition_5h.input),amount(m.composition_5h.output),amount(m.composition_5h.cache_read),amount(m.composition_5h.reasoning),m.turns_5h,m.sessions_5h)).size(12));
-                if m.estimated_api_7d > 0.0 || m.cache_savings_5h > 0.0 {
+                let mut tf_bar = row![
+                    text(format!("{} token burn", tf.title()))
+                        .size(14)
+                        .font(appearance::font_semibold()),
+                    Space::new().width(Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                if let Some(badge) = monitoring::coverage_badge(tf, m, now, c) {
+                    tf_bar = tf_bar.push(badge);
+                }
+                tf_bar = tf_bar.push(monitoring::timeframe_selector(tf, c));
+
+                let chart_widget: Element<'_, Message> = if tf.is_realtime() {
+                    iced::widget::shader(charts::AreaChart {
+                        values: series,
+                        theme: self.theme,
+                        colors: c,
+                    })
+                    .width(Fill)
+                    .height(104)
+                    .into()
+                } else {
+                    charts::bucket_columns(&series, &labels, unobs, Length::Fixed(104.0), c)
+                };
+                let chart_well =
+                    container(chart_widget)
+                        .padding([8, 10])
+                        .width(Fill)
+                        .style(move |_| container::Style {
+                            background: Some(c.background.into()),
+                            border: iced::Border {
+                                width: 1.,
+                                color: c.line,
+                                radius: 8.into(),
+                            },
+                            ..Default::default()
+                        });
+                let comp = &win.composition;
+                let out_col = charts::model_slot_color(2, c);
+                body = body
+                    .push(tf_bar)
+                    .push(
+                        row![
+                            stat(tf.title(), value(win.tokens), c),
+                            stat(
+                                &format!("Avg / {unit_short}"),
+                                if known {
+                                    format!("{}/{unit_short}", amount(avg))
+                                } else {
+                                    "—".into()
+                                },
+                                c
+                            ),
+                            stat(
+                                &format!("Peak / {unit_short}"),
+                                if known { amount(peak) } else { "—".into() },
+                                c
+                            ),
+                            stat(
+                                "Live tok/min",
+                                if known && m.fresh(now) {
+                                    rate(m.velocity)
+                                } else {
+                                    "—".into()
+                                },
+                                c
+                            )
+                        ]
+                        .spacing(10),
+                    )
+                    .push(chart_well)
+                    .push(row![
+                        text(x_l).size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text(x_m).size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text(x_r).size(10).color(c.muted),
+                    ])
+                    .push(charts::stacked_bar(
+                        &[
+                            (c.positive, comp.cache_read as f32),
+                            (c.accent, comp.input as f32),
+                            (out_col, comp.output as f32),
+                            (c.muted, comp.cache_write as f32),
+                        ],
+                        8.,
+                        c,
+                    ))
+                    .push(
+                        text(format!(
+                            "{} mix: input {} · output {} · cached {} · reasoning {} · {} turns · {} sessions",
+                            tf.short_label(),
+                            amount(comp.input),
+                            amount(comp.output),
+                            amount(comp.cache_read),
+                            amount(comp.reasoning),
+                            win.turns,
+                            win.sessions
+                        ))
+                        .size(11)
+                        .color(c.muted),
+                    );
+                let api_usd = if win.estimated_api_usd.is_finite() && win.estimated_api_usd > 0.0 {
+                    win.estimated_api_usd
+                } else {
+                    0.0
+                };
+                let saved_usd = if win.cache_savings_usd.is_finite() && win.cache_savings_usd > 0.0
+                {
+                    win.cache_savings_usd
+                } else {
+                    0.0
+                };
+                if api_usd > 0.0 || saved_usd > 0.0 {
                     body = body.push(
                         text(format!(
-                            "7d API-value estimate ${:.4} · cache savings (5h) ${:.4}",
-                            m.estimated_api_7d, m.cache_savings_5h
+                            "{} API-value estimate ${:.4} · cache savings ${:.4}",
+                            tf.short_label(),
+                            api_usd,
+                            saved_usd
                         ))
-                        .size(12)
-                        .color(c.muted),
+                        .size(11)
+                        .color(c.positive),
                     );
                 }
             }
@@ -1659,44 +1783,94 @@ impl App {
                 }
             }
             Detail::Models => {
+                let tf = self.usage_timeframe;
+                let source_models = {
+                    let wm = &m.window(tf).top_models;
+                    if wm.is_empty() && tf == trogdor::analytics::Timeframe::Hour1 {
+                        &m.top_models
+                    } else {
+                        wm
+                    }
+                };
                 let filter = self.model_filter.to_lowercase();
-                let models: Vec<_> = m
-                    .top_models
+                let models: Vec<_> = source_models
                     .iter()
                     .filter(|m| m.model.to_lowercase().contains(&filter))
                     .collect();
-                let range = page_range(self.model_page, models.len(), 4);
+                let max_tok = models.iter().map(|x| x.tokens).max().unwrap_or(1).max(1);
+                let total_tok: u64 = models
+                    .iter()
+                    .map(|x| x.tokens)
+                    .fold(0u64, u64::saturating_add);
+                let range = page_range(self.model_page, models.len(), 5);
                 body = body
-                    .push(text("Models in recorded five-hour usage").size(18))
+                    .push(
+                        row![
+                            text(format!("Models in {} usage", tf.title().to_lowercase()))
+                                .size(17)
+                                .font(appearance::font_semibold())
+                                .width(Fill),
+                            monitoring::timeframe_selector(tf, c),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
                     .push(
                         text_input("Find a model…", &self.model_filter)
                             .on_input(Message::ModelFilter)
-                            .padding(10),
+                            .padding(9),
                     );
-                for model in models.iter().skip(range.start).take(range.len()) {
+                for (idx, model) in models
+                    .iter()
+                    .skip(range.start)
+                    .take(range.len())
+                    .enumerate()
+                {
+                    let slot_col = charts::model_slot_color((range.start + idx) % 6, c);
+                    let share = if total_tok > 0 {
+                        model.tokens as f64 / total_tok as f64 * 100.0
+                    } else {
+                        0.0
+                    };
+                    let ratio = (model.tokens as f64 / max_tok as f64).clamp(0.0, 1.0) as f32;
                     body = body.push(
-                        row![
-                            container(hint(compact(&model.model, 65), &model.model, c)).width(Fill),
-                            text(format!(
-                                "{} tokens · {} turns",
-                                amount(model.tokens),
-                                model.turns
-                            ))
-                            .size(14)
+                        column![
+                            row![
+                                appearance::status_dot(slot_col, 7.0),
+                                container(hint(compact(&model.model, 52), &model.model, c))
+                                    .width(Fill),
+                                text(format!(
+                                    "{} · {:.0}% · {} turns",
+                                    amount(model.tokens),
+                                    share,
+                                    model.turns
+                                ))
+                                .size(12)
+                                .font(iced::Font::MONOSPACE)
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            charts::rank_bar(ratio, slot_col, true, 5.0, c),
                         ]
-                        .spacing(12),
+                        .spacing(4),
                     );
                 }
                 if models.is_empty() {
-                    body = body.push(text("No attributed model usage matches this view.").size(13));
+                    body = body.push(
+                        text("No attributed model usage matches this view.")
+                            .size(13)
+                            .color(c.muted),
+                    );
                 }
-                body = body.push(super::views::pager_for_monitor(
-                    range.start / 4,
-                    models.len(),
-                    4,
-                    Message::ModelPage,
-                    c,
-                ));
+                if models.len() > 5 {
+                    body = body.push(super::views::pager_for_monitor(
+                        range.start / 5,
+                        models.len(),
+                        5,
+                        Message::ModelPage,
+                        c,
+                    ));
+                }
             }
             Detail::Routing => {
                 if !owner

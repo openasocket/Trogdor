@@ -119,7 +119,7 @@ pub fn executable(provider: Provider) -> Result<PathBuf> {
     };
     executable_named(name)
 }
-pub(crate) fn executable_named(name: &str) -> Result<PathBuf> {
+pub fn executable_named(name: &str) -> Result<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let names: Vec<String> = if cfg!(windows) {
         vec![format!("{name}.exe")]

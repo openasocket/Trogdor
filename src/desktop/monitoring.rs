@@ -164,6 +164,214 @@ pub(super) fn bars<'a>(values: &[u64], height: f32, c: Colors, unit: &str) -> El
     }
     chart.into()
 }
+pub(super) fn timeframe_selector<'a>(
+    active: trogdor::analytics::Timeframe,
+    c: Colors,
+) -> Element<'a, Message> {
+    let mut tabs = row![].spacing(2);
+    for tf in trogdor::analytics::Timeframe::ALL {
+        let is_active = tf == active;
+        tabs = tabs.push(
+            button(text(tf.short_label()).size(11).font(if is_active {
+                appearance::font_semibold()
+            } else {
+                Font::DEFAULT
+            }))
+            .padding([4, 9])
+            .style(appearance::segment_button(is_active))
+            .on_press(Message::UsageTimeframe(tf)),
+        );
+    }
+    appearance::segmented_track(tabs, c).into()
+}
+
+pub(super) fn coverage_badge<'a>(
+    tf: trogdor::analytics::Timeframe,
+    m: &Metrics,
+    now: i64,
+    c: Colors,
+) -> Option<Element<'a, Message>> {
+    let span = tf.span_days();
+    if span <= 1 {
+        return None;
+    }
+    let horizon = m.effective_horizon_days();
+    if m.from_crew && span > horizon {
+        let pill = appearance::pill(
+            format!("Crew feed · {horizon}d max"),
+            c.warning,
+            appearance::mix(c.surface, c.warning, 0.14),
+            appearance::mix(c.border_subtle, c.warning, 0.45),
+        );
+        return Some(
+            tooltip(
+                pill,
+                text(format!(
+                    "Crew telemetry covers up to {horizon} days; switch to local logs for longer history."
+                ))
+                .size(11),
+                tooltip::Position::Top,
+            )
+            .into(),
+        );
+    }
+    let observed = m.observed_days(now)?;
+    if observed < span {
+        let pill = appearance::pill(
+            format!("{observed}d observed"),
+            c.warning,
+            appearance::mix(c.surface, c.warning, 0.14),
+            appearance::mix(c.border_subtle, c.warning, 0.45),
+        );
+        return Some(
+            tooltip(
+                pill,
+                text(format!(
+                    "Local transcripts cover {observed} of {span} days; earlier buckets are unobserved."
+                ))
+                .size(11),
+                tooltip::Position::Top,
+            )
+            .into(),
+        );
+    }
+    None
+}
+
+pub(super) fn timeframe_chart_meta(
+    tf: trogdor::analytics::Timeframe,
+    m: &Metrics,
+    now: i64,
+) -> (
+    Vec<String>,
+    usize,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
+    let observed_days = m.observed_days(now).unwrap_or(0) as usize;
+    match tf {
+        trogdor::analytics::Timeframe::Hour1 => (
+            (0..60)
+                .map(|i| {
+                    if i == 59 {
+                        "Last minute".into()
+                    } else {
+                        format!("{}m ago", 59 - i)
+                    }
+                })
+                .collect(),
+            0,
+            "60m ago",
+            "30m",
+            "Now",
+            "m",
+        ),
+        trogdor::analytics::Timeframe::Hours24 => (
+            (0..24)
+                .map(|i| {
+                    if i == 23 {
+                        "Last hour".into()
+                    } else {
+                        format!("{}h ago", 23 - i)
+                    }
+                })
+                .collect(),
+            0,
+            "24h ago",
+            "12h",
+            "Now",
+            "h",
+        ),
+        trogdor::analytics::Timeframe::Days7 => {
+            let unobs = 7usize.saturating_sub(observed_days.max(1));
+            (
+                (0..7)
+                    .map(|i| {
+                        if i == 6 {
+                            "Last 24h".into()
+                        } else {
+                            format!("{} days ago", 6 - i)
+                        }
+                    })
+                    .collect(),
+                if observed_days == 0 { 7 } else { unobs },
+                "6d ago",
+                "3d",
+                "Today",
+                "d",
+            )
+        }
+        trogdor::analytics::Timeframe::Days30 => {
+            let unobs = 30usize.saturating_sub(observed_days.max(1));
+            (
+                (0..30)
+                    .map(|i| {
+                        if i == 29 {
+                            "Today".into()
+                        } else {
+                            format!("{}d ago", 29 - i)
+                        }
+                    })
+                    .collect(),
+                if observed_days == 0 { 30 } else { unobs },
+                "30d ago",
+                "15d",
+                "Today",
+                "d",
+            )
+        }
+        trogdor::analytics::Timeframe::Days90 => {
+            let obs_weeks = observed_days.div_ceil(7);
+            let unobs = 13usize.saturating_sub(obs_weeks.max(1));
+            (
+                (0..13)
+                    .map(|i| {
+                        if i == 12 {
+                            "This week".into()
+                        } else {
+                            format!("{}w ago", 12 - i)
+                        }
+                    })
+                    .collect(),
+                if observed_days == 0 { 13 } else { unobs },
+                "90d ago",
+                "45d",
+                "This wk",
+                "wk",
+            )
+        }
+        trogdor::analytics::Timeframe::Year1 => {
+            let obs_months = observed_days.div_ceil(30);
+            let unobs = 12usize.saturating_sub(obs_months.max(1));
+            (
+                (0..12)
+                    .map(|i| {
+                        if i == 11 {
+                            "This month".into()
+                        } else {
+                            format!("{}mo ago", 11 - i)
+                        }
+                    })
+                    .collect(),
+                if observed_days == 0 { 12 } else { unobs },
+                "12m ago",
+                "6m",
+                "This mo",
+                "mo",
+            )
+        }
+    }
+}
+
+fn change_opt(now: u64, prior: Option<u64>, c: Colors) -> (String, Color) {
+    match prior {
+        Some(prev) => change_styled(now, prev, c),
+        None => ("No prior window".into(), c.muted),
+    }
+}
+
 impl App {
     pub fn monitoring_view(&self) -> Element<'_, Message> {
         let c = appearance::colors(self.theme);
@@ -566,7 +774,10 @@ impl App {
                     .iter()
                     .filter(|p| p.metrics.fresh(now))
                     .map(|p| finite_non_neg(p.metrics.tokens_per_second))
-                    .sum()
+                    .fold(0.0_f64, |acc, v| {
+                        let next = acc + v;
+                        if next.is_finite() { next } else { f64::MAX }
+                    })
             } else if any_fresh {
                 finite_non_neg(m.tokens_per_second)
             } else {
@@ -602,8 +813,9 @@ impl App {
                 line,
             )
         };
-        let models_proj =
-            (self.usage_detail == Detail::Routing).then(|| projections::models_value(m));
+        let tf = self.usage_timeframe;
+        let models_proj = (self.usage_detail == Detail::Routing)
+            .then(|| projections::models_value_for_timeframe(m, tf));
         let coverage_line = if m.last_activity.is_none() {
             "No usage observed for this selection. Check account source coverage.".to_string()
         } else {
@@ -632,63 +844,164 @@ impl App {
                 Some(selected_provider.to_string()),
                 Message::UsageProvider
             )
-            .width(142)
-            .padding(9),
+            .width(134)
+            .padding([8, 9]),
             pick_list(
                 accounts,
                 Some(selected_account.to_string()),
                 Message::UsageAccount
             )
-            .width(188)
-            .padding(9)
+            .width(176)
+            .padding([8, 9])
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let mut tf_row = row![timeframe_selector(tf, c)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if let Some(badge) = coverage_badge(tf, m, now, c) {
+            tf_row = tf_row.push(badge);
+        }
+        tf_row = tf_row.push(Space::new().width(Fill)).push(hint(
+            compact(&coverage_line, 56),
+            coverage_line.clone(),
+            Colors { ink: c.muted, ..c },
+        ));
+
+        let win = m.window(tf);
+        let series = m.series(tf);
+        let (bucket_labels, raw_unobs_prefix, x_left, x_mid, x_right, unit_short) =
+            timeframe_chart_meta(tf, m, now);
+        // Never mark buckets with real data as unobserved, and keep observed denominator truthful
+        // so Daily/Weekly/Monthly avg can never exceed Peak.
+        let first_data = series.iter().position(|&v| v > 0).unwrap_or(series.len());
+        let unobs_prefix = raw_unobs_prefix.min(first_data);
+        let peak_series = series.iter().copied().max().unwrap_or(0);
+        let avg_series = if series.is_empty() {
+            0
+        } else {
+            let observed_buckets = series.len().saturating_sub(unobs_prefix).max(1) as u64;
+            series.iter().copied().fold(0u64, u64::saturating_add) / observed_buckets
+        };
+
         let main = if self.usage_detail != Detail::Routing {
-            let (d1m, c1m) = change_styled(m.tokens_1m, m.previous_1m, c);
-            let (d1h, c1h) = change_styled(m.tokens_1h, m.previous_1h, c);
-            let (d24h, c24h) = change_styled(m.tokens_24h, m.previous_24h, c);
-            let totals = row![
-                metric("Last minute", amount(m.tokens_1m), d1m, c1m, c),
-                metric("Last hour", amount(m.tokens_1h), d1h, c1h, c),
-                metric("Last 24 hours", amount(m.tokens_24h), d24h, c24h, c)
-            ]
-            .spacing(10);
-            let peak_1h = m.minute_burn.iter().copied().max().unwrap_or(0);
-            let avg_1h = if m.minute_burn.is_empty() {
-                0
-            } else {
-                m.minute_burn
-                    .iter()
-                    .copied()
-                    .fold(0u64, u64::saturating_add)
-                    / m.minute_burn.len() as u64
+            let totals = match tf {
+                trogdor::analytics::Timeframe::Hour1 => {
+                    let (d1m, c1m) = change_styled(m.tokens_1m, m.previous_1m, c);
+                    let (d1h, c1h) = change_styled(m.tokens_1h, m.previous_1h, c);
+                    let (d24h, c24h) = change_styled(m.tokens_24h, m.previous_24h, c);
+                    row![
+                        metric("Last minute", amount(m.tokens_1m), d1m, c1m, c),
+                        metric("Last hour", amount(m.tokens_1h), d1h, c1h, c),
+                        metric("Last 24 hours", amount(m.tokens_24h), d24h, c24h, c)
+                    ]
+                    .spacing(10)
+                }
+                trogdor::analytics::Timeframe::Hours24 => {
+                    let (d1h, c1h) = change_styled(m.tokens_1h, m.previous_1h, c);
+                    let (d24h, c24h) = change_styled(m.tokens_24h, m.previous_24h, c);
+                    row![
+                        metric("Last hour", amount(m.tokens_1h), d1h, c1h, c),
+                        metric("Last 24 hours", amount(m.tokens_24h), d24h, c24h, c),
+                        metric(
+                            "Hourly avg",
+                            format!("{}/h", amount(avg_series)),
+                            format!("Peak {}/h", amount(peak_series)),
+                            c.muted,
+                            c
+                        )
+                    ]
+                    .spacing(10)
+                }
+                _ => {
+                    let (dt, ct) = change_opt(win.tokens, win.previous_tokens, c);
+                    let avg_label = match tf {
+                        trogdor::analytics::Timeframe::Days7
+                        | trogdor::analytics::Timeframe::Days30 => "Daily avg",
+                        trogdor::analytics::Timeframe::Days90 => "Weekly avg",
+                        _ => "Monthly avg",
+                    };
+                    let peak_label = match tf {
+                        trogdor::analytics::Timeframe::Days7
+                        | trogdor::analytics::Timeframe::Days30 => "Peak day",
+                        trogdor::analytics::Timeframe::Days90 => "Peak week",
+                        _ => "Peak month",
+                    };
+                    row![
+                        metric(tf.title(), amount(win.tokens), dt, ct, c),
+                        metric(
+                            avg_label,
+                            format!("{}/{unit_short}", amount(avg_series)),
+                            format!("{} turns", win.turns),
+                            c.muted,
+                            c
+                        ),
+                        metric(
+                            peak_label,
+                            amount(peak_series),
+                            format!("Est. ${:.2} API", finite_non_neg(win.estimated_api_usd)),
+                            c.muted,
+                            c
+                        )
+                    ]
+                    .spacing(10)
+                }
             };
-            let area_well = container(
-                shader(charts::AreaChart {
-                    values: m.minute_burn.clone(),
-                    theme: self.theme,
-                    colors: c,
-                })
+
+            let chart_content: Element<'_, Message> = if tf.is_realtime() {
+                if tf == trogdor::analytics::Timeframe::Hours24
+                    && series.iter().all(|&v| v == 0)
+                    && m.tokens_24h > 0
+                {
+                    container(
+                        column![
+                            text(
+                                "Hourly 24h series is not included in this Crew telemetry snapshot."
+                            )
+                            .size(12)
+                            .color(c.muted),
+                            text("Use 1h for minute-by-minute pace or 7d for daily totals.")
+                                .size(11)
+                                .color(c.muted),
+                        ]
+                        .align_x(Alignment::Center)
+                        .spacing(4),
+                    )
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill)
+                    .into()
+                } else {
+                    shader(charts::AreaChart {
+                        values: series.clone(),
+                        theme: self.theme,
+                        colors: c,
+                    })
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+                }
+            } else {
+                charts::bucket_columns(&series, &bucket_labels, unobs_prefix, Fill, c)
+            };
+            let area_well = container(chart_content)
+                .padding([8, 10])
+                .height(Fill)
                 .width(Fill)
-                .height(Fill),
-            )
-            .padding([6, 8])
-            .height(Fill)
-            .width(Fill)
-            .style(move |_| container::Style {
-                background: Some(c.background.into()),
-                border: Border {
-                    width: 1.,
-                    color: c.line,
-                    radius: 8.into(),
-                },
-                ..Default::default()
-            });
-            let (y_top, y_mid) = if peak_1h >= 2 {
-                (amount(peak_1h), amount(peak_1h / 2))
-            } else if peak_1h == 1 {
+                .style(move |_| container::Style {
+                    background: Some(c.background.into()),
+                    border: Border {
+                        width: 1.,
+                        color: c.line,
+                        radius: 8.into(),
+                    },
+                    ..Default::default()
+                });
+            let (y_top, y_mid) = if peak_series >= 2 {
+                (amount(peak_series), amount(peak_series / 2))
+            } else if peak_series == 1 {
                 (amount(1), String::new())
             } else {
                 ("—".into(), String::new())
@@ -727,38 +1040,20 @@ impl App {
                 .spacing(6)
                 .height(Length::FillPortion(2))
                 .width(Fill);
-            panel(
+
+            let chart_heading = format!(
+                "TOKEN BURN · {} (TOK/{}){}",
+                tf.title().to_uppercase(),
+                unit_short.to_uppercase(),
+                if s.notices.is_empty() {
+                    ""
+                } else {
+                    " · PARTIAL"
+                }
+            );
+
+            let bottom_strip: Element<'_, Message> = if tf.is_realtime() {
                 column![
-                    header_bar,
-                    hint(compact(&coverage_line, 82), coverage_line, c),
-                    totals,
-                    row![
-                        text(if s.notices.is_empty() {
-                            "TOKEN BURN · LAST HOUR (TOK/M)"
-                        } else {
-                            "TOKEN BURN · LAST HOUR (TOK/M) · PARTIAL"
-                        })
-                        .size(10)
-                        .color(c.muted),
-                        Space::new().width(Fill),
-                        text(format!(
-                            "Peak {}/m · Avg {}/m",
-                            amount(peak_1h),
-                            amount(avg_1h)
-                        ))
-                        .size(10)
-                        .font(Font::MONOSPACE)
-                        .color(c.muted)
-                    ],
-                    burn_plot,
-                    row![
-                        Space::new().width(50),
-                        text("60m ago").size(10).color(c.muted),
-                        Space::new().width(Fill),
-                        text("30m").size(10).color(c.muted),
-                        Space::new().width(Fill),
-                        text("Now").size(10).color(c.muted)
-                    ],
                     row![
                         text("DAILY USAGE · 7 DAYS").size(10).color(c.muted),
                         Space::new().width(Fill),
@@ -766,7 +1061,7 @@ impl App {
                             .size(11)
                             .font(Font::MONOSPACE)
                     ],
-                    charts::daily_columns(&m.daily_burn, 44., c),
+                    charts::daily_columns(&m.daily_burn, 42., c),
                     row![
                         text("6d").size(10).color(c.muted),
                         Space::new().width(Fill),
@@ -775,7 +1070,95 @@ impl App {
                         text("Last 24h").size(10).color(c.muted)
                     ]
                 ]
-                .spacing(8),
+                .spacing(5)
+                .into()
+            } else {
+                let comp = &win.composition;
+                let out_col = charts::model_slot_color(2, c);
+                column![
+                    row![
+                        text(format!(
+                            "TOKEN COMPOSITION · {}",
+                            tf.short_label().to_uppercase()
+                        ))
+                        .size(10)
+                        .color(c.muted),
+                        Space::new().width(Fill),
+                        text(format!(
+                            "Cache {} · In {} · Out {}",
+                            amount(comp.cache_read),
+                            amount(comp.input),
+                            amount(comp.output)
+                        ))
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(c.muted),
+                    ],
+                    charts::stacked_bar(
+                        &[
+                            (c.positive, comp.cache_read as f32),
+                            (c.accent, comp.input as f32),
+                            (out_col, comp.output as f32),
+                            (c.muted, comp.cache_write as f32),
+                        ],
+                        10.,
+                        c,
+                    ),
+                    row![
+                        swatch(c.positive, 7.),
+                        text("Cache read").size(10).color(c.muted),
+                        swatch(c.accent, 7.),
+                        text("Input").size(10).color(c.muted),
+                        swatch(out_col, 7.),
+                        text("Output").size(10).color(c.muted),
+                        swatch(c.muted, 7.),
+                        text("Cache write").size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text(format!(
+                            "Est. ${:.2} API · ${:.2} saved",
+                            finite_non_neg(win.estimated_api_usd),
+                            finite_non_neg(win.cache_savings_usd)
+                        ))
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(c.positive),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6)
+                .into()
+            };
+
+            panel(
+                column![
+                    header_bar,
+                    tf_row,
+                    totals,
+                    row![
+                        text(chart_heading).size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text(format!(
+                            "Peak {}/{unit_short} · Avg {}/{unit_short}",
+                            amount(peak_series),
+                            amount(avg_series)
+                        ))
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(c.muted)
+                    ],
+                    burn_plot,
+                    row![
+                        Space::new().width(50),
+                        text(x_left).size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text(x_mid).size(10).color(c.muted),
+                        Space::new().width(Fill),
+                        text(x_right).size(10).color(c.muted)
+                    ],
+                    bottom_strip,
+                ]
+                .spacing(7),
                 c,
             )
             .height(Fill)
@@ -783,6 +1166,7 @@ impl App {
             let mv = models_proj
                 .as_ref()
                 .expect("models_value computed for Routing tab");
+            let tf_upper = tf.short_label().to_uppercase();
             let donut_segments: Vec<(Color, f32)> = mv
                 .models
                 .iter()
@@ -802,7 +1186,9 @@ impl App {
                             text(amount(mv.total_5h_tokens))
                                 .size(18)
                                 .font(Font::MONOSPACE),
-                            text("5h tokens").size(10).color(c.muted),
+                            text(format!("{} tokens", tf.short_label()))
+                                .size(10)
+                                .color(c.muted),
                         ]
                         .align_x(Alignment::Center)
                         .spacing(1),
@@ -819,7 +1205,9 @@ impl App {
             .center_x(156);
 
             let mut model_rows = column![row![
-                text("TOP MODELS · LAST 5H").size(10).color(c.muted),
+                text(format!("TOP MODELS · {}", tf.title().to_uppercase()))
+                    .size(10)
+                    .color(c.muted),
                 Space::new().width(Fill),
                 text(format!("{} active", mv.active_model_count))
                     .size(10)
@@ -832,9 +1220,12 @@ impl App {
             if mv.models.is_empty() {
                 model_rows = model_rows.push(
                     sub_card(
-                        text("No model usage reported in the last 5 hours.")
-                            .size(12)
-                            .color(c.muted),
+                        text(format!(
+                            "No model usage reported in {}.",
+                            tf.title().to_lowercase()
+                        ))
+                        .size(12)
+                        .color(c.muted),
                         c,
                     )
                     .width(Fill),
@@ -852,7 +1243,7 @@ impl App {
                         column![
                             row![
                                 swatch(slot_col, 8.),
-                                hint(compact(&row_data.name, 24), row_data.name.clone(), c),
+                                hint(compact(&row_data.name, 34), row_data.name.clone(), c),
                                 Space::new().width(Fill),
                                 text(pricing_tag).size(10).color(tag_col),
                                 text(format!("{} · {pct_str}", amount(row_data.tokens)))
@@ -884,9 +1275,11 @@ impl App {
 
             let mut value_card_col = column![
                 row![
-                    text("5H COMPARATIVE VALUE · NET API VS CACHE SAVED")
-                        .size(10)
-                        .color(c.muted),
+                    text(format!(
+                        "{tf_upper} COMPARATIVE VALUE · NET API VS CACHE SAVED"
+                    ))
+                    .size(10)
+                    .color(c.muted),
                     Space::new().width(Fill),
                     text(format!("Gross ${:.2}", mv.gross_uncached_5h))
                         .size(11)
@@ -929,7 +1322,9 @@ impl App {
                 value_card_col = value_card_col.push(
                     column![
                         row![
-                            text("7D PRICING COVERAGE").size(10).color(c.muted),
+                            text(format!("{tf_upper} PRICING COVERAGE"))
+                                .size(10)
+                                .color(c.muted),
                             Space::new().width(Fill),
                             text(format!(
                                 "{:.0}% · {} of {} tokens",
@@ -951,7 +1346,7 @@ impl App {
             panel(
                 column![
                     header_bar,
-                    hint(compact(&coverage_line, 82), coverage_line, c),
+                    tf_row,
                     row![donut, model_rows]
                         .spacing(14)
                         .align_y(Alignment::Center)
@@ -1096,25 +1491,26 @@ impl App {
                 ..Default::default()
             });
 
-            let (delta_label, delta_color) = change_styled(m.tokens_5h, m.previous_5h, c);
+            let (delta_label, delta_color) = change_opt(win.tokens, win.previous_tokens, c);
+            let tf_upper = tf.short_label().to_uppercase();
             let activity_strip = sub_card(
                 column![
-                    appearance::kicker("5h session activity", c),
+                    appearance::kicker(format!("{} session activity", tf.short_label()), c),
                     row![
                         column![
-                            text(m.turns_5h.to_string())
+                            text(win.turns.to_string())
                                 .size(16)
                                 .font(appearance::font_mono_bold()),
-                            text(if m.turns_5h == 1 { "event" } else { "events" })
+                            text(if win.turns == 1 { "event" } else { "events" })
                                 .size(10)
                                 .color(c.muted),
                         ]
                         .width(Length::FillPortion(1)),
                         column![
-                            text(m.sessions_5h.to_string())
+                            text(win.sessions.to_string())
                                 .size(16)
                                 .font(appearance::font_mono_bold()),
-                            text(if m.sessions_5h == 1 {
+                            text(if win.sessions == 1 {
                                 "session"
                             } else {
                                 "sessions"
@@ -1125,10 +1521,12 @@ impl App {
                         .width(Length::FillPortion(1)),
                         column![
                             text(delta_label.replace(" vs prior", ""))
-                                .size(14)
+                                .size(13)
                                 .font(appearance::font_mono_bold())
                                 .color(delta_color),
-                            text("vs prior 5h").size(10).color(c.muted),
+                            text(format!("vs prior {}", tf.short_label()))
+                                .size(10)
+                                .color(c.muted),
                         ]
                         .align_x(Alignment::End)
                         .width(Length::FillPortion(1)),
@@ -1142,16 +1540,17 @@ impl App {
 
             detail = detail
                 .push(pace_card)
-                .push(self.composition(m, c))
+                .push(self.composition_window(&win.composition, &tf_upper, c))
                 .push(activity_strip);
         } else {
             let mv = models_proj
                 .as_ref()
                 .expect("models_value computed for Routing tab");
+            let tf_short = tf.short_label();
             let value_pair = row![
                 sub_card(
                     column![
-                        appearance::kicker("API equiv · 5h", c),
+                        appearance::kicker(format!("API equiv · {tf_short}"), c),
                         text(format!("${:.2}", mv.estimated_api_5h))
                             .size(21)
                             .font(appearance::font_mono_bold()),
@@ -1162,7 +1561,7 @@ impl App {
                 .width(Length::FillPortion(1)),
                 sub_card(
                     column![
-                        appearance::kicker("Cache saved · 5h", c),
+                        appearance::kicker(format!("Cache saved · {tf_short}"), c),
                         text(format!("${:.2}", mv.cache_savings_5h))
                             .size(21)
                             .font(appearance::font_mono_bold())
@@ -1200,11 +1599,11 @@ impl App {
             )
             .width(Fill);
 
-            let t = &m.composition_5h;
+            let t = &win.composition;
             let mix_card = sub_card(
                 column![
                     row![
-                        appearance::kicker("Token mix · 5h", c),
+                        appearance::kicker(format!("Token mix · {tf_short}"), c),
                         Space::new().width(Fill),
                         text(amount(t.total()))
                             .size(11)
@@ -1251,7 +1650,7 @@ impl App {
             let efficiency_card = sub_card(
                 column![
                     row![
-                        appearance::kicker("Cache leverage · 5h", c),
+                        appearance::kicker(format!("Cache leverage · {tf_short}"), c),
                         Space::new().width(Fill),
                         text(format!("{} active", mv.models.len()))
                             .size(10)
@@ -1323,8 +1722,12 @@ impl App {
             .height(Fill)
             .into()
     }
-    fn composition<'a>(&self, m: &Metrics, c: Colors) -> Element<'a, Message> {
-        let t = &m.composition_5h;
+    fn composition_window<'a>(
+        &self,
+        t: &trogdor::analytics::Tokens,
+        window_tag: &str,
+        c: Colors,
+    ) -> Element<'a, Message> {
         let total = t.total();
         let out_color = charts::model_slot_color(2, c);
         let items = [
@@ -1335,7 +1738,9 @@ impl App {
         ];
         let mut col = column![
             row![
-                text("TOKEN MIX · 5H").size(10).color(c.muted),
+                text(format!("TOKEN MIX · {window_tag}"))
+                    .size(10)
+                    .color(c.muted),
                 Space::new().width(Fill),
                 text(format!("{} tokens", amount(total)))
                     .size(10)
@@ -1380,7 +1785,7 @@ impl App {
                 sub_card(
                     text(format!(
                         "Cache hit {}",
-                        m.cache_hit().map_or("—".into(), |v| format!("{v:.0}%"))
+                        t.cache_hit().map_or("—".into(), |v| format!("{v:.0}%"))
                     ))
                     .size(11)
                     .font(appearance::font_mono_bold())
@@ -1509,7 +1914,7 @@ impl App {
                         pc.accent,
                         pc,
                     )
-                    .height(66)
+                    .height(64)
                     .width(Length::FillPortion(1));
                     r = r.push(card);
                 }
@@ -1519,6 +1924,10 @@ impl App {
                 left = left.push(r);
             }
         }
+        let crew_criteria = trogdor::routing::active_criteria(&self.effective_policy(), true);
+        left = left
+            .push(Space::new().height(Fill))
+            .push(super::views::routing_signals_well(&crew_criteria, c));
 
         let mode_ref = appearance::sub_card(
             column![
@@ -1586,8 +1995,9 @@ impl App {
                 ),
             ]
             .align_y(Alignment::Center),
+            super::views::handoff_safeguard_strip(None, c),
         ]
-        .spacing(12);
+        .spacing(10);
         for h in s.handoffs.iter().skip(range.start).take(range.len()) {
             let status_col = if h.status.to_lowercase().contains("fail")
                 || h.status.to_lowercase().contains("error")

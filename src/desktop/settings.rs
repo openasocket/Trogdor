@@ -373,6 +373,95 @@ impl App {
             "Music is off".into()
         };
 
+        let duration_ms =
+            u64::try_from(music::track_duration(self.music.track).as_millis()).unwrap_or(u64::MAX);
+        let duration_secs = (duration_ms as f32 / 1000.0).max(1.0);
+        let display_pos_ms = if self.music.enabled {
+            self.music_scrub_ms
+                .unwrap_or(self.music_status.pos_ms)
+                .min(duration_ms)
+        } else {
+            0
+        };
+        let display_pos_secs = display_pos_ms as f32 / 1000.0;
+        let is_paper = self.theme == DesktopTheme::Paper;
+        let music_enabled = self.music.enabled && self.args.capture.is_none();
+
+        let mut timeline_header = row![appearance::kicker("Timeline", c)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if music_enabled && display_pos_ms > 2_000 {
+            timeline_header = timeline_header.push(
+                button(text("↺ Restart").size(10).color(c.accent))
+                    .padding([2, 6])
+                    .style(button::text)
+                    .on_press(Message::MusicResetPosition),
+            );
+        }
+        timeline_header = timeline_header.push(Space::new().width(Fill)).push(
+            row![
+                text(if duration_ms > 0 {
+                    music::format_mm_ss(display_pos_ms)
+                } else {
+                    "--:--".into()
+                })
+                .size(12)
+                .font(appearance::font_mono_bold())
+                .color(if music_enabled { c.ink } else { c.muted }),
+                text(format!(
+                    " / {}",
+                    if duration_ms > 0 {
+                        music::format_mm_ss(duration_ms)
+                    } else {
+                        "--:--".into()
+                    }
+                ))
+                .size(12)
+                .font(Font::MONOSPACE)
+                .color(c.muted),
+            ]
+            .align_y(Alignment::Center),
+        );
+
+        let scrub_slider = {
+            let mut s = slider(0.0..=duration_secs, display_pos_secs, move |v| {
+                if music_enabled {
+                    Message::MusicScrub(v)
+                } else {
+                    Message::MusicTick
+                }
+            })
+            .step(0.5_f32)
+            .style(move |_, status| {
+                let active_rail = if music_enabled { c.accent } else { c.line };
+                let handle_bg = if is_paper { c.surface } else { c.ink };
+                let hovered = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+                slider::Style {
+                    rail: slider::Rail {
+                        backgrounds: (active_rail.into(), c.well.into()),
+                        width: 5.0,
+                        border: Border {
+                            width: 1.0,
+                            color: c.border_subtle,
+                            radius: 3.0.into(),
+                        },
+                    },
+                    handle: slider::Handle {
+                        shape: slider::HandleShape::Circle {
+                            radius: if hovered && music_enabled { 7.0 } else { 6.0 },
+                        },
+                        background: if music_enabled { handle_bg } else { c.raised }.into(),
+                        border_width: 2.0,
+                        border_color: if music_enabled { c.accent } else { c.muted },
+                    },
+                }
+            });
+            if music_enabled {
+                s = s.on_release(Message::MusicSeekCommit);
+            }
+            s
+        };
+
         let sound = column![
             row![
                 column![
@@ -409,6 +498,7 @@ impl App {
                     pick_list(MusicTrack::ALL, Some(self.music.track), Message::MusicTrack)
                         .padding(10)
                         .width(Fill),
+                    column![timeline_header, scrub_slider].spacing(4),
                     row![
                         appearance::kicker("Volume", c),
                         Space::new().width(Fill),
@@ -418,7 +508,7 @@ impl App {
                     ],
                     slider(0..=100, self.music.volume, Message::MusicVolume),
                 ]
-                .spacing(10),
+                .spacing(9),
                 c,
             ),
             appearance::well_box(text(audio_status).size(12).color(c.muted), c),
@@ -503,16 +593,83 @@ impl App {
         let valid = self.fire_values();
         let live_burn = self.live_burn();
         let live_intensity = self.fire.intensity(live_burn);
-        let preview_intensity = if live_intensity > 0.05 {
-            live_intensity
-        } else {
-            0.78
+        const STAGE_META: [(&str, &str, f32); 4] = [
+            ("Embers · 25%", "Embers", 0.25),
+            ("Flames · 50%", "Flames", 0.50),
+            ("Blaze · 75%", "Blaze", 0.75),
+            ("Full fire · 100%", "Full fire", 1.00),
+        ];
+        let preview_stage = self.fire_preview_stage.filter(|&i| i < 4);
+        let preview_intensity = match preview_stage {
+            Some(i) => STAGE_META[i].2,
+            None if live_intensity > 0.05 => live_intensity,
+            None => 0.78,
         };
-        let preview_time = if self.motion { self.elapsed } else { 2.7 };
+        let preview_time = if self.motion {
+            self.elapsed
+        } else {
+            2.7 + preview_stage.map_or(0.0, |i| i as f32 * 0.6)
+        };
         let preview_bg = if self.theme == DesktopTheme::Paper {
             c.raised
         } else {
             c.well
+        };
+        let preview_kicker = match preview_stage {
+            Some(_) if !self.motion => "Previewing stage · static",
+            Some(_) => "Previewing stage",
+            None => "Live burn intensity",
+        };
+        let preview_headline = match preview_stage {
+            Some(i) => {
+                let (_, short_name, pct) = STAGE_META[i];
+                let draft = self.fire_draft[i].trim();
+                if draft.is_empty() {
+                    format!("{short_name} · {:.0}%", pct * 100.0)
+                } else {
+                    format!("{short_name} · {:.0}% ({draft}/m)", pct * 100.0)
+                }
+            }
+            None => format!("{:.0} tok/m · {:.0}%", live_burn, live_intensity * 100.0),
+        };
+        let preview_right: Element<'_, Message> = if preview_stage.is_some() {
+            let live_bg = appearance::mix(c.surface, c.positive, 0.16);
+            let live_border = appearance::mix(c.border_subtle, c.positive, 0.55);
+            button(
+                row![
+                    appearance::status_dot(c.positive, 6.0),
+                    text("↺ Live").size(11).font(appearance::font_semibold()),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 10])
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                button::Style {
+                    background: Some(if hovered { c.raised } else { live_bg }.into()),
+                    text_color: c.ink,
+                    border: Border {
+                        width: 1.0,
+                        color: if hovered { c.positive } else { live_border },
+                        radius: 999.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(Message::FirePreviewStage(None))
+            .into()
+        } else {
+            appearance::pill(
+                if live_intensity > 0.05 {
+                    "Live"
+                } else {
+                    "Idle demo"
+                },
+                c.accent,
+                appearance::mix(c.surface, c.accent, 0.14),
+                appearance::mix(c.border_subtle, c.accent, 0.45),
+            )
         };
         let fire_preview = container(
             stack![
@@ -527,27 +684,14 @@ impl App {
                 container(
                     row![
                         column![
-                            appearance::kicker("Live burn intensity", c),
-                            text(format!(
-                                "{:.0} tok/m · {:.0}%",
-                                live_burn,
-                                live_intensity * 100.0
-                            ))
-                            .size(14)
-                            .font(appearance::font_mono_bold()),
+                            appearance::kicker(preview_kicker, c),
+                            text(preview_headline)
+                                .size(14)
+                                .font(appearance::font_mono_bold()),
                         ]
                         .spacing(2),
                         Space::new().width(Fill),
-                        appearance::pill(
-                            if live_intensity > 0.05 {
-                                "Live"
-                            } else {
-                                "Preview"
-                            },
-                            c.accent,
-                            appearance::mix(c.surface, c.accent, 0.14),
-                            appearance::mix(c.border_subtle, c.accent, 0.45),
-                        ),
+                        preview_right,
                     ]
                     .align_y(Alignment::Center),
                 )
@@ -564,7 +708,11 @@ impl App {
             background: Some(preview_bg.into()),
             border: Border {
                 width: 1.0,
-                color: c.border_subtle,
+                color: if preview_stage.is_some() {
+                    appearance::mix(c.border_subtle, c.accent, 0.55)
+                } else {
+                    c.border_subtle
+                },
                 radius: 9.into(),
             },
             ..Default::default()
@@ -574,30 +722,86 @@ impl App {
             text("Fire stages")
                 .size(20)
                 .font(appearance::font_semibold()),
-            text("Observed tokens/min thresholds · visual only, separate from routing limits.")
-                .size(12)
-                .color(c.muted),
+            text(
+                "Observed tokens/min thresholds · click Preview beside any tier to test its blaze."
+            )
+            .size(12)
+            .color(c.muted),
             fire_preview,
         ]
         .spacing(10);
-        for (i, label) in [
-            "Embers · 25%",
-            "Flames · 50%",
-            "Blaze · 75%",
-            "Full fire · 100%",
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let stage_dots = [c.muted, c.warning, c.accent, c.negative];
+        for (i, (label, _, _)) in STAGE_META.into_iter().enumerate() {
+            let active = preview_stage == Some(i);
+            let active_bg = appearance::mix(c.surface, c.accent, 0.16);
+            let preview_btn = button(if active {
+                Element::from(
+                    row![
+                        appearance::status_dot(c.accent, 6.0),
+                        text("Active").size(11).font(appearance::font_semibold()),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+            } else {
+                Element::from(
+                    text("Preview")
+                        .size(11)
+                        .font(appearance::font_semibold())
+                        .width(Fill)
+                        .align_x(Alignment::Center),
+                )
+            })
+            .padding([6, 10])
+            .width(78)
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                button::Style {
+                    background: Some(
+                        if active {
+                            active_bg
+                        } else if hovered {
+                            c.surface
+                        } else {
+                            c.raised
+                        }
+                        .into(),
+                    ),
+                    text_color: c.ink,
+                    border: Border {
+                        width: if active { 1.5 } else { 1.0 },
+                        color: if active || hovered { c.accent } else { c.line },
+                        radius: 999.into(),
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(Message::FirePreviewStage(if active {
+                None
+            } else {
+                Some(i)
+            }));
+
             fire = fire.push(
                 row![
-                    text(label).size(13).width(Fill),
+                    row![
+                        appearance::status_dot(stage_dots[i], 7.0),
+                        text(label).size(13).font(if active {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        }),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center)
+                    .width(Fill),
                     text_input("tokens/min", &self.fire_draft[i])
                         .on_input(move |v| Message::FireThreshold(i, v))
-                        .padding(8)
-                        .width(142)
+                        .padding([7, 9])
+                        .width(116),
+                    preview_btn,
                 ]
-                .spacing(12)
+                .spacing(8)
                 .align_y(Alignment::Center),
             );
         }
@@ -739,21 +943,29 @@ impl App {
                 ),
                 Space::new().height(Fill),
                 row![
-                    appearance::well_box(
-                        text("https://homestarrunner.com")
-                            .size(12)
-                            .font(Font::MONOSPACE)
-                            .color(c.accent),
-                        c,
-                    ),
                     button(
-                        text("Copy link")
-                            .size(12)
+                        text("Visit homestarrunner.com ↗")
+                            .size(13)
                             .font(appearance::font_semibold())
+                            .width(Fill)
+                            .align_x(Alignment::Center)
                     )
                     .padding([9, 14])
+                    .width(Fill)
                     .style(primary)
-                    .on_press(Message::CopyHomestarUrl),
+                    .on_press(Message::OpenHomestarUrl),
+                    iced::widget::tooltip(
+                        button(
+                            text("Copy")
+                                .size(12)
+                                .font(appearance::font_semibold())
+                        )
+                        .padding([9, 13])
+                        .style(secondary)
+                        .on_press(Message::CopyHomestarUrl),
+                        text("Copy https://homestarrunner.com").size(11),
+                        iced::widget::tooltip::Position::Top,
+                    ),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),

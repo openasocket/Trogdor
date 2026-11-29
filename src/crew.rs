@@ -956,6 +956,10 @@ fn aggregate(
     let mut by_account: BTreeMap<String, Vec<&Sample>> = BTreeMap::new();
     let mut by_provider: BTreeMap<String, Vec<&Sample>> = BTreeMap::new();
     let mut unattributed: BTreeMap<String, Vec<&Sample>> = BTreeMap::new();
+    let mut rollups_by_account: BTreeMap<String, Vec<(i64, &crate::analytics::DailyRollup)>> =
+        BTreeMap::new();
+    let mut rollups_by_provider: BTreeMap<String, Vec<(i64, &crate::analytics::DailyRollup)>> =
+        BTreeMap::new();
     // Each physical log is scanned once; shared history is never multiplied by account count.
     for (h, owners, s) in &scan.samples {
         by_provider.entry(h.clone()).or_default().push(s);
@@ -973,9 +977,28 @@ fn aggregate(
             unattributed.entry(h.clone()).or_default().push(s);
         }
     }
+    for (h, owners, day_bucket, rollup) in &scan.daily_rollups {
+        rollups_by_provider
+            .entry(h.clone())
+            .or_default()
+            .push((*day_bucket, rollup));
+        if owners.len() == 1 && accounts.contains_key(&owners[0]) {
+            rollups_by_account
+                .entry(owners[0].clone())
+                .or_default()
+                .push((*day_bucket, rollup));
+        }
+    }
     for a in accounts.values_mut() {
-        a.metrics =
-            Metrics::from_samples(by_account.get(&a.key).into_iter().flatten().copied(), now);
+        a.metrics = Metrics::from_samples_and_rollups(
+            by_account.get(&a.key).into_iter().flatten().copied(),
+            rollups_by_account
+                .get(&a.key)
+                .into_iter()
+                .flatten()
+                .copied(),
+            now,
+        );
         a.metrics.observed_at = scan.refreshed_at.get(&a.harness).copied().unwrap_or(0);
         if let Some(limits) = scan.limits.get(&a.key)
             && limits.first().is_some_and(|l| {
@@ -1007,15 +1030,18 @@ fn aggregate(
         if count == 0 {
             continue;
         }
-        let mut metrics =
-            Metrics::from_samples(by_provider.get(h).into_iter().flatten().copied(), now);
+        let mut metrics = Metrics::from_samples_and_rollups(
+            by_provider.get(h).into_iter().flatten().copied(),
+            rollups_by_provider.get(h).into_iter().flatten().copied(),
+            now,
+        );
         metrics.observed_at = scan.refreshed_at.get(h).copied().unwrap_or(0);
         let unassigned =
             Metrics::from_samples(unattributed.get(h).into_iter().flatten().copied(), now)
                 .tokens_24h;
         let coverage = if scan.partial.contains(h) {
             "Partial local history"
-        } else if by_provider.contains_key(h) {
+        } else if by_provider.contains_key(h) || rollups_by_provider.contains_key(h) {
             "Local session logs"
         } else {
             "No local activity observed"
@@ -1028,7 +1054,11 @@ fn aggregate(
             coverage: coverage.into(),
         });
     }
-    result.metrics = Metrics::from_samples(scan.samples.iter().map(|(_, _, s)| s), now);
+    result.metrics = Metrics::from_samples_and_rollups(
+        scan.samples.iter().map(|(_, _, s)| s),
+        scan.daily_rollups.iter().map(|(_, _, d, r)| (*d, r)),
+        now,
+    );
     result.metrics.observed_at = result
         .providers
         .iter()
@@ -1070,7 +1100,10 @@ fn read_vendor_export(path: &Path, now: i64) -> Result<VendorExport> {
             .get("observedAtMs")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        ensure!(at > 0 && at <= now + 5000, "Invalid export timestamp.");
+        ensure!(
+            at > 0 && at <= now.saturating_add(5_000),
+            "Invalid export timestamp."
+        );
         let windows = row
             .get("vendorLimits")
             .and_then(|v| v.as_array())

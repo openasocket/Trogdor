@@ -201,6 +201,52 @@ impl fmt::Display for Strategy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkType {
+    General,
+    Coding,
+    DeepReasoning,
+    FastTriage,
+    LocalPrivate,
+    LongContext,
+}
+impl WorkType {
+    pub const ALL: [Self; 6] = [
+        Self::General,
+        Self::Coding,
+        Self::DeepReasoning,
+        Self::FastTriage,
+        Self::LocalPrivate,
+        Self::LongContext,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Coding => "Code",
+            Self::DeepReasoning => "Reasoning",
+            Self::FastTriage => "Fast",
+            Self::LocalPrivate => "Local",
+            Self::LongContext => "Long ctx",
+        }
+    }
+}
+
+/// Extensible routing-policy slot reserved for upcoming Crew work-type intelligence.
+/// Inert in active selection until explicitly activated; serialized only when non-empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkTypeRule {
+    pub work_type: WorkType,
+    #[serde(default)]
+    pub preferred_targets: Vec<String>,
+    #[serde(default)]
+    pub min_context_tokens: Option<u64>,
+    #[serde(default)]
+    pub prefer_local: bool,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Policy {
     /// Approved provider order for managed turns; empty keeps the requested provider.
@@ -215,6 +261,9 @@ pub struct Policy {
     pub stale_after_secs: u64,
     pub strategy: Strategy,
     pub paused: bool,
+    /// Reserved for future Crew work-type routing rules (zero SQLite DDL changes required).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_type_rules: Vec<WorkTypeRule>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -227,6 +276,7 @@ impl Default for Policy {
             stale_after_secs: 180,
             strategy: Strategy::FillThenSwitch,
             paused: false,
+            work_type_rules: vec![],
         }
     }
 }
@@ -305,6 +355,36 @@ impl Policy {
                 valid_pct(*pct) && *pct >= 1.0,
                 "Window limits must be between 1 and 100 percent."
             );
+        }
+        ensure!(
+            self.work_type_rules.len() <= 16,
+            "At most 16 work-type routing rules are supported."
+        );
+        let mut seen_work = std::collections::BTreeSet::new();
+        for rule in &self.work_type_rules {
+            ensure!(
+                seen_work.insert(rule.work_type),
+                "Each work type may appear at most once."
+            );
+            ensure!(
+                rule.preferred_targets.len() <= 8,
+                "At most 8 targets per work-type rule."
+            );
+            ensure!(
+                rule.min_context_tokens
+                    .is_none_or(|n| (512..=4_194_304).contains(&n)),
+                "Work-type minimum context must be between 512 and 4,194,304 tokens."
+            );
+            let mut seen_targets = std::collections::BTreeSet::new();
+            for t in &rule.preferred_targets {
+                ensure!(
+                    !t.trim().is_empty()
+                        && t.len() <= 128
+                        && !t.chars().any(char::is_control)
+                        && seen_targets.insert(t.as_str()),
+                    "Invalid or duplicate work-type target identifier."
+                );
+            }
         }
         Ok(())
     }
@@ -617,5 +697,58 @@ impl Snapshot {
     }
     pub fn burn(&self) -> f64 {
         self.burn_at(self.now_ms).unwrap_or(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_work_type_rules_validate_and_omit_when_empty() {
+        let default_policy = Policy::default();
+        default_policy.validate().unwrap();
+        let json = serde_json::to_string(&default_policy).unwrap();
+        assert!(!json.contains("work_type_rules"));
+
+        let mut dup_target = Policy::default();
+        dup_target.work_type_rules.push(WorkTypeRule {
+            work_type: WorkType::Coding,
+            preferred_targets: vec!["claude:work".into(), "claude:work".into()],
+            min_context_tokens: Some(32_768),
+            prefer_local: false,
+            enabled: false,
+        });
+        assert!(dup_target.validate().is_err());
+
+        let mut blank_target = Policy::default();
+        blank_target.work_type_rules.push(WorkTypeRule {
+            work_type: WorkType::FastTriage,
+            preferred_targets: vec!["   ".into()],
+            min_context_tokens: None,
+            prefer_local: false,
+            enabled: false,
+        });
+        assert!(blank_target.validate().is_err());
+
+        let mut tiny_ctx = Policy::default();
+        tiny_ctx.work_type_rules.push(WorkTypeRule {
+            work_type: WorkType::DeepReasoning,
+            preferred_targets: vec!["codex:work".into()],
+            min_context_tokens: Some(64),
+            prefer_local: false,
+            enabled: false,
+        });
+        assert!(tiny_ctx.validate().is_err());
+
+        let mut valid = Policy::default();
+        valid.work_type_rules.push(WorkTypeRule {
+            work_type: WorkType::LongContext,
+            preferred_targets: vec!["openrouter:anthropic/claude-sonnet-4".into()],
+            min_context_tokens: Some(200_000),
+            prefer_local: false,
+            enabled: false,
+        });
+        valid.validate().unwrap();
     }
 }

@@ -8,6 +8,67 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalStatus {
+    Active,
+    Planned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingSignal {
+    pub label: String,
+    pub detail: String,
+    pub status: SignalStatus,
+}
+
+/// Pure view-model summarizing active routing rules plus planned Crew work-type signals.
+#[derive(Debug, Clone)]
+pub struct ActiveRoutingCriteria {
+    pub crew_owned: bool,
+    pub threshold_pct: f64,
+    pub freshness_gate_secs: u64,
+    pub strategy: Strategy,
+    pub paused: bool,
+    pub failover_chain: Vec<Provider>,
+    pub active_signals: Vec<RoutingSignal>,
+    pub planned_work_types: Vec<WorkType>,
+}
+
+pub fn active_criteria(policy: &Policy, crew_owned: bool) -> ActiveRoutingCriteria {
+    let active_signals = vec![
+        RoutingSignal {
+            label: "Quota %".into(),
+            detail: format!("Switch at {:.0}% window usage", policy.threshold_pct),
+            status: SignalStatus::Active,
+        },
+        RoutingSignal {
+            label: "Freshness".into(),
+            detail: format!("Require reading <= {}s old", policy.stale_after_secs),
+            status: SignalStatus::Active,
+        },
+        RoutingSignal {
+            label: "Strategy".into(),
+            detail: policy.strategy.to_string(),
+            status: SignalStatus::Active,
+        },
+    ];
+    ActiveRoutingCriteria {
+        crew_owned,
+        threshold_pct: policy.threshold_pct,
+        freshness_gate_secs: policy.stale_after_secs,
+        strategy: policy.strategy,
+        paused: policy.paused,
+        failover_chain: policy.provider_order.clone(),
+        active_signals,
+        planned_work_types: vec![
+            WorkType::Coding,
+            WorkType::DeepReasoning,
+            WorkType::FastTriage,
+            WorkType::LongContext,
+        ],
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutePlan {
     pub client: ClientKind,

@@ -160,6 +160,9 @@ struct HandoffManifest {
     context_path: PathBuf,
     created_at_ms: i64,
     expires_at_ms: i64,
+    /// When set, `handoff-exec` launches interactive `ollama run <model>` instead of a CLI harness.
+    #[serde(default)]
+    ollama_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -346,7 +349,31 @@ fn prune_handoffs(dir: &Path, now_ms: i64) {
     }
 }
 
+/// Reject symlinks in `path` or any non-system-alias ancestor component.
+/// On macOS, `/var`, `/tmp`, and `/etc` are OS-managed symlinks into `/private/*`; allow those exact top-level aliases.
+fn reject_symlink_ancestors(path: &Path, label: &str) -> Result<()> {
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        acc.push(comp);
+        if acc.as_os_str() == "/" {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(acc.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&acc) {
+            ensure!(
+                !profiles::is_link(&meta),
+                "{label} must not traverse a symlinked directory."
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_launch_workspace(store: &Store, workspace: &Path) -> Result<PathBuf> {
+    reject_symlink_ancestors(workspace, "Project workspace")?;
     let meta =
         fs::symlink_metadata(workspace).context("Project workspace directory does not exist.")?;
     ensure!(
@@ -361,6 +388,32 @@ fn validate_launch_workspace(store: &Store, workspace: &Path) -> Result<PathBuf>
         canonical.to_str().is_some(),
         "Workspace path must be valid Unicode."
     );
+    ensure!(
+        canonical.parent().is_some(),
+        "Filesystem root cannot be used as a project workspace."
+    );
+    if let Ok(etc_canon) = Path::new("/etc").canonicalize() {
+        ensure!(
+            !canonical.starts_with(&etc_canon),
+            "System configuration directories cannot be used as a workspace."
+        );
+    }
+    if let Some(home) = directories_next::BaseDirs::new()
+        .map(|d| d.home_dir().to_path_buf())
+        .and_then(|h| h.canonicalize().ok())
+    {
+        ensure!(
+            canonical != home,
+            "Home directory root cannot be used directly as a handoff workspace."
+        );
+        for sensitive in [".ssh", ".claude", ".codex", ".gemini", ".gnupg", ".aws"] {
+            let sens = home.join(sensitive);
+            ensure!(
+                !canonical.starts_with(&sens),
+                "Credential directory cannot be used as a handoff workspace."
+            );
+        }
+    }
     let storage = store.root.canonicalize()?;
     ensure!(
         !canonical.starts_with(&storage) && !storage.starts_with(&canonical),
@@ -370,6 +423,7 @@ fn validate_launch_workspace(store: &Store, workspace: &Path) -> Result<PathBuf>
 }
 
 fn validate_env_home(store: &Store, env_home: &Path) -> Result<PathBuf> {
+    reject_symlink_ancestors(env_home, "Destination profile path")?;
     let meta =
         fs::symlink_metadata(env_home).context("Destination profile directory is unavailable.")?;
     ensure!(
@@ -423,6 +477,7 @@ pub fn prepare_handoff(
         context_path: context_path.clone(),
         created_at_ms: now_ms,
         expires_at_ms: now_ms.saturating_add(MANIFEST_TTL_MS),
+        ollama_model: None,
     };
     let manifest_bytes = serde_json::to_vec(&manifest)?;
     profiles::write_private_new(&manifest_path, &manifest_bytes)?;
@@ -435,6 +490,74 @@ pub fn prepare_handoff(
         destination_harness: destination.harness,
         destination_account_key: destination.account_key.clone(),
         destination_label: destination.label.clone(),
+        workspace,
+        created_at_ms: now_ms,
+    })
+}
+
+/// Write private 0600 handoff context & single-use launch manifest for interactive `ollama run <model>`.
+/// Side-effectful: call ONLY after explicit user confirmation.
+pub fn prepare_ollama_handoff(
+    store: &Store,
+    model_id: &str,
+    source_harness: Harness,
+    context_markdown: &str,
+    workspace: &Path,
+    now_ms: i64,
+) -> Result<PreparedHandoff> {
+    store.require_live()?;
+    ensure!(
+        crate::ollama::validate_model_id(model_id),
+        "Invalid Ollama model identifier."
+    );
+    let workspace = validate_launch_workspace(store, workspace)?;
+    let env_home = directories_next::BaseDirs::new()
+        .map(|d| d.home_dir().to_path_buf())
+        .ok_or_else(|| anyhow::anyhow!("Could not locate user home directory."))?;
+    let env_home = validate_env_home(store, &env_home)?;
+
+    let dir = handoffs_dir(store)?;
+    prune_handoffs(&dir, now_ms);
+
+    let token = uuid::Uuid::new_v4().to_string();
+    let context_path = dir.join(format!("{token}.md"));
+    let manifest_path = dir.join(format!("{token}.json"));
+
+    let bounded_md = if context_markdown.len() <= crate::harvest::MAX_HANDOFF_BYTES {
+        context_markdown
+    } else {
+        let mut end = crate::harvest::MAX_HANDOFF_BYTES;
+        while end > 0 && !context_markdown.is_char_boundary(end) {
+            end -= 1;
+        }
+        &context_markdown[..end]
+    };
+    profiles::write_private_new(&context_path, bounded_md.as_bytes())?;
+    let label = format!("Ollama · {model_id}");
+    let manifest = HandoffManifest {
+        token: token.clone(),
+        destination_harness: source_harness,
+        destination_account_key: format!("ollama:{model_id}"),
+        destination_label: clean_inline(&label, 80),
+        source_harness,
+        env_home,
+        workspace: workspace.clone(),
+        context_path: context_path.clone(),
+        created_at_ms: now_ms,
+        expires_at_ms: now_ms.saturating_add(MANIFEST_TTL_MS),
+        ollama_model: Some(model_id.to_string()),
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    profiles::write_private_new(&manifest_path, &manifest_bytes)?;
+
+    Ok(PreparedHandoff {
+        token,
+        context_path,
+        manifest_path,
+        clipboard_text: bounded_md.to_string(),
+        destination_harness: source_harness,
+        destination_account_key: format!("ollama:{model_id}"),
+        destination_label: label,
         workspace,
         created_at_ms: now_ms,
     })
@@ -692,22 +815,69 @@ pub fn exec_handoff_manifest(store: &Store, token: &str) -> Result<()> {
         "Handoff context escaped private storage."
     );
 
-    let exe = profiles::executable_named(manifest.destination_harness.binary_name())?;
-    let mut cmd = build_destination_command(
-        manifest.destination_harness,
-        &env_home_canon,
-        &workspace_canon,
-        &ctx_canon,
-        &exe,
-    )?;
+    let (exe, mut cmd, dest_display) = if let Some(ref model_id) = manifest.ollama_model {
+        ensure!(
+            crate::ollama::validate_model_id(model_id),
+            "Invalid Ollama model in handoff manifest."
+        );
+        let ollama_exe = profiles::executable_named("ollama")?;
+        let mut cmd = Command::new(&ollama_exe);
+        profiles::scrub_environment(&mut cmd);
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (k, _) in std::env::vars_os() {
+            if let Some(s) = k.to_str()
+                && s.to_ascii_uppercase().starts_with("OLLAMA_")
+            {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.env("OLLAMA_HOST", crate::ollama::OLLAMA_LOOPBACK_BASE)
+            .arg("run")
+            .arg(model_id)
+            .current_dir(&workspace_canon);
+        (ollama_exe, cmd, format!("Ollama ({model_id})"))
+    } else {
+        let exe = profiles::executable_named(manifest.destination_harness.binary_name())?;
+        let cmd = build_destination_command(
+            manifest.destination_harness,
+            &env_home_canon,
+            &workspace_canon,
+            &ctx_canon,
+            &exe,
+        )?;
+        (
+            exe,
+            cmd,
+            format!(
+                "{} ({})",
+                manifest.destination_harness.display_name(),
+                clean_inline(&manifest.destination_label, 80)
+            ),
+        )
+    };
 
     eprintln!(
-        "\nTROGDOR HANDOFF · {} -> {} ({})\n  Workspace: {}\n  Context:   {}\n",
+        "\nTROGDOR HANDOFF · {} -> {}\n  Workspace: {}\n  Context:   {}\n{}",
         manifest.source_harness.display_name(),
-        manifest.destination_harness.display_name(),
-        clean_inline(&manifest.destination_label, 80),
+        dest_display,
         clean_inline(&workspace_canon.display().to_string(), 256),
         clean_inline(&ctx_canon.display().to_string(), 256),
+        if manifest.ollama_model.is_some() {
+            "  Tip:       Compacted handoff context was copied to your clipboard — paste to begin.\n"
+        } else {
+            ""
+        }
     );
 
     #[cfg(unix)]
@@ -879,6 +1049,7 @@ mod tests {
             artifacts_included: vec![],
             sentinel_nonce: "0123456789abcdef".into(),
             markdown: "# Handoff\nTest".into(),
+            layers: None,
         };
         let dest = cand(
             "codex:work",
@@ -915,5 +1086,77 @@ mod tests {
         let demo = Store::open(dir.path().join("demo")).unwrap();
         demo.mark_demo().unwrap();
         assert!(prepare_handoff(&demo, &ctx, &dest, &ws, crate::now_ms()).is_err());
+    }
+
+    #[test]
+    fn prepare_ollama_handoff_validates_model_bounds_utf8_and_rejects_symlink_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir(&ws).unwrap();
+
+        // Reject hostile model IDs.
+        assert!(
+            prepare_ollama_handoff(
+                &store,
+                "--malicious",
+                Harness::Claude,
+                "# ctx",
+                &ws,
+                crate::now_ms()
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_ollama_handoff(
+                &store,
+                "a/../../etc/passwd",
+                Harness::Claude,
+                "# ctx",
+                &ws,
+                crate::now_ms()
+            )
+            .is_err()
+        );
+
+        // Multi-byte UTF-8 truncation beyond MAX_HANDOFF_BYTES must never panic and stays bounded.
+        let huge_utf8 = "🔥".repeat((crate::harvest::MAX_HANDOFF_BYTES / 4) + 128);
+        let prepared = prepare_ollama_handoff(
+            &store,
+            "qwen2.5-coder:32b",
+            Harness::Claude,
+            &huge_utf8,
+            &ws,
+            crate::now_ms(),
+        )
+        .unwrap();
+        let written = fs::read(&prepared.context_path).unwrap();
+        assert!(written.len() <= crate::harvest::MAX_HANDOFF_BYTES);
+        assert!(std::str::from_utf8(&written).is_ok());
+        let manifest: HandoffManifest =
+            serde_json::from_slice(&fs::read(&prepared.manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.ollama_model.as_deref(), Some("qwen2.5-coder:32b"));
+        assert_eq!(manifest.destination_account_key, "ollama:qwen2.5-coder:32b");
+
+        // Reject symlinked ancestor workspace.
+        #[cfg(unix)]
+        {
+            let link_parent = dir.path().join("link-parent");
+            std::os::unix::fs::symlink(&ws, &link_parent).unwrap();
+            let child = ws.join("sub");
+            fs::create_dir(&child).unwrap();
+            let through_symlink = link_parent.join("sub");
+            assert!(
+                prepare_ollama_handoff(
+                    &store,
+                    "llama3.2:latest",
+                    Harness::Claude,
+                    "# ctx",
+                    &through_symlink,
+                    crate::now_ms()
+                )
+                .is_err()
+            );
+        }
     }
 }

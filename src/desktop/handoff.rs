@@ -6,7 +6,9 @@ use appearance::{
 };
 use iced::{
     Alignment, Border, Fill, Font, Length,
-    widget::{Space, button, column, container, pick_list, row, scrollable, text},
+    widget::{
+        Space, button, column, combo_box, container, pick_list, row, scrollable, text, text_input,
+    },
 };
 use monitoring::age;
 use std::path::Path;
@@ -14,8 +16,30 @@ use trogdor::{
     handoff::{
         CandidateAccount, LaunchOutcome, LimitAlert, evaluate_alerts, recommend_destination,
     },
-    harvest::{Harness, LiveSession, ProfileSource, discover_sessions, harvest_context},
+    harvest::{
+        CompactedContext, CompactionLevel, Harness, LiveSession, ProfileSource,
+        compact_context_for_window, discover_sessions, estimate_tokens, harvest_context,
+        safe_handoff_budget,
+    },
 };
+
+pub(super) const DEST_OPENROUTER: &str = "provider:openrouter";
+pub(super) const DEST_OLLAMA: &str = "provider:ollama";
+
+fn format_tok_k(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if k >= 100.0 {
+            format!("{k:.0}k")
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        n.to_string()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DestChoice {
@@ -150,11 +174,16 @@ impl App {
     pub(super) fn probe_cli_installs(&self) -> Task<Message> {
         Task::perform(
             async {
-                tokio::task::spawn_blocking(trogdor::handoff::probe_installed_clis)
-                    .await
-                    .unwrap_or([false; 4])
+                tokio::task::spawn_blocking(|| {
+                    (
+                        trogdor::handoff::probe_installed_clis(),
+                        trogdor::ollama::cli_installed(),
+                    )
+                })
+                .await
+                .unwrap_or(([false; 4], false))
             },
-            Message::CliInstalledChecked,
+            |(clis, ollama_ok)| Message::CliInstalledChecked(clis, ollama_ok),
         )
     }
 
@@ -240,12 +269,14 @@ impl App {
 
     pub(super) fn populate_capture_sessions(&mut self) {
         self.cli_installed = trogdor::handoff::probe_installed_clis();
+        self.ollama_cli_installed = trogdor::ollama::cli_installed();
         let sources = self.profile_sources();
         self.live_sessions = discover_sessions(&sources, now_ms());
         self.selected_session_idx = 0;
         if let Some(sess) = self.selected_session().cloned() {
             self.handoff_preview = harvest_context(&sources, &sess, now_ms()).ok();
         }
+        self.refresh_handoff_compaction();
     }
 
     pub(super) fn scan_live_sessions(&mut self) -> Task<Message> {
@@ -320,6 +351,82 @@ impl App {
         (None, false)
     }
 
+    fn selected_openrouter_model(&self) -> Option<&trogdor::openrouter::Model> {
+        if let Some(choice) = &self.handoff_openrouter_model
+            && let Some(m) = self.openrouter.models.iter().find(|m| m.id == choice.id)
+        {
+            return Some(m);
+        }
+        self.openrouter.models.first()
+    }
+
+    fn selected_ollama_model(&self) -> Option<&trogdor::ollama::OllamaModel> {
+        if let Some(id) = &self.handoff_ollama_model
+            && let Some(m) = self.ollama.models.iter().find(|m| &m.id == id)
+        {
+            return Some(m);
+        }
+        self.ollama.models.first()
+    }
+
+    /// Recompute cached smart-compacted context whenever preview, destination, or model changes.
+    /// Keeps `view()` strictly O(1) with zero per-frame 256 KiB compaction work.
+    pub(super) fn refresh_handoff_compaction(&mut self) {
+        let matching_ctx = self.selected_session().and_then(|sess| {
+            self.handoff_preview
+                .as_ref()
+                .filter(|ctx| preview_matches(ctx, sess))
+        });
+        self.handoff_compacted = match (self.selected_handoff_dest.as_deref(), matching_ctx) {
+            (Some(DEST_OPENROUTER), Some(ctx)) => self
+                .selected_openrouter_model()
+                .and_then(|m| m.context)
+                .map(|w| compact_context_for_window(ctx, w)),
+            (Some(DEST_OLLAMA), Some(ctx)) => {
+                let effective_ctx = self
+                    .selected_ollama_model()
+                    .and_then(|m| m.context_length)
+                    .unwrap_or(8_192);
+                Some(compact_context_for_window(ctx, effective_ctx))
+            }
+            _ => None,
+        };
+    }
+
+    /// Returns `(model_label, reported_context_tokens, cached_compacted_result)` when OpenRouter or Ollama is selected.
+    fn model_handoff_plan_cached(
+        &self,
+        has_matching_preview: bool,
+    ) -> Option<(String, Option<u64>, Option<&CompactedContext>)> {
+        let cached = has_matching_preview
+            .then_some(self.handoff_compacted.as_ref())
+            .flatten();
+        match self.selected_handoff_dest.as_deref() {
+            Some(DEST_OPENROUTER) => {
+                let model = self.selected_openrouter_model();
+                let label = model.map_or_else(
+                    || "OpenRouter".into(),
+                    |m| {
+                        if m.name.is_empty() {
+                            m.id.clone()
+                        } else {
+                            m.name.clone()
+                        }
+                    },
+                );
+                let reported_ctx = model.and_then(|m| m.context);
+                Some((label, reported_ctx, reported_ctx.and(cached)))
+            }
+            Some(DEST_OLLAMA) => {
+                let model = self.selected_ollama_model();
+                let label = model.map_or_else(|| "Ollama".into(), |m| m.id.clone());
+                let reported_ctx = model.and_then(|m| m.context_length);
+                Some((label, reported_ctx, cached))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn launch_selected_handoff(&mut self) -> Task<Message> {
         if self.handoff_busy || self.args.demo {
             return Task::none();
@@ -340,6 +447,60 @@ impl App {
             ));
             return Task::none();
         };
+        // Dedicated interactive Terminal launch path for local Ollama models.
+        if self.selected_handoff_dest.as_deref() == Some(DEST_OLLAMA) {
+            let Some(model) = self.selected_ollama_model().cloned() else {
+                self.handoff_status = Some((
+                    false,
+                    "No local Ollama model selected. Start Ollama or copy context instead.".into(),
+                ));
+                return Task::none();
+            };
+            let Some(workspace) = reviewed_context
+                .workspace
+                .clone()
+                .or_else(|| session.workspace.clone())
+            else {
+                self.handoff_status = Some((
+                    false,
+                    "This chat did not record a project folder — use Copy context instead.".into(),
+                ));
+                return Task::none();
+            };
+            let target_ctx = model.context_length.unwrap_or(8_192);
+            let payload = if self.handoff_compact_mode {
+                compact_context_for_window(&reviewed_context, target_ctx).markdown
+            } else {
+                reviewed_context.markdown.clone()
+            };
+            self.handoff_busy = true;
+            self.handoff_status = None;
+            let store = self.store.clone();
+            let epoch = self.mode_epoch;
+            let source_harness = reviewed_context.source_harness;
+            let model_id = model.id;
+            return Task::perform(
+                async move {
+                    let res =
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<LaunchOutcome> {
+                            let prepared = trogdor::handoff::prepare_ollama_handoff(
+                                &store,
+                                &model_id,
+                                source_harness,
+                                &payload,
+                                &workspace,
+                                now_ms(),
+                            )?;
+                            trogdor::handoff::launch_terminal(&store, &prepared)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Ollama launcher stopped.")))
+                        .map_err(|e| e.to_string());
+                    (epoch, res)
+                },
+                |(epoch, res)| Message::HandoffLaunched(epoch, res),
+            );
+        }
         let candidates = self.handoff_candidates();
         let policy = self.effective_policy();
         let now = now_ms();
@@ -407,13 +568,30 @@ impl App {
             .as_ref()
             .filter(|ctx| preview_matches(ctx, &session))
         {
+            if let Some((model_label, _, Some(compacted))) = self.model_handoff_plan_cached(true)
+                && self.handoff_compact_mode
+                && compacted.level != CompactionLevel::None
+            {
+                let bytes = format_kb(compacted.markdown.len());
+                let md = compacted.markdown.clone();
+                let msg = format!(
+                    "Copied smart-compacted context ({} → {} est. tok · {bytes}) for {}.",
+                    format_tok_k(compacted.raw_estimated_tokens),
+                    format_tok_k(compacted.estimated_tokens),
+                    compact(&model_label, 28)
+                );
+                self.handoff_status = Some((true, msg.clone()));
+                self.notice = Some(msg);
+                return iced::clipboard::write(md);
+            }
             let bytes = format_kb(ctx.markdown.len());
-            self.handoff_status = Some((
-                true,
-                format!(
-                    "Copied {bytes} for Desktop app — paste into Claude Desktop, Codex, Antigravity, or Maestro."
-                ),
-            ));
+            let target_hint = match self.selected_handoff_dest.as_deref() {
+                Some(DEST_OPENROUTER) => "OpenRouter",
+                Some(DEST_OLLAMA) => "Ollama",
+                _ => "Claude Desktop, Codex, Antigravity, or Maestro",
+            };
+            self.handoff_status =
+                Some((true, format!("Copied {bytes} — paste into {target_hint}.")));
             self.notice = Some(format!("Handoff context copied ({bytes})."));
             return iced::clipboard::write(ctx.markdown.clone());
         }
@@ -830,14 +1008,57 @@ impl App {
                     .then(a.1.cmp(&b.1))
                     .then(a.2.label.cmp(&b.2.label))
             });
-            let dest_choices: Vec<DestChoice> = ranked.into_iter().map(|(_, _, ch)| ch).collect();
+            let mut dest_choices: Vec<DestChoice> =
+                ranked.into_iter().map(|(_, _, ch)| ch).collect();
 
-            let selected_dest_choice = dest_opt.and_then(|d| {
-                dest_choices
-                    .iter()
-                    .find(|ch| ch.key == d.account_key)
-                    .cloned()
+            // Always offer OpenRouter (cloud model catalog) & Ollama (local zero-cost models).
+            let or_label = if let Some(bal) = self.openrouter.balance() {
+                format!("OpenRouter · ${bal:.2} credit")
+            } else if !self.openrouter.models.is_empty() {
+                format!("OpenRouter · {} models", self.openrouter.models.len())
+            } else {
+                "OpenRouter · Cloud API".into()
+            };
+            dest_choices.push(DestChoice {
+                key: DEST_OPENROUTER.into(),
+                label: or_label,
             });
+            let ollama_label = if self.ollama.running && !self.ollama.models.is_empty() {
+                format!(
+                    "Ollama · Local ({} {})",
+                    self.ollama.models.len(),
+                    if self.ollama.models.len() == 1 {
+                        "model"
+                    } else {
+                        "models"
+                    }
+                )
+            } else if self.ollama.running {
+                "Ollama · Local (no models)".into()
+            } else {
+                "Ollama · Local ($0)".into()
+            };
+            dest_choices.push(DestChoice {
+                key: DEST_OLLAMA.into(),
+                label: ollama_label,
+            });
+
+            let is_openrouter_dest = self.selected_handoff_dest.as_deref() == Some(DEST_OPENROUTER);
+            let is_ollama_dest = self.selected_handoff_dest.as_deref() == Some(DEST_OLLAMA);
+            let is_model_dest = is_openrouter_dest || is_ollama_dest;
+
+            let selected_dest_choice = if let Some(explicit) = &self.selected_handoff_dest {
+                dest_choices.iter().find(|ch| &ch.key == explicit).cloned()
+            } else {
+                dest_opt.and_then(|d| {
+                    dest_choices
+                        .iter()
+                        .find(|ch| ch.key == d.account_key)
+                        .cloned()
+                })
+            };
+
+            let box_height = if is_model_dest { 70 } else { 76 };
 
             let from_box = container(
                 column![
@@ -858,7 +1079,7 @@ impl App {
                 .spacing(4),
             )
             .padding([8, 10])
-            .height(78)
+            .height(box_height)
             .width(Length::FillPortion(10))
             .style(move |_| container::Style {
                 background: Some(c.raised.into()),
@@ -870,19 +1091,51 @@ impl App {
                 ..Default::default()
             });
 
-            let (to_status_line, to_status_col) = match dest_opt {
-                Some(d) if dest_verified => (
-                    format!(
-                        "{:.0}% remaining · Ready",
-                        100.0 - d.peak_used_pct().unwrap_or(0.0)
+            let (to_status_line, to_status_col) = if is_openrouter_dest {
+                if let Some(bal) = self.openrouter.balance() {
+                    (format!("${bal:.2} credit · Cloud API"), c.positive)
+                } else if !self.openrouter.models.is_empty() {
+                    (
+                        format!("{} models · public catalog", self.openrouter.models.len()),
+                        c.accent,
+                    )
+                } else {
+                    ("OpenRouter catalog not loaded".into(), c.warning)
+                }
+            } else if is_ollama_dest {
+                if self.ollama.running && !self.ollama.models.is_empty() {
+                    (
+                        format!(
+                            "Local · {} model{}",
+                            self.ollama.models.len(),
+                            if self.ollama.models.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ),
+                        c.positive,
+                    )
+                } else if self.ollama_polling {
+                    ("Checking 127.0.0.1:11434…".into(), c.muted)
+                } else {
+                    ("Ollama offline on 127.0.0.1:11434".into(), c.warning)
+                }
+            } else {
+                match dest_opt {
+                    Some(d) if dest_verified => (
+                        format!(
+                            "{:.0}% remaining · Ready",
+                            100.0 - d.peak_used_pct().unwrap_or(0.0)
+                        ),
+                        c.positive,
                     ),
-                    c.positive,
-                ),
-                Some(_) => ("Manual choice · quota unconfirmed".into(), c.muted),
-                None => ("No verified ready account".into(), c.negative),
+                    Some(_) => ("Manual choice · quota unconfirmed".into(), c.muted),
+                    None => ("No verified ready account".into(), c.negative),
+                }
             };
 
-            let to_selector: Element<'_, Message> = if dest_choices.len() > 1 {
+            let to_selector: Element<'_, Message> = if !dest_choices.is_empty() {
                 pick_list(
                     dest_choices,
                     selected_dest_choice,
@@ -893,11 +1146,6 @@ impl App {
                 .text_size(12)
                 .width(Fill)
                 .into()
-            } else if let Some(d) = dest_opt {
-                text(format_account_display(d.harness, &d.label, 22))
-                    .size(13)
-                    .color(c.ink)
-                    .into()
             } else {
                 text("No ready target").size(13).color(c.negative).into()
             };
@@ -915,7 +1163,7 @@ impl App {
                 .spacing(4),
             )
             .padding([8, 10])
-            .height(78)
+            .height(box_height)
             .width(Length::FillPortion(12))
             .style(move |_| container::Style {
                 background: Some(c.raised.into()),
@@ -944,18 +1192,241 @@ impl App {
                 .handoff_preview
                 .as_ref()
                 .filter(|ctx| preview_matches(ctx, sess));
+            let model_plan = self.model_handoff_plan_cached(matching_preview.is_some());
+
+            // Progressive-disclosure Model Picker + Context Fit Meter when OpenRouter or Ollama is selected.
+            if is_model_dest {
+                let (ctx_pill_label, reported_ctx, compacted_opt) = match &model_plan {
+                    Some((_, ctx_len, comp)) => (
+                        match ctx_len {
+                            Some(n) => format!("{} ctx", format_tok_k(*n)),
+                            None if is_ollama_dest => "8.2k default".into(),
+                            None => "ctx unreported".into(),
+                        },
+                        *ctx_len,
+                        *comp,
+                    ),
+                    None => (
+                        if is_ollama_dest {
+                            "8.2k default".into()
+                        } else {
+                            "ctx unreported".into()
+                        },
+                        None,
+                        None,
+                    ),
+                };
+
+                let model_picker: Element<'_, Message> = if is_openrouter_dest {
+                    if self.openrouter.models.is_empty() {
+                        text("Link OpenRouter in Accounts or Refresh to load models.")
+                            .size(11)
+                            .color(c.muted)
+                            .width(Fill)
+                            .into()
+                    } else {
+                        let sel = self
+                            .handoff_openrouter_model
+                            .as_ref()
+                            .or_else(|| self.openrouter_models.options.options().first());
+                        combo_box(
+                            &self.openrouter_models.options,
+                            "Search OpenRouter model…",
+                            sel,
+                            Message::SelectHandoffOpenRouterModel,
+                        )
+                        .icon(text_input::Icon {
+                            font: Font::DEFAULT,
+                            code_point: '▾',
+                            size: Some(13.into()),
+                            spacing: 6.,
+                            side: text_input::Side::Right,
+                        })
+                        .size(12)
+                        .padding([5, 8])
+                        .width(Fill)
+                        .menu_height(180)
+                        .into()
+                    }
+                } else if self.ollama.models.is_empty() {
+                    text(
+                        self.ollama
+                            .notice
+                            .as_deref()
+                            .unwrap_or("Start local Ollama (`ollama serve`) and click Rescan."),
+                    )
+                    .size(11)
+                    .color(c.muted)
+                    .width(Fill)
+                    .into()
+                } else {
+                    let ids: Vec<String> =
+                        self.ollama.models.iter().map(|m| m.id.clone()).collect();
+                    let sel = self
+                        .handoff_ollama_model
+                        .clone()
+                        .or_else(|| ids.first().cloned());
+                    pick_list(ids, sel, Message::SelectHandoffOllamaModel)
+                        .placeholder("Choose Ollama model…")
+                        .padding([5, 8])
+                        .text_size(12)
+                        .width(Fill)
+                        .into()
+                };
+
+                let raw_tok = matching_preview.map_or(0, |ctx| estimate_tokens(&ctx.markdown));
+                let target_ctx = reported_ctx.or(if is_ollama_dest { Some(8_192) } else { None });
+                let (fit_text, fit_col, bar_ratio, bar_known) = match (target_ctx, compacted_opt) {
+                    (Some(ctx_len), Some(comp)) => {
+                        let safe = safe_handoff_budget(ctx_len);
+                        let ctx_k = format_tok_k(ctx_len);
+                        let raw_k = format_tok_k(comp.raw_estimated_tokens);
+                        let comp_k = format_tok_k(comp.estimated_tokens);
+                        if comp.level == CompactionLevel::None {
+                            let ratio =
+                                (comp.raw_estimated_tokens as f32 / ctx_len as f32).clamp(0.0, 1.0);
+                            if comp.raw_estimated_tokens <= safe {
+                                (
+                                    format!("Fits · ~{raw_k} / {ctx_k} ctx"),
+                                    c.positive,
+                                    ratio,
+                                    true,
+                                )
+                            } else {
+                                (
+                                    format!("Tight · ~{raw_k} / {ctx_k} ctx"),
+                                    c.warning,
+                                    ratio,
+                                    true,
+                                )
+                            }
+                        } else if self.handoff_compact_mode {
+                            let ratio =
+                                (comp.estimated_tokens as f32 / ctx_len as f32).clamp(0.0, 1.0);
+                            if comp.estimated_tokens <= safe.saturating_add(128) {
+                                (
+                                    format!("Smart-compact · {raw_k} → {comp_k} / {ctx_k} ctx"),
+                                    c.warning,
+                                    ratio,
+                                    true,
+                                )
+                            } else {
+                                (
+                                    format!("Tight compact · {raw_k} → {comp_k} / {ctx_k} ctx"),
+                                    c.negative,
+                                    ratio,
+                                    true,
+                                )
+                            }
+                        } else {
+                            (
+                                format!(
+                                    "Over budget · ~{raw_k} / {ctx_k} ctx (Compact recommended)"
+                                ),
+                                c.negative,
+                                1.0,
+                                true,
+                            )
+                        }
+                    }
+                    (Some(ctx_len), None) => (
+                        format!(
+                            "~{} tok · {} ctx",
+                            format_tok_k(raw_tok),
+                            format_tok_k(ctx_len)
+                        ),
+                        c.muted,
+                        (raw_tok as f32 / ctx_len as f32).clamp(0.0, 1.0),
+                        true,
+                    ),
+                    (None, _) => (
+                        format!("~{} est. tok · model ctx unreported", format_tok_k(raw_tok)),
+                        c.muted,
+                        0.0,
+                        false,
+                    ),
+                };
+
+                let can_compact = target_ctx.is_some();
+                let effective_compact = can_compact && self.handoff_compact_mode;
+                let mode_toggle = appearance::segmented_track(
+                    row![
+                        button(text("Full").size(10).font(if !effective_compact {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        }))
+                        .padding([2, 7])
+                        .style(appearance::segment_button(!effective_compact))
+                        .on_press(Message::HandoffCompactMode(false)),
+                        button(text("Compact").size(10).font(if effective_compact {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        }))
+                        .padding([2, 7])
+                        .style(appearance::segment_button(effective_compact))
+                        .on_press_maybe(can_compact.then_some(Message::HandoffCompactMode(true))),
+                    ]
+                    .spacing(2),
+                    c,
+                );
+
+                let model_card = appearance::sub_card(
+                    column![
+                        row![
+                            container(appearance::kicker("Model", c)).width(44),
+                            model_picker,
+                            appearance::pill(ctx_pill_label, c.ink, c.well, c.border_subtle),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        row![
+                            appearance::status_dot(fit_col, 6.0),
+                            text(fit_text)
+                                .size(11)
+                                .font(appearance::font_semibold())
+                                .color(fit_col)
+                                .width(Fill),
+                            mode_toggle,
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        charts::rank_bar(bar_ratio, fit_col, bar_known, 5.0, c),
+                    ]
+                    .spacing(6),
+                    c,
+                )
+                .padding([8, 10]);
+                right_col = right_col.push(model_card);
+            }
+
+            let active_compacted = model_plan
+                .as_ref()
+                .and_then(|(_, _, comp)| *comp)
+                .filter(|comp| self.handoff_compact_mode && comp.level != CompactionLevel::None);
+
             let (ctx_headline, ctx_chips) = match matching_preview {
                 Some(ctx) => {
-                    let headline = format!(
-                        "Full context · {} {} · {}",
-                        ctx.included_turns,
-                        if ctx.included_turns == 1 {
-                            "turn"
-                        } else {
-                            "turns"
-                        },
-                        format_kb(ctx.markdown.len())
-                    );
+                    let headline = if let Some(comp) = active_compacted {
+                        format!(
+                            "Compacted context · {} verbatim + {} digest · {}",
+                            comp.verbatim_turns,
+                            comp.compressed_turns,
+                            format_kb(comp.markdown.len())
+                        )
+                    } else {
+                        format!(
+                            "Full context · {} {} · {}",
+                            ctx.included_turns,
+                            if ctx.included_turns == 1 {
+                                "turn"
+                            } else {
+                                "turns"
+                            },
+                            format_kb(ctx.markdown.len())
+                        )
+                    };
                     let mut layers = Vec::new();
                     if ctx.has_checkpoint {
                         layers.push("Checkpoint".to_string());
@@ -1008,17 +1479,29 @@ impl App {
             let ws_full = effective_ws
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "Project folder not recorded in chat log".into());
-            let cross_note = match dest_opt {
-                Some(d) if d.harness != sess.harness => format!(
-                    "Folder: {} · Switches {} → {} · Original stays untouched",
-                    compact(&sess.project_name, 16),
-                    sess.harness.display_name(),
-                    d.harness.display_name()
-                ),
-                _ => format!(
-                    "Folder: {} · Original chat stays untouched",
-                    compact(&sess.project_name, 20)
-                ),
+            let cross_note = if is_openrouter_dest {
+                format!(
+                    "Folder: {} · OpenRouter handoff · Zero background API calls",
+                    compact(&sess.project_name, 16)
+                )
+            } else if is_ollama_dest {
+                format!(
+                    "Folder: {} · Local Ollama · Original chat stays untouched",
+                    compact(&sess.project_name, 16)
+                )
+            } else {
+                match dest_opt {
+                    Some(d) if d.harness != sess.harness => format!(
+                        "Folder: {} · Switches {} → {} · Original stays untouched",
+                        compact(&sess.project_name, 16),
+                        sess.harness.display_name(),
+                        d.harness.display_name()
+                    ),
+                    _ => format!(
+                        "Folder: {} · Original chat stays untouched",
+                        compact(&sess.project_name, 20)
+                    ),
+                }
             };
 
             let mut chip_row = row![].spacing(6).align_y(Alignment::Center);
@@ -1063,9 +1546,10 @@ impl App {
             .spacing(6);
 
             if self.handoff_preview_expanded {
-                let preview_text = matching_preview
-                    .map(|p| p.markdown.as_str())
-                    .unwrap_or("Loading chat context preview…");
+                let preview_text: String = active_compacted
+                    .map(|p| p.markdown.clone())
+                    .or_else(|| matching_preview.map(|p| p.markdown.clone()))
+                    .unwrap_or_else(|| "Loading chat context preview…".into());
                 ctx_card_col = ctx_card_col.push(
                     scrollable(
                         container(text(preview_text).size(11).font(Font::MONOSPACE))
@@ -1073,7 +1557,7 @@ impl App {
                     )
                     .height(Fill),
                 );
-            } else {
+            } else if !is_model_dest {
                 // Ground the collapsed card with a recessed well showing the latest user goal.
                 ctx_card_col = ctx_card_col.push(appearance::well_box(
                     column![
@@ -1097,7 +1581,7 @@ impl App {
                     background: Some(c.raised.into()),
                     border: Border {
                         width: 1.,
-                        color: c.line,
+                        color: c.border_subtle,
                         radius: 8.into(),
                     },
                     ..Default::default()
@@ -1133,43 +1617,76 @@ impl App {
             }
 
             // Primary & secondary action stack directly below context card (tight Gestalt proximity).
+            let ollama_cli_ok = is_ollama_dest
+                && self.selected_ollama_model().is_some()
+                && self.ollama_cli_installed;
             let can_launch = !self.handoff_busy
                 && !self.args.demo
                 && matching_preview.is_some()
-                && dest_opt.is_some_and(|d| d.cli_installed)
-                && effective_ws.is_some();
+                && effective_ws.is_some()
+                && if is_ollama_dest {
+                    ollama_cli_ok
+                } else if is_openrouter_dest {
+                    false
+                } else {
+                    dest_opt.is_some_and(|d| d.cli_installed)
+                };
+
+            let copy_label = if active_compacted.is_some() {
+                if is_openrouter_dest {
+                    "Copy smart-compacted context for OpenRouter"
+                } else if is_ollama_dest {
+                    "Copy smart-compacted context for Ollama"
+                } else {
+                    "Copy smart-compacted context"
+                }
+            } else if is_openrouter_dest {
+                "Copy context for OpenRouter"
+            } else if is_ollama_dest {
+                "Copy context for Ollama"
+            } else {
+                "Copy context for Desktop app"
+            };
 
             if can_launch {
+                let launch_label = if self.handoff_busy {
+                    "Launching Terminal…".to_string()
+                } else if is_ollama_dest {
+                    format!(
+                        "Launch `ollama run {}` in Terminal",
+                        compact(
+                            self.selected_ollama_model()
+                                .map_or("model", |m| m.id.as_str()),
+                            24
+                        )
+                    )
+                } else {
+                    "Launch & continue in Terminal".to_string()
+                };
                 right_col = right_col
                     .push(
-                        button(
-                            text(if self.handoff_busy {
-                                "Launching Terminal…"
-                            } else {
-                                "Launch & continue in Terminal"
-                            })
+                        button(text(launch_label).width(Fill).align_x(Alignment::Center))
+                            .padding([10, 14])
                             .width(Fill)
-                            .align_x(Alignment::Center),
-                        )
-                        .padding([11, 14])
-                        .width(Fill)
-                        .style(primary)
-                        .on_press(Message::LaunchHandoff),
+                            .style(primary)
+                            .on_press(Message::LaunchHandoff),
                     )
                     .push(
-                        button(
-                            text("Copy context for Desktop app")
-                                .width(Fill)
-                                .align_x(Alignment::Center),
-                        )
-                        .padding([9, 14])
-                        .width(Fill)
-                        .style(secondary)
-                        .on_press_maybe((!self.handoff_busy).then_some(Message::CopyHandoff)),
+                        button(text(copy_label).width(Fill).align_x(Alignment::Center))
+                            .padding([8, 14])
+                            .width(Fill)
+                            .style(secondary)
+                            .on_press_maybe((!self.handoff_busy).then_some(Message::CopyHandoff)),
                     );
             } else {
                 // Explain cleanly why Terminal launch isn't available and promote Copy to Primary.
-                let reason = if dest_opt.is_none() {
+                let reason = if is_openrouter_dest {
+                    "OpenRouter stays strictly read-only — copy the context above to continue with your chosen model."
+                } else if is_ollama_dest && self.selected_ollama_model().is_none() {
+                    "Start local Ollama (`ollama serve`) and click Rescan, or copy context to paste manually."
+                } else if is_ollama_dest && !ollama_cli_ok {
+                    "Ollama CLI isn't on PATH — copy the context to paste into your local Ollama client."
+                } else if dest_opt.is_none() {
                     "No other account has verified capacity right now — copy the context to paste anywhere."
                 } else if effective_ws.is_none() {
                     "This chat didn't record a project folder — copy the context to continue in a desktop app."
@@ -1181,15 +1698,11 @@ impl App {
                 right_col = right_col
                     .push(text(reason).size(11).color(c.muted))
                     .push(
-                        button(
-                            text("Copy context for Desktop app")
-                                .width(Fill)
-                                .align_x(Alignment::Center),
-                        )
-                        .padding([11, 14])
-                        .width(Fill)
-                        .style(primary)
-                        .on_press_maybe((!self.handoff_busy).then_some(Message::CopyHandoff)),
+                        button(text(copy_label).width(Fill).align_x(Alignment::Center))
+                            .padding([10, 14])
+                            .width(Fill)
+                            .style(primary)
+                            .on_press_maybe((!self.handoff_busy).then_some(Message::CopyHandoff)),
                     )
                     .push(
                         button(
@@ -1197,7 +1710,7 @@ impl App {
                                 .width(Fill)
                                 .align_x(Alignment::Center),
                         )
-                        .padding([9, 14])
+                        .padding([8, 14])
                         .width(Fill)
                         .style(secondary)
                         .on_press(Message::Navigate(Page::Accounts)),

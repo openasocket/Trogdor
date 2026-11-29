@@ -8,6 +8,75 @@ use iced::{
     },
 };
 
+pub(super) fn routing_signals_well<'a>(
+    criteria: &trogdor::routing::ActiveRoutingCriteria,
+    c: Colors,
+) -> Element<'a, Message> {
+    let mut active_row = row![appearance::kicker("Signals", c)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    for sig in &criteria.active_signals {
+        let chip = appearance::pill(
+            sig.label.clone(),
+            c.positive,
+            appearance::mix(c.surface, c.positive, 0.14),
+            appearance::mix(c.border_subtle, c.positive, 0.42),
+        );
+        active_row = active_row.push(iced::widget::tooltip(
+            chip,
+            text(sig.detail.clone()).size(11),
+            iced::widget::tooltip::Position::Top,
+        ));
+    }
+    active_row = active_row
+        .push(Space::new().width(Fill))
+        .push(text("Fail-closed").size(10).color(c.muted));
+
+    let mut work_row = row![appearance::kicker("Type of work", c)]
+        .spacing(5)
+        .align_y(Alignment::Center);
+    for wt in &criteria.planned_work_types {
+        let chip = appearance::pill(wt.label(), c.muted, c.surface, c.border_subtle);
+        work_row = work_row.push(iced::widget::tooltip(
+            chip,
+            text("Task-type routing criteria arrives with upcoming Crew intelligence.").size(11),
+            iced::widget::tooltip::Position::Top,
+        ));
+    }
+    work_row = work_row
+        .push(Space::new().width(Fill))
+        .push(appearance::pill(
+            "Coming with Crew",
+            c.accent,
+            appearance::mix(c.surface, c.accent, 0.12),
+            appearance::mix(c.border_subtle, c.accent, 0.38),
+        ));
+
+    appearance::well_box(column![active_row, work_row].spacing(6), c)
+        .padding([7, 10])
+        .into()
+}
+
+pub(super) fn handoff_safeguard_strip<'a>(
+    threshold_pct: Option<f64>,
+    c: Colors,
+) -> Element<'a, Message> {
+    let thresh = threshold_pct.map_or("Quota gate".into(), |t| format!("Trigger ≥ {t:.0}%"));
+    appearance::well_box(
+        row![
+            appearance::kicker("Handoff criteria", c),
+            appearance::status_pill(thresh, c.warning, c),
+            appearance::status_pill("Context fenced & redacted", c.positive, c),
+            appearance::status_pill("No auto-replay", c.accent, c),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+        c,
+    )
+    .padding([6, 10])
+    .into()
+}
+
 impl App {
     pub fn view(&self) -> Element<'_, Message> {
         if self.routing_mode() == RoutingMode::Crew {
@@ -486,20 +555,20 @@ impl App {
                         Some(self.window.clone()),
                         Message::Window
                     )
-                    .padding(11)
+                    .padding(9)
                     .width(Fill)
                 ]
-                .spacing(6),
+                .spacing(5),
                 column![
                     appearance::kicker("Switch at % used", c),
                     text_input("1–100", &self.threshold)
                         .on_input(Message::Threshold)
-                        .padding(11)
+                        .padding(9)
                 ]
-                .width(148)
-                .spacing(6)
+                .width(142)
+                .spacing(5)
             ]
-            .spacing(14),
+            .spacing(12),
             column![
                 appearance::kicker("Account selection strategy", c),
                 pick_list(
@@ -511,19 +580,139 @@ impl App {
                     Some(self.strategy),
                     Message::Strategy
                 )
-                .padding(11)
+                .padding(9)
                 .width(Fill)
             ]
-            .spacing(6),
-            appearance::well_box(
-                column![
-                    appearance::kicker("Active rule preview", c),
-                    text(preview_summary).size(13).color(c.ink),
-                ]
-                .spacing(4),
-                c,
-            )
-            .padding([10, 12]),
+            .spacing(5),
+            {
+                let mut preview_policy = s.policy.clone();
+                if let Some(pct) = parsed_threshold {
+                    preview_policy.threshold_pct = pct;
+                }
+                preview_policy.strategy = self.strategy;
+                let criteria = trogdor::routing::active_criteria(&preview_policy, false);
+
+                let gauge_bar: Element<'_, Message> = if let Some(t) = parsed_threshold {
+                    let safe_p = (t.round() as u16).clamp(1, 99);
+                    let over_p = 100u16.saturating_sub(safe_p).max(1);
+                    let safe_bg = appearance::mix(c.surface, c.positive, 0.28);
+                    let over_bg = appearance::mix(c.surface, c.negative, 0.26);
+                    container(
+                        row![
+                            container(Space::new().height(10))
+                                .width(iced::Length::FillPortion(safe_p))
+                                .height(10)
+                                .style(move |_| container::Style {
+                                    background: Some(safe_bg.into()),
+                                    ..Default::default()
+                                }),
+                            container(Space::new().width(3).height(10))
+                                .width(3)
+                                .height(10)
+                                .style(move |_| container::Style {
+                                    background: Some(c.accent.into()),
+                                    ..Default::default()
+                                }),
+                            container(Space::new().height(10))
+                                .width(iced::Length::FillPortion(over_p))
+                                .height(10)
+                                .style(move |_| container::Style {
+                                    background: Some(over_bg.into()),
+                                    ..Default::default()
+                                }),
+                        ]
+                        .width(Fill)
+                        .height(10),
+                    )
+                    .clip(true)
+                    .width(Fill)
+                    .height(10)
+                    .style(move |_| container::Style {
+                        background: Some(c.well.into()),
+                        border: iced::Border {
+                            width: 1.0,
+                            color: c.border_subtle,
+                            radius: 4.into(),
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+                } else {
+                    charts::dashed_track(10., c)
+                };
+
+                let mut chain_row = row![].spacing(5).align_y(Alignment::Center);
+                if s.policy.provider_order.is_empty() {
+                    chain_row = chain_row.push(appearance::pill(
+                        "Within provider only",
+                        c.muted,
+                        c.surface,
+                        c.border_subtle,
+                    ));
+                } else {
+                    for (idx, p) in s.policy.provider_order.iter().take(4).enumerate() {
+                        let has_ready = s
+                            .accounts
+                            .iter()
+                            .any(|a| a.account.provider == *p && a.readiness == Readiness::Ready);
+                        let has_any = s.accounts.iter().any(|a| a.account.provider == *p);
+                        let dot_col = if has_ready {
+                            c.positive
+                        } else if has_any {
+                            c.warning
+                        } else {
+                            c.muted
+                        };
+                        if idx > 0 {
+                            chain_row = chain_row.push(text("→").size(11).color(c.muted));
+                        }
+                        chain_row = chain_row.push(appearance::status_pill(
+                            format!("{}. {}", idx + 1, appearance::provider_name(&p.to_string())),
+                            dot_col,
+                            c,
+                        ));
+                    }
+                }
+                chain_row = chain_row
+                    .push(Space::new().width(Fill))
+                    .push(appearance::pill(
+                        self.strategy.to_string(),
+                        c.ink,
+                        c.surface,
+                        c.line,
+                    ));
+
+                appearance::sub_card(
+                    column![
+                        row![
+                            appearance::kicker("Trigger threshold & flow", c),
+                            Space::new().width(Fill),
+                            text(format!(
+                                "{} · switch at {}%",
+                                self.window,
+                                parsed_threshold.map_or("—".into(), |t| format!("{t:.0}"))
+                            ))
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(c.accent),
+                        ]
+                        .align_y(Alignment::Center),
+                        gauge_bar,
+                        row![
+                            text("0%").size(10).font(Font::MONOSPACE).color(c.muted),
+                            Space::new().width(Fill),
+                            text(preview_summary).size(10).color(c.muted),
+                            Space::new().width(Fill),
+                            text("100%").size(10).font(Font::MONOSPACE).color(c.muted),
+                        ],
+                        chain_row,
+                        routing_signals_well(&criteria, c),
+                    ]
+                    .spacing(6),
+                    c,
+                )
+                .padding([9, 11])
+            },
             Space::new().height(Fill),
             row![
                 button(
@@ -531,11 +720,11 @@ impl App {
                         .size(13)
                         .font(appearance::font_semibold())
                 )
-                .padding([10, 14])
+                .padding([9, 14])
                 .style(primary)
                 .on_press_maybe((!self.busy && valid).then_some(Message::Save)),
                 button("Reset")
-                    .padding([10, 14])
+                    .padding([9, 14])
                     .style(secondary)
                     .on_press_maybe(
                         (!self.busy && self.policy_edited).then_some(Message::ResetRouting)
@@ -545,13 +734,13 @@ impl App {
                 } else {
                     "Pause routing"
                 })
-                .padding([10, 14])
+                .padding([9, 14])
                 .style(secondary)
                 .on_press_maybe((!self.busy).then_some(Message::Pause))
             ]
             .spacing(10)
         ]
-        .spacing(14);
+        .spacing(10);
         let controls = if valid {
             controls
         } else {
@@ -715,8 +904,9 @@ impl App {
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
+                handoff_safeguard_strip(Some(s.policy.threshold_pct), c),
             ]
-            .spacing(12);
+            .spacing(10);
             for h in &s.handoffs[range] {
                 let route = format!(
                     "{} · {} → {} · {}",
@@ -727,25 +917,62 @@ impl App {
                 } else {
                     c.positive
                 };
+                let cross = h.from_provider != h.to_provider;
+                let payload_ratio = (h.context_bytes as f32 / 65_536.0).clamp(0.06, 1.0);
+                let payload_kb = if h.context_bytes < 1024 {
+                    format!("{} B", h.context_bytes)
+                } else {
+                    format!("{:.1} KB", h.context_bytes as f64 / 1024.0)
+                };
                 body = body.push(
                     appearance::rail_card(
                         row![
                             column![
                                 row![
-                                    hint(compact(&route, 76), route, c),
+                                    hint(compact(&route, 72), route, c),
                                     appearance::status_pill(h.status.to_string(), status_col, c),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
-                                text(format!(
-                                    "{} · {} prior turns · {} bytes of context",
-                                    compact(&h.conversation, 36),
-                                    h.completed_turns,
-                                    h.context_bytes
-                                ))
-                                .size(12)
-                                .font(Font::MONOSPACE)
-                                .color(c.muted),
+                                row![
+                                    appearance::pill(
+                                        if cross {
+                                            "Cross-provider"
+                                        } else {
+                                            "Same-provider"
+                                        },
+                                        if cross { c.warning } else { c.accent },
+                                        appearance::mix(
+                                            c.surface,
+                                            if cross { c.warning } else { c.accent },
+                                            0.14
+                                        ),
+                                        appearance::mix(
+                                            c.border_subtle,
+                                            if cross { c.warning } else { c.accent },
+                                            0.42
+                                        ),
+                                    ),
+                                    container(charts::rank_bar(
+                                        payload_ratio,
+                                        c.accent,
+                                        true,
+                                        5.,
+                                        c
+                                    ))
+                                    .width(56),
+                                    text(payload_kb).size(11).font(Font::MONOSPACE).color(c.ink),
+                                    text(format!(
+                                        "{} turns · {}",
+                                        h.completed_turns,
+                                        compact(&h.conversation, 28)
+                                    ))
+                                    .size(11)
+                                    .font(Font::MONOSPACE)
+                                    .color(c.muted),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
                             ]
                             .spacing(5)
                             .width(Fill),
@@ -766,7 +993,7 @@ impl App {
                         status_col,
                         c,
                     )
-                    .height(72),
+                    .height(74),
                 );
             }
             if s.handoffs.is_empty() {

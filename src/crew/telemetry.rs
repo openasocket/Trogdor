@@ -135,9 +135,75 @@ impl Observation {
 
     fn metrics(&self) -> Metrics {
         let a = &self.five_hour_analysis;
+        let comp = Tokens {
+            input: a.input,
+            output: a.output,
+            cache_read: a.cache_read,
+            cache_write: a.cache_write,
+            reasoning: a.reasoning,
+        };
+        let models: Vec<ModelUsage> = a
+            .models
+            .iter()
+            .map(|m| ModelUsage {
+                model: safe_text(&m.model, 160),
+                ..m.clone()
+            })
+            .collect();
+        let mut daily_365 = vec![0u64; crate::analytics::MAX_HISTORY_DAYS];
+        let off = daily_365.len().saturating_sub(self.daily_burn_7d.len());
+        for (dst, src) in daily_365[off..].iter_mut().zip(&self.daily_burn_7d) {
+            *dst = *src;
+        }
+        let earliest_from_7d = self
+            .daily_burn_7d
+            .iter()
+            .enumerate()
+            .find(|(_, v)| **v > 0)
+            .map(|(i, _)| {
+                let days_ago = self.daily_burn_7d.len().saturating_sub(1 + i) as i64;
+                self.observed_at_ms
+                    .saturating_sub(days_ago.saturating_mul(crate::analytics::DAY))
+            })
+            .or(self.last_activity_at_ms);
+        let h1 = crate::analytics::WindowSummary {
+            tokens: self.tokens_1h,
+            previous_tokens: Some(self.tokens_prev_1h),
+            composition: comp.clone(),
+            estimated_api_usd: a.estimated_api_usd,
+            cache_savings_usd: a.cache_savings_usd,
+            turns: a.turns as u64,
+            sessions: a.sessions,
+            top_models: models.clone(),
+            ..Default::default()
+        };
+        let h24 = crate::analytics::WindowSummary {
+            tokens: self.tokens_24h,
+            previous_tokens: Some(self.tokens_prev_24h),
+            composition: comp.clone(),
+            estimated_api_usd: a.estimated_api_usd,
+            cache_savings_usd: a.cache_savings_usd,
+            turns: a.turns as u64,
+            sessions: a.sessions,
+            top_models: models.clone(),
+            ..Default::default()
+        };
+        let d7 = crate::analytics::WindowSummary {
+            tokens: self.tokens_7d,
+            previous_tokens: None,
+            composition: comp.clone(),
+            estimated_api_usd: self.est_api_value_7d_usd,
+            cache_savings_usd: a.cache_savings_usd,
+            turns: a.turns as u64,
+            sessions: a.sessions,
+            top_models: models.clone(),
+            ..Default::default()
+        };
         Metrics {
             observed_at: self.observed_at_ms,
             from_crew: true,
+            max_horizon_days: 7,
+            earliest_activity: earliest_from_7d,
             tokens_1m: self.tokens_1m,
             previous_1m: self.tokens_prev_1m,
             tokens_1h: self.tokens_1h,
@@ -147,31 +213,27 @@ impl Observation {
             tokens_24h: self.tokens_24h,
             previous_24h: self.tokens_prev_24h,
             tokens_7d: self.tokens_7d,
-            composition_5h: Tokens {
-                input: a.input,
-                output: a.output,
-                cache_read: a.cache_read,
-                cache_write: a.cache_write,
-                reasoning: a.reasoning,
-            },
+            composition_5h: comp,
             velocity: self.burn_velocity_tokens_per_min,
             tokens_per_second: self.burn_tokens_per_sec,
             minute_burn: self.minute_burn_1h.clone(),
             daily_burn: self.daily_burn_7d.clone(),
+            daily_burn_365d: daily_365,
             estimated_api_5h: a.estimated_api_usd,
             estimated_api_7d: self.est_api_value_7d_usd,
             cache_savings_5h: a.cache_savings_usd,
             turns_5h: a.turns,
             sessions_5h: a.sessions,
             last_activity: self.last_activity_at_ms,
-            top_models: a
-                .models
-                .iter()
-                .map(|m| ModelUsage {
-                    model: safe_text(&m.model, 160),
-                    ..m.clone()
-                })
-                .collect(),
+            top_models: models,
+            windows: crate::analytics::TimeframeMetrics {
+                h1,
+                h24,
+                d7: d7.clone(),
+                d30: d7.clone(),
+                d90: d7.clone(),
+                y1: d7,
+            },
             ..Default::default()
         }
     }
@@ -230,7 +292,30 @@ pub(super) fn apply(result: &mut Snapshot, cache: &mut BTreeMap<String, Observat
         let Some(observation) = cache.get(&account.key) else {
             continue;
         };
-        account.metrics = observation.metrics();
+        let local_prev = account.metrics.clone();
+        let mut merged = observation.metrics();
+        // Preserve local transcript scanner's 24h hourly buckets & >7d historical rollups when available.
+        if local_prev.hourly_burn_24h.iter().any(|&v| v > 0) {
+            merged.hourly_burn_24h = local_prev.hourly_burn_24h;
+        }
+        if let Some(le) = local_prev.earliest_activity {
+            merged.earliest_activity = Some(merged.earliest_activity.map_or(le, |ce| ce.min(le)));
+        }
+        if local_prev.daily_burn_365d.len() == crate::analytics::MAX_HISTORY_DAYS {
+            let older_end = crate::analytics::MAX_HISTORY_DAYS - 7;
+            if local_prev.daily_burn_365d[..older_end]
+                .iter()
+                .any(|&v| v > 0)
+            {
+                merged.daily_burn_365d[..older_end]
+                    .copy_from_slice(&local_prev.daily_burn_365d[..older_end]);
+                merged.max_horizon_days = crate::analytics::MAX_HISTORY_DAYS as u16;
+                merged.windows.d30 = local_prev.windows.d30;
+                merged.windows.d90 = local_prev.windows.d90;
+                merged.windows.y1 = local_prev.windows.y1;
+            }
+        }
+        account.metrics = merged;
         account.plan_type = observation.plan_type.as_ref().map(|s| safe_text(s, 100));
         account.quota_status = observation.quota_status.clone();
         account.quota_summary = observation

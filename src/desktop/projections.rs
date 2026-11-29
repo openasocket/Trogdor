@@ -3,7 +3,7 @@
 use crate::{appearance, monitoring};
 use std::collections::BTreeMap;
 use trogdor::{
-    analytics::{Metrics, finite_non_neg},
+    analytics::{Metrics, Timeframe, finite_non_neg},
     crew,
     valuation::{ModelPricing, classify_model},
 };
@@ -529,8 +529,112 @@ pub(crate) struct ModelsValueProjection {
 
 const MAX_MODEL_ROWS: usize = 5;
 
+/// Pure projection for the Models & Value view across any selected timeframe.
+pub(crate) fn models_value_for_timeframe(m: &Metrics, tf: Timeframe) -> ModelsValueProjection {
+    let w = m.window(tf);
+    let source_models = if !w.top_models.is_empty() {
+        &w.top_models
+    } else if tf == Timeframe::Hour1 {
+        &m.top_models
+    } else {
+        &w.top_models
+    };
+    let mut positive: Vec<&trogdor::analytics::ModelUsage> =
+        source_models.iter().filter(|x| x.tokens > 0).collect();
+    positive.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)));
+
+    let model_sum: u64 = positive
+        .iter()
+        .map(|x| x.tokens)
+        .fold(0u64, u64::saturating_add);
+    // Crew telemetry only provides a 5h model breakdown; divide shares by attributed model_sum
+    // when Crew's longer-horizon total exceeds model_sum so shares stay truthful (summing to 100%).
+    let share_denom = if m.from_crew && model_sum > 0 {
+        model_sum
+    } else {
+        model_sum.max(w.tokens)
+    };
+    let total_tokens = if m.from_crew && model_sum > 0 && w.tokens > model_sum {
+        model_sum
+    } else {
+        model_sum.max(w.tokens)
+    };
+    let max_model = positive.first().map_or(0, |x| x.tokens).max(1);
+
+    let mut rows = Vec::new();
+    let mut other_tokens = 0u64;
+    let mut other_turns = 0u64;
+    let mut other_count = 0usize;
+
+    for item in &positive {
+        if rows.len() < MAX_MODEL_ROWS {
+            let slot = rows.len();
+            rows.push(ModelRow {
+                name: item.model.clone(),
+                tokens: item.tokens,
+                turns: item.turns,
+                share: if share_denom > 0 {
+                    safe_ratio(item.tokens as f64, share_denom as f64)
+                } else {
+                    0.0
+                },
+                bar_ratio: safe_ratio(item.tokens as f64, max_model as f64),
+                pricing: classify_model(&item.model),
+                slot,
+            });
+        } else {
+            other_tokens = other_tokens.saturating_add(item.tokens);
+            other_turns = other_turns.saturating_add(item.turns);
+            other_count += 1;
+        }
+    }
+    if other_tokens > 0 {
+        rows.push(ModelRow {
+            name: format!("+{other_count} other models"),
+            tokens: other_tokens,
+            turns: other_turns,
+            share: if share_denom > 0 {
+                safe_ratio(other_tokens as f64, share_denom as f64)
+            } else {
+                0.0
+            },
+            bar_ratio: safe_ratio(other_tokens as f64, max_model as f64),
+            pricing: ModelPricing::Unpriced,
+            slot: MAX_MODEL_ROWS,
+        });
+    }
+
+    let api_window = finite_non_neg(w.estimated_api_usd);
+    let api_7d = finite_non_neg(m.estimated_api_7d);
+    let saved_window = finite_non_neg(w.cache_savings_usd);
+    let gross_window = safe_add(api_window, saved_window);
+    let val_shares = normalized_shares(&[api_window, saved_window]);
+    let (net_share, savings_share) = (val_shares[0], val_shares[1]);
+
+    let priced_clamped = w.priced_tokens.min(w.tokens);
+    let pricing_coverage =
+        (!m.from_crew && w.tokens > 0).then(|| safe_ratio(priced_clamped as f64, w.tokens as f64));
+
+    ModelsValueProjection {
+        total_5h_tokens: total_tokens,
+        active_model_count: positive.len(),
+        models: rows,
+        estimated_api_5h: api_window,
+        estimated_api_7d: api_7d,
+        cache_savings_5h: saved_window,
+        gross_uncached_5h: gross_window,
+        net_share,
+        savings_share,
+        cache_hit_pct: w.cache_hit().filter(|v| v.is_finite()),
+        priced_tokens_7d: priced_clamped,
+        tokens_7d: w.tokens,
+        pricing_coverage,
+    }
+}
+
 /// Pure projection for the Models & Value view (INV-VAL-04).
 /// Locally sorts positive-token models so unsorted external Crew telemetry renders deterministically.
+#[cfg(test)]
 pub(crate) fn models_value(m: &Metrics) -> ModelsValueProjection {
     let mut positive: Vec<&trogdor::analytics::ModelUsage> =
         m.top_models.iter().filter(|x| x.tokens > 0).collect();

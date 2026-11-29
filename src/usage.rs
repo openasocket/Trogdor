@@ -1,6 +1,6 @@
 //! Incremental, bounded read-only transcript accounting. Cached records contain metrics only.
 use crate::{
-    analytics::{DAY, Sample, Tokens},
+    analytics::{DAY, DailyRollup, MAX_HISTORY_DAYS, Sample, Tokens},
     profiles,
 };
 use anyhow::{Result, ensure};
@@ -13,8 +13,11 @@ use std::{
     time::SystemTime,
 };
 const MAX_LINE: usize = 1024 * 1024;
-const MAX_FILES: usize = 512;
+const MAX_FILES: usize = 2_048;
+const MAX_FILES_PER_PROVIDER: usize = 512;
 const MAX_SAMPLES: usize = 12_000;
+const MAX_ROLLED_SESSIONS: usize = 1_024;
+const MAX_COLD_DEDUP: usize = 2_048;
 const SAMPLE_BUDGET: usize = 100_000;
 const READ_BUDGET: u64 = 128 * 1024 * 1024;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -48,6 +51,9 @@ struct Parsed {
     model: String,
     session: String,
     samples: BTreeMap<String, Sample>,
+    daily_rollups: BTreeMap<i64, DailyRollup>,
+    rolled_sessions: BTreeSet<(i64, String)>,
+    cold_dedup: BTreeMap<String, Tokens>,
     limits: Vec<Limit>,
     bad: bool,
     capacity: usize,
@@ -71,6 +77,7 @@ pub struct Source {
 pub struct Scan {
     pub refreshed_at: BTreeMap<String, i64>,
     pub samples: Vec<(String, std::sync::Arc<Vec<String>>, Sample)>,
+    pub daily_rollups: Vec<(String, std::sync::Arc<Vec<String>>, i64, DailyRollup)>,
     pub limits: BTreeMap<String, Vec<Limit>>,
     pub partial: BTreeSet<String>,
     pub files: usize,
@@ -362,8 +369,88 @@ impl Parsed {
             .unwrap_or_else(|| "Unreported model".into());
         self.insert(id, at, tokens(n, inclusive), now, h == "claude");
     }
+    fn fold_into_rollup(&mut self, s: &Sample, now: i64) {
+        let min_bucket = now
+            .saturating_sub(MAX_HISTORY_DAYS as i64 * DAY)
+            .div_euclid(DAY);
+        let bucket = s.at.div_euclid(DAY);
+        if bucket < min_bucket {
+            return;
+        }
+        let new_session = if s.session.is_empty() {
+            false
+        } else {
+            let entry = (bucket, s.session.clone());
+            if self.rolled_sessions.contains(&entry) {
+                false
+            } else if self.rolled_sessions.len() >= MAX_ROLLED_SESSIONS {
+                self.bad = true;
+                false
+            } else {
+                self.rolled_sessions.insert(entry)
+            }
+        };
+        self.daily_rollups
+            .entry(bucket)
+            .or_default()
+            .fold_sample(s, new_session);
+    }
+
+    fn fold_cold_sample(&mut self, key: String, s: &Sample, now: i64, dedup: bool) {
+        if !dedup {
+            self.fold_into_rollup(s, now);
+            return;
+        }
+        let min_bucket = now
+            .saturating_sub(MAX_HISTORY_DAYS as i64 * DAY)
+            .div_euclid(DAY);
+        let bucket = s.at.div_euclid(DAY);
+        if bucket < min_bucket {
+            return;
+        }
+        if let Some(prev) = self.cold_dedup.get_mut(&key) {
+            let delta = Tokens {
+                input: s.tokens.input.saturating_sub(prev.input),
+                output: s.tokens.output.saturating_sub(prev.output),
+                cache_read: s.tokens.cache_read.saturating_sub(prev.cache_read),
+                cache_write: s.tokens.cache_write.saturating_sub(prev.cache_write),
+                reasoning: s.tokens.reasoning.saturating_sub(prev.reasoning),
+            };
+            prev.max(&s.tokens);
+            if delta.total() == 0 {
+                return;
+            }
+            self.daily_rollups
+                .entry(bucket)
+                .or_default()
+                .fold_delta(&s.model, &delta, false, false);
+            return;
+        }
+        if self.cold_dedup.len() >= MAX_COLD_DEDUP {
+            self.bad = true;
+            return;
+        }
+        self.cold_dedup.insert(key, s.tokens.clone());
+        self.fold_into_rollup(s, now);
+    }
+
     fn insert(&mut self, key: String, at: i64, tokens: Tokens, now: i64, dedup: bool) {
-        if at < now - 7 * DAY || tokens.total() == 0 {
+        if at < now.saturating_sub(MAX_HISTORY_DAYS as i64 * DAY) || tokens.total() == 0 {
+            return;
+        }
+        let sample = Sample {
+            at,
+            model: if self.model.is_empty() {
+                "Unreported model".into()
+            } else {
+                self.model.clone()
+            },
+            session: self.session.clone(),
+            tokens,
+        };
+        if at < now.saturating_sub(7 * DAY) {
+            // Cold tier (8d..=365d): fold directly into bounded daily rollup, zero hot sample cost.
+            self.fold_cold_sample(key, &sample, now, dedup);
             return;
         }
         if self.samples.len() >= self.capacity && !self.samples.contains_key(&key) {
@@ -372,22 +459,10 @@ impl Parsed {
         }
         if dedup && let Some(s) = self.samples.get_mut(&key) {
             s.at = s.at.max(at);
-            s.tokens.max(&tokens);
+            s.tokens.max(&sample.tokens);
             return;
         }
-        self.samples.insert(
-            key,
-            Sample {
-                at,
-                model: if self.model.is_empty() {
-                    "Unreported model".into()
-                } else {
-                    self.model.clone()
-                },
-                session: self.session.clone(),
-                tokens,
-            },
-        );
+        self.samples.insert(key, sample);
     }
 }
 fn identity(meta: &fs::Metadata) -> u64 {
@@ -436,6 +511,7 @@ impl Scanner {
         let mut out = Scan {
             refreshed_at: self.checked.clone(),
             samples: vec![],
+            daily_rollups: vec![],
             limits: BTreeMap::new(),
             partial: BTreeSet::new(),
             files: 0,
@@ -524,7 +600,7 @@ impl Scanner {
                             .duration_since(SystemTime::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_millis() as i64;
-                        if ms < now - 7 * DAY {
+                        if ms < now.saturating_sub(MAX_HISTORY_DAYS as i64 * DAY) {
                             continue;
                         }
                         let f = files
@@ -543,7 +619,7 @@ impl Scanner {
             files.retain(|(_, (h, _, _))| {
                 let n = per_provider.entry(h.clone()).or_default();
                 *n += 1;
-                if *n > 128 {
+                if *n > MAX_FILES_PER_PROVIDER {
                     out.partial.insert(h.clone());
                     false
                 } else {
@@ -570,6 +646,7 @@ impl Scanner {
         self.files.retain(|p, _| seen.contains(p));
         let mut budget = READ_BUDGET;
         let mut sample_budget = SAMPLE_BUDGET;
+        let mut merged_rollups: BTreeMap<(String, Vec<String>, i64), DailyRollup> = BTreeMap::new();
         for (path, (h, owners, modified)) in files {
             let result = (|| -> Result<()> {
                 if due.contains(&h) {
@@ -602,7 +679,25 @@ impl Scanner {
                     p.identity = identity;
                     p.modified = Some(modified);
                     p.len = len;
-                    p.samples.retain(|_, s| s.at >= now - 7 * DAY);
+                    let hot_cutoff = now.saturating_sub(7 * DAY);
+                    let aged: Vec<(String, Sample)> = p
+                        .samples
+                        .iter()
+                        .filter(|(_, s)| s.at < hot_cutoff)
+                        .map(|(k, s)| (k.clone(), s.clone()))
+                        .collect();
+                    p.samples.retain(|_, s| s.at >= hot_cutoff);
+                    for (k, s) in aged {
+                        if h == "claude" && p.cold_dedup.len() < MAX_COLD_DEDUP {
+                            p.cold_dedup.entry(k).or_insert_with(|| s.tokens.clone());
+                        }
+                        p.fold_into_rollup(&s, now);
+                    }
+                    let min_bucket = now
+                        .saturating_sub(MAX_HISTORY_DAYS as i64 * DAY)
+                        .div_euclid(DAY);
+                    p.daily_rollups.retain(|&b, _| b >= min_bucket);
+                    p.rolled_sessions.retain(|&(b, _)| b >= min_bucket);
                     if h == "gemini" && p.offset < len {
                         if len <= 8 * 1024 * 1024 && len <= budget {
                             let mut raw = vec![];
@@ -611,6 +706,9 @@ impl Scanner {
                             out.bytes_read += len;
                             let v: Value = serde_json::from_slice(&raw)?;
                             p.samples.clear();
+                            p.daily_rollups.clear();
+                            p.rolled_sessions.clear();
+                            p.cold_dedup.clear();
                             if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
                                 p.session = clean(s, 160);
                             }
@@ -697,10 +795,17 @@ impl Scanner {
                 if p.bad {
                     out.partial.insert(h.clone());
                 }
-                let owners = std::sync::Arc::new(owners.into_iter().collect::<Vec<_>>());
+                let owners_vec: Vec<String> = owners.into_iter().collect();
+                let owners = std::sync::Arc::new(owners_vec.clone());
                 sample_budget = sample_budget.saturating_sub(p.samples.len());
                 for s in p.samples.values() {
                     out.samples.push((h.clone(), owners.clone(), s.clone()));
+                }
+                for (&day_bucket, rollup) in &p.daily_rollups {
+                    merged_rollups
+                        .entry((h.clone(), owners_vec.clone(), day_bucket))
+                        .or_default()
+                        .merge(rollup);
                 }
                 // Provider quotas in shared logs cannot be assigned to the current account.
                 if owners.len() == 1 && !p.limits.is_empty() {
@@ -719,6 +824,14 @@ impl Scanner {
                 out.partial.insert(h);
             }
         }
+        let mut owners_cache: BTreeMap<Vec<String>, std::sync::Arc<Vec<String>>> = BTreeMap::new();
+        for ((h, owners_vec, day_bucket), rollup) in merged_rollups {
+            let owners = owners_cache
+                .entry(owners_vec.clone())
+                .or_insert_with(|| std::sync::Arc::new(owners_vec))
+                .clone();
+            out.daily_rollups.push((h, owners, day_bucket, rollup));
+        }
         ensure!(
             out.samples.len() <= SAMPLE_BUDGET,
             "Usage sample bound exceeded."
@@ -727,5 +840,171 @@ impl Scanner {
         self.checked
             .retain(|h, _| sources.iter().any(|s| &s.harness == h));
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analytics::{DAY, HOUR};
+
+    #[test]
+    fn cold_tier_claude_streaming_dedup_matches_hot_tier_totals() {
+        let now = 1_800_000_000_000_i64;
+        let cold_at = now - 20 * DAY;
+        let hot_at = now - 2 * HOUR;
+        let mut hot = Parsed {
+            capacity: MAX_SAMPLES,
+            ..Default::default()
+        };
+        let mut cold = Parsed {
+            capacity: MAX_SAMPLES,
+            ..Default::default()
+        };
+        let chunks = [
+            (100, 10, 50, 20),
+            (100, 45, 50, 20),
+            (100, 120, 50, 20),
+            (100, 120, 50, 20),
+        ];
+        for (i, (inp, out, cr, cw)) in chunks.iter().enumerate() {
+            let make = |at: i64| {
+                serde_json::json!({
+                    "timestamp": at,
+                    "sessionId": "sess-stream",
+                    "message": {
+                        "id": "msg_dedup_01",
+                        "model": "claude-sonnet-4-5",
+                        "usage": {
+                            "input_tokens": inp,
+                            "output_tokens": out,
+                            "cache_read_input_tokens": cr,
+                            "cache_creation_input_tokens": cw
+                        }
+                    }
+                })
+            };
+            hot.line("claude", &make(hot_at + i as i64 * 100), i.to_string(), now);
+            cold.line(
+                "claude",
+                &make(cold_at + i as i64 * 100),
+                i.to_string(),
+                now,
+            );
+        }
+        let hot_sample = hot.samples.get("msg_dedup_01").unwrap();
+        let cold_rollup = cold.daily_rollups.values().next().unwrap();
+        assert_eq!(cold_rollup.tokens.input, hot_sample.tokens.input);
+        assert_eq!(cold_rollup.tokens.output, hot_sample.tokens.output);
+        assert_eq!(cold_rollup.tokens.cache_read, hot_sample.tokens.cache_read);
+        assert_eq!(
+            cold_rollup.tokens.cache_write,
+            hot_sample.tokens.cache_write
+        );
+        assert_eq!(cold_rollup.turns, 1);
+        assert_eq!(cold_rollup.sessions, 1);
+    }
+
+    #[test]
+    fn gemini_cold_tier_reread_is_idempotent_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session-old.json");
+        let now = crate::now_ms();
+        let old_ts = now - 30 * DAY;
+        let initial = serde_json::json!({
+            "sessionId": "gem-1",
+            "messages": [
+                {
+                    "timestamp": old_ts,
+                    "model": "gemini-2.5-pro",
+                    "tokens": { "input": 1000, "output": 200, "cached": 100, "cache_write": 0, "thoughts": 0 }
+                }
+            ]
+        });
+        fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+        let sources = vec![Source {
+            root: dir.path().to_path_buf(),
+            harness: "gemini".into(),
+            accounts: vec!["gemini:local".into()],
+        }];
+        let mut scanner = Scanner::default();
+        let scan1 = scanner.scan(&sources, now).unwrap();
+        let total1: u64 = scan1
+            .daily_rollups
+            .iter()
+            .map(|(_, _, _, r)| r.tokens.total())
+            .sum();
+        assert_eq!(total1, 1200);
+
+        // Append a second message so file grows and triggers full Gemini re-parse.
+        let updated = serde_json::json!({
+            "sessionId": "gem-1",
+            "messages": [
+                {
+                    "timestamp": old_ts,
+                    "model": "gemini-2.5-pro",
+                    "tokens": { "input": 1000, "output": 200, "cached": 100, "cache_write": 0, "thoughts": 0 }
+                },
+                {
+                    "timestamp": old_ts + 1000,
+                    "model": "gemini-2.5-pro",
+                    "tokens": { "input": 500, "output": 100, "cached": 0, "cache_write": 0, "thoughts": 0 }
+                }
+            ]
+        });
+        fs::write(&path, serde_json::to_vec(&updated).unwrap()).unwrap();
+        let scan2 = scanner.scan(&sources, now).unwrap();
+        let total2: u64 = scan2
+            .daily_rollups
+            .iter()
+            .map(|(_, _, _, r)| r.tokens.total())
+            .sum();
+        assert_eq!(
+            total2, 1800,
+            "re-reading Gemini file must not double-count cold rollups"
+        );
+    }
+
+    #[test]
+    fn hostile_cold_sessions_are_bounded_and_extreme_now_never_panics() {
+        let now = 1_800_000_000_000_i64;
+        let cold_at = now - 40 * DAY;
+        let mut p = Parsed {
+            capacity: MAX_SAMPLES,
+            ..Default::default()
+        };
+        for i in 0..(MAX_ROLLED_SESSIONS + 50) {
+            p.session = format!("sess-{i}");
+            p.model = "codex-model".into();
+            p.insert(
+                format!("k-{i}"),
+                cold_at,
+                Tokens {
+                    input: 10,
+                    output: 5,
+                    ..Default::default()
+                },
+                now,
+                false,
+            );
+        }
+        assert!(p.rolled_sessions.len() <= MAX_ROLLED_SESSIONS);
+        assert!(p.bad);
+
+        // Extreme negative `now` must never panic on subtraction.
+        let mut extreme = Parsed {
+            capacity: MAX_SAMPLES,
+            ..Default::default()
+        };
+        extreme.insert(
+            "k".into(),
+            i64::MIN,
+            Tokens {
+                input: 10,
+                ..Default::default()
+            },
+            i64::MIN,
+            false,
+        );
     }
 }

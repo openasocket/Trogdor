@@ -3,12 +3,87 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MINUTE: i64 = 60_000;
+pub const HOUR: i64 = 60 * MINUTE;
 pub const DAY: i64 = 86_400_000;
+pub const MAX_HISTORY_DAYS: usize = 365;
+const MAX_ROLLUP_MODELS: usize = 32;
+const MAX_WINDOW_MODELS: usize = 16;
 
 /// Sanitize floating-point rates and USD estimates at the shared analytics boundary.
 pub fn finite_non_neg(v: f64) -> f64 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
+
+fn sat_add_f64(a: f64, b: f64) -> f64 {
+    let s = finite_non_neg(a) + finite_non_neg(b);
+    if s.is_finite() { s } else { f64::MAX }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Timeframe {
+    #[default]
+    Hour1,
+    Hours24,
+    Days7,
+    Days30,
+    Days90,
+    Year1,
+}
+
+impl Timeframe {
+    pub const ALL: [Self; 6] = [
+        Self::Hour1,
+        Self::Hours24,
+        Self::Days7,
+        Self::Days30,
+        Self::Days90,
+        Self::Year1,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Hour1 => "1h",
+            Self::Hours24 => "24h",
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+            Self::Days90 => "90d",
+            Self::Year1 => "1y",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Hour1 => "Last hour",
+            Self::Hours24 => "Last 24 hours",
+            Self::Days7 => "Last 7 days",
+            Self::Days30 => "Last 30 days",
+            Self::Days90 => "Last 90 days",
+            Self::Year1 => "Last 12 months",
+        }
+    }
+
+    pub fn span_days(self) -> u16 {
+        match self {
+            Self::Hour1 | Self::Hours24 => 1,
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+            Self::Days90 => 90,
+            Self::Year1 => 365,
+        }
+    }
+
+    pub fn is_realtime(self) -> bool {
+        matches!(self, Self::Hour1 | Self::Hours24)
+    }
+}
+
+impl std::fmt::Display for Timeframe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.short_label())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Tokens {
     pub input: u64,
@@ -39,7 +114,15 @@ impl Tokens {
         self.cache_write = self.cache_write.max(rhs.cache_write);
         self.reasoning = self.reasoning.max(rhs.reasoning);
     }
+    pub fn cache_hit(&self) -> Option<f64> {
+        let all = self
+            .input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write);
+        (all > 0).then(|| 100. * self.cache_read as f64 / all as f64)
+    }
 }
+
 #[derive(Clone, Debug)]
 pub struct Sample {
     pub at: i64,
@@ -47,12 +130,285 @@ pub struct Sample {
     pub session: String,
     pub tokens: Tokens,
 }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModelUsage {
     pub model: String,
     pub tokens: u64,
     pub turns: u64,
 }
+
+/// Bounded cold-tier daily rollup for historical transcripts (8d..=365d).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DailyRollup {
+    pub tokens: Tokens,
+    pub turns: u64,
+    pub sessions: usize,
+    pub estimated_api_usd: f64,
+    pub cache_savings_usd: f64,
+    pub priced_tokens: u64,
+    pub by_model: BTreeMap<String, ModelUsage>,
+}
+
+impl DailyRollup {
+    pub fn fold_sample(&mut self, s: &Sample, new_session: bool) {
+        self.fold_delta(&s.model, &s.tokens, true, new_session);
+    }
+
+    pub fn fold_delta(&mut self, model: &str, delta: &Tokens, count_turn: bool, new_session: bool) {
+        let n = delta.total();
+        if n == 0 && !count_turn && !new_session {
+            return;
+        }
+        self.tokens.add(delta);
+        if count_turn {
+            self.turns = self.turns.saturating_add(1);
+        }
+        if new_session {
+            self.sessions = self.sessions.saturating_add(1);
+        }
+        if n == 0 {
+            return;
+        }
+        let (cost, saved) = crate::valuation::compute_cost_and_cache_savings(
+            model,
+            delta.input,
+            delta.output,
+            delta.cache_read,
+            delta.cache_write,
+        );
+        self.estimated_api_usd = sat_add_f64(self.estimated_api_usd, cost);
+        self.cache_savings_usd = sat_add_f64(self.cache_savings_usd, saved);
+        if crate::valuation::model_rates_per_m(model).is_some() {
+            self.priced_tokens = self.priced_tokens.saturating_add(n);
+        }
+        if self.by_model.contains_key(model) || self.by_model.len() < MAX_ROLLUP_MODELS {
+            let entry = self
+                .by_model
+                .entry(model.to_string())
+                .or_insert_with(|| ModelUsage {
+                    model: model.to_string(),
+                    ..Default::default()
+                });
+            entry.tokens = entry.tokens.saturating_add(n);
+            if count_turn {
+                entry.turns = entry.turns.saturating_add(1);
+            }
+        } else {
+            let entry = self
+                .by_model
+                .entry("Other models".into())
+                .or_insert_with(|| ModelUsage {
+                    model: "Other models".into(),
+                    ..Default::default()
+                });
+            entry.tokens = entry.tokens.saturating_add(n);
+            if count_turn {
+                entry.turns = entry.turns.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn merge(&mut self, rhs: &Self) {
+        self.tokens.add(&rhs.tokens);
+        self.turns = self.turns.saturating_add(rhs.turns);
+        self.sessions = self.sessions.saturating_add(rhs.sessions);
+        self.estimated_api_usd = sat_add_f64(self.estimated_api_usd, rhs.estimated_api_usd);
+        self.cache_savings_usd = sat_add_f64(self.cache_savings_usd, rhs.cache_savings_usd);
+        self.priced_tokens = self.priced_tokens.saturating_add(rhs.priced_tokens);
+        for (name, mu) in &rhs.by_model {
+            let key = if self.by_model.contains_key(name) || self.by_model.len() < MAX_ROLLUP_MODELS
+            {
+                name.clone()
+            } else {
+                "Other models".to_string()
+            };
+            let entry = self
+                .by_model
+                .entry(key.clone())
+                .or_insert_with(|| ModelUsage {
+                    model: key,
+                    ..Default::default()
+                });
+            entry.tokens = entry.tokens.saturating_add(mu.tokens);
+            entry.turns = entry.turns.saturating_add(mu.turns);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowSummary {
+    pub tokens: u64,
+    pub previous_tokens: Option<u64>,
+    pub composition: Tokens,
+    pub estimated_api_usd: f64,
+    pub cache_savings_usd: f64,
+    pub priced_tokens: u64,
+    pub turns: u64,
+    pub sessions: usize,
+    pub top_models: Vec<ModelUsage>,
+}
+
+impl WindowSummary {
+    pub fn cache_hit(&self) -> Option<f64> {
+        self.composition.cache_hit()
+    }
+
+    fn combine_into(&mut self, rhs: &Self) {
+        self.tokens = self.tokens.saturating_add(rhs.tokens);
+        self.previous_tokens = match (self.previous_tokens, rhs.previous_tokens) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.composition.add(&rhs.composition);
+        self.estimated_api_usd = sat_add_f64(self.estimated_api_usd, rhs.estimated_api_usd);
+        self.cache_savings_usd = sat_add_f64(self.cache_savings_usd, rhs.cache_savings_usd);
+        self.priced_tokens = self.priced_tokens.saturating_add(rhs.priced_tokens);
+        self.turns = self.turns.saturating_add(rhs.turns);
+        self.sessions = self.sessions.saturating_add(rhs.sessions);
+        let mut merged: BTreeMap<String, ModelUsage> = BTreeMap::new();
+        for m in self.top_models.iter().chain(&rhs.top_models) {
+            let e = merged.entry(m.model.clone()).or_insert_with(|| ModelUsage {
+                model: m.model.clone(),
+                ..Default::default()
+            });
+            e.tokens = e.tokens.saturating_add(m.tokens);
+            e.turns = e.turns.saturating_add(m.turns);
+        }
+        let mut list: Vec<_> = merged.into_values().collect();
+        list.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)));
+        list.truncate(MAX_WINDOW_MODELS);
+        self.top_models = list;
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimeframeMetrics {
+    pub h1: WindowSummary,
+    pub h24: WindowSummary,
+    pub d7: WindowSummary,
+    pub d30: WindowSummary,
+    pub d90: WindowSummary,
+    pub y1: WindowSummary,
+}
+
+impl TimeframeMetrics {
+    pub fn get(&self, tf: Timeframe) -> &WindowSummary {
+        match tf {
+            Timeframe::Hour1 => &self.h1,
+            Timeframe::Hours24 => &self.h24,
+            Timeframe::Days7 => &self.d7,
+            Timeframe::Days30 => &self.d30,
+            Timeframe::Days90 => &self.d90,
+            Timeframe::Year1 => &self.y1,
+        }
+    }
+
+    fn combine_into(&mut self, rhs: &Self) {
+        self.h1.combine_into(&rhs.h1);
+        self.h24.combine_into(&rhs.h24);
+        self.d7.combine_into(&rhs.d7);
+        self.d30.combine_into(&rhs.d30);
+        self.d90.combine_into(&rhs.d90);
+        self.y1.combine_into(&rhs.y1);
+    }
+}
+
+#[derive(Default)]
+struct WindowAccum {
+    tokens: u64,
+    previous_tokens: u64,
+    has_prior_data: bool,
+    composition: Tokens,
+    estimated_api_usd: f64,
+    cache_savings_usd: f64,
+    priced_tokens: u64,
+    turns: u64,
+    sessions: BTreeSet<String>,
+    rollup_sessions: usize,
+    models: BTreeMap<String, ModelUsage>,
+}
+
+impl WindowAccum {
+    fn add_sample(&mut self, s: &Sample, n: u64, cost: f64, saved: f64, priced: bool) {
+        self.tokens = self.tokens.saturating_add(n);
+        self.composition.add(&s.tokens);
+        self.estimated_api_usd = sat_add_f64(self.estimated_api_usd, cost);
+        self.cache_savings_usd = sat_add_f64(self.cache_savings_usd, saved);
+        if priced {
+            self.priced_tokens = self.priced_tokens.saturating_add(n);
+        }
+        self.turns = self.turns.saturating_add(1);
+        if !s.session.is_empty() {
+            self.sessions.insert(s.session.clone());
+        }
+        let key = if self.models.contains_key(&s.model) || self.models.len() < MAX_ROLLUP_MODELS {
+            s.model.clone()
+        } else {
+            "Other models".to_string()
+        };
+        let m = self
+            .models
+            .entry(key.clone())
+            .or_insert_with(|| ModelUsage {
+                model: key,
+                ..Default::default()
+            });
+        m.tokens = m.tokens.saturating_add(n);
+        m.turns = m.turns.saturating_add(1);
+    }
+
+    fn add_rollup(&mut self, r: &DailyRollup) {
+        let n = r.tokens.total();
+        if n == 0 {
+            return;
+        }
+        self.tokens = self.tokens.saturating_add(n);
+        self.composition.add(&r.tokens);
+        self.estimated_api_usd = sat_add_f64(self.estimated_api_usd, r.estimated_api_usd);
+        self.cache_savings_usd = sat_add_f64(self.cache_savings_usd, r.cache_savings_usd);
+        self.priced_tokens = self.priced_tokens.saturating_add(r.priced_tokens);
+        self.turns = self.turns.saturating_add(r.turns);
+        self.rollup_sessions = self.rollup_sessions.saturating_add(r.sessions);
+        for (name, mu) in &r.by_model {
+            let m = self
+                .models
+                .entry(name.clone())
+                .or_insert_with(|| ModelUsage {
+                    model: name.clone(),
+                    ..Default::default()
+                });
+            m.tokens = m.tokens.saturating_add(mu.tokens);
+            m.turns = m.turns.saturating_add(mu.turns);
+        }
+    }
+
+    fn finish(self, always_report_prior: bool, prior_covered: bool) -> WindowSummary {
+        let mut top_models: Vec<_> = self.models.into_values().collect();
+        top_models.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)));
+        top_models.truncate(MAX_WINDOW_MODELS);
+        WindowSummary {
+            tokens: self.tokens,
+            previous_tokens: if always_report_prior || self.has_prior_data || prior_covered {
+                Some(self.previous_tokens)
+            } else {
+                None
+            },
+            composition: self.composition,
+            estimated_api_usd: self.estimated_api_usd,
+            cache_savings_usd: self.cache_savings_usd,
+            priced_tokens: self.priced_tokens,
+            turns: self.turns,
+            sessions: self.sessions.len().saturating_add(self.rollup_sessions),
+            top_models,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Metrics {
     /// Time represented by the rolling windows, not the observer's latest poll.
@@ -82,34 +438,68 @@ pub struct Metrics {
     pub sessions_5h: usize,
     pub last_activity: Option<i64>,
     pub top_models: Vec<ModelUsage>,
+    /// Maximum history horizon supported by this data source (365 for local scanner, 7 for Crew).
+    #[serde(default)]
+    pub max_horizon_days: u16,
+    /// Earliest activity timestamp (ms) observed across local logs/rollups.
+    #[serde(default)]
+    pub earliest_activity: Option<i64>,
+    /// 24 hourly buckets (oldest -> newest) for the Daily (24h) chart.
+    #[serde(default)]
+    pub hourly_burn_24h: Vec<u64>,
+    /// 365 daily buckets (oldest -> newest) for 7d, 30d, 90d, and 1y charts.
+    #[serde(default)]
+    pub daily_burn_365d: Vec<u64>,
+    /// Per-timeframe summaries (1h, 24h, 7d, 30d, 90d, 1y).
+    #[serde(default)]
+    pub windows: TimeframeMetrics,
 }
+
 impl Metrics {
     pub fn from_samples<'a>(samples: impl Iterator<Item = &'a Sample>, now: i64) -> Self {
+        Self::from_samples_and_rollups(samples, std::iter::empty(), now)
+    }
+
+    pub fn from_samples_and_rollups<'a>(
+        samples: impl Iterator<Item = &'a Sample>,
+        rollups: impl Iterator<Item = (i64, &'a DailyRollup)>,
+        now: i64,
+    ) -> Self {
         let mut m = Self {
             observed_at: now,
             minute_burn: vec![0; 60],
             daily_burn: vec![0; 7],
+            hourly_burn_24h: vec![0; 24],
+            daily_burn_365d: vec![0; MAX_HISTORY_DAYS],
+            max_horizon_days: MAX_HISTORY_DAYS as u16,
             ..Self::default()
         };
-        let mut sessions = BTreeSet::new();
-        let mut models: BTreeMap<String, ModelUsage> = BTreeMap::new();
+        let mut sessions_5h = BTreeSet::new();
+        let mut models_5h: BTreeMap<String, ModelUsage> = BTreeMap::new();
+        let mut w_1h = WindowAccum::default();
+        let mut w_24h = WindowAccum::default();
+        let mut w_7d = WindowAccum::default();
+        let mut w_30d = WindowAccum::default();
+        let mut w_90d = WindowAccum::default();
+        let mut w_1y = WindowAccum::default();
         let mut recent = 0u64;
         let mut five = 0u64;
         let mut oldest_15 = now;
         let mut oldest_5 = now;
+        let today_bucket = now.div_euclid(DAY);
+
         for s in samples {
             if s.at > now.saturating_add(5_000) {
                 continue;
             }
             let age = now.saturating_sub(s.at).max(0);
-            if age >= 7 * DAY {
+            if age >= MAX_HISTORY_DAYS as i64 * DAY {
                 continue;
             }
             let n = s.tokens.total();
             if n == 0 {
                 continue;
             }
-            m.tokens_7d = m.tokens_7d.saturating_add(n);
             let (cost, saved) = crate::valuation::compute_cost_and_cache_savings(
                 &s.model,
                 s.tokens.input,
@@ -117,17 +507,42 @@ impl Metrics {
                 s.tokens.cache_read,
                 s.tokens.cache_write,
             );
-            m.estimated_api_7d += cost;
-            if crate::valuation::model_rates_per_m(&s.model).is_some() {
-                m.priced_tokens_7d = m.priced_tokens_7d.saturating_add(n);
-            }
-            if age < 300 * MINUTE {
-                m.estimated_api_5h += cost;
-                m.cache_savings_5h += saved;
-            }
-            let day = 6 - (age / DAY) as usize;
-            m.daily_burn[day] = m.daily_burn[day].saturating_add(n);
+            let priced = crate::valuation::model_rates_per_m(&s.model).is_some();
+
             m.last_activity = Some(m.last_activity.unwrap_or(0).max(s.at));
+            m.earliest_activity = Some(m.earliest_activity.map_or(s.at, |e| e.min(s.at)));
+
+            let day_idx_age = (age / DAY) as usize;
+            if day_idx_age < MAX_HISTORY_DAYS {
+                let idx = MAX_HISTORY_DAYS - 1 - day_idx_age;
+                m.daily_burn_365d[idx] = m.daily_burn_365d[idx].saturating_add(n);
+            }
+            w_1y.add_sample(s, n, cost, saved, priced);
+            if age < 90 * DAY {
+                w_90d.add_sample(s, n, cost, saved, priced);
+            } else if age < 180 * DAY {
+                w_90d.previous_tokens = w_90d.previous_tokens.saturating_add(n);
+                w_90d.has_prior_data = true;
+            }
+            if age < 30 * DAY {
+                w_30d.add_sample(s, n, cost, saved, priced);
+            } else if age < 60 * DAY {
+                w_30d.previous_tokens = w_30d.previous_tokens.saturating_add(n);
+                w_30d.has_prior_data = true;
+            }
+            if age < 7 * DAY {
+                m.tokens_7d = m.tokens_7d.saturating_add(n);
+                m.estimated_api_7d = sat_add_f64(m.estimated_api_7d, cost);
+                if priced {
+                    m.priced_tokens_7d = m.priced_tokens_7d.saturating_add(n);
+                }
+                let day = 6 - (age / DAY) as usize;
+                m.daily_burn[day] = m.daily_burn[day].saturating_add(n);
+                w_7d.add_sample(s, n, cost, saved, priced);
+            } else if age < 14 * DAY {
+                w_7d.previous_tokens = w_7d.previous_tokens.saturating_add(n);
+                w_7d.has_prior_data = true;
+            }
             if age < MINUTE {
                 m.tokens_1m = m.tokens_1m.saturating_add(n);
             } else if age < 2 * MINUTE {
@@ -137,16 +552,27 @@ impl Metrics {
                 m.tokens_1h = m.tokens_1h.saturating_add(n);
                 let i = 59 - (age / MINUTE) as usize;
                 m.minute_burn[i] = m.minute_burn[i].saturating_add(n);
+                w_1h.add_sample(s, n, cost, saved, priced);
             } else if age < 120 * MINUTE {
                 m.previous_1h = m.previous_1h.saturating_add(n);
+                w_1h.previous_tokens = w_1h.previous_tokens.saturating_add(n);
+                w_1h.has_prior_data = true;
             }
             if age < 300 * MINUTE {
                 m.tokens_5h = m.tokens_5h.saturating_add(n);
+                m.estimated_api_5h = sat_add_f64(m.estimated_api_5h, cost);
+                m.cache_savings_5h = sat_add_f64(m.cache_savings_5h, saved);
                 m.composition_5h.add(&s.tokens);
                 m.turns_5h += 1;
-                sessions.insert(&s.session);
-                let model = models.entry(s.model.clone()).or_insert_with(|| ModelUsage {
-                    model: s.model.clone(),
+                sessions_5h.insert(&s.session);
+                let mkey =
+                    if models_5h.contains_key(&s.model) || models_5h.len() < MAX_ROLLUP_MODELS {
+                        s.model.clone()
+                    } else {
+                        "Other models".to_string()
+                    };
+                let model = models_5h.entry(mkey.clone()).or_insert_with(|| ModelUsage {
+                    model: mkey,
                     ..Default::default()
                 });
                 model.tokens = model.tokens.saturating_add(n);
@@ -156,8 +582,13 @@ impl Metrics {
             }
             if age < DAY {
                 m.tokens_24h = m.tokens_24h.saturating_add(n);
+                let hi = 23 - (age / HOUR) as usize;
+                m.hourly_burn_24h[hi] = m.hourly_burn_24h[hi].saturating_add(n);
+                w_24h.add_sample(s, n, cost, saved, priced);
             } else if age < 2 * DAY {
                 m.previous_24h = m.previous_24h.saturating_add(n);
+                w_24h.previous_tokens = w_24h.previous_tokens.saturating_add(n);
+                w_24h.has_prior_data = true;
             }
             if age < 15 * MINUTE {
                 recent = recent.saturating_add(n);
@@ -168,25 +599,168 @@ impl Metrics {
                 oldest_5 = oldest_5.min(s.at);
             }
         }
+
+        // Fold cold-tier historical daily rollups (8d..=365d) without touching hot velocity/5h.
+        for (day_bucket, rollup) in rollups {
+            let n = rollup.tokens.total();
+            if n == 0 {
+                continue;
+            }
+            let Some(day_age) = today_bucket.checked_sub(day_bucket) else {
+                continue;
+            };
+            if day_age < 0 || day_age >= MAX_HISTORY_DAYS as i64 {
+                continue;
+            }
+            let day_age_usize = day_age as usize;
+            let approx_ms = day_bucket.saturating_mul(DAY).saturating_add(DAY / 2);
+            m.earliest_activity = Some(m.earliest_activity.map_or(approx_ms, |e| e.min(approx_ms)));
+            m.last_activity = Some(m.last_activity.map_or(approx_ms, |l| l.max(approx_ms)));
+            let idx = MAX_HISTORY_DAYS - 1 - day_age_usize;
+            m.daily_burn_365d[idx] = m.daily_burn_365d[idx].saturating_add(n);
+            w_1y.add_rollup(rollup);
+            if day_age_usize < 90 {
+                w_90d.add_rollup(rollup);
+            } else if day_age_usize < 180 {
+                w_90d.previous_tokens = w_90d.previous_tokens.saturating_add(n);
+                w_90d.has_prior_data = true;
+            }
+            if day_age_usize < 30 {
+                w_30d.add_rollup(rollup);
+            } else if day_age_usize < 60 {
+                w_30d.previous_tokens = w_30d.previous_tokens.saturating_add(n);
+                w_30d.has_prior_data = true;
+            }
+            if day_age_usize < 7 {
+                m.tokens_7d = m.tokens_7d.saturating_add(n);
+                m.estimated_api_7d = sat_add_f64(m.estimated_api_7d, rollup.estimated_api_usd);
+                m.priced_tokens_7d = m.priced_tokens_7d.saturating_add(rollup.priced_tokens);
+                let day = 6 - day_age_usize;
+                m.daily_burn[day] = m.daily_burn[day].saturating_add(n);
+                w_7d.add_rollup(rollup);
+            } else if day_age_usize < 14 {
+                w_7d.previous_tokens = w_7d.previous_tokens.saturating_add(n);
+                w_7d.has_prior_data = true;
+            }
+        }
+
         m.velocity = recent as f64 / ((now - oldest_15) as f64 / MINUTE as f64).clamp(1., 15.);
         m.tokens_per_second = if five > 0 {
             five as f64 / ((now - oldest_5) as f64 / 1000.).clamp(15., 300.)
         } else {
             0.
         };
-        m.sessions_5h = sessions.len();
-        m.top_models = models.into_values().collect();
-        m.top_models.sort_by_key(|x| std::cmp::Reverse(x.tokens));
+        m.sessions_5h = sessions_5h.len();
+        m.top_models = models_5h.into_values().collect();
+        m.top_models
+            .sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)));
+        m.top_models.truncate(MAX_WINDOW_MODELS);
+
+        let observed_ms = m.earliest_activity.map(|e| now.saturating_sub(e).max(0));
+        m.windows = TimeframeMetrics {
+            h1: w_1h.finish(true, true),
+            h24: w_24h.finish(true, true),
+            d7: w_7d.finish(false, observed_ms.is_some_and(|d| d >= 7 * DAY)),
+            d30: w_30d.finish(false, observed_ms.is_some_and(|d| d >= 30 * DAY)),
+            d90: w_90d.finish(false, observed_ms.is_some_and(|d| d >= 90 * DAY)),
+            y1: w_1y.finish(false, false),
+        };
 
         m
     }
+
+    pub fn window(&self, tf: Timeframe) -> &WindowSummary {
+        self.windows.get(tf)
+    }
+
+    /// Series buckets for the requested timeframe (oldest -> newest).
+    pub fn series(&self, tf: Timeframe) -> Vec<u64> {
+        let daily_365 = if self.daily_burn_365d.len() == MAX_HISTORY_DAYS {
+            &self.daily_burn_365d
+        } else {
+            &self.daily_burn
+        };
+        match tf {
+            Timeframe::Hour1 => {
+                if self.minute_burn.len() == 60 {
+                    self.minute_burn.clone()
+                } else {
+                    let mut out = vec![0; 60];
+                    let off = 60usize.saturating_sub(self.minute_burn.len());
+                    for (dst, src) in out[off..].iter_mut().zip(&self.minute_burn) {
+                        *dst = *src;
+                    }
+                    out
+                }
+            }
+            Timeframe::Hours24 => {
+                if self.hourly_burn_24h.len() == 24 {
+                    self.hourly_burn_24h.clone()
+                } else {
+                    vec![0; 24]
+                }
+            }
+            Timeframe::Days7 => {
+                if self.daily_burn.len() == 7 {
+                    self.daily_burn.clone()
+                } else {
+                    tail_padded(daily_365, 7)
+                }
+            }
+            Timeframe::Days30 => tail_padded(daily_365, 30),
+            Timeframe::Days90 => {
+                // 13 weekly buckets (7 days each = 91 days ending today).
+                let days = tail_padded(daily_365, 91);
+                days.chunks(7)
+                    .map(|w| w.iter().copied().fold(0u64, u64::saturating_add))
+                    .collect()
+            }
+            Timeframe::Year1 => {
+                // 12 monthly buckets partitioning the 365 daily buckets (11 × 30d + 1 × 35d -> balanced ~30/31d).
+                let days = tail_padded(daily_365, MAX_HISTORY_DAYS);
+                let mut out = Vec::with_capacity(12);
+                let mut start = 0usize;
+                for m in 0..12 {
+                    let len = if m < 5 { 31 } else { 30 };
+                    let end = (start + len).min(days.len());
+                    out.push(
+                        days[start..end]
+                            .iter()
+                            .copied()
+                            .fold(0u64, u64::saturating_add),
+                    );
+                    start = end;
+                }
+                out
+            }
+        }
+    }
+
+    /// Number of days spanned by the earliest observed activity (at least 1 if any activity exists).
+    pub fn observed_days(&self, now: i64) -> Option<u16> {
+        let earliest = self.earliest_activity?;
+        let age_days = (now.saturating_sub(earliest).max(0) / DAY) + 1;
+        let cap = if self.max_horizon_days > 0 {
+            self.max_horizon_days as i64
+        } else {
+            MAX_HISTORY_DAYS as i64
+        };
+        Some(age_days.clamp(1, cap) as u16)
+    }
+
+    /// Effective history horizon cap (365 for local scanner, 7 for Crew-only telemetry).
+    pub fn effective_horizon_days(&self) -> u16 {
+        if self.max_horizon_days > 0 {
+            self.max_horizon_days
+        } else if self.from_crew {
+            7
+        } else {
+            MAX_HISTORY_DAYS as u16
+        }
+    }
+
     pub fn cache_hit(&self) -> Option<f64> {
-        let t = &self.composition_5h;
-        let all = t
-            .input
-            .saturating_add(t.cache_read)
-            .saturating_add(t.cache_write);
-        (all > 0).then(|| 100. * t.cache_read as f64 / all as f64)
+        self.composition_5h.cache_hit()
     }
 
     pub fn fresh(&self, now: i64) -> bool {
@@ -206,6 +780,17 @@ impl Metrics {
                 };
             }
             total.from_crew |= m.from_crew;
+            if m.last_activity.is_some() || m.tokens_7d > 0 {
+                let h = m.effective_horizon_days();
+                total.max_horizon_days = if total.max_horizon_days == 0 {
+                    h
+                } else {
+                    total.max_horizon_days.min(h)
+                };
+            }
+            if let Some(e) = m.earliest_activity {
+                total.earliest_activity = Some(total.earliest_activity.map_or(e, |cur| cur.min(e)));
+            }
             macro_rules! add { ($($field:ident),*) => { $(total.$field = total.$field.saturating_add(m.$field);)* }; }
             add!(
                 tokens_1m,
@@ -222,23 +807,17 @@ impl Metrics {
                 sessions_5h
             );
             total.composition_5h.add(&m.composition_5h);
-            let sat_add = |a: f64, b: f64| {
-                let s = a + b;
-                if s.is_finite() { s } else { f64::MAX }
-            };
-            total.velocity = sat_add(total.velocity, finite_non_neg(m.velocity));
-            total.tokens_per_second =
-                sat_add(total.tokens_per_second, finite_non_neg(m.tokens_per_second));
-            total.estimated_api_5h =
-                sat_add(total.estimated_api_5h, finite_non_neg(m.estimated_api_5h));
-            total.estimated_api_7d =
-                sat_add(total.estimated_api_7d, finite_non_neg(m.estimated_api_7d));
-            total.cache_savings_5h =
-                sat_add(total.cache_savings_5h, finite_non_neg(m.cache_savings_5h));
+            total.velocity = sat_add_f64(total.velocity, m.velocity);
+            total.tokens_per_second = sat_add_f64(total.tokens_per_second, m.tokens_per_second);
+            total.estimated_api_5h = sat_add_f64(total.estimated_api_5h, m.estimated_api_5h);
+            total.estimated_api_7d = sat_add_f64(total.estimated_api_7d, m.estimated_api_7d);
+            total.cache_savings_5h = sat_add_f64(total.cache_savings_5h, m.cache_savings_5h);
             total.last_activity = total.last_activity.max(m.last_activity);
             for (to, from) in [
                 (&mut total.minute_burn, &m.minute_burn),
                 (&mut total.daily_burn, &m.daily_burn),
+                (&mut total.hourly_burn_24h, &m.hourly_burn_24h),
+                (&mut total.daily_burn_365d, &m.daily_burn_365d),
             ] {
                 if from.len() > to.len() {
                     let pad = from.len() - to.len();
@@ -249,6 +828,7 @@ impl Metrics {
                     *a = a.saturating_add(*b);
                 }
             }
+            total.windows.combine_into(&m.windows);
             for model in &m.top_models {
                 let entry = models
                     .entry(model.model.clone())
@@ -265,5 +845,133 @@ impl Metrics {
             .top_models
             .sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)));
         total
+    }
+}
+
+fn tail_padded(src: &[u64], len: usize) -> Vec<u64> {
+    if src.len() >= len {
+        src[src.len() - len..].to_vec()
+    } else {
+        let mut out = vec![0; len];
+        let off = len - src.len();
+        out[off..].copy_from_slice(src);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(at: i64, model: &str, input: u64, output: u64) -> Sample {
+        Sample {
+            at,
+            model: model.into(),
+            session: format!("s-{}", at / HOUR),
+            tokens: Tokens {
+                input,
+                output,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn multi_timeframe_aggregates_hot_samples_and_cold_rollups_honestly() {
+        let now = 2_000_000_000_000_i64; // stable epoch ms
+        let today = now.div_euclid(DAY);
+        let hot = [
+            sample(now - 5 * MINUTE, "claude-opus-4-6", 1_000, 500),
+            sample(now - 3 * HOUR, "claude-opus-4-6", 2_000, 1_000),
+            sample(now - 3 * DAY, "gpt-5", 4_000, 1_000),
+        ];
+        let mut r20 = DailyRollup::default();
+        r20.fold_sample(&sample(now - 20 * DAY, "gpt-5", 10_000, 2_000), true);
+        let mut r75 = DailyRollup::default();
+        r75.fold_sample(
+            &sample(now - 75 * DAY, "gemini-2.5-pro", 20_000, 5_000),
+            true,
+        );
+        let mut r250 = DailyRollup::default();
+        r250.fold_sample(&sample(now - 250 * DAY, "gpt-5", 50_000, 10_000), true);
+
+        let rollups = vec![(today - 20, &r20), (today - 75, &r75), (today - 250, &r250)];
+        let m = Metrics::from_samples_and_rollups(hot.iter(), rollups.into_iter(), now);
+
+        assert_eq!(m.max_horizon_days, 365);
+        assert_eq!(m.window(Timeframe::Hour1).tokens, 1_500);
+        assert_eq!(m.window(Timeframe::Hours24).tokens, 4_500);
+        assert_eq!(m.window(Timeframe::Days7).tokens, 9_500);
+        assert_eq!(m.window(Timeframe::Days30).tokens, 9_500 + 12_000);
+        assert_eq!(m.window(Timeframe::Days90).tokens, 9_500 + 12_000 + 25_000);
+        assert_eq!(
+            m.window(Timeframe::Year1).tokens,
+            9_500 + 12_000 + 25_000 + 60_000
+        );
+        // Year1 never fabricates a prior-year delta.
+        assert_eq!(m.window(Timeframe::Year1).previous_tokens, None);
+        // Series lengths match chart contracts.
+        assert_eq!(m.series(Timeframe::Hour1).len(), 60);
+        assert_eq!(m.series(Timeframe::Hours24).len(), 24);
+        assert_eq!(m.series(Timeframe::Days7).len(), 7);
+        assert_eq!(m.series(Timeframe::Days30).len(), 30);
+        assert_eq!(m.series(Timeframe::Days90).len(), 13);
+        assert_eq!(m.series(Timeframe::Year1).len(), 12);
+        assert_eq!(
+            m.series(Timeframe::Year1).iter().sum::<u64>(),
+            m.window(Timeframe::Year1).tokens
+        );
+    }
+
+    #[test]
+    fn old_json_without_timeframe_fields_deserializes_cleanly() {
+        let legacy = serde_json::json!({
+            "tokens_1m": 10,
+            "previous_1m": 0,
+            "tokens_1h": 100,
+            "previous_1h": 0,
+            "tokens_5h": 100,
+            "previous_5h": 0,
+            "tokens_24h": 100,
+            "previous_24h": 0,
+            "tokens_7d": 100,
+            "composition_5h": { "input": 50, "output": 50, "cache_read": 0, "cache_write": 0, "reasoning": 0 },
+            "velocity": 1.0,
+            "tokens_per_second": 0.1,
+            "minute_burn": [],
+            "daily_burn": [0, 0, 0, 0, 0, 0, 100],
+            "estimated_api_5h": 0.1,
+            "estimated_api_7d": 0.1,
+            "cache_savings_5h": 0.0,
+            "priced_tokens_7d": 100,
+            "turns_5h": 1,
+            "sessions_5h": 1,
+            "last_activity": 123456,
+            "top_models": []
+        });
+        let m: Metrics = serde_json::from_value(legacy).unwrap();
+        assert_eq!(m.tokens_7d, 100);
+        assert_eq!(m.series(Timeframe::Days7).len(), 7);
+    }
+
+    #[test]
+    fn series_saturates_u64_max_and_ignores_extreme_i64_rollups() {
+        let mut r = DailyRollup::default();
+        r.fold_sample(&sample(1_000, "gpt-5", 100, 50), true);
+        let m = Metrics::from_samples_and_rollups(
+            std::iter::empty(),
+            [(i64::MIN, &r), (i64::MAX, &r)].into_iter(),
+            2_000_000_000_000,
+        );
+        assert_eq!(m.window(Timeframe::Year1).tokens, 0);
+
+        let huge = Metrics {
+            daily_burn_365d: vec![u64::MAX; MAX_HISTORY_DAYS],
+            ..Default::default()
+        };
+        assert_eq!(huge.series(Timeframe::Days90), vec![u64::MAX; 13]);
+        assert_eq!(huge.series(Timeframe::Year1), vec![u64::MAX; 12]);
     }
 }

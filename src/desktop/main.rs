@@ -85,6 +85,12 @@ struct Args {
     capture_view: Option<CaptureView>,
     #[arg(long, requires = "capture", hide = true)]
     capture_splash: Option<f32>,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_timeframe: Option<String>,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_fire_stage: Option<usize>,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_handoff_dest: Option<String>,
     #[arg(long, value_enum)]
     theme: Option<DesktopTheme>,
     #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(980..=3840))]
@@ -103,6 +109,7 @@ enum CaptureCrewStatus {
 enum CaptureView {
     Providers,
     Settings,
+    SettingsMusic,
     SettingsAbout,
     Usage,
     UsageModels,
@@ -158,7 +165,20 @@ enum Message {
     CrewAvailability(trogdor::crew::Availability),
     MusicEnabled(bool),
     SettingsTab(settings::SettingsTab),
+    OpenHomestarUrl,
+    HomestarOpened(Result<(), String>),
     CopyHomestarUrl,
+    FirePreviewStage(Option<usize>),
+    MusicScrub(f32),
+    MusicSeekCommit,
+    MusicResetPosition,
+    MusicTick,
+    UsageTimeframe(trogdor::analytics::Timeframe),
+    OllamaDiscovered(trogdor::ollama::OllamaCatalog),
+    OllamaContextLoaded(String, Option<u64>),
+    SelectHandoffOpenRouterModel(accounts::ModelChoice),
+    SelectHandoffOllamaModel(String),
+    HandoffCompactMode(bool),
     RefreshProvider(String),
     RefreshUsage(String),
     RefreshQuota(String),
@@ -225,7 +245,7 @@ enum Message {
     ChatLoaded(Result<Option<conversation::Conversation>, String>),
     RescanSessions,
     SessionsScanned(u64, Vec<trogdor::harvest::LiveSession>),
-    CliInstalledChecked([bool; 4]),
+    CliInstalledChecked([bool; 4], bool),
     SelectSession(usize),
     SelectHandoffDest(handoff::DestChoice),
     ToggleHandoffPreview,
@@ -284,8 +304,12 @@ struct App {
     mode_epoch: u64,
     monitor_starting: bool,
     music: MusicPreferences,
+    music_status: music::PlaybackStatus,
+    music_scrub_ms: Option<u64>,
+    music_seek_seq: u64,
     fire: FirePreferences,
     fire_draft: [String; 4],
+    fire_preview_stage: Option<usize>,
     settings_tab: settings::SettingsTab,
     refresh: refresh::Settings,
     refresh_provider: String,
@@ -326,6 +350,7 @@ struct App {
     provider_page: usize,
     usage_account: String,
     usage_detail: monitoring::Detail,
+    usage_timeframe: trogdor::analytics::Timeframe,
     dock_heat: Option<(u8, DesktopTheme)>,
     main_window: iced::window::Id,
     tray_window: Option<iced::window::Id>,
@@ -363,9 +388,16 @@ struct App {
     sessions_scanning: bool,
     sessions_scanned_once: bool,
     cli_installed: [bool; 4],
+    ollama_cli_installed: bool,
     selected_session_idx: usize,
     selected_handoff_dest: Option<String>,
+    handoff_openrouter_model: Option<accounts::ModelChoice>,
+    handoff_ollama_model: Option<String>,
+    handoff_compact_mode: bool,
+    ollama: trogdor::ollama::OllamaCatalog,
+    ollama_polling: bool,
     handoff_preview: Option<trogdor::harvest::HarvestedContext>,
+    handoff_compacted: Option<trogdor::harvest::CompactedContext>,
     handoff_preview_expanded: bool,
     handoff_busy: bool,
     handoff_status: Option<(bool, String)>,
@@ -445,6 +477,76 @@ fn tray_panel_settings() -> iced::window::Settings {
             ..Default::default()
         },
         ..Default::default()
+    }
+}
+
+const HOMESTAR_URL: &str = "https://homestarrunner.com";
+
+/// Launch the fixed Homestar Runner URL via OS-native non-shell opener (zero untrusted inputs).
+fn open_homestar_website() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = std::process::Command::new("/usr/bin/open")
+            .arg(HOMESTAR_URL)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bin = trogdor::profiles::executable_named("xdg-open").map_err(|e| e.to_string())?;
+        let mut cmd = std::process::Command::new(bin);
+        trogdor::profiles::scrub_environment(&mut cmd);
+        let mut child = cmd
+            .arg(HOMESTAR_URL)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let url: Vec<u16> = std::ffi::OsStr::new(HOMESTAR_URL)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let code = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                url.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            ) as isize
+        };
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!("ShellExecuteW failed ({code})"))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Err("Opening external URLs is not supported on this platform.".into())
     }
 }
 
@@ -601,12 +703,24 @@ impl App {
             mode_epoch: 0,
             monitor_starting: !capture && !args.demo,
             music: preferences.music,
+            music_status: music::PlaybackStatus {
+                playing: false,
+                track: preferences.music.track,
+                pos_ms: 0,
+                duration_ms: music::track_duration(preferences.music.track).as_millis() as u64,
+                applied_seek_seq: 0,
+            },
+            music_scrub_ms: None,
+            music_seek_seq: 0,
             fire: preferences.fire,
             fire_draft: preferences.fire.thresholds.map(|n| n.to_string()),
+            fire_preview_stage: args.capture_fire_stage.filter(|&i| i < 4),
             settings_tab: if args.capture_refresh_provider.is_some() {
                 settings::SettingsTab::Refresh
             } else if matches!(args.capture_view, Some(CaptureView::SettingsAbout)) {
                 settings::SettingsTab::About
+            } else if matches!(args.capture_view, Some(CaptureView::SettingsMusic)) {
+                settings::SettingsTab::Music
             } else {
                 settings::SettingsTab::Appearance
             },
@@ -664,6 +778,14 @@ impl App {
             provider_page: args.capture_provider_page.unwrap_or(0),
             usage_account: "All accounts".into(),
             usage_detail: monitoring::Detail::Usage,
+            usage_timeframe: match args.capture_timeframe.as_deref() {
+                Some("24h") => trogdor::analytics::Timeframe::Hours24,
+                Some("7d") => trogdor::analytics::Timeframe::Days7,
+                Some("30d") => trogdor::analytics::Timeframe::Days30,
+                Some("90d") => trogdor::analytics::Timeframe::Days90,
+                Some("1y") => trogdor::analytics::Timeframe::Year1,
+                _ => trogdor::analytics::Timeframe::Hour1,
+            },
             dock_heat: None,
             main_window,
             tray_window: None,
@@ -704,9 +826,16 @@ impl App {
             sessions_scanning: false,
             sessions_scanned_once: false,
             cli_installed: [false; 4],
+            ollama_cli_installed: false,
             selected_session_idx: 0,
-            selected_handoff_dest: None,
+            selected_handoff_dest: args.capture_handoff_dest.clone(),
+            handoff_openrouter_model: None,
+            handoff_ollama_model: None,
+            handoff_compact_mode: true,
+            ollama: Default::default(),
+            ollama_polling: false,
             handoff_preview: None,
+            handoff_compacted: None,
             handoff_preview_expanded: false,
             handoff_busy: false,
             handoff_status: None,
@@ -878,10 +1007,14 @@ impl App {
                     | Message::Navigate(_)
                     | Message::AppearanceSaved(_)
                     | Message::SessionsScanned(_, _)
-                    | Message::CliInstalledChecked(_)
+                    | Message::CliInstalledChecked(_, _)
                     | Message::HandoffPreviewReady(_, _, _, _)
                     | Message::HandoffLaunched(_, _)
                     | Message::HandoffCopyReady(_, _)
+                    | Message::OllamaDiscovered(_)
+                    | Message::OllamaContextLoaded(_, _)
+                    | Message::HomestarOpened(_)
+                    | Message::MusicTick
                     | Message::DismissBurnination
                     | Message::DisableBurninationSplash
                     | Message::BurninationExpired(_)
@@ -986,6 +1119,7 @@ impl App {
                 self.openrouter_models.refresh(&s.models);
                 self.openrouter = s;
                 self.select_capture_model();
+                self.refresh_handoff_compaction();
             }
             Message::OpenRouterModelSelected(choice) => self.openrouter_models.select(choice),
             Message::RemoveAccount(key) => {
@@ -1077,11 +1211,146 @@ impl App {
                 }
             }
             Message::SettingsTab(tab) => {
+                if tab != settings::SettingsTab::Appearance {
+                    self.fire_preview_stage = None;
+                }
+                if tab == settings::SettingsTab::Music
+                    && let Some(player) = &self.player
+                {
+                    self.music_status = player.status();
+                }
                 self.settings_tab = tab;
             }
+            Message::OpenHomestarUrl => {
+                if self.args.capture.is_some() {
+                    return Task::none();
+                }
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(open_homestar_website)
+                            .await
+                            .unwrap_or_else(|_| Err("Browser launcher stopped.".into()))
+                    },
+                    Message::HomestarOpened,
+                );
+            }
+            Message::HomestarOpened(result) => match result {
+                Ok(()) => {
+                    self.notice = Some("Opened https://homestarrunner.com in your browser.".into());
+                }
+                Err(e) => {
+                    self.error = Some(format!(
+                        "Could not open browser ({e}). Use Copy to grab https://homestarrunner.com."
+                    ));
+                }
+            },
             Message::CopyHomestarUrl => {
                 self.notice = Some("Copied https://homestarrunner.com to clipboard.".into());
-                return iced::clipboard::write("https://homestarrunner.com".to_string());
+                return iced::clipboard::write(HOMESTAR_URL.to_string());
+            }
+            Message::FirePreviewStage(stage) => {
+                self.fire_preview_stage = stage.filter(|&i| i < 4);
+            }
+            Message::UsageTimeframe(tf) => {
+                self.usage_timeframe = tf;
+            }
+            Message::MusicScrub(secs) => {
+                if secs.is_finite() && secs >= 0.0 {
+                    let dur_ms = u64::try_from(music::track_duration(self.music.track).as_millis())
+                        .unwrap_or(u64::MAX);
+                    let target_ms = ((secs as f64) * 1000.0).round() as u64;
+                    self.music_scrub_ms = Some(target_ms.min(dur_ms));
+                }
+            }
+            Message::MusicSeekCommit => {
+                if let Some(target_ms) = self.music_scrub_ms.take() {
+                    let dur_ms = u64::try_from(music::track_duration(self.music.track).as_millis())
+                        .unwrap_or(u64::MAX);
+                    let clamped = target_ms.min(dur_ms.saturating_sub(250));
+                    self.music_seek_seq = self.music_seek_seq.saturating_add(1);
+                    self.music_status.pos_ms = clamped;
+                    if let Some(player) = &self.player {
+                        player.seek(self.music_seek_seq, Duration::from_millis(clamped));
+                    }
+                }
+            }
+            Message::MusicResetPosition => {
+                self.music_scrub_ms = None;
+                self.music_seek_seq = self.music_seek_seq.saturating_add(1);
+                self.music_status.pos_ms = 0;
+                if let Some(player) = &self.player {
+                    player.seek(self.music_seek_seq, Duration::ZERO);
+                }
+            }
+            Message::MusicTick => {
+                if let Some(player) = &self.player {
+                    let st = player.status();
+                    if self.music_scrub_ms.is_none()
+                        && st.track == self.music.track
+                        && st.applied_seek_seq >= self.music_seek_seq
+                    {
+                        self.music_status = st;
+                    }
+                }
+            }
+            Message::OllamaDiscovered(catalog) => {
+                self.ollama_polling = false;
+                let prev = self.handoff_ollama_model.clone();
+                let mut merged = catalog;
+                // Preserve previously fetched context_length values for matching model IDs.
+                for m in &mut merged.models {
+                    if let Some(old) = self.ollama.models.iter().find(|o| o.id == m.id) {
+                        m.context_length = old.context_length;
+                    }
+                }
+                self.ollama = merged;
+                if prev
+                    .as_deref()
+                    .is_none_or(|p| !self.ollama.models.iter().any(|m| m.id == p))
+                {
+                    self.handoff_ollama_model = self.ollama.models.first().map(|m| m.id.clone());
+                }
+                self.refresh_handoff_compaction();
+                if let Some(model_id) = self.handoff_ollama_model.clone()
+                    && self
+                        .ollama
+                        .models
+                        .iter()
+                        .find(|m| m.id == model_id)
+                        .is_some_and(|m| m.context_length.is_none())
+                {
+                    return self.fetch_ollama_context(model_id);
+                }
+            }
+            Message::OllamaContextLoaded(model_id, ctx) => {
+                if let Some(m) = self.ollama.models.iter_mut().find(|m| m.id == model_id) {
+                    m.context_length = ctx;
+                }
+                self.refresh_handoff_compaction();
+            }
+            Message::SelectHandoffOpenRouterModel(choice) => {
+                self.handoff_openrouter_model = Some(choice);
+                self.handoff_status = None;
+                self.refresh_handoff_compaction();
+            }
+            Message::SelectHandoffOllamaModel(model_id) => {
+                if trogdor::ollama::validate_model_id(&model_id) {
+                    self.handoff_ollama_model = Some(model_id.clone());
+                    self.handoff_status = None;
+                    self.refresh_handoff_compaction();
+                    if self
+                        .ollama
+                        .models
+                        .iter()
+                        .find(|m| m.id == model_id)
+                        .is_some_and(|m| m.context_length.is_none())
+                    {
+                        return self.fetch_ollama_context(model_id);
+                    }
+                }
+            }
+            Message::HandoffCompactMode(compact) => {
+                self.handoff_compact_mode = compact;
             }
             Message::RefreshProvider(p) => self.edit_refresh_provider(p),
             Message::RefreshUsage(v) => self.refresh_usage = v,
@@ -1149,10 +1418,19 @@ impl App {
             }
             Message::MusicEnabled(enabled) => {
                 self.music.enabled = enabled;
+                self.music_scrub_ms = None;
+                if !enabled {
+                    self.music_status.playing = false;
+                    self.music_status.pos_ms = 0;
+                }
                 return self.music_changed();
             }
             Message::MusicTrack(track) => {
                 self.music.track = track;
+                self.music_scrub_ms = None;
+                self.music_status.track = track;
+                self.music_status.pos_ms = 0;
+                self.music_status.duration_ms = music::track_duration(track).as_millis() as u64;
                 return self.music_changed();
             }
             Message::MusicVolume(volume) => {
@@ -1262,6 +1540,10 @@ impl App {
                                 CaptureView::Providers => Page::Providers,
                                 CaptureView::Policy | CaptureView::Routing => Page::Routing,
                                 CaptureView::Settings => Page::Settings,
+                                CaptureView::SettingsMusic => {
+                                    self.settings_tab = settings::SettingsTab::Music;
+                                    Page::Settings
+                                }
                                 CaptureView::SettingsAbout => {
                                     self.settings_tab = settings::SettingsTab::About;
                                     Page::Settings
@@ -1333,9 +1615,15 @@ impl App {
                 if page != Page::Accounts && self.usage_provider == "openrouter" {
                     self.usage_provider = "All providers".into();
                 }
+                if page != Page::Settings {
+                    self.fire_preview_stage = None;
+                }
                 if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
                     self.page = page;
                     self.setup = None;
+                    if page == Page::Conversation {
+                        return self.discover_ollama();
+                    }
                 }
             }
             Message::Appearance(choice) => {
@@ -1635,11 +1923,15 @@ impl App {
                 if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
                     self.page = Page::Conversation;
                     self.setup = None;
-                    return self.scan_live_sessions();
+                    let sessions = self.scan_live_sessions();
+                    let ollama = self.discover_ollama();
+                    return Task::batch([sessions, ollama]);
                 }
             }
             Message::RescanSessions => {
-                return self.scan_live_sessions();
+                let sessions = self.scan_live_sessions();
+                let ollama = self.discover_ollama();
+                return Task::batch([sessions, ollama]);
             }
             Message::SessionsScanned(epoch, sessions) => {
                 if epoch != self.mode_epoch {
@@ -1661,11 +1953,13 @@ impl App {
                 } else {
                     self.selected_session_idx = 0;
                     self.handoff_preview = None;
+                    self.handoff_compacted = None;
                 }
                 return self.load_selected_handoff_preview();
             }
-            Message::CliInstalledChecked(installed) => {
+            Message::CliInstalledChecked(installed, ollama_ok) => {
                 self.cli_installed = installed;
+                self.ollama_cli_installed = ollama_ok;
             }
             Message::SelectSession(idx) => {
                 if !self.handoff_busy && idx < self.live_sessions.len() {
@@ -1673,12 +1967,33 @@ impl App {
                     self.selected_handoff_dest = None;
                     self.handoff_status = None;
                     self.handoff_preview = None;
+                    self.handoff_compacted = None;
                     return self.load_selected_handoff_preview();
                 }
             }
             Message::SelectHandoffDest(choice) => {
-                self.selected_handoff_dest = Some(choice.key);
+                self.selected_handoff_dest = Some(choice.key.clone());
                 self.handoff_status = None;
+                self.refresh_handoff_compaction();
+                if choice.key == handoff::DEST_OLLAMA {
+                    if !self.ollama.running && !self.ollama_polling {
+                        return self.discover_ollama();
+                    }
+                    if let Some(model_id) = self.handoff_ollama_model.clone()
+                        && self
+                            .ollama
+                            .models
+                            .iter()
+                            .find(|m| m.id == model_id)
+                            .is_some_and(|m| m.context_length.is_none())
+                    {
+                        return self.fetch_ollama_context(model_id);
+                    }
+                } else if choice.key == handoff::DEST_OPENROUTER
+                    && self.openrouter.models.is_empty()
+                {
+                    return self.load_openrouter(true);
+                }
             }
             Message::ToggleHandoffPreview => {
                 self.handoff_preview_expanded = !self.handoff_preview_expanded;
@@ -1692,9 +2007,13 @@ impl App {
                     .is_some_and(|s| s.account_key == acct_key && s.session_id == sid)
                 {
                     match result {
-                        Ok(ctx) => self.handoff_preview = Some(ctx),
+                        Ok(ctx) => {
+                            self.handoff_preview = Some(ctx);
+                            self.refresh_handoff_compaction();
+                        }
                         Err(e) => {
                             self.handoff_preview = None;
+                            self.handoff_compacted = None;
                             self.handoff_status = Some((false, e));
                         }
                     }
@@ -1711,11 +2030,16 @@ impl App {
                 match result {
                     Ok(trogdor::handoff::LaunchOutcome::TerminalLaunched { terminal, handoff }) => {
                         let kb = handoff::format_kb(handoff.clipboard_text.len());
-                        let dest_display = handoff::format_account_display(
-                            handoff.destination_harness,
-                            &handoff.destination_label,
-                            24,
-                        );
+                        let dest_display = if handoff.destination_account_key.starts_with("ollama:")
+                        {
+                            appearance::compact(&handoff.destination_label, 28)
+                        } else {
+                            handoff::format_account_display(
+                                handoff.destination_harness,
+                                &handoff.destination_label,
+                                24,
+                            )
+                        };
                         let msg = format!(
                             "Opened in {terminal} with {dest_display} · {kb} loaded & copied."
                         );
@@ -1773,6 +2097,7 @@ impl App {
                 self.selected_handoff_dest = Some(dest_key);
                 self.handoff_status = None;
                 self.handoff_preview = None;
+                self.handoff_compacted = None;
                 if let Some(pos) = self
                     .live_sessions
                     .iter()
@@ -2110,6 +2435,10 @@ impl App {
                                     self.usage_detail = monitoring::Detail::Routing;
                                 }
                                 CaptureView::Settings => self.page = Page::Settings,
+                                CaptureView::SettingsMusic => {
+                                    self.page = Page::Settings;
+                                    self.settings_tab = settings::SettingsTab::Music;
+                                }
                                 CaptureView::SettingsAbout => {
                                     self.page = Page::Settings;
                                     self.settings_tab = settings::SettingsTab::About;
@@ -2650,7 +2979,36 @@ impl App {
         if let Some(interval) = self.frame_interval() {
             subscriptions.push(iced::time::every(interval).map(|_| Message::Frame));
         }
+        if self.args.capture.is_none()
+            && self.focused
+            && self.page == Page::Settings
+            && self.settings_tab == settings::SettingsTab::Music
+            && self.music.enabled
+            && self.setup.is_none()
+        {
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(250)).map(|_| Message::MusicTick));
+        }
         Subscription::batch(subscriptions)
+    }
+    fn discover_ollama(&mut self) -> Task<Message> {
+        if self.args.capture.is_some() || self.args.demo || self.ollama_polling {
+            return Task::none();
+        }
+        self.ollama_polling = true;
+        Task::perform(trogdor::ollama::discover(), Message::OllamaDiscovered)
+    }
+    fn fetch_ollama_context(&self, model_id: String) -> Task<Message> {
+        if self.args.capture.is_some() || self.args.demo {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                let ctx = trogdor::ollama::fetch_context_length(&model_id).await;
+                (model_id, ctx)
+            },
+            |(id, ctx)| Message::OllamaContextLoaded(id, ctx),
+        )
     }
     fn frame_interval(&self) -> Option<Duration> {
         if !self.motion || !self.focused || self.args.capture.is_some() {

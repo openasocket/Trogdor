@@ -597,6 +597,103 @@ pub(crate) fn dashed_track<'a, M: 'a>(height: f32, c: Colors) -> Element<'a, M> 
         .into()
 }
 
+/// Upgraded multi-timeframe rounded column chart with recessed column tracks, distinct hairline
+/// rendering for unobserved pre-history buckets, and highlighted latest bucket.
+/// Uses proportional `FillPortion` vertical sizing so bars fill any `Length` cleanly aligned to Y-axis.
+pub(crate) fn bucket_columns<'a, M: 'a>(
+    values: &[u64],
+    labels: &[String],
+    unobserved_prefix: usize,
+    height: Length,
+    c: Colors,
+) -> Element<'a, M> {
+    let max = values.iter().copied().max().unwrap_or(0).max(1);
+    let len = values.len();
+    let spacing = if len >= 24 {
+        3
+    } else if len >= 12 {
+        6
+    } else {
+        8
+    };
+    let radius = if len >= 24 { 2 } else { 3 };
+    let mut chart = row![].spacing(spacing).height(height);
+    for (i, &v) in values.iter().enumerate() {
+        let is_latest = i + 1 == len;
+        let unobserved = i < unobserved_prefix && v == 0;
+        let bar_color = if unobserved {
+            c.border_subtle
+        } else if v == 0 {
+            c.line
+        } else if is_latest {
+            c.accent
+        } else {
+            mix_color(c.accent, c.muted, 0.25)
+        };
+        let col_inner: Element<'a, M> = if unobserved || v == 0 {
+            let hairline = container(Space::new().height(2.0))
+                .width(Fill)
+                .height(2.0)
+                .style(move |_| container::Style {
+                    background: Some(bar_color.into()),
+                    border: Border {
+                        radius: 1.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            column![Space::new().height(Fill), hairline]
+                .height(Fill)
+                .into()
+        } else {
+            let fill_p = ((v as f64 / max as f64) * 1000.0)
+                .round()
+                .clamp(22.0, 1000.0) as u16;
+            let empty_p = 1000u16.saturating_sub(fill_p);
+            let bar = container(Space::new().height(Fill))
+                .width(Fill)
+                .height(Length::FillPortion(fill_p))
+                .style(move |_| container::Style {
+                    background: Some(bar_color.into()),
+                    border: Border {
+                        radius: radius.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            if empty_p > 0 {
+                column![Space::new().height(Length::FillPortion(empty_p)), bar]
+                    .height(Fill)
+                    .into()
+            } else {
+                column![bar].height(Fill).into()
+            }
+        };
+        let col = container(col_inner)
+            .width(Length::FillPortion(1))
+            .height(Fill)
+            .style(move |_| container::Style {
+                background: Some(if unobserved { c.well } else { c.raised }.into()),
+                border: Border {
+                    radius: radius.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let label = labels
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| format!("Bucket {}", i + 1));
+        let tip = if unobserved {
+            format!("{label} · before local log history")
+        } else {
+            format!("{label} · {} tokens", crate::monitoring::amount(v))
+        };
+        chart = chart.push(tooltip(col, text(tip).size(12), tooltip::Position::Top));
+    }
+    chart.into()
+}
+
 /// Upgraded 7-day rounded column chart with recessed column tracks and highlighted final 24h bar.
 pub(crate) fn daily_columns<'a, M: 'a>(values: &[u64], height: f32, c: Colors) -> Element<'a, M> {
     let max = values.iter().copied().max().unwrap_or(0).max(1);
