@@ -447,8 +447,12 @@ fn main_window_settings(args: &Args) -> iced::window::Settings {
         }),
         visible: !hidden,
         exit_on_close_request: false,
-        icon: iced::window::icon::from_rgba(icon::pixels(0., 0., DesktopTheme::Graphite), 128, 128)
-            .ok(),
+        icon: iced::window::icon::from_rgba(
+            icon::pixels(0., 0., DesktopTheme::Graphite),
+            icon::ICON_SIZE,
+            icon::ICON_SIZE,
+        )
+        .ok(),
         #[cfg(target_os = "linux")]
         platform_specific: iced::window::settings::PlatformSpecific {
             application_id: "dev.trogdor.Trogdor".into(),
@@ -465,8 +469,12 @@ fn tray_panel_settings() -> iced::window::Settings {
         decorations: false,
         level: iced::window::Level::AlwaysOnTop,
         exit_on_close_request: false,
-        icon: iced::window::icon::from_rgba(icon::pixels(0., 0., DesktopTheme::Graphite), 128, 128)
-            .ok(),
+        icon: iced::window::icon::from_rgba(
+            icon::pixels(0., 0., DesktopTheme::Graphite),
+            icon::ICON_SIZE,
+            icon::ICON_SIZE,
+        )
+        .ok(),
         #[cfg(target_os = "windows")]
         platform_specific: iced::window::settings::PlatformSpecific {
             skip_taskbar: true,
@@ -2354,7 +2362,9 @@ impl App {
                     #[cfg(target_os = "linux")]
                     {
                         menu::native::update_launcher_progress(intensity);
-                        if let Ok(icon) = iced::window::icon::from_rgba(rgba, 128, 128) {
+                        if let Ok(icon) =
+                            iced::window::icon::from_rgba(rgba, icon::ICON_SIZE, icon::ICON_SIZE)
+                        {
                             return iced::window::set_icon(self.main_window, icon);
                         }
                     }
@@ -2376,7 +2386,9 @@ impl App {
                             })
                             .discard(),
                         );
-                        if let Ok(icon) = iced::window::icon::from_rgba(rgba, 128, 128) {
+                        if let Ok(icon) =
+                            iced::window::icon::from_rgba(rgba, icon::ICON_SIZE, icon::ICON_SIZE)
+                        {
                             tasks.push(iced::window::set_icon(self.main_window, icon));
                         }
                         return Task::batch(tasks);
@@ -2386,7 +2398,9 @@ impl App {
                         target_os = "linux",
                         target_os = "windows"
                     )))]
-                    if let Ok(icon) = iced::window::icon::from_rgba(rgba, 128, 128) {
+                    if let Ok(icon) =
+                        iced::window::icon::from_rgba(rgba, icon::ICON_SIZE, icon::ICON_SIZE)
+                    {
                         return iced::window::set_icon(self.main_window, icon);
                     }
                 }

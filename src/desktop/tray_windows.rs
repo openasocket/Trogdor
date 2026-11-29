@@ -525,11 +525,11 @@ pub(super) fn take_action() -> Option<Action> {
 }
 
 /// Update the Windows taskbar icon (`WM_SETICON` / `ICON_BIG`) with the live Burninator Ink icon.
-pub(crate) fn set_taskbar_icon(hwnd: *mut c_void, rgba_128: &[u8]) {
+pub(crate) fn set_taskbar_icon(hwnd: *mut c_void, rgba: &[u8]) {
     if hwnd.is_null() {
         return;
     }
-    let next = unsafe { create_hicon_from_rgba(128, rgba_128) };
+    let next = unsafe { create_hicon_from_rgba(icon::ICON_SIZE as i32, rgba) };
     if next.is_null() {
         return;
     }
