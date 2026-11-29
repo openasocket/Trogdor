@@ -432,7 +432,7 @@ impl App {
                 if args.capture_account.as_deref() == Some("openrouter") {
                     accounts::Detail::Models
                 } else {
-                    accounts::Detail::Usage
+                    accounts::Detail::Limits
                 },
             ),
             model_filter: String::new(),
@@ -937,7 +937,7 @@ impl App {
                 self.account_tab = if id == "openrouter" {
                     accounts::Detail::Models
                 } else {
-                    accounts::Detail::Usage
+                    accounts::Detail::Limits
                 };
                 self.model_page = 0;
                 self.model_filter.clear();

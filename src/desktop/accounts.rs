@@ -160,6 +160,180 @@ pub(super) fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a
     }
     chart.into()
 }
+/// A capacity share is not a time series. Missing values never become a zero-use graph.
+fn capacity_percent(used: Option<f64>, total: Option<f64>) -> Option<f64> {
+    let (used, total) = (used?, total?);
+    (used.is_finite() && total.is_finite() && used >= 0. && total > 0.)
+        .then(|| (used / total * 100.).clamp(0., 100.))
+}
+fn capacity_bar<'a>(
+    used: Option<f64>,
+    fresh: bool,
+    height: f32,
+    c: Colors,
+) -> Element<'a, Message> {
+    match used.filter(|n| n.is_finite() && (0.0..=100.).contains(n)) {
+        Some(value) => progress_bar(0.0..=100., value as f32)
+            .girth(height)
+            .style(move |_| progress_bar::Style {
+                background: c.line.into(),
+                bar: if fresh { c.accent } else { c.muted }.into(),
+                border: iced::Border {
+                    radius: 4.into(),
+                    ..Default::default()
+                },
+            })
+            .into(),
+        None => container(
+            text(if fresh {
+                "No finite percentage"
+            } else {
+                "Not reported"
+            })
+            .size(11)
+            .color(c.muted),
+        )
+        .center_x(Fill)
+        .center_y(height)
+        .height(height)
+        .style(move |_| container::Style {
+            background: Some(c.raised.into()),
+            border: iced::Border {
+                width: 1.,
+                color: c.line,
+                radius: 4.into(),
+            },
+            ..Default::default()
+        })
+        .into(),
+    }
+}
+fn capacity_card<'a>(
+    title: &str,
+    used: Option<f64>,
+    value: String,
+    legend: String,
+    footer: String,
+    fresh: bool,
+    c: Colors,
+) -> Element<'a, Message> {
+    container(
+        column![
+            text(title.to_owned()).size(14),
+            row![
+                text(value).size(24).width(Fill),
+                text(if used.is_none() && fresh {
+                    "No percentage"
+                } else if used.is_none() {
+                    "Unavailable"
+                } else if fresh {
+                    "Current"
+                } else {
+                    "Last known"
+                })
+                .size(11)
+                .color(c.muted)
+            ]
+            .align_y(Alignment::Center)
+            .spacing(8),
+            capacity_bar(used, fresh, 22., c),
+            text(legend).size(12).color(c.muted),
+            text(footer).size(11).color(c.muted)
+        ]
+        .spacing(8),
+    )
+    .padding(14)
+    .width(Fill)
+    .style(move |_| container::Style {
+        background: Some(c.raised.into()),
+        border: iced::Border {
+            color: c.line,
+            width: 1.,
+            radius: 8.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+fn hourly(label: &str) -> bool {
+    let label = label.to_lowercase();
+    ["5-hour", "5 hour", "five hour", "5h"]
+        .iter()
+        .any(|s| label.contains(s))
+}
+fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
+    let now = now_ms();
+    let mut windows: Vec<(&str, Option<&trogdor::usage::Limit>)> = vec![];
+    if matches!(a.harness.as_str(), "claude" | "codex") {
+        if !a.limits.iter().any(|l| !l.local_budget && hourly(&l.label)) {
+            windows.push(("5-hour window", None));
+        }
+        if !a
+            .limits
+            .iter()
+            .any(|l| !l.local_budget && l.label.to_lowercase().contains("weekly"))
+        {
+            windows.push(("Weekly window", None));
+        }
+    }
+    windows.extend(a.limits.iter().map(|l| (l.label.as_str(), Some(l))));
+    if windows.is_empty() {
+        windows.push(("Provider allowance", None));
+    }
+    let mut cards = column![].spacing(12);
+    for chunk in windows.chunks(2) {
+        let mut line = row![].spacing(12);
+        for (label, limit) in chunk {
+            let (used, value, legend, footer, fresh) = match limit {
+                Some(l) => {
+                    let fresh = l.fresh(now);
+                    (
+                        Some(l.used_pct),
+                        if fresh {
+                            format!("{:.1}% remaining", 100. - l.used_pct)
+                        } else {
+                            "Refresh needed".into()
+                        },
+                        format!(
+                            "{:.1}% used{}",
+                            l.used_pct,
+                            if l.local_budget {
+                                " · your local budget"
+                            } else if fresh {
+                                " · filled portion"
+                            } else {
+                                " · last report, not verified capacity"
+                            }
+                        ),
+                        format!(
+                            "{} · observed {}",
+                            reset(l.reset_at, now),
+                            age(l.observed_at, now)
+                        ),
+                        fresh,
+                    )
+                }
+                None => (
+                    None,
+                    "Not available".into(),
+                    "No reported allowance to plot".into(),
+                    if a.quota_status == "fresh" {
+                        format!("{} did not return this window", provider_name(&a.harness))
+                    } else {
+                        "Check profile sign-in, then Refresh".into()
+                    },
+                    false,
+                ),
+            };
+            line = line.push(capacity_card(label, used, value, legend, footer, fresh, c));
+        }
+        if chunk.len() == 1 {
+            line = line.push(Space::new().width(Fill));
+        }
+        cards = cards.push(line);
+    }
+    cards.into()
+}
 impl App {
     pub(super) fn cloud_burn(&self) -> Option<(&'static str, Vec<f64>)> {
         let deltas = self.openrouter.spend_deltas();
@@ -432,8 +606,8 @@ impl App {
                 ]
             } else {
                 [
-                    (Detail::Usage, "Usage & burn"),
                     (Detail::Limits, "Limits & balance"),
+                    (Detail::Usage, "Usage & burn"),
                     (Detail::Models, "Models"),
                     (Detail::Routing, "Details & controls"),
                 ]
@@ -558,7 +732,12 @@ impl App {
                         .size(12)
                         .color(c.accent)
                     ])
-                    .push(bars(&a.metrics.daily_burn, 30., c, "days"))
+                    .push(bars(&a.metrics.daily_burn, 16., c, "days"));
+                let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+                let peak = limits.iter().map(|l| l.used_pct).reduce(f64::max);
+                let current = !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms()));
+                content = content
+                    .push(capacity_bar(peak, current, 12., c))
                     .push(text(quota_summary(a, now_ms())).size(10).color(c.muted));
             }
             Account::Cloud => {
@@ -569,7 +748,7 @@ impl App {
                     text(model_count(&self.openrouter)).size(12).color(c.accent)
                 ]);
                 if let Some((_, values)) = self.cloud_burn() {
-                    content = content.push(usd_bars(&values, 30., c));
+                    content = content.push(usd_bars(&values, 16., c));
                 } else {
                     content = content.push(
                         container(
@@ -577,10 +756,17 @@ impl App {
                                 .size(10)
                                 .color(c.muted),
                         )
-                        .height(30)
-                        .center_y(30),
+                        .height(16)
+                        .center_y(16),
                     );
                 }
+                content = content.push(capacity_bar(
+                    capacity_percent(self.openrouter.total_usage, self.openrouter.total_credits),
+                    self.openrouter.credits_at > 0
+                        && now_ms() - self.openrouter.credits_at < 120_000,
+                    12.,
+                    c,
+                ));
                 content = content.push(
                     text(if self.openrouter_polling {
                         "Reading OpenRouter…".into()
@@ -720,6 +906,48 @@ impl App {
                 }
             }
             Detail::Limits => {
+                let credit_pct = capacity_percent(o.total_usage, o.total_credits);
+                let key_pct = capacity_percent(
+                    o.limit
+                        .zip(o.remaining)
+                        .map(|(limit, remaining)| (limit - remaining).max(0.)),
+                    o.limit,
+                );
+                body = body.push(
+                    row![
+                        capacity_card(
+                            "Account credits",
+                            credit_pct,
+                            format!("{} remaining", dollars(o.balance())),
+                            format!(
+                                "{} spent / {} total credits",
+                                dollars(o.total_usage),
+                                dollars(o.total_credits)
+                            ),
+                            format!("Observed {}", age(o.credits_at, now_ms())),
+                            o.credits_at > 0 && now_ms() - o.credits_at < 120_000,
+                            c
+                        ),
+                        capacity_card(
+                            "API key budget",
+                            key_pct,
+                            key_budget(o),
+                            if o.key_has_no_cap() {
+                                "No key cap · no finite percentage to plot".into()
+                            } else {
+                                format!(
+                                    "{} key limit · separate from account credits",
+                                    dollars(o.limit)
+                                )
+                            },
+                            format!("Observed {}", age(o.observed_at, now_ms())),
+                            o.fresh(now_ms()),
+                            c
+                        )
+                    ]
+                    .spacing(12),
+                );
+
                 body = body.push(
                     row![
                         stat("Account balance", dollars(o.balance()), c),
@@ -962,27 +1190,7 @@ impl App {
                     .push(text(format!("7d API-value estimate ${:.4} · cache savings (5h) ${:.4}. Estimates are not provider bills.",m.estimated_api_7d,m.cache_savings_5h)).size(12).color(c.muted));
             }
             Detail::Limits => {
-                if !a.quota_status.is_empty() {
-                    body = body.push(text(quota_state(a)).size(13).color(c.muted));
-                }
-                if let Some(summary) = &a.quota_summary {
-                    body = body.push(text(summary).size(12));
-                }
-                if a.quota_status == "fresh"
-                    && matches!(a.harness.as_str(), "claude" | "codex")
-                    && !a.limits.iter().any(|l| {
-                        let label = l.label.to_lowercase();
-                        ["5-hour", "5 hour", "five hour", "5h"]
-                            .iter()
-                            .any(|s| label.contains(s))
-                    })
-                {
-                    body = body.push(
-                        text("The provider did not report a five-hour window for this account.")
-                            .size(12)
-                            .color(c.muted),
-                    );
-                }
+                body = column![quota_cards(a, c)].spacing(12);
                 body = body.push(
                     text(format!(
                         "Plan: {} · {}",
@@ -993,78 +1201,42 @@ impl App {
                             &a.vendor_source
                         }
                     ))
-                    .size(14),
+                    .size(12)
+                    .color(c.muted),
                 );
-                if !a.limits.iter().any(|l| !l.local_budget) {
-                    let missing = match a.harness.as_str() {
-                        "claude" | "codex" => "5-hour and weekly limits have not been observed.",
-                        "antigravity" => "Model allowance windows have not been observed.",
-                        _ => "Provider allowance windows have not been observed.",
-                    };
-                    body = body.push(text(missing).size(16)).push(text(if owner {
-                        if a.quota_status.is_empty() { "The native quota check is unavailable. Local token burn does not establish remaining allowance." } else { "Trogdor checks the native provider directly. Local token burn does not establish remaining allowance." }
-                    } else if a.harness == "claude" {
-                        "Claude live subscription quota is not connected. A local token budget is a separate limit."
-                    } else {
-                        "Refresh to request provider quota. Check account sign-in if it remains unavailable."
-                    }).size(13).color(c.muted));
-                    body = body.push(
-                        text(
-                            a.cached_quota
-                                .map_or("No cached aggregate available.".into(), |p| {
-                                    format!(
-                                        "Cached aggregate: {p:.1}% used · {}",
-                                        reset(a.reset_at, now_ms())
-                                    )
-                                }),
-                        )
-                        .size(14),
-                    );
+                if !a.quota_status.is_empty() {
+                    body = body.push(text(quota_state(a)).size(12).color(c.muted));
                 }
-                for limit in &a.limits {
-                    let fresh = limit.fresh(now_ms());
-                    body = body.push(
-                        column![
-                            row![
-                                text(&limit.label).size(14).width(Fill),
-                                text(format!(
-                                    "{:.1}% used{}",
-                                    limit.used_pct,
-                                    if fresh { "" } else { " · last known" }
-                                ))
-                                .size(14)
-                            ],
-                            progress_bar(0.0..=100., limit.used_pct as f32)
-                                .girth(5)
-                                .style(move |_| progress_bar::Style {
-                                    background: c.line.into(),
-                                    bar: if fresh { c.accent } else { c.muted }.into(),
-                                    border: iced::Border {
-                                        radius: 3.into(),
-                                        ..Default::default()
-                                    }
-                                }),
-                            text(format!(
-                                "{} · observed {}{}",
-                                reset(limit.reset_at, now_ms()),
-                                if limit.unconfirmed {
-                                    "time unavailable; last check did not confirm quota".into()
-                                } else {
-                                    age(limit.observed_at, now_ms())
-                                },
-                                if limit.local_budget {
-                                    " · your local budget"
-                                } else if fresh {
-                                    ""
-                                } else {
-                                    " · refresh needed"
-                                }
-                            ))
-                            .size(11)
-                            .color(c.muted)
-                        ]
-                        .spacing(6),
-                    );
+                if let Some(summary) = &a.quota_summary {
+                    body = body.push(text(summary).size(12));
+                }
+                if !a.limits.iter().any(|l| !l.local_budget)
+                    && let Some(used) = a.cached_quota
+                {
+                    body = body.push(capacity_card(
+                        "Cached account aggregate",
+                        Some(used),
+                        "Unverified".into(),
+                        format!("{used:.1}% last reported · not a subscription window"),
+                        "Original observation time unavailable; refresh required".into(),
+                        false,
+                        c,
+                    ));
+                }
+                if !a
+                    .limits
+                    .iter()
+                    .any(|l| !l.local_budget && l.fresh(now_ms()))
+                {
+                    body=body.push(text(if !owner {"This private profile has no verified provider quota. Its original native account appears as a separate tile; sign in to this private profile before routing with it."}else{"Check this account's native sign-in and refresh. Token burn does not establish remaining subscription allowance."}).size(13).color(c.muted));
+                    if !owner {
+                        body = body.push(
+                            button("Profile sign-in & controls")
+                                .style(secondary)
+                                .padding(10)
+                                .on_press(Message::AccountTab(Detail::Routing)),
+                        );
+                    }
                 }
             }
             Detail::Models => {
@@ -1235,6 +1407,22 @@ pub(super) async fn read_observed(
 mod tests {
     use super::*;
     #[test]
+    fn capacity_charts_keep_unknown_and_uncapped_distinct_from_zero_spend() {
+        for (used, total) in [
+            (None, Some(100.)),
+            (Some(0.), None),
+            (Some(0.), Some(0.)),
+            (Some(f64::NAN), Some(100.)),
+            (Some(1.), Some(f64::INFINITY)),
+            (Some(-1.), Some(100.)),
+        ] {
+            assert_eq!(capacity_percent(used, total), None);
+        }
+        assert_eq!(capacity_percent(Some(0.), Some(100.)), Some(0.));
+        assert_eq!(capacity_percent(Some(38.), Some(100.)), Some(38.));
+        assert_eq!(capacity_percent(Some(150.), Some(100.)), Some(100.));
+    }
+    #[test]
     fn complete_catalog_selection_tracks_ids_and_fresh_details_without_changing_routing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("private")).unwrap();
@@ -1400,7 +1588,7 @@ mod tests {
         let _ = app.update(Message::ModelFilter("vendor/model".into()));
         let _ = app.update(Message::Inspect("crew:codex:work".into()));
         assert_eq!(app.inspected.as_deref(), Some("crew:codex:work"));
-        assert_eq!(app.account_tab, Detail::Usage);
+        assert_eq!(app.account_tab, Detail::Limits);
         assert!(app.model_filter.is_empty());
         let _ = app.update(Message::InventoryLoaded(
             true,
