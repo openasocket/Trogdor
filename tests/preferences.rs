@@ -3,6 +3,35 @@ use trogdor::{
     store::Store,
 };
 #[test]
+fn routing_mode_is_durable_bounded_and_independent_of_late_appearance_saves() {
+    use trogdor::model::RoutingMode;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.routing_mode().unwrap(), None);
+    let earlier_appearance = store.desktop_preferences().unwrap();
+    for mode in [RoutingMode::Standalone, RoutingMode::Crew] {
+        store.save_routing_mode(mode).unwrap();
+        store.save_desktop_preferences(&earlier_appearance).unwrap();
+        assert_eq!(
+            Store::open(dir.path()).unwrap().routing_mode().unwrap(),
+            Some(mode)
+        );
+    }
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    for raw in [
+        "\"typo\"".to_string(),
+        "\"crew\"".repeat(1000),
+        "null".into(),
+    ] {
+        db.execute(
+            "UPDATE metadata SET value=?1 WHERE name='routing-mode'",
+            [raw],
+        )
+        .unwrap();
+        assert!(store.routing_mode().is_err());
+    }
+}
+#[test]
 fn appearance_persists_without_changing_routing_policy() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();

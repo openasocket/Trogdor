@@ -5,6 +5,7 @@ mod icon;
 mod layout;
 mod monitoring;
 mod music;
+mod routing;
 mod settings;
 mod setup;
 mod views;
@@ -31,6 +32,10 @@ struct Args {
     crew_dir: Option<PathBuf>,
     #[arg(long, hide = true, requires = "capture")]
     capture_home: Option<PathBuf>,
+    #[arg(long, value_enum, hide = true, requires = "capture")]
+    capture_crew_status: Option<CaptureCrewStatus>,
+    #[arg(long, value_enum, hide = true, requires = "capture")]
+    capture_routing_switch: Option<RoutingMode>,
     /// Show sample accounts in a separate, empty data directory.
     #[arg(long, requires = "data_dir")]
     demo: bool,
@@ -45,6 +50,13 @@ struct Args {
     capture_width: u16,
     #[arg(long, requires = "capture", default_value_t = 720, value_parser = clap::value_parser!(u16).range(640..=2160))]
     capture_height: u16,
+}
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CaptureCrewStatus {
+    Running,
+    Stopped,
+    Missing,
+    Unknown,
 }
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum CaptureView {
@@ -71,11 +83,14 @@ enum Page {
 }
 #[derive(Debug, Clone)]
 enum Message {
+    UseCrewRouting(bool),
+    RoutingChanged(Result<std::sync::Arc<routing::Transition>, String>),
+    CrewAvailability(trogdor::crew::Availability),
     MusicEnabled(bool),
     MusicTrack(MusicTrack),
     MusicVolume(u8),
-    CrewLoaded(Result<trogdor::crew::Snapshot, String>),
-    StandaloneUsage(Result<trogdor::crew::Snapshot, String>),
+    CrewLoaded(u64, Result<trogdor::crew::Snapshot, String>),
+    StandaloneUsage(u64, Result<trogdor::crew::Snapshot, String>),
     MonitorReady(Result<(), String>),
     UsageProvider(String),
     UsageAccount(String),
@@ -115,7 +130,7 @@ enum Message {
     Poll,
     Frame,
     Icon,
-    Loaded(Result<Snapshot, String>),
+    Loaded(u64, Result<Snapshot, String>),
     Finished(Result<String, String>),
     AddForm,
     Refresh,
@@ -137,6 +152,13 @@ enum Message {
     Captured(iced::window::Screenshot),
 }
 struct App {
+    mode: RoutingMode,
+    crew_candidate: Option<trogdor::crew::Locations>,
+    crew_availability: trogdor::crew::Availability,
+    availability_polling: bool,
+    routing_target: Option<RoutingMode>,
+    mode_epoch: u64,
+    monitor_starting: bool,
     music: MusicPreferences,
     player: Option<music::Player>,
     crew_locations: Option<trogdor::crew::Locations>,
@@ -256,7 +278,7 @@ fn main() -> anyhow::Result<()> {
 impl App {
     fn new(store: Store, args: Args) -> (Self, Task<Message>) {
         let capture = args.capture.is_some();
-        let (preferences, preference_error) = match store.desktop_preferences() {
+        let (preferences, mut preference_error) = match store.desktop_preferences() {
             Ok(p) => (p, None),
             Err(_) => (
                 DesktopPreferences::default(),
@@ -266,17 +288,17 @@ impl App {
                 ),
             ),
         };
-        let crew_locations = if !args.demo && !args.standalone {
-            trogdor::crew::Locations::system().ok().and_then(|mut l| {
+        let crew_candidate = if !args.demo {
+            trogdor::crew::Locations::system().ok().map(|mut l| {
                 if let Some(config) = &args.crew_dir {
                     l = trogdor::crew::Locations::new(l.home, config.clone());
                 }
-                (args.crew_dir.is_some() || l.detected()).then_some(l)
+                l
             })
         } else {
             None
         };
-        let crew_locations = if let Some(home) = &args.capture_home {
+        let crew_candidate = if let Some(home) = &args.capture_home {
             Some(trogdor::crew::Locations::new(
                 home.clone(),
                 args.crew_dir
@@ -284,10 +306,38 @@ impl App {
                     .unwrap_or_else(|| home.join(".config/crew")),
             ))
         } else {
-            crew_locations
+            crew_candidate
         };
+        let crew_availability = trogdor::crew::Availability {
+            detected: crew_candidate.as_ref().is_some_and(|l| l.detected()),
+            running: None,
+        };
+        let saved_mode = store.routing_mode().unwrap_or_else(|_| {
+            preference_error = Some(
+                "Saved routing mode could not be read. Choose an engine in Routing or Settings."
+                    .into(),
+            );
+            // Invalid preferences must not unexpectedly start independent routing.
+            Some(RoutingMode::Crew)
+        });
+        let mode = routing::initial_mode(
+            args.standalone || args.demo,
+            args.crew_dir.is_some(),
+            saved_mode,
+            crew_availability.detected,
+        );
+        let crew_locations = (mode == RoutingMode::Crew)
+            .then(|| crew_candidate.clone())
+            .flatten();
         let embedded = None;
         let mut app = Self {
+            mode,
+            crew_candidate,
+            crew_availability,
+            availability_polling: false,
+            routing_target: None,
+            mode_epoch: 0,
+            monitor_starting: !capture && !args.demo,
             music: preferences.music,
             player: if capture {
                 None
@@ -343,7 +393,7 @@ impl App {
             elapsed: 2.5,
             args,
         };
-        if app.crew_locations.is_some() {
+        if app.routing_mode() == RoutingMode::Crew {
             app.page = Page::Usage;
         }
         if let Some(player) = &app.player {
@@ -379,20 +429,34 @@ impl App {
         } else {
             Task::none()
         };
-        (app, Task::batch([load, capture, monitor]))
+        let availability = app.check_crew();
+        let switch = app
+            .args
+            .capture_routing_switch
+            .map_or_else(Task::none, |mode| {
+                Task::done(Message::UseCrewRouting(mode == RoutingMode::Crew))
+            });
+        (
+            app,
+            Task::batch([load, capture, monitor, availability, switch]),
+        )
     }
     fn load(&mut self) -> Task<Message> {
-        if self.polling {
+        if self.polling || self.routing_target.is_some() {
             return Task::none();
         }
         self.polling = true;
-        if let Some(locations) = self.crew_locations.clone() {
+        let epoch = self.mode_epoch;
+        if self.routing_mode() == RoutingMode::Crew {
+            let Some(locations) = self.crew_locations.clone() else {
+                return Task::done(Message::CrewLoaded(epoch, Err("Crew’s configuration location is unavailable. Select an engine in Routing or Settings.".into())));
+            };
             let observer = self.crew_observer.clone();
             return Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move||observer.lock().map_err(|_|anyhow::anyhow!("Usage reader stopped.")).and_then(|mut o|o.read(&locations,now_ms()))).await.map_err(|_|"Usage reader could not finish.".to_string())?.map_err(|_|"Crew data could not be refreshed. Last observations are retained; retry shortly.".to_string())
                 },
-                Message::CrewLoaded,
+                move |result| Message::CrewLoaded(epoch, result),
             );
         }
         let store = self.store.clone();
@@ -403,7 +467,7 @@ impl App {
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())
             },
-            Message::Loaded,
+            move |result| Message::Loaded(epoch, result),
         )
     }
     fn action(
@@ -427,7 +491,28 @@ impl App {
         )
     }
     fn update(&mut self, message: Message) -> Task<Message> {
-        if self.crew_locations.is_some()
+        if self.routing_target.is_some()
+            && !matches!(
+                &message,
+                Message::RoutingChanged(_)
+                    | Message::CrewAvailability(_)
+                    | Message::CrewLoaded(_, _)
+                    | Message::Loaded(_, _)
+                    | Message::StandaloneUsage(_, _)
+                    | Message::Poll
+                    | Message::Frame
+                    | Message::Icon
+                    | Message::Event(_)
+                    | Message::Navigate(_)
+                    | Message::AppearanceSaved(_)
+                    | Message::Capture
+                    | Message::LayoutChecked(_)
+                    | Message::Captured(_)
+            )
+        {
+            return Task::none();
+        }
+        if self.routing_mode() == RoutingMode::Crew
             && matches!(
                 &message,
                 Message::Start
@@ -453,6 +538,52 @@ impl App {
             return Task::none();
         }
         match message {
+            Message::UseCrewRouting(enabled) => return self.change_routing(enabled),
+            Message::CrewAvailability(availability) => {
+                self.availability_polling = false;
+                self.crew_availability = availability;
+            }
+            Message::RoutingChanged(result) => {
+                match result {
+                    Ok(outcome)
+                        if outcome.epoch == self.mode_epoch && self.routing_target.is_some() =>
+                    {
+                        self.embedded = outcome.monitor.lock().ok().and_then(|mut m| m.take());
+                        self.mode = outcome.mode;
+                        self.crew_locations = if outcome.mode == RoutingMode::Crew {
+                            self.crew_candidate.clone()
+                        } else {
+                            None
+                        };
+                        self.routing_target = None;
+                        self.busy = false;
+                        self.error = outcome.error.clone();
+                        self.notice = self
+                            .error
+                            .is_none()
+                            .then(|| format!("{} mode is active and saved.", outcome.mode));
+                        self.snapshot = None;
+                        self.crew_snapshot = None;
+                        self.crew_observer = Default::default();
+                        self.polling = false;
+                        self.usage_polling = false;
+                        self.inspected = None;
+                        self.account_page = 0;
+                        self.event_page = 0;
+                        self.usage_provider = "All providers".into();
+                        self.usage_account = "All accounts".into();
+                        self.usage_detail = monitoring::Detail::Usage;
+                        self.limits_page = 0;
+                        self.setup_checked = true;
+                        self.dock_heat = None;
+                        return self.update(Message::Poll);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.error = Some(error); /* Keep mutations locked until restart. */
+                    }
+                }
+            }
             Message::MusicEnabled(enabled) => {
                 self.music.enabled = enabled;
                 return self.music_changed();
@@ -466,17 +597,20 @@ impl App {
                 return self.music_changed();
             }
 
-            Message::MonitorReady(result) => match result {
-                Ok(()) => {
-                    if self.crew_locations.is_none() {
-                        match service::Embedded::start(self.store.clone()) {
-                            Ok(m) => self.embedded = Some(m),
-                            Err(e) => self.error = Some(e.to_string()),
+            Message::MonitorReady(result) => {
+                self.monitor_starting = false;
+                match result {
+                    Ok(()) => {
+                        if self.routing_mode() == RoutingMode::Standalone {
+                            match service::Embedded::start(self.store.clone()) {
+                                Ok(m) => self.embedded = Some(m),
+                                Err(e) => self.error = Some(e.to_string()),
+                            }
                         }
                     }
+                    Err(e) => self.error = Some(e),
                 }
-                Err(e) => self.error = Some(e),
-            },
+            }
             Message::UsageProvider(p) => {
                 self.usage_provider = p;
                 self.usage_account = "All accounts".into();
@@ -489,14 +623,26 @@ impl App {
             }
             Message::UsageDetail(d) => self.usage_detail = d,
             Message::LimitsPage(p) => self.limits_page = p,
-            Message::StandaloneUsage(result) => {
+            Message::StandaloneUsage(epoch, result) => {
+                if epoch != self.mode_epoch
+                    || self.routing_mode() == RoutingMode::Crew
+                    || self.routing_target.is_some()
+                {
+                    return Task::none();
+                }
                 self.usage_polling = false;
                 match result {
                     Ok(s) => self.crew_snapshot = Some(s),
                     Err(e) => self.error = Some(e),
                 }
             }
-            Message::CrewLoaded(result) => {
+            Message::CrewLoaded(epoch, result) => {
+                if epoch != self.mode_epoch
+                    || self.routing_mode() == RoutingMode::Standalone
+                    || self.routing_target.is_some()
+                {
+                    return Task::none();
+                }
                 self.polling = false;
                 match result {
                     Ok(s) => {
@@ -790,11 +936,19 @@ impl App {
                 }
             }
             Message::Poll => {
+                let availability = self.check_crew();
+                if self.routing_target.is_some() {
+                    return availability;
+                }
                 let load = self.load();
-                if self.crew_locations.is_none() && !self.args.demo && !self.usage_polling {
+                if self.routing_mode() == RoutingMode::Standalone
+                    && !self.args.demo
+                    && !self.usage_polling
+                {
                     self.usage_polling = true;
                     let observer = self.crew_observer.clone();
                     let store = self.store.clone();
+                    let epoch = self.mode_epoch;
                     let task = Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
@@ -807,11 +961,11 @@ impl App {
                             .map_err(|_| "Usage reader could not finish.".to_string())?
                             .map_err(|e| e.to_string())
                         },
-                        Message::StandaloneUsage,
+                        move |result| Message::StandaloneUsage(epoch, result),
                     );
-                    return Task::batch([load, task]);
+                    return Task::batch([load, task, availability]);
                 }
-                return load;
+                return Task::batch([load, availability]);
             }
             Message::Frame => self.elapsed = self.started.elapsed().as_secs_f32(),
             Message::Icon => {
@@ -832,7 +986,13 @@ impl App {
                     }
                 }
             }
-            Message::Loaded(result) => {
+            Message::Loaded(epoch, result) => {
+                if epoch != self.mode_epoch
+                    || self.routing_mode() == RoutingMode::Crew
+                    || self.routing_target.is_some()
+                {
+                    return Task::none();
+                }
                 self.polling = false;
                 match result {
                     Ok(s) => {
@@ -943,7 +1103,7 @@ impl App {
                 }
             }
             Message::Refresh => {
-                if self.crew_locations.is_some() {
+                if self.routing_mode() == RoutingMode::Crew {
                     return self.load();
                 }
                 if self.args.demo || self.busy {
@@ -1165,7 +1325,7 @@ impl App {
         if self.motion
             && self.focused
             && ((self.page == Page::Usage && self.usage_detail != monitoring::Detail::Routing)
-                || (self.page == Page::Accounts && self.crew_locations.is_none()))
+                || (self.page == Page::Accounts && self.routing_mode() == RoutingMode::Standalone))
             && self.setup.is_none()
             && self.inspected.is_none()
             && self.args.capture.is_none()
@@ -1216,9 +1376,106 @@ impl App {
 mod ux_tests {
     use super::*;
     #[test]
+    fn saved_mode_and_runtime_are_distinct_and_crew_exit_never_enables_private_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("private")).unwrap();
+        let config = dir.path().join(".config/crew");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("registry.json"), b"{}").unwrap();
+        let mut args = Args::try_parse_from(["trogdor-desktop"]).unwrap();
+        args.capture = Some(dir.path().join("test.png"));
+        args.capture_home = Some(dir.path().into());
+        store.save_routing_mode(RoutingMode::Standalone).unwrap();
+        assert_eq!(
+            App::new(store.clone(), args.clone()).0.routing_mode(),
+            RoutingMode::Standalone
+        );
+        store.save_routing_mode(RoutingMode::Crew).unwrap();
+        let mut app = App::new(store, args).0;
+        assert_eq!(app.routing_mode(), RoutingMode::Crew);
+        for availability in [
+            trogdor::crew::Availability {
+                detected: true,
+                running: Some(true),
+            },
+            trogdor::crew::Availability {
+                detected: true,
+                running: Some(false),
+            },
+            trogdor::crew::Availability::default(),
+        ] {
+            let _ = app.update(Message::CrewAvailability(availability));
+            assert_eq!(app.routing_mode(), RoutingMode::Crew);
+            assert!(app.embedded.is_none());
+            assert!(app.routing_header().starts_with("Crew mode"));
+        }
+        assert!(app.routing_header().contains("unavailable"));
+        // A missing configuration path must not turn a selected Crew mode into standalone.
+        app.crew_locations = None;
+        let _ = app.update(Message::Start);
+        assert_eq!(app.routing_mode(), RoutingMode::Crew);
+        assert!(app.embedded.is_none());
+    }
+    #[test]
+    fn routing_changes_reject_busy_edits_duplicate_clicks_and_old_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            dir.path().into(),
+            dir.path().into(),
+        ));
+        app.crew_availability = trogdor::crew::Availability {
+            detected: true,
+            running: Some(true),
+        };
+        app.policy_edited = true;
+        let _ = app.update(Message::UseCrewRouting(true));
+        assert!(app.routing_target.is_none());
+        assert_eq!(app.mode_epoch, 0);
+        app.policy_edited = false;
+        app.busy = true;
+        let _ = app.update(Message::UseCrewRouting(true));
+        assert!(app.routing_target.is_none());
+        app.busy = false;
+        let _ = app.update(Message::UseCrewRouting(true));
+        assert_eq!(app.routing_target, Some(RoutingMode::Crew));
+        let epoch = app.mode_epoch;
+        let _ = app.update(Message::UseCrewRouting(false));
+        assert_eq!(app.mode_epoch, epoch);
+        let _ = app.update(Message::Loaded(
+            epoch - 1,
+            Ok(app.store.snapshot(now_ms()).unwrap()),
+        ));
+        let _ = app.update(Message::StandaloneUsage(epoch - 1, Ok(Default::default())));
+        let _ = app.update(Message::CrewLoaded(epoch - 1, Ok(Default::default())));
+        assert!(app.snapshot.is_none());
+        assert!(app.crew_snapshot.is_none());
+        // Apply the same completion event used by the asynchronous switch worker.
+        let _ = app.update(Message::RoutingChanged(Ok(std::sync::Arc::new(
+            routing::Transition {
+                epoch,
+                mode: RoutingMode::Crew,
+                error: None,
+                monitor: Default::default(),
+            },
+        ))));
+        assert_eq!(app.routing_mode(), RoutingMode::Crew);
+        assert!(!app.busy);
+        let _ = app.update(Message::Loaded(
+            epoch - 1,
+            Ok(app.store.snapshot(now_ms()).unwrap()),
+        ));
+        let _ = app.update(Message::StandaloneUsage(epoch - 1, Ok(Default::default())));
+        assert!(app.snapshot.is_none());
+        assert!(app.crew_snapshot.is_none());
+        let _ = app.update(Message::Start);
+        assert!(app.embedded.is_none());
+    }
+    #[test]
     fn crew_observer_blocks_routing_but_keeps_music_and_navigation_usable() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app(Store::open(dir.path()).unwrap());
+        app.mode = RoutingMode::Crew;
         app.crew_locations = Some(trogdor::crew::Locations::new(
             dir.path().into(),
             dir.path().join("crew"),

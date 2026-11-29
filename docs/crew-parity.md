@@ -11,7 +11,7 @@ Baseline inspected: Crew `2cbfad48468216edfc395ff179aea8cf85e865ad`, principally
 | Capability | Trogdor behavior | Evidence / remaining limitation |
 |---|---|---|
 | Desktop lifecycle | One desktop executable; monitor and music are threads; singleton per store; Dock updates only when heat changes | Lock/lifecycle tests, native hidden captures; visible Dock interaction is still a manual check |
-| Crew ownership | Automatically detect config/desktop ledgers, registry metadata, app or CLI installation; all routing/import/login UI mutations blocked | UI and CLI regression; `--data-dir` cannot bypass explicit `--standalone` |
+| Crew ownership | Detect Crew by default; saved UI switch selects Crew compatibility or private Trogdor routing. Crew mode blocks private routing/import/login mutations | Durable preference, failed-save rollback, stale-read and busy-action regressions; CLI still requires explicit `--standalone` |
 | Account pool | Merge CLI and desktop accounts by harness/profile; newest duplicate wins; include all eight harness types | Two-registry fixture; malformed-row isolation |
 | Routing state | Read active aliases, health, strategy, live runs and handoffs | No active alias is guessed when evidence is missing |
 | Original usage sources | Codex, Claude, Grok, Antigravity, Gemini; private/native/approved shared paths | Five-schema fixture and real local-source reads |
@@ -33,8 +33,7 @@ row does not suppress healthy rows. An unreadable sole ledger retains the previo
 UI snapshot; when another valid ledger exists, available data is shown with a notice.
 
 Crew records are never treated as permission to mutate its setup. Source account
-credentials, native aliases and shell configuration remain in place. Explicit
-standalone mode uses Trogdor’s own profiles and existing routing implementation.
+credentials, native aliases and shell configuration remain in place. Explicit standalone selection in Routing/Settings or at launch uses Trogdor’s own profiles and existing routing implementation.
 A pre-existing Trogdor daemon for the same store is asked to stop before the desktop
 starts its embedded monitor; Crew processes are never stopped or restarted.
 

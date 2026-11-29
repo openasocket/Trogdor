@@ -10,7 +10,7 @@ use iced::{
 
 impl App {
     pub fn view(&self) -> Element<'_, Message> {
-        if self.crew_locations.is_some() {
+        if self.routing_mode() == RoutingMode::Crew {
             return self.monitoring_view();
         }
         let c = appearance::colors(self.theme);
@@ -30,7 +30,7 @@ impl App {
             image(self.wordmark.clone()).width(42).height(42),
             column![
                 text("TROGDOR").size(22).font(Font::MONOSPACE),
-                text("Account control").size(11).color(c.muted)
+                text(self.routing_header()).size(11).color(c.accent)
             ]
             .spacing(0),
             Space::new().width(Fill),
@@ -655,8 +655,7 @@ impl App {
         row![panel(controls,c).height(Fill),panel(column![text("Provider order").size(20),text(order).size(18),
             text("Context only crosses providers you approved. Existing conversations keep their own sharing choices.").size(14).color(c.muted),
             button("Configure providers").padding(12).style(secondary).on_press_maybe((!self.busy&&!self.args.demo).then_some(Message::ConfigureProviders)),
-            Space::new().height(Fill),text("Appearance").size(16),checkbox(self.motion).label("Animate token burn").on_toggle(Message::Motion),
-            text("Turn this off for a still flame and fewer redraws.").size(12).color(c.muted)
+            Space::new().height(Fill),self.routing_controls(true)
         ].spacing(14),c).width(310).height(Fill)].spacing(14).height(Fill).into()
     }
     fn activity_view<'a>(&'a self, s: &'a Snapshot, c: Colors) -> Element<'a, Message> {

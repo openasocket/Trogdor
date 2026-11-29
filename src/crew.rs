@@ -23,6 +23,91 @@ const HARNESSES: [&str; 8] = [
     "pi",
     "copilot",
 ];
+
+/// Process presence is a UI hint, never evidence that a routing decision is safe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Availability {
+    pub detected: bool,
+    pub running: Option<bool>,
+}
+impl Availability {
+    pub fn inspect(locations: &Locations) -> Self {
+        let running = running_process();
+        Self {
+            detected: locations.detected() || running == Some(true),
+            running,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        if !self.detected {
+            "Crew not detected"
+        } else {
+            match self.running {
+                Some(true) => "Crew process running",
+                Some(false) => "Crew detected · not running",
+                None => "Crew detected · runtime unconfirmed",
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_crew_executable(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("crew" | "crew-tauri" | "Crew" | "crew.exe" | "crew-tauri.exe" | "Crew.exe")
+    )
+}
+
+// Query OS metadata in-process. Never run a discovered executable or spawn ps/tasklist.
+#[cfg(target_os = "macos")]
+fn running_process() -> Option<bool> {
+    let mut pids = vec![0i32; 8192];
+    let count = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (pids.len() * size_of::<i32>()) as i32,
+        )
+    };
+    if count <= 0 || count as usize >= pids.len() {
+        return None;
+    }
+    for pid in pids.into_iter().take(count as usize).filter(|pid| *pid > 0) {
+        let mut path = [0u8; 4096];
+        let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if len > 0 {
+            use std::os::unix::ffi::OsStrExt;
+            let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+            if is_crew_executable(Path::new(std::ffi::OsStr::from_bytes(&path[..end]))) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+#[cfg(target_os = "linux")]
+fn running_process() -> Option<bool> {
+    for (i, entry) in fs::read_dir("/proc").ok()?.enumerate() {
+        if i >= 8192 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| s.parse::<u32>().is_ok())
+            && let Ok(path) = fs::read_link(entry.path().join("exe"))
+            && is_crew_executable(&path)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn running_process() -> Option<bool> {
+    None
+}
 #[derive(Clone, Debug)]
 pub struct Locations {
     pub home: PathBuf,
@@ -796,4 +881,59 @@ fn read_vendor_export(path: &Path, now: i64) -> Result<VendorExport> {
         result.push((key, plan, limits));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+    #[test]
+    fn process_presence_never_claims_router_health_or_matches_substrings() {
+        for path in [
+            "/Applications/Crew.app/Contents/MacOS/crew-tauri",
+            "/usr/local/bin/crew",
+            "Crew.exe",
+        ] {
+            assert!(is_crew_executable(Path::new(path)));
+        }
+        for path in [
+            "/Crew/readme.txt",
+            "/tmp/not-crew",
+            "/bin/crew-helper",
+            "/tmp/crew-tauri.backup",
+        ] {
+            assert!(!is_crew_executable(Path::new(path)));
+        }
+        assert_eq!(
+            Availability {
+                detected: true,
+                running: Some(false)
+            }
+            .label(),
+            "Crew detected · not running"
+        );
+        assert_eq!(
+            Availability {
+                detected: true,
+                running: None
+            }
+            .label(),
+            "Crew detected · runtime unconfirmed"
+        );
+        assert_eq!(
+            Availability {
+                detected: false,
+                running: None
+            }
+            .label(),
+            "Crew not detected"
+        );
+        assert!(
+            !Availability {
+                detected: true,
+                running: Some(true)
+            }
+            .label()
+            .contains("routing")
+        );
+    }
 }

@@ -224,6 +224,7 @@ pub fn seed_demo(store: &Store) -> Result<()> {
 }
 
 /// Desktop-owned monitor. No sibling executable and no detached daemon.
+#[derive(Debug)]
 pub struct Embedded {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,

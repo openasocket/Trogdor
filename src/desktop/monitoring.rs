@@ -3,8 +3,8 @@ use appearance::{Colors, compact, hint, page_range, panel, primary, secondary};
 use iced::{
     Alignment, Element, Fill, Font, Length,
     widget::{
-        Space, button, checkbox, column, container, image, pick_list, progress_bar, row, shader,
-        text, tooltip,
+        Space, button, column, container, image, pick_list, progress_bar, row, shader, text,
+        tooltip,
     },
 };
 use trogdor::{analytics::Metrics, crew};
@@ -130,9 +130,7 @@ impl App {
             image(self.wordmark.clone()).width(42).height(42),
             column![
                 text("TROGDOR").size(22).font(Font::MONOSPACE),
-                text("Crew compatibility · Crew owns routing")
-                    .size(11)
-                    .color(c.muted)
+                text(self.routing_header()).size(11).color(c.accent)
             ]
             .spacing(0),
             Space::new().width(Fill),
@@ -185,8 +183,35 @@ impl App {
         );
         let content = if self.page == Page::Settings {
             self.settings_view()
+        } else if self.page == Page::Routing {
+            self.crew_routing(snap, c)
         } else {
-            match snap{Some(s)=>match self.page{Page::Settings=>self.settings_view(),Page::Usage=>self.usage_view(s,c),Page::Accounts=>self.crew_accounts(s,c),Page::Routing|Page::Conversation=>self.crew_routing(s,c),Page::Activity=>self.crew_activity(s,c)},None=>panel(column![text(if self.error.is_some(){"Crew data is unavailable"}else{"Reading your existing setup…"}).size(24),text("Trogdor observes account metadata and usage logs. Crew keeps control of switching.").color(c.muted),text("Accounts, credentials, aliases and settings stay in place.").color(c.muted)].spacing(12),c).height(Fill).into()}
+            match snap {
+                Some(s) => match self.page {
+                    Page::Settings => self.settings_view(),
+                    Page::Usage => self.usage_view(s, c),
+                    Page::Accounts => self.crew_accounts(s, c),
+                    Page::Routing | Page::Conversation => self.crew_routing(Some(s), c),
+                    Page::Activity => self.crew_activity(s, c),
+                },
+                None => panel(
+                    column![
+                        text(if self.error.is_some() {
+                            "Crew data is unavailable"
+                        } else {
+                            "Reading your existing setup…"
+                        })
+                        .size(24),
+                        text("Crew mode is selected. Trogdor observes the existing setup.")
+                            .color(c.muted),
+                        text("Change the routing engine in Routing or Settings.").color(c.muted)
+                    ]
+                    .spacing(12),
+                    c,
+                )
+                .height(Fill)
+                .into(),
+            }
         };
         let footer = if let Some(e) = &self.error {
             hint(
@@ -804,17 +829,21 @@ impl App {
         );
         panel(col, c).width(316).height(Fill).into()
     }
-    fn crew_routing<'a>(&'a self, s: &'a crew::Snapshot, c: Colors) -> Element<'a, Message> {
-        let mut left=column![text("Crew is in control").size(24),text("Trogdor monitors this setup without changing it.").size(14).color(c.muted),text("Account selection, failover, credentials, shared context and active aliases remain managed by Crew.").size(14),text("Provider routing").size(17)].spacing(16);
+    fn crew_routing<'a>(
+        &'a self,
+        s: Option<&'a crew::Snapshot>,
+        c: Colors,
+    ) -> Element<'a, Message> {
+        let mut left=column![text("Crew compatibility mode").size(24),text("Trogdor monitors this setup without changing it.").size(14).color(c.muted),text("Account selection, failover, credentials, shared context and active aliases remain managed by Crew.").size(14),text("Provider routing").size(17)].spacing(16);
         for p in s
-            .providers
-            .iter()
+            .into_iter()
+            .flat_map(|snapshot| &snapshot.providers)
             .filter(|p| self.usage_provider == "All providers" || p.harness == self.usage_provider)
             .take(8)
         {
             let strategies: BTreeSet<_> = s
-                .accounts
-                .iter()
+                .into_iter()
+                .flat_map(|snapshot| &snapshot.accounts)
                 .filter(|a| a.harness == p.harness)
                 .map(|a| a.strategy.replace('_', " "))
                 .collect();
@@ -828,7 +857,8 @@ impl App {
                 .spacing(12),
             );
         }
-        let right=column![text("Compatibility mode").size(20),text("Automatic when Crew is detected").size(13).color(c.positive),text("• Reads Crew account metadata\n• Reads original session usage\n• Watches routing and handoffs\n• Leaves credentials in place").size(13),text("Manage the shared setup in Crew. Standalone mode uses separate Trogdor profiles and must be selected explicitly at launch.").size(12).color(c.muted),Space::new().height(Fill),checkbox(self.motion).label("Animate fire in the window").on_toggle(Message::Motion),text("The Dock uses a single icon with discrete heat levels.").size(11).color(c.muted)].spacing(16);
+        let right = column![self.routing_controls(false), Space::new().height(Fill),
+            text("Crew’s saved strategies are shown here. Process presence does not confirm router health.").size(12).color(c.muted)].spacing(16);
         row![
             panel(left, c).height(Fill),
             panel(right, c).width(316).height(Fill)

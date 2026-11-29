@@ -4,7 +4,7 @@ A desktop usage monitor for AI command-line accounts, with optional standalone r
 
 The desktop uses one Rust/Iced process for its window, monitoring and bundled music. Closing it stops its monitor and soundtrack. Native CLI sessions remain separate processes.
 
-This is a **developer preview**. When Crew is detected, Trogdor automatically observes Crew’s existing accounts and logs while Crew keeps control of routing. Explicit `--standalone` mode enables private account setup, imports and routing for new CLI launches or managed conversation turns. Managed conversations preserve context across accounts and approved providers. Existing processes stay pinned; ambiguous failed work is never automatically replayed.
+This is a **developer preview**. On first launch, detected Crew is the default routing owner. **Use Crew routing for Trogdor** in Routing or Settings switches between Crew compatibility and Trogdor standalone, and saves the choice. Standalone mode enables private account setup, imports and routing for new CLI launches or managed conversation turns. Managed conversations preserve context across accounts and approved providers. Existing processes stay pinned; ambiguous failed work is never automatically replayed.
 
 ## Run the desktop
 
@@ -20,6 +20,22 @@ Linux builds need the X11/Wayland development libraries listed in `.github/workf
 In standalone mode, an empty store opens a three-step setup wizard: discover/import accounts, create profiles and sign in, then choose provider order and routing thresholds. **Setup / import** reopens it. The app also lets you inspect allowances and burn, edit daily budgets, pause accounts, and start/stop the monitor. Native sign-in currently happens in your terminal. Successful profile creation alone does not enable automatic routing.
 
 ## Crew compatibility and live usage
+
+The header always names the selected mode. In Crew mode it also distinguishes a
+running Crew process, stopped Crew, and unconfirmed runtime status. Process presence
+is not a router-health check. macOS and Linux use in-process OS metadata; Windows
+currently reports runtime unconfirmed. No process helper is launched.
+
+Turning the switch off selects Trogdor's private profiles; turning it on observes
+Crew's existing setup. **This controls Trogdor's integration, not a global Crew
+on/off setting.** It never shuts down Crew, changes shared aliases, or migrates
+running sessions. If selected Crew disappears, Trogdor stays in Crew mode and shows
+its availability; it never silently takes over. Mode changes wait for current
+actions and unsaved edits, and failed saves retain the previous mode.
+
+The saved selection is per Trogdor data directory. `--standalone` and `--crew-dir`
+override it for a launch; an explicit UI switch saves the newly selected engine.
+CLI mutations still require `--standalone` on Crew systems, independent of the UI.
 
 Crew detection checks its config/desktop ledgers and registry metadata before starting any private monitor. Trogdor reads private snapshots of both ledgers and the original Codex, Claude, Grok, Antigravity and Gemini usage files. Known Crew shared-log links are resolved within approved roots. Accounts for all eight Crew harness types remain visible; OpenCode, Pi and Copilot currently have ledger-only coverage, matching Crew’s collector.
 

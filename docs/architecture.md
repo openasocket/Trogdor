@@ -15,7 +15,7 @@ One Rust package deliberately keeps the first version small. The library contain
 
 ## Relationship to Crew
 
-The default is now read-only Crew compatibility. Both registries are merged by harness/profile with the newest duplicate metadata retained. Native/shared logs are scanned without copying credentials; ambiguous ownership remains provider-level. The previous independent implementation analysis below applies only to explicit standalone routing. See [current parity status](crew-parity.md).
+When Crew is detected, the initial default is read-only Crew compatibility; a saved desktop engine choice takes precedence. Both registries are merged by harness/profile with the newest duplicate metadata retained. Native/shared logs are scanned without copying credentials; ambiguous ownership remains provider-level. The previous independent implementation analysis below applies only to explicit standalone routing. See [current parity status](crew-parity.md).
 
 Analysis used the sibling Crew checkout at commit `8c00659`, principally `crates/crew-core/src/harness/registry.rs` and the orchestration layer. Crew couples account pool management, telemetry, profile provisioning, shell aliases, and some stop/resume behavior to a much broader agent system. Trogdor implements the narrower account-management path independently; it does not import personas, prompts, agent orchestration, native-profile repointing, or broad credential migrations. The explicit account importer now reads CLI/desktop account registries and copies selected auth files into isolated profiles.
 
@@ -108,3 +108,24 @@ checks named shell regions, widget containers and focusable controls against
 the viewport, checks pagination height, and excludes intentional long-text
 contents inside the bounded transcript scroller. Geometry checks supplement
 visual inspection; they are not mouse/keyboard or accessibility certification.
+
+
+## Routing engine selection
+
+`metadata.routing-mode` is separate from appearance/audio preferences so delayed
+preference saves cannot undo engine ownership. A missing record preserves automatic
+first-launch detection. An explicit saved Crew selection stays selected even when
+Crew is unavailable. Launch flags override the selection for that launch.
+
+The desktop serializes mode changes, blocks mutations during the transition, and
+joins the old embedded monitor on a worker before acquiring a new monitor owner.
+A failed durable save restores the original selection and monitor where possible;
+restore failure is shown explicitly. Observation messages carry a mode generation,
+so late reads from the previous mode cannot populate the current UI. The source
+scanner and selected accounts are reset after a transition. Crew-owned files and
+running sessions are never modified. Crew's inspected CLI/IPC does not provide a
+global routing-enabled switch; the UI deliberately describes integration ownership.
+
+Crew presence is inspected through bounded OS process metadata, without launching
+`ps`, `tasklist` or a discovered Crew executable. Runtime presence is a display hint,
+not quota freshness, routing authority or proof of account eligibility.

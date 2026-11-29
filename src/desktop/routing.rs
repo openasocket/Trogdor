@@ -1,0 +1,396 @@
+use super::*;
+use iced::{
+    Fill,
+    widget::{checkbox, column, text},
+};
+use std::sync::{Arc, Mutex};
+use trogdor::crew::{Availability, Locations};
+
+#[derive(Debug)]
+pub(super) struct Transition {
+    pub epoch: u64,
+    pub mode: RoutingMode,
+    pub error: Option<String>,
+    pub monitor: Mutex<Option<service::Embedded>>,
+}
+
+pub(super) fn initial_mode(
+    standalone: bool,
+    explicit_crew: bool,
+    saved: Option<RoutingMode>,
+    detected: bool,
+) -> RoutingMode {
+    if standalone {
+        RoutingMode::Standalone
+    } else if explicit_crew {
+        RoutingMode::Crew
+    } else {
+        saved.unwrap_or(if detected {
+            RoutingMode::Crew
+        } else {
+            RoutingMode::Standalone
+        })
+    }
+}
+
+impl Transition {
+    // Runs on a blocking worker: joins the former monitor before starting another.
+    pub fn run(
+        store: &Store,
+        from: RoutingMode,
+        to: RoutingMode,
+        locations: Option<&Locations>,
+        prior: Option<service::Embedded>,
+        live: bool,
+        epoch: u64,
+    ) -> Self {
+        let had_monitor = prior.is_some();
+        let mut monitor = prior;
+        if to == RoutingMode::Crew && !locations.is_some_and(|l| Availability::inspect(l).detected)
+        {
+            return Self {
+                epoch,
+                mode: from,
+                error: Some(
+                    "Crew is no longer available. The current routing mode was kept.".into(),
+                ),
+                monitor: Mutex::new(monitor),
+            };
+        }
+        let result = (|| -> anyhow::Result<()> {
+            monitor.take(); // Drop joins; no probes remain when Crew mode is committed.
+            if to == RoutingMode::Standalone && live {
+                monitor = Some(service::Embedded::start(store.clone())?);
+            }
+            // Hold the exclusive lock through the Crew commit; a separately started
+            // Trogdor monitor must not be mistaken for an inactive routing engine.
+            let _ownership = if to == RoutingMode::Crew && live {
+                Some(service::lock(store)?)
+            } else {
+                None
+            };
+            store.save_routing_mode(to)?;
+            Ok(())
+        })();
+        let (mode, error) = match result {
+            Ok(()) => (to, None),
+            Err(_) => {
+                monitor.take();
+                let restored = !had_monitor
+                    || !live
+                    || match service::Embedded::start(store.clone()) {
+                        Ok(m) => {
+                            monitor = Some(m);
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                (from, Some(if restored {
+                    "Routing mode could not be changed. The previous mode was kept. Check Crew availability, folder permissions and other Trogdor monitors, then retry."
+                } else {
+                    "Routing mode could not be changed. The previous mode was kept, but its monitor could not restart. Use Start monitor to retry."
+                }.into()))
+            }
+        };
+        Self {
+            epoch,
+            mode,
+            error,
+            monitor: Mutex::new(monitor),
+        }
+    }
+}
+
+impl App {
+    pub(super) fn routing_mode(&self) -> RoutingMode {
+        self.mode
+    }
+    pub(super) fn routing_header(&self) -> String {
+        if let Some(target) = self.routing_target {
+            return format!("Switching to {target}…");
+        }
+        match self.routing_mode() {
+            RoutingMode::Crew => format!(
+                "Crew mode · {}",
+                match self.crew_availability.running {
+                    _ if !self.crew_availability.detected => "unavailable",
+                    Some(true) => "process running",
+                    Some(false) => "not running",
+                    None => "runtime unconfirmed",
+                }
+            ),
+            RoutingMode::Standalone => {
+                if self.snapshot.as_ref().is_some_and(|s| s.policy.paused) {
+                    "Trogdor mode · routing paused".into()
+                } else {
+                    "Trogdor mode · standalone routing".into()
+                }
+            }
+        }
+    }
+    fn routing_locked(&self) -> bool {
+        self.routing_target.is_some()
+            || self.monitor_starting
+            || self.busy
+            || self.setup.is_some()
+            || self.policy_edited
+            || self.budget_edit.is_some()
+            || self.args.demo
+    }
+    pub(super) fn routing_controls(&self, compact: bool) -> Element<'_, Message> {
+        let c = appearance::colors(self.theme);
+        let crew = self.routing_mode() == RoutingMode::Crew;
+        let mut toggle = checkbox(crew).label("Use Crew routing for Trogdor");
+        if !self.routing_locked() && (crew || self.crew_availability.detected) {
+            toggle = toggle.on_toggle(Message::UseCrewRouting);
+        }
+        let mut controls = column![
+            text("Routing engine").size(20),
+            text(self.routing_header()).size(15).color(c.accent),
+            toggle,
+            text(self.crew_availability.label()).size(12).color(c.muted),
+
+            text(if self.routing_target.is_some() { "Changing mode…" }
+                else if self.monitor_starting { "Preparing the monitor…" }
+                else if self.busy || self.setup.is_some() { "Finish the current action before changing engines." }
+                else if self.policy_edited || self.budget_edit.is_some() { "Save or cancel your edits before changing engines." }
+                else if self.args.demo { "Routing changes are disabled for sample accounts." }
+                else if crew && self.crew_availability.running != Some(true) { "Waiting for Crew. Local usage remains visible; Trogdor will not take over automatically." }
+                else { "Changes apply immediately and are remembered." }).size(12).color(c.muted),
+            text("This switch controls Trogdor’s integration. It does not stop Crew or change existing sessions.").size(12).color(c.muted),
+        ].spacing(12).width(Fill);
+        if !compact {
+            controls = controls.push(text(if crew {
+                "Account selection and failover belong to Crew. Trogdor monitors its existing accounts and usage."
+            } else {
+                "Trogdor routes new work through its private profiles. Crew accounts stay separate."
+            }).size(13));
+        }
+        controls.into()
+    }
+    pub(super) fn change_routing(&mut self, use_crew: bool) -> Task<Message> {
+        let to = if use_crew {
+            RoutingMode::Crew
+        } else {
+            RoutingMode::Standalone
+        };
+        let from = self.routing_mode();
+        if self.routing_locked() {
+            self.error = Some("Finish the current action and save or cancel edits before changing routing engines.".into());
+            return Task::none();
+        }
+        if to == RoutingMode::Crew
+            && (!self.crew_availability.detected || self.crew_candidate.is_none())
+        {
+            self.error = Some(
+                "Crew is not detected. Install Crew, then refresh to enable its integration."
+                    .into(),
+            );
+            return Task::none();
+        }
+        if to == from {
+            return Task::none();
+        }
+        self.routing_target = Some(to);
+        self.busy = true;
+        self.mode_epoch += 1;
+        self.polling = false;
+        self.usage_polling = false;
+        self.error = None;
+        let (store, prior, locations, epoch, live) = (
+            self.store.clone(),
+            self.embedded.take(),
+            self.crew_candidate.clone(),
+            self.mode_epoch,
+            self.args.capture.is_none(),
+        );
+        Task::perform(
+            async move {
+                // A single outcome owns the monitor, even if the window closes during a switch.
+                tokio::task::spawn_blocking(move || {
+                    Transition::run(&store, from, to, locations.as_ref(), prior, live, epoch)
+                })
+                .await
+                .map(Arc::new)
+                .map_err(|_| {
+                    "Routing change stopped unexpectedly. Reopen Trogdor before routing new work."
+                        .to_string()
+                })
+            },
+            Message::RoutingChanged,
+        )
+    }
+    pub(super) fn check_crew(&mut self) -> Task<Message> {
+        if self.availability_polling {
+            return Task::none();
+        }
+        if let Some(status) = self.args.capture_crew_status {
+            return Task::done(Message::CrewAvailability(Availability {
+                detected: !matches!(status, CaptureCrewStatus::Missing),
+                running: match status {
+                    CaptureCrewStatus::Running => Some(true),
+                    CaptureCrewStatus::Stopped | CaptureCrewStatus::Missing => Some(false),
+                    CaptureCrewStatus::Unknown => None,
+                },
+            }));
+        }
+        let Some(locations) = self.crew_candidate.clone() else {
+            return Task::none();
+        };
+        self.availability_polling = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || Availability::inspect(&locations))
+                    .await
+                    .unwrap_or_default()
+            },
+            Message::CrewAvailability,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn another_monitor_owner_blocks_switching_in_either_direction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("private")).unwrap();
+        let config = dir.path().join("crew");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("registry.json"), b"{}").unwrap();
+        let locations = Locations::new(dir.path().into(), config);
+        let _other_owner = service::lock(&store).unwrap();
+        for (from, to) in [
+            (RoutingMode::Crew, RoutingMode::Standalone),
+            (RoutingMode::Standalone, RoutingMode::Crew),
+        ] {
+            store.save_routing_mode(from).unwrap();
+            let result = Transition::run(&store, from, to, Some(&locations), None, true, 1);
+            assert!(result.error.is_some());
+            assert_eq!(result.mode, from);
+            assert_eq!(store.routing_mode().unwrap(), Some(from));
+            assert!(result.monitor.lock().unwrap().is_none());
+        }
+    }
+    #[test]
+    fn startup_respects_saved_choice_and_never_falls_back_when_crew_disappears() {
+        assert_eq!(initial_mode(false, false, None, true), RoutingMode::Crew);
+        assert_eq!(
+            initial_mode(false, false, None, false),
+            RoutingMode::Standalone
+        );
+        assert_eq!(
+            initial_mode(false, false, Some(RoutingMode::Standalone), true),
+            RoutingMode::Standalone
+        );
+        assert_eq!(
+            initial_mode(false, false, Some(RoutingMode::Crew), false),
+            RoutingMode::Crew
+        );
+        assert_eq!(
+            initial_mode(true, false, Some(RoutingMode::Crew), true),
+            RoutingMode::Standalone
+        );
+        assert_eq!(
+            initial_mode(false, true, Some(RoutingMode::Standalone), true),
+            RoutingMode::Crew
+        );
+    }
+    #[test]
+    fn engine_change_relinquishes_monitor_and_preserves_crew_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("private")).unwrap();
+        let config = dir.path().join("crew");
+        std::fs::create_dir_all(&config).unwrap();
+        let registry = config.join("registry.json");
+        std::fs::write(&registry, b"{}").unwrap();
+        let locations = Locations::new(dir.path().into(), config.clone());
+        let monitor = service::Embedded::start(store.clone()).unwrap();
+        assert!(service::lock(&store).is_err());
+        let switched = Transition::run(
+            &store,
+            RoutingMode::Standalone,
+            RoutingMode::Crew,
+            Some(&locations),
+            Some(monitor),
+            true,
+            1,
+        );
+        assert!(switched.error.is_none());
+        assert_eq!(store.routing_mode().unwrap(), Some(RoutingMode::Crew));
+        assert!(switched.monitor.lock().unwrap().is_none());
+        assert!(service::lock(&store).is_ok());
+        assert_eq!(std::fs::read(&registry).unwrap(), b"{}");
+        assert_eq!(std::fs::read_dir(config).unwrap().count(), 1);
+        let switched = Transition::run(
+            &store,
+            RoutingMode::Crew,
+            RoutingMode::Standalone,
+            None,
+            None,
+            true,
+            2,
+        );
+        assert!(switched.error.is_none());
+        assert_eq!(store.routing_mode().unwrap(), Some(RoutingMode::Standalone));
+        assert!(service::lock(&store).is_err());
+        drop(switched);
+        assert!(service::lock(&store).is_ok());
+    }
+    #[test]
+    fn failed_save_rolls_back_mode_and_restores_the_previous_monitor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("private")).unwrap();
+        store.save_routing_mode(RoutingMode::Standalone).unwrap();
+        let config = dir.path().join("crew");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("registry.json"), b"{}").unwrap();
+        let locations = Locations::new(dir.path().into(), config);
+        let db = rusqlite::Connection::open(store.root.join("state.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_mode BEFORE INSERT ON metadata WHEN NEW.name='routing-mode' BEGIN SELECT RAISE(ABORT,'fixture write failure'); END;").unwrap();
+        let monitor = service::Embedded::start(store.clone()).unwrap();
+        let result = Transition::run(
+            &store,
+            RoutingMode::Standalone,
+            RoutingMode::Crew,
+            Some(&locations),
+            Some(monitor),
+            true,
+            1,
+        );
+        assert!(result.error.is_some());
+        assert_eq!(result.mode, RoutingMode::Standalone);
+        assert_eq!(store.routing_mode().unwrap(), Some(RoutingMode::Standalone));
+        assert!(result.monitor.lock().unwrap().is_some());
+        assert!(service::lock(&store).is_err());
+        drop(result);
+        assert!(service::lock(&store).is_ok());
+    }
+    #[test]
+    fn unavailable_crew_keeps_the_existing_monitor_and_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save_routing_mode(RoutingMode::Standalone).unwrap();
+        let monitor = service::Embedded::start(store.clone()).unwrap();
+        let result = Transition::run(
+            &store,
+            RoutingMode::Standalone,
+            RoutingMode::Crew,
+            None,
+            Some(monitor),
+            true,
+            1,
+        );
+        assert!(
+            result
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("no longer available")
+        );
+        assert!(result.monitor.lock().unwrap().is_some());
+        assert!(service::lock(&store).is_err());
+        assert_eq!(store.routing_mode().unwrap(), Some(RoutingMode::Standalone));
+    }
+}

@@ -121,6 +121,29 @@ impl Store {
             |r| r.get(0),
         )?)
     }
+    /// Separate from appearance saves so a late volume/theme save cannot undo a mode change.
+    pub fn routing_mode(&self) -> Result<Option<RoutingMode>> {
+        let raw: Option<String> = self
+            .connect()?
+            .query_row(
+                "SELECT substr(value,1,65) FROM metadata WHERE name='routing-mode'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| {
+            serde_json::from_str(&s)
+                .context("Saved routing mode is invalid. Choose a routing mode in Settings.")
+        })
+        .transpose()
+    }
+    pub fn save_routing_mode(&self, mode: RoutingMode) -> Result<()> {
+        self.connect()?.execute(
+            "INSERT OR REPLACE INTO metadata(name,value) VALUES('routing-mode',?1)",
+            [serde_json::to_string(&mode)?],
+        )?;
+        Ok(())
+    }
     pub fn desktop_preferences(&self) -> Result<DesktopPreferences> {
         let raw: Option<String> = self
             .connect()?

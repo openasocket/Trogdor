@@ -26,16 +26,28 @@ impl App {
                 else { "Music is off".into() }).size(13),
         ].spacing(16);
         let appearance = column![
-            text("Appearance").size(24),
-            text("Theme").size(13).color(c.muted),
-            pick_list(DesktopTheme::ALL, Some(self.theme), Message::Appearance).padding(12).width(Fill),
-            checkbox(self.motion).label("Animate token burn").on_toggle(Message::Motion),
-            Space::new().height(12),
-            text("Routing").size(20),
-            text(if self.crew_locations.is_some() { "Crew compatibility mode" } else { "Trogdor standalone mode" }).size(16),
-            text(if self.crew_locations.is_some() { "Crew manages account selection and failover. Trogdor reads the existing accounts and usage sources." } else { "Trogdor manages its private account profiles. Monitoring runs inside this app." }).size(13).color(c.muted),
-            text(if self.preferences_saving { "Saving preferences…" } else { "Preferences are saved on this computer." }).size(12).color(c.muted),
-        ].spacing(16);
+            row![
+                text("Appearance").size(20),
+                Space::new().width(Fill),
+                pick_list(DesktopTheme::ALL, Some(self.theme), Message::Appearance)
+                    .padding(10)
+                    .width(145)
+            ],
+            checkbox(self.motion)
+                .label("Animate token burn")
+                .on_toggle(Message::Motion),
+            Space::new().height(4),
+            self.routing_controls(false),
+            Space::new().height(Fill),
+            text(if self.preferences_saving {
+                "Saving appearance and audio…"
+            } else {
+                "Appearance and audio are saved on this computer."
+            })
+            .size(11)
+            .color(c.muted),
+        ]
+        .spacing(14);
         row![
             panel(sound, c).width(Fill).height(Fill),
             panel(appearance, c).width(Fill).height(Fill)
