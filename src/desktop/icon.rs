@@ -81,6 +81,7 @@ fn sd_rounded_box(px: f32, py: f32, half: f32, r: f32) -> f32 {
 /// Theme-matched crisp 4-band comic-luminous fire palette in sRGB `[0..255]`.
 #[derive(Clone, Copy)]
 struct IconFirePalette {
+    inferno_bg: [f32; 3],
     halo: [f32; 3],
     band1: [f32; 3],
     band2: [f32; 3],
@@ -93,6 +94,7 @@ struct IconFirePalette {
 fn palette(theme: DesktopTheme) -> IconFirePalette {
     match theme {
         DesktopTheme::Graphite => IconFirePalette {
+            inferno_bg: [118.0, 22.0, 10.0],
             halo: [92.0, 20.0, 8.0],
             band1: [200.0, 38.0, 14.0],
             band2: [242.0, 84.0, 24.0],
@@ -102,6 +104,7 @@ fn palette(theme: DesktopTheme) -> IconFirePalette {
             pin_hot: [255.0, 174.0, 46.0],
         },
         DesktopTheme::Paper => IconFirePalette {
+            inferno_bg: [98.0, 18.0, 14.0],
             halo: [77.0, 16.0, 12.0],
             band1: [168.0, 30.0, 20.0],
             band2: [222.0, 70.0, 26.0],
@@ -111,6 +114,7 @@ fn palette(theme: DesktopTheme) -> IconFirePalette {
             pin_hot: [238.0, 142.0, 42.0],
         },
         DesktopTheme::Midnight => IconFirePalette {
+            inferno_bg: [14.0, 42.0, 118.0],
             halo: [10.0, 30.0, 82.0],
             band1: [20.0, 75.0, 214.0],
             band2: [46.0, 162.0, 255.0],
@@ -140,130 +144,176 @@ struct TongueSpec {
     stage_scale: [f32; 5],
 }
 
-/// 7 background flame tongues mapped into Trogdor's open obsidian pockets in `icon-master.svg`,
-/// guaranteeing 3 dark obsidian upper crown valleys even at 1.00 Full Fire!
-const BG_TONGUES: [TongueSpec; 7] = [
-    // B1: Far-left corner spire curling outside Trogdor's breath
+/// 9 staggered S-curved background flame tongues that climb cleanly across stages 0.25..0.75
+/// and erupt into a wall-to-crown full-frame comic inferno at 1.00 Full Fire.
+const BG_TONGUES: [TongueSpec; 9] = [
+    // B1: Far-left wall & top-left corner curve
     TongueSpec {
-        x0: 0.14,
-        h_base: 0.065,
-        w_base: 0.096,
-        height: 0.795,
-        lean: -0.034,
-        sway_amp: 0.046,
+        x0: 0.12,
+        h_base: 0.060,
+        w_base: 0.115,
+        height: 0.88,
+        lean: 0.035,
+        sway_amp: 0.044,
         sway_dir: 1.0,
         phase: 0.4,
-        stage_scale: [0.0, 0.0, 0.52, 0.82, 1.00],
+        stage_scale: [0.0, 0.00, 0.50, 0.76, 1.00],
     },
-    // B2: Left cathedral spire below breath (curls cleanly above breath at 1.00)
+    // B2: Left-outer plume roaring past & above breath
     TongueSpec {
-        x0: 0.26,
-        h_base: 0.065,
-        w_base: 0.108,
-        height: 0.775,
-        lean: 0.024,
-        sway_amp: 0.044,
+        x0: 0.22,
+        h_base: 0.060,
+        w_base: 0.128,
+        height: 0.94,
+        lean: 0.020,
+        sway_amp: 0.046,
         sway_dir: -1.0,
-        phase: 1.9,
-        stage_scale: [0.0, 0.30, 0.64, 0.78, 1.00],
+        phase: 1.7,
+        stage_scale: [0.0, 0.30, 0.56, 0.78, 1.00],
     },
-    // B3: Lower-left belly lick behind S-curve V-spikes
+    // B3: Left-inner plume filling open sky above snout/breath
     TongueSpec {
-        x0: 0.38,
-        h_base: 0.065,
-        w_base: 0.090,
-        height: 0.425,
-        lean: 0.028,
-        sway_amp: 0.032,
+        x0: 0.34,
+        h_base: 0.060,
+        w_base: 0.124,
+        height: 0.93,
+        lean: -0.015,
+        sway_amp: 0.042,
         sway_dir: 1.0,
-        phase: 3.1,
-        stage_scale: [0.0, 0.0, 0.0, 0.85, 1.00],
+        phase: 2.9,
+        stage_scale: [0.0, 0.00, 0.46, 0.72, 1.00],
     },
-    // B4: Center S-hearth crown spire curling cleanly between neck spikes & fist
+    // B4: Center-left pillar crowning directly above head spikes
     TongueSpec {
-        x0: 0.57,
-        h_base: 0.065,
-        w_base: 0.118,
-        height: 0.815,
-        lean: 0.072,
-        sway_amp: 0.048,
+        x0: 0.46,
+        h_base: 0.060,
+        w_base: 0.130,
+        height: 0.96,
+        lean: -0.018,
+        sway_amp: 0.044,
         sway_dir: -1.0,
         phase: 0.9,
-        stage_scale: [0.0, 0.34, 0.58, 0.84, 1.00],
+        stage_scale: [0.0, 0.28, 0.54, 0.74, 1.00],
     },
-    // B5: Inner-right tail tongue under wings
+    // B5: Center-right cathedral spire through head-to-fist pocket
+    TongueSpec {
+        x0: 0.59,
+        h_base: 0.060,
+        w_base: 0.136,
+        height: 0.97,
+        lean: 0.025,
+        sway_amp: 0.050,
+        sway_dir: 1.0,
+        phase: 3.8,
+        stage_scale: [0.0, 0.32, 0.58, 0.80, 1.00],
+    },
+    // B6: Inner-right furnace pillar behind wings/bicep into crown
     TongueSpec {
         x0: 0.70,
-        h_base: 0.065,
-        w_base: 0.094,
-        height: 0.485,
-        lean: 0.036,
-        sway_amp: 0.036,
-        sway_dir: 1.0,
-        phase: 4.5,
-        stage_scale: [0.0, 0.0, 0.74, 0.90, 1.00],
-    },
-    // B6: Right cathedral spire filling open pocket under flexing bicep
-    TongueSpec {
-        x0: 0.81,
-        h_base: 0.065,
-        w_base: 0.106,
-        height: 0.665,
-        lean: 0.040,
+        h_base: 0.060,
+        w_base: 0.126,
+        height: 0.93,
+        lean: -0.022,
         sway_amp: 0.044,
         sway_dir: -1.0,
-        phase: 2.6,
-        stage_scale: [0.0, 0.32, 0.72, 0.88, 1.00],
+        phase: 4.9,
+        stage_scale: [0.0, 0.00, 0.52, 0.75, 1.00],
     },
-    // B7: Far-right corner spire curling cleanly outside raised fist
+    // B7: Right spire billowing under bicep & roaring above fist
+    TongueSpec {
+        x0: 0.80,
+        h_base: 0.060,
+        w_base: 0.126,
+        height: 0.92,
+        lean: -0.028,
+        sway_amp: 0.045,
+        sway_dir: 1.0,
+        phase: 2.3,
+        stage_scale: [0.0, 0.30, 0.56, 0.78, 1.00],
+    },
+    // B8: Far-right wall & top-right corner curve
     TongueSpec {
         x0: 0.89,
-        h_base: 0.065,
-        w_base: 0.084,
-        height: 0.785,
-        lean: -0.030,
+        h_base: 0.060,
+        w_base: 0.112,
+        height: 0.87,
+        lean: -0.040,
         sway_amp: 0.040,
+        sway_dir: -1.0,
+        phase: 5.4,
+        stage_scale: [0.0, 0.00, 0.00, 0.74, 1.00],
+    },
+    // B9: Secondary upper crown lick splitting band2/band3 rhythm in head-to-fist canyon
+    TongueSpec {
+        x0: 0.65,
+        h_base: 0.240,
+        w_base: 0.105,
+        height: 0.74,
+        lean: -0.042,
+        sway_amp: 0.038,
         sway_dir: 1.0,
-        phase: 5.2,
-        stage_scale: [0.0, 0.0, 0.0, 0.82, 1.00],
+        phase: 1.2,
+        stage_scale: [0.0, 0.00, 0.00, 0.52, 1.00],
     },
 ];
 
-/// 3 comic-ink-outlined foreground licks anchored strictly along the very bottom tail loop
-/// (active only at Blaze `0.75` and Full Fire `1.00`; never overlaps face, torso, or flexing arm!).
-const FG_LICKS: [TongueSpec; 3] = [
+/// 5 comic-ink-outlined foreground licks: 3 along the bottom tail loop (Blaze + Full Fire)
+/// plus 2 lower-corner framing licks that surge only at Full Fire (never overlaps Trogdor's torso/face/arm!).
+const FG_LICKS: [TongueSpec; 5] = [
     TongueSpec {
         x0: 0.33,
         h_base: 0.055,
-        w_base: 0.082,
-        height: 0.245,
-        lean: 0.036,
+        w_base: 0.088,
+        height: 0.285,
+        lean: 0.032,
         sway_amp: 0.026,
         sway_dir: 1.0,
         phase: 1.1,
-        stage_scale: [0.0, 0.0, 0.0, 0.67, 1.00],
+        stage_scale: [0.0, 0.0, 0.0, 0.65, 1.00],
     },
     TongueSpec {
-        x0: 0.54,
+        x0: 0.53,
         h_base: 0.055,
-        w_base: 0.090,
-        height: 0.220,
-        lean: -0.028,
+        w_base: 0.096,
+        height: 0.265,
+        lean: -0.024,
         sway_amp: 0.028,
         sway_dir: -1.0,
         phase: 2.8,
-        stage_scale: [0.0, 0.0, 0.0, 0.66, 1.00],
+        stage_scale: [0.0, 0.0, 0.0, 0.64, 1.00],
     },
     TongueSpec {
-        x0: 0.75,
+        x0: 0.73,
         h_base: 0.055,
-        w_base: 0.080,
-        height: 0.250,
-        lean: -0.032,
+        w_base: 0.086,
+        height: 0.285,
+        lean: -0.030,
         sway_amp: 0.026,
         sway_dir: 1.0,
         phase: 4.2,
-        stage_scale: [0.0, 0.0, 0.0, 0.70, 1.00],
+        stage_scale: [0.0, 0.0, 0.0, 0.66, 1.00],
+    },
+    TongueSpec {
+        x0: 0.13,
+        h_base: 0.055,
+        w_base: 0.078,
+        height: 0.390,
+        lean: -0.015,
+        sway_amp: 0.022,
+        sway_dir: -1.0,
+        phase: 0.6,
+        stage_scale: [0.0, 0.0, 0.0, 0.00, 1.00],
+    },
+    TongueSpec {
+        x0: 0.87,
+        h_base: 0.055,
+        w_base: 0.076,
+        height: 0.380,
+        lean: 0.015,
+        sway_amp: 0.022,
+        sway_dir: 1.0,
+        phase: 3.4,
+        stage_scale: [0.0, 0.0, 0.0, 0.00, 1.00],
     },
 ];
 
@@ -300,7 +350,15 @@ impl TongueRowSlice {
     };
 
     #[inline]
-    fn prepare(spec: &TongueSpec, h: f32, height: f32, w_base: f32, time: f32) -> Self {
+    fn prepare(
+        spec: &TongueSpec,
+        h: f32,
+        height: f32,
+        w_base: f32,
+        time: f32,
+        taper_pow: f32,
+        belly_boost: f32,
+    ) -> Self {
         if height <= 0.004 || w_base <= 0.002 {
             return Self::INACTIVE;
         }
@@ -343,8 +401,8 @@ impl TongueRowSlice {
         let dcx_dh = (tip_center((t + dt).min(1.0)) - tip_center((t - dt).max(0.0)))
             / (2.0 * dt * height).max(1e-4);
         let slope_norm = (1.0 + dcx_dh * dcx_dh).sqrt().min(2.2);
-        let taper = (1.0 - t).max(0.0).powf(1.25);
-        let belly = 1.0 + 0.32 * (t * std::f32::consts::PI).sin() * (1.0 - t);
+        let taper = (1.0 - t).max(0.0).powf(taper_pow);
+        let belly = 1.0 + belly_boost * (t * std::f32::consts::PI).sin() * (1.0 - t);
         let hw = w_base * taper * belly;
         Self {
             active: true,
@@ -380,7 +438,11 @@ fn remap_breath_pixel(rgb: [f32; 3], intensity: f32, theme: DesktopTheme) -> [f3
     let target = if rgb[1] > 155.0 {
         lerp_rgb(pal.band3, pal.band4, smoothstep(0.55, 1.0, intensity))
     } else if rgb[0] > 210.0 && rgb[1] < 100.0 {
-        pal.band2
+        lerp_rgb(
+            pal.band2,
+            pal.band3,
+            smoothstep(0.65, 1.0, intensity) * 0.45,
+        )
     } else {
         pal.band1
     };
@@ -406,45 +468,56 @@ pub fn tray_rgba(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
     };
     let pal = palette(theme);
     let aa = (1.1 / size.max(8) as f32).clamp(0.006, 0.08);
-    let tray_bg_active = intensity > 0.40;
+    let tray_bg_active = intensity > 0.35;
+    let full_boost = smoothstep(0.68, 1.0, intensity);
+    let tray_taper_pow = sample_stage([1.15, 1.08, 1.00, 0.88, 0.72], intensity);
+    let tray_belly_boost = sample_stage([0.32, 0.34, 0.40, 0.48, 0.62], intensity);
+    let tray_bed = sample_stage([0.0, 0.0, 0.18, 0.28, 0.44], intensity);
+    let b4_gain = smoothstep(0.70, 1.0, intensity);
     const TRAY_TONGUES: [TongueSpec; 3] = [
         TongueSpec {
-            x0: 0.24,
-            h_base: 0.08,
-            w_base: 0.13,
-            height: 0.72,
+            x0: 0.22,
+            h_base: 0.05,
+            w_base: 0.16,
+            height: 0.88,
             lean: -0.02,
-            sway_amp: 0.030,
+            sway_amp: 0.032,
             sway_dir: 1.0,
             phase: 0.3,
-            stage_scale: [0.0, 0.0, 0.52, 0.78, 1.0],
+            stage_scale: [0.0, 0.0, 0.50, 0.76, 1.0],
         },
         TongueSpec {
-            x0: 0.54,
-            h_base: 0.08,
-            w_base: 0.15,
-            height: 0.76,
+            x0: 0.53,
+            h_base: 0.05,
+            w_base: 0.18,
+            height: 0.92,
             lean: 0.03,
-            sway_amp: 0.035,
+            sway_amp: 0.036,
             sway_dir: -1.0,
             phase: 1.4,
             stage_scale: [0.0, 0.0, 0.54, 0.80, 1.0],
         },
         TongueSpec {
             x0: 0.80,
-            h_base: 0.08,
-            w_base: 0.13,
-            height: 0.70,
+            h_base: 0.05,
+            w_base: 0.16,
+            height: 0.86,
             lean: 0.02,
-            sway_amp: 0.030,
+            sway_amp: 0.032,
             sway_dir: 1.0,
             phase: 2.5,
-            stage_scale: [0.0, 0.0, 0.50, 0.76, 1.0],
+            stage_scale: [0.0, 0.0, 0.48, 0.74, 1.0],
         },
     ];
     let tray_heights: [f32; 3] = std::array::from_fn(|k| {
         TRAY_TONGUES[k].height * sample_stage(TRAY_TONGUES[k].stage_scale, intensity)
     });
+    let b2_h = lerp(0.76, 0.86, full_boost);
+    let b2_w = lerp(0.68, 0.76, full_boost);
+    let b3_h = lerp(0.50, 0.68, full_boost);
+    let b3_w = lerp(0.40, 0.52, full_boost);
+    let b4_h = lerp(0.30, 0.42, full_boost);
+    let b4_w = lerp(0.22, 0.30, full_boost);
 
     for y in 0..size {
         let y0 = (y as u64 * *sh as u64 / size as u64) as u32;
@@ -455,7 +528,15 @@ pub fn tray_rgba(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
         let row_b1: [TongueRowSlice; 3] = std::array::from_fn(|k| {
             if tray_bg_active {
                 let sp = &TRAY_TONGUES[k];
-                TongueRowSlice::prepare(sp, h, tray_heights[k], sp.w_base, 0.0)
+                TongueRowSlice::prepare(
+                    sp,
+                    h,
+                    tray_heights[k],
+                    sp.w_base,
+                    0.0,
+                    tray_taper_pow,
+                    tray_belly_boost,
+                )
             } else {
                 TongueRowSlice::INACTIVE
             }
@@ -463,7 +544,15 @@ pub fn tray_rgba(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
         let row_b2: [TongueRowSlice; 3] = std::array::from_fn(|k| {
             if tray_bg_active {
                 let sp = &TRAY_TONGUES[k];
-                TongueRowSlice::prepare(sp, h, tray_heights[k] * 0.76, sp.w_base * 0.68, 0.0)
+                TongueRowSlice::prepare(
+                    sp,
+                    h,
+                    tray_heights[k] * b2_h,
+                    sp.w_base * b2_w,
+                    0.0,
+                    tray_taper_pow,
+                    tray_belly_boost,
+                )
             } else {
                 TongueRowSlice::INACTIVE
             }
@@ -471,7 +560,31 @@ pub fn tray_rgba(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
         let row_b3: [TongueRowSlice; 3] = std::array::from_fn(|k| {
             if tray_bg_active {
                 let sp = &TRAY_TONGUES[k];
-                TongueRowSlice::prepare(sp, h, tray_heights[k] * 0.50, sp.w_base * 0.40, 0.0)
+                TongueRowSlice::prepare(
+                    sp,
+                    h,
+                    tray_heights[k] * b3_h,
+                    sp.w_base * b3_w,
+                    0.0,
+                    tray_taper_pow,
+                    tray_belly_boost,
+                )
+            } else {
+                TongueRowSlice::INACTIVE
+            }
+        });
+        let row_b4: [TongueRowSlice; 3] = std::array::from_fn(|k| {
+            if tray_bg_active && b4_gain > 0.01 {
+                let sp = &TRAY_TONGUES[k];
+                TongueRowSlice::prepare(
+                    sp,
+                    h,
+                    tray_heights[k] * b4_h,
+                    sp.w_base * b4_w,
+                    0.0,
+                    tray_taper_pow,
+                    tray_belly_boost,
+                )
             } else {
                 TongueRowSlice::INACTIVE
             }
@@ -501,28 +614,38 @@ pub fn tray_rgba(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
             let mut bg_rgba = [0.0f32; 4];
             if alpha < 255
                 && tray_bg_active
-                && (0.06..=0.94).contains(&u)
-                && (0.05..=0.90).contains(&h)
+                && (0.04..=0.96).contains(&u)
+                && (0.03..=0.96).contains(&h)
             {
-                let sd1 = row_b1[0]
-                    .eval(u)
+                let sd1 = (h - tray_bed)
+                    .min(row_b1[0].eval(u))
                     .min(row_b1[1].eval(u))
                     .min(row_b1[2].eval(u));
                 let c1 = 1.0 - smoothstep(-aa, aa, sd1);
                 if c1 > 0.02 {
-                    let sd2 = row_b2[0]
-                        .eval(u)
+                    let sd2 = (h - tray_bed * 0.78)
+                        .min(row_b2[0].eval(u))
                         .min(row_b2[1].eval(u))
                         .min(row_b2[2].eval(u));
-                    let sd3 = row_b3[0]
-                        .eval(u)
+                    let sd3 = (h - tray_bed * 0.54)
+                        .min(row_b3[0].eval(u))
                         .min(row_b3[1].eval(u))
                         .min(row_b3[2].eval(u));
                     let c2 = 1.0 - smoothstep(-aa, aa, sd2);
                     let c3 = 1.0 - smoothstep(-aa, aa, sd3);
+                    let c4 = if b4_gain > 0.01 {
+                        let sd4 = (h - tray_bed * 0.34)
+                            .min(row_b4[0].eval(u))
+                            .min(row_b4[1].eval(u))
+                            .min(row_b4[2].eval(u));
+                        (1.0 - smoothstep(-aa, aa, sd4)) * b4_gain
+                    } else {
+                        0.0
+                    };
                     let mut col = pal.band1;
                     col = lerp_rgb(col, pal.band2, c2);
                     col = lerp_rgb(col, pal.band3, c3);
+                    col = lerp_rgb(col, pal.band4, c4);
                     bg_rgba = [col[0], col[1], col[2], (c1 * 255.0).clamp(0.0, 255.0)];
                 }
             }
@@ -713,8 +836,8 @@ fn base_icon() -> &'static BaseIcon {
     })
 }
 
-/// Crisp upper-obsidian spark slots (never placed over Trogdor's hero silhouette).
-const SPARK_SLOTS: [(f32, f32, f32); 8] = [
+/// Crisp upper-crown spark slots (never placed over Trogdor's hero silhouette).
+const SPARK_SLOTS: [(f32, f32, f32); 10] = [
     (0.19, 0.72, 0.10),
     (0.45, 0.79, 0.25),
     (0.84, 0.78, 0.40),
@@ -723,6 +846,8 @@ const SPARK_SLOTS: [(f32, f32, f32); 8] = [
     (0.15, 0.62, 0.82),
     (0.76, 0.70, 0.18),
     (0.54, 0.86, 0.62),
+    (0.36, 0.88, 0.33),
+    (0.62, 0.89, 0.77),
 ];
 
 pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
@@ -744,29 +869,50 @@ pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
 
     let pal = palette(theme);
     let aa = 0.0055f32;
-    let h_bed = sample_stage([0.0, 0.13, 0.18, 0.22, 0.26], intensity);
-    let band3_gain = smoothstep(0.32, 0.50, intensity);
-    let band4_gain = sample_stage([0.0, 0.0, 0.0, 0.75, 1.00], intensity);
+    let h_bed = sample_stage([0.0, 0.11, 0.20, 0.31, 0.48], intensity);
+    let band3_gain = sample_stage([0.0, 0.0, 0.85, 1.00, 1.00], intensity);
+    let band4_gain = sample_stage([0.0, 0.0, 0.0, 0.55, 1.00], intensity);
+    let full_boost = smoothstep(0.68, 1.00, intensity);
+    let inferno_mix = sample_stage([0.0, 0.0, 0.0, 0.16, 0.90], intensity);
     let fg_gain = smoothstep(0.62, 0.76, intensity);
+    let bg_taper_pow = sample_stage([1.15, 1.08, 1.00, 0.88, 0.72], intensity);
+    let bg_belly_boost = sample_stage([0.32, 0.34, 0.40, 0.48, 0.62], intensity);
+    let fg_taper_pow = 0.92f32;
+    let fg_belly_boost = 0.44f32;
     let active_sparks: usize = if intensity >= 0.90 {
-        8
+        10
     } else if intensity >= 0.68 {
-        5
+        6
     } else if intensity >= 0.45 {
         3
     } else {
         0
     };
-    let pin_reach = sample_stage([0.0, 0.34, 0.68, 1.05, 1.05], intensity);
-    let pin_col = lerp_rgb(pal.pin_mid, pal.pin_hot, smoothstep(0.45, 1.0, intensity));
+    let pin_reach = sample_stage([0.0, 0.32, 0.62, 0.90, 1.15], intensity);
     let pin_strength = sample_stage([0.0, 0.55, 0.78, 0.92, 1.00], intensity);
+    let pin_col = lerp_rgb(
+        lerp_rgb(pal.pin_mid, pal.pin_hot, smoothstep(0.40, 0.90, intensity)),
+        pal.band4,
+        smoothstep(0.80, 1.00, intensity) * 0.45,
+    );
+    let halo_col = lerp_rgb(pal.halo, pal.band1, full_boost * 0.65);
+
+    let b2_h = lerp(0.76, 0.88, full_boost);
+    let b2_w = lerp(0.68, 0.78, full_boost);
+    let b3_h = lerp(0.52, 0.72, full_boost);
+    let b3_w = lerp(0.42, 0.56, full_boost);
+    let b4_h = lerp(0.30, 0.48, full_boost);
+    let b4_w = lerp(0.22, 0.34, full_boost);
+    let bed2_mul = lerp(0.76, 0.84, full_boost);
+    let bed3_mul = lerp(0.52, 0.64, full_boost);
+    let bed4_mul = lerp(0.30, 0.40, full_boost);
 
     // Precompute spark positions once per frame.
-    let mut sparks = [(0.0f32, 0.0f32); 8];
+    let mut sparks = [(0.0f32, 0.0f32); 10];
     for (k, &(sx, sy, phase)) in SPARK_SLOTS.iter().enumerate().take(active_sparks) {
         let drift_y = ((time * 0.22 + phase).fract() - 0.5) * 0.08;
         let drift_x = (time * 1.9 + phase * 9.0).sin() * 0.012;
-        sparks[k] = (sx + drift_x, (sy + drift_y).clamp(0.56, 0.90));
+        sparks[k] = (sx + drift_x, (sy + drift_y).clamp(0.56, 0.91));
     }
 
     let denom = (ICON_PX - 1) as f32;
@@ -774,67 +920,101 @@ pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
         let u = x as f32 / denom;
         h_bed + 0.016 * (u * 14.0 + time * 1.6).sin() + 0.009 * (u * 23.0 - time * 2.1).cos()
     });
-    let bg_heights: [f32; 7] = std::array::from_fn(|k| {
+    let bg_heights: [f32; 9] = std::array::from_fn(|k| {
         BG_TONGUES[k].height * sample_stage(BG_TONGUES[k].stage_scale, intensity)
     });
-    let fg_heights: [f32; 3] = std::array::from_fn(|k| {
+    let fg_heights: [f32; 5] = std::array::from_fn(|k| {
         FG_LICKS[k].height * sample_stage(FG_LICKS[k].stage_scale, intensity)
     });
 
     for y in 0..ICON_PX {
         let v = y as f32 / denom;
         let h = 1.0 - v;
+        let wall_w = if inferno_mix > 0.002 {
+            // Blaze (0.75) fades out above h=0.74 so dark charcoal crown valleys stay crisp;
+            // Full Fire (1.00) saturates the entire well top-to-bottom (slightly deeper at top corners).
+            let upper_keep = lerp(
+                1.0 - smoothstep(0.32, 0.74, h),
+                1.0 - 0.16 * smoothstep(0.70, 0.94, h),
+                full_boost,
+            );
+            (inferno_mix * upper_keep).clamp(0.0, 0.95)
+        } else {
+            0.0
+        };
 
-        // Hoist per-row SDF slice geometry for all 7 background tongues × 4 concentric bands.
-        let b1_row: [TongueRowSlice; 7] = std::array::from_fn(|k| {
-            TongueRowSlice::prepare(&BG_TONGUES[k], h, bg_heights[k], BG_TONGUES[k].w_base, time)
-        });
-        let b2_row: [TongueRowSlice; 7] = std::array::from_fn(|k| {
+        // Hoist per-row SDF slice geometry for all 9 background tongues × 4 concentric bands.
+        let b1_row: [TongueRowSlice; 9] = std::array::from_fn(|k| {
             TongueRowSlice::prepare(
                 &BG_TONGUES[k],
                 h,
-                bg_heights[k] * 0.78,
-                BG_TONGUES[k].w_base * 0.70,
+                bg_heights[k],
+                BG_TONGUES[k].w_base,
                 time,
+                bg_taper_pow,
+                bg_belly_boost,
             )
         });
-        let b3_row: [TongueRowSlice; 7] = std::array::from_fn(|k| {
+        let b2_row: [TongueRowSlice; 9] = std::array::from_fn(|k| {
+            TongueRowSlice::prepare(
+                &BG_TONGUES[k],
+                h,
+                bg_heights[k] * b2_h,
+                BG_TONGUES[k].w_base * b2_w,
+                time,
+                bg_taper_pow,
+                bg_belly_boost,
+            )
+        });
+        let b3_row: [TongueRowSlice; 9] = std::array::from_fn(|k| {
             if band3_gain > 0.01 {
                 TongueRowSlice::prepare(
                     &BG_TONGUES[k],
                     h,
-                    bg_heights[k] * 0.54,
-                    BG_TONGUES[k].w_base * 0.43,
+                    bg_heights[k] * b3_h,
+                    BG_TONGUES[k].w_base * b3_w,
                     time,
+                    bg_taper_pow,
+                    bg_belly_boost,
                 )
             } else {
                 TongueRowSlice::INACTIVE
             }
         });
-        let b4_row: [TongueRowSlice; 7] = std::array::from_fn(|k| {
+        let b4_row: [TongueRowSlice; 9] = std::array::from_fn(|k| {
             if band4_gain > 0.01 {
                 TongueRowSlice::prepare(
                     &BG_TONGUES[k],
                     h,
-                    bg_heights[k] * 0.31,
-                    BG_TONGUES[k].w_base * 0.22,
+                    bg_heights[k] * b4_h,
+                    BG_TONGUES[k].w_base * b4_w,
                     time,
+                    bg_taper_pow,
+                    bg_belly_boost,
                 )
             } else {
                 TongueRowSlice::INACTIVE
             }
         });
 
-        // Hoist per-row SDF slice geometry for the 3 comic-outlined bottom foreground licks.
-        let fg_active_row = fg_gain > 0.01 && h < 0.34;
-        let f1_row: [TongueRowSlice; 3] = std::array::from_fn(|k| {
+        // Hoist per-row SDF slice geometry for the 5 comic-outlined foreground licks.
+        let fg_active_row = fg_gain > 0.01 && h < 0.48;
+        let f1_row: [TongueRowSlice; 5] = std::array::from_fn(|k| {
             if fg_active_row {
-                TongueRowSlice::prepare(&FG_LICKS[k], h, fg_heights[k], FG_LICKS[k].w_base, time)
+                TongueRowSlice::prepare(
+                    &FG_LICKS[k],
+                    h,
+                    fg_heights[k],
+                    FG_LICKS[k].w_base,
+                    time,
+                    fg_taper_pow,
+                    fg_belly_boost,
+                )
             } else {
                 TongueRowSlice::INACTIVE
             }
         });
-        let f2_row: [TongueRowSlice; 3] = std::array::from_fn(|k| {
+        let f2_row: [TongueRowSlice; 5] = std::array::from_fn(|k| {
             if fg_active_row {
                 TongueRowSlice::prepare(
                     &FG_LICKS[k],
@@ -842,12 +1022,14 @@ pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
                     fg_heights[k] * 0.76,
                     FG_LICKS[k].w_base * 0.68,
                     time,
+                    fg_taper_pow,
+                    fg_belly_boost,
                 )
             } else {
                 TongueRowSlice::INACTIVE
             }
         });
-        let f3_row: [TongueRowSlice; 3] = std::array::from_fn(|k| {
+        let f3_row: [TongueRowSlice; 5] = std::array::from_fn(|k| {
             if fg_active_row {
                 TongueRowSlice::prepare(
                     &FG_LICKS[k],
@@ -855,6 +1037,23 @@ pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
                     fg_heights[k] * 0.50,
                     FG_LICKS[k].w_base * 0.40,
                     time,
+                    fg_taper_pow,
+                    fg_belly_boost,
+                )
+            } else {
+                TongueRowSlice::INACTIVE
+            }
+        });
+        let f4_row: [TongueRowSlice; 5] = std::array::from_fn(|k| {
+            if fg_active_row && band4_gain > 0.01 {
+                TongueRowSlice::prepare(
+                    &FG_LICKS[k],
+                    h,
+                    fg_heights[k] * 0.28,
+                    FG_LICKS[k].w_base * 0.22,
+                    time,
+                    fg_taper_pow,
+                    fg_belly_boost,
                 )
             } else {
                 TongueRowSlice::INACTIVE
@@ -886,10 +1085,10 @@ pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
                 let bg_w = well * (1.0 - base.ink_cover[idx]);
                 if bg_w > 0.002 {
                     let mut sd1 = h - bed_wave;
-                    let mut sd2 = h - bed_wave * 0.78;
-                    let mut sd3 = h - bed_wave * 0.52;
-                    let mut sd4 = h - bed_wave * 0.30;
-                    for k in 0..7 {
+                    let mut sd2 = h - bed_wave * bed2_mul;
+                    let mut sd3 = h - bed_wave * bed3_mul;
+                    let mut sd4 = h - bed_wave * bed4_mul;
+                    for k in 0..9 {
                         sd1 = sd1.min(b1_row[k].eval(u));
                         sd2 = sd2.min(b2_row[k].eval(u));
                         if band3_gain > 0.01 {
@@ -912,11 +1111,14 @@ pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
                         0.0
                     };
 
-                    // Subtle tight root halation strictly within ~6px outside outer tongues.
-                    let halo = (1.0 - smoothstep(0.0, 0.024, sd1)) * (1.0 - c1) * 0.18 * intensity;
                     let mut fire_col = rgb;
+                    if wall_w > 0.002 {
+                        fire_col = lerp_rgb(fire_col, pal.inferno_bg, wall_w);
+                    }
+                    // Subtle tight root halation strictly within ~6px outside outer tongues.
+                    let halo = (1.0 - smoothstep(0.0, 0.024, sd1)) * (1.0 - c1) * 0.20 * intensity;
                     if halo > 0.002 {
-                        fire_col = lerp_rgb(fire_col, pal.halo, halo);
+                        fire_col = lerp_rgb(fire_col, halo_col, halo);
                     }
                     if c1 > 0.002 {
                         let mut flame = pal.band1;
@@ -926,16 +1128,16 @@ pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
                         fire_col = lerp_rgb(fire_col, flame, c1);
                     }
 
-                    // Crisp teardrop ember sparks strictly in upper obsidian valleys (kind == 0).
-                    if active_sparks > 0 && h > 0.52 && c1 < 0.15 {
+                    // Crisp teardrop ember sparks in upper crown (visible even over Full-Fire red/orange!).
+                    if active_sparks > 0 && h > 0.52 && c3 < 0.35 {
                         for &(sx, sy) in sparks.iter().take(active_sparks) {
-                            let dx = (u - sx) / 0.0085;
-                            let dy = (h - sy) / 0.0175;
+                            let dx = (u - sx) / 0.0095;
+                            let dy = (h - sy) / 0.0195;
                             let d = dx.hypot(dy);
                             if d < 1.35 {
                                 let rim = 1.0 - smoothstep(0.75, 1.30, d);
                                 let core = 1.0 - smoothstep(0.30, 0.85, d);
-                                let scol = lerp_rgb(pal.band2, pal.band3, core);
+                                let scol = lerp_rgb(pal.band3, pal.band4, core);
                                 fire_col = lerp_rgb(fire_col, scol, rim);
                             }
                         }
@@ -959,15 +1161,20 @@ pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
             // Note: `kind == 1` (Trogdor's green scales, white eye/teeth, dark `#0E0C0A` comic outline)
             // stays 100% pure and un-washed! Zero cloudy yellow/orange smudge over Trogdor!
 
-            // Crisp `#0E0C0A`-outlined comic foreground licks ONLY along the bottom tail base at 0.75 & 1.00.
+            // Crisp `#0E0C0A`-outlined comic foreground licks along the bottom tail loop (0.75 & 1.00)
+            // plus lower-corner framing licks at 1.00 Full Fire.
             if fg_active_row && well > 0.01 {
                 let mut sd_fg1 = 1.0f32;
                 let mut sd_fg2 = 1.0f32;
                 let mut sd_fg3 = 1.0f32;
-                for k in 0..3 {
+                let mut sd_fg4 = 1.0f32;
+                for k in 0..5 {
                     sd_fg1 = sd_fg1.min(f1_row[k].eval(u));
                     sd_fg2 = sd_fg2.min(f2_row[k].eval(u));
                     sd_fg3 = sd_fg3.min(f3_row[k].eval(u));
+                    if band4_gain > 0.01 {
+                        sd_fg4 = sd_fg4.min(f4_row[k].eval(u));
+                    }
                 }
                 let outline_r = 0.0088;
                 let ink_alpha = (1.0 - smoothstep(outline_r - aa, outline_r + aa, sd_fg1)) * well;
@@ -977,9 +1184,15 @@ pub fn pixels(time: f32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
                     if fill_alpha > 0.002 {
                         let c2 = 1.0 - smoothstep(-aa, aa, sd_fg2);
                         let c3 = 1.0 - smoothstep(-aa, aa, sd_fg3);
+                        let c4 = if band4_gain > 0.01 {
+                            (1.0 - smoothstep(-aa, aa, sd_fg4)) * band4_gain
+                        } else {
+                            0.0
+                        };
                         let mut fg_col = pal.band1;
                         fg_col = lerp_rgb(fg_col, pal.band2, c2);
                         fg_col = lerp_rgb(fg_col, pal.band3, c3);
+                        fg_col = lerp_rgb(fg_col, pal.band4, c4);
                         rgb = lerp_rgb(rgb, fg_col, fill_alpha);
                     }
                 }
@@ -1109,15 +1322,19 @@ mod tests {
         assert!(dark_aa_checked > 0, "expected dark AA ink halo pixels");
 
         // Regression guard for IEEE-754 `h == h_base + height` rounding edge in TongueRowSlice.
-        let edge_slice = TongueRowSlice::prepare(
-            &FG_LICKS[0],
-            1.0 - 215.0 / 255.0,
-            f32::from_bits(0x3dd0_9d78),
-            FG_LICKS[0].w_base,
-            0.0,
-        );
-        assert!(!edge_slice.hw.is_nan(), "clamped t must never yield NaN hw");
-        assert!(edge_slice.eval(0.0) > 0.0);
+        for edge_bits in [0x3dd0_9d68u32, 0x3dd0_9d78u32] {
+            let edge_slice = TongueRowSlice::prepare(
+                &FG_LICKS[0],
+                1.0 - 215.0 / 255.0,
+                f32::from_bits(edge_bits),
+                FG_LICKS[0].w_base,
+                0.0,
+                0.92,
+                0.44,
+            );
+            assert!(!edge_slice.hw.is_nan(), "clamped t must never yield NaN hw");
+            assert!(edge_slice.eval(0.0) > 0.0);
+        }
 
         // INV-ICON-02: transparent corners, identical alpha across stages, immutable outer frame.
         for frame in g_frames.iter().chain([&midnight, &paper]) {
@@ -1184,35 +1401,90 @@ mod tests {
                 "expected strictly increasing fiery pixels across stages, got {counts:?}"
             );
         }
-
-        // Upper interior must have bold flames AND crisp dark obsidian valleys (blocks cloudy soup!).
-        let upper_fiery = (32..80)
-            .flat_map(|y| (32..224).map(move |x| (y * sz + x) * 4))
-            .filter(|&i| {
-                g_frames[4][i + 3] > 200
-                    && g_frames[4][i] > 170
-                    && u16::from(g_frames[4][i]) > u16::from(g_frames[4][i + 2]) + 80
-            })
-            .count();
         assert!(
-            upper_fiery > 800,
-            "Expected bold upper flame spires at Full Fire, got {upper_fiery}"
+            counts[4] > counts[3] + 2_500,
+            "expected dramatic Blaze -> Full Fire surge, got {counts:?}"
         );
-        let upper_obsidian_valleys = (24..70)
+
+        // Blaze (0.75) still preserves crisp dark obsidian valleys between rising spires (anti-smog guard).
+        let blaze_obsidian_valleys = (24..70)
             .flat_map(|y| (50..210).map(move |x| y * sz + x))
             .filter(|&idx| {
                 base.kind[idx] == 0
-                    && g_frames[4][idx * 4] < 48
-                    && g_frames[4][idx * 4 + 1] < 40
-                    && g_frames[4][idx * 4 + 2] < 40
+                    && g_frames[3][idx * 4] < 48
+                    && g_frames[3][idx * 4 + 1] < 40
+                    && g_frames[3][idx * 4 + 2] < 40
             })
             .count();
         assert!(
-            upper_obsidian_valleys > 1_200,
-            "Expected crisp dark obsidian valleys between flame tips (zero cloudy soup), got {upper_obsidian_valleys}"
+            blaze_obsidian_valleys > 800,
+            "Expected crisp dark obsidian crown valleys at Blaze (0.75), got {blaze_obsidian_valleys}"
         );
 
-        // Midnight theme renders unmistakably blue-dominant spires in the upper interior.
+        // Full Fire (1.00) must visibly engulf the upper interior — zero "half fire" upper void!
+        let count_upper_fiery = |frame: &[u8]| -> usize {
+            (32..80)
+                .flat_map(|y| (32..224).map(move |x| (y * sz + x) * 4))
+                .filter(|&i| {
+                    frame[i + 3] > 200
+                        && frame[i] > 170
+                        && u16::from(frame[i]) > u16::from(frame[i + 2]) + 80
+                })
+                .count()
+        };
+        let upper_fiery_blaze = count_upper_fiery(&g_frames[3]);
+        let upper_fiery_full = count_upper_fiery(&g_frames[4]);
+        assert!(
+            upper_fiery_full > 2_400 && upper_fiery_full > upper_fiery_blaze + 900,
+            "Expected raging Full Fire upper spires (blaze={upper_fiery_blaze}, full={upper_fiery_full})"
+        );
+
+        let mut upper_open_well = 0usize;
+        let mut upper_lit_well = 0usize;
+        for y in 28..88 {
+            for x in 32..224 {
+                let idx = y * sz + x;
+                if base.kind[idx] == 0 && base.well_mask[idx] > 0.9 && base.pin_weight[idx] <= 0.01
+                {
+                    upper_open_well += 1;
+                    let i = idx * 4;
+                    if g_frames[4][i] > 80
+                        && u16::from(g_frames[4][i]) > u16::from(g_frames[4][i + 2]) + 45
+                    {
+                        upper_lit_well += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            upper_open_well > 2_000 && upper_lit_well * 100 >= upper_open_well * 85,
+            "Expected >=85% of open upper interior engulfed at Full Fire ({upper_lit_well}/{upper_open_well})"
+        );
+
+        // 4-stratum comic contrast guard at Full Fire (blocks flat monochrome soup).
+        let (mut s_crimson, mut s_orange, mut s_gold, mut s_hot) = (0usize, 0usize, 0usize, 0usize);
+        for (idx, &k) in base.kind.iter().enumerate() {
+            if k != 0 {
+                continue;
+            }
+            let i = idx * 4;
+            let (r, g, b) = (g_frames[4][i], g_frames[4][i + 1], g_frames[4][i + 2]);
+            if (80..=215).contains(&r) && g < 65 {
+                s_crimson += 1;
+            } else if r > 220 && (70..=150).contains(&g) {
+                s_orange += 1;
+            } else if r > 240 && g > 170 && b < 110 {
+                s_gold += 1;
+            } else if r > 245 && g > 220 && b > 140 {
+                s_hot += 1;
+            }
+        }
+        assert!(
+            s_crimson > 300 && s_orange > 300 && s_gold > 300 && s_hot > 300,
+            "Expected 4 distinct comic fire strata at Full Fire, got crimson={s_crimson}, orange={s_orange}, gold={s_gold}, hot={s_hot}"
+        );
+
+        // Midnight theme renders unmistakably blue-dominant spires engulfing the upper interior.
         let upper_blue = (32..80)
             .flat_map(|y| (32..224).map(move |x| (y * sz + x) * 4))
             .filter(|&i| {
@@ -1222,7 +1494,7 @@ mod tests {
             })
             .count();
         assert!(
-            upper_blue > 800,
+            upper_blue > 2_400,
             "Expected bold Midnight blue upper flame spires, got {upper_blue}"
         );
 
