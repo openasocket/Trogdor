@@ -261,8 +261,7 @@ fn hourly(label: &str) -> bool {
         .iter()
         .any(|s| label.contains(s))
 }
-fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
-    let now = now_ms();
+pub(super) fn quota_windows(a: &crew::Account) -> Vec<(&str, Option<&trogdor::usage::Limit>)> {
     let mut windows: Vec<(&str, Option<&trogdor::usage::Limit>)> = vec![];
     if matches!(a.harness.as_str(), "claude" | "codex") {
         if !a.limits.iter().any(|l| !l.local_budget && hourly(&l.label)) {
@@ -280,6 +279,11 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
     if windows.is_empty() {
         windows.push(("Provider allowance", None));
     }
+    windows
+}
+fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
+    let now = now_ms();
+    let windows = quota_windows(a);
     let mut cards = column![].spacing(12);
     for chunk in windows.chunks(2) {
         let mut line = row![].spacing(12);

@@ -22,10 +22,10 @@ pub fn decode(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     }
     (info.width, info.height, out)
 }
+pub const MARK: &[u8] =
+    include_bytes!("../../assets/brand/options/02-burninator-ink/mark-transparent.png");
 pub fn mark() -> iced::widget::image::Handle {
-    let (w, h, pixels) = decode(include_bytes!(
-        "../../assets/brand/options/02-burninator-ink/mark-transparent.png"
-    ));
+    let (w, h, pixels) = decode(MARK);
     iced::widget::image::Handle::from_rgba(w, h, pixels)
 }
 pub fn pixels(time: f32, intensity: f32) -> Vec<u8> {

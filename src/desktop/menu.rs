@@ -1,34 +1,23 @@
 //! Native status menu. Callbacks queue navigation only; routing never runs inside AppKit.
 use super::*;
-use accounts::{Account, dollars, quota_summary};
+use accounts::{Account, dollars};
 use monitoring::{amount, rate};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(super) struct Entry {
     title: String,
-    action: usize,
     children: Vec<Entry>,
 }
 impl Entry {
     fn text(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
-            action: 0,
-            children: vec![],
-        }
-    }
-    fn action(title: &str, action: usize) -> Self {
-        Self {
-            title: title.into(),
-            action,
             children: vec![],
         }
     }
     fn group(title: impl Into<String>, children: Vec<Self>) -> Self {
         Self {
             title: title.into(),
-            action: 0,
             children,
         }
     }
@@ -38,6 +27,11 @@ pub(super) struct NextRoutes {
     pub at: i64,
     pub rows: Vec<(ClientKind, Provider, String)>,
     pub warnings: Vec<(String, String)>,
+}
+impl NextRoutes {
+    fn fresh(&self, now: i64) -> bool {
+        now >= self.at && now - self.at <= 15_000
+    }
 }
 pub(super) fn next_routes(store: &Store) -> NextRoutes {
     let mut rows = vec![];
@@ -91,83 +85,14 @@ impl App {
             move |result| Message::NextRoutes(epoch, result),
         )
     }
-    pub(super) fn menu_entries(&self) -> Vec<Entry> {
+    fn menu_sections(&self) -> Vec<Entry> {
         let now = now_ms();
-        let mut groups: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-        let mut active = 0;
-        for account in self.all_accounts() {
-            let (title, children) = match account {
-                Account::Local(_, a) => {
-                    let running = a.active || a.active_sessions > 0;
-                    active += usize::from(running);
-                    let mut children = vec![
-                        Entry::text(format!(
-                            "{} · {} sessions",
-                            account.owner(),
-                            a.active_sessions
-                        )),
-                        Entry::text(if a.metrics.last_activity.is_none() {
-                            "Usage not reported".into()
-                        } else {
-                            format!(
-                                "{} tokens / 24h · {}",
-                                amount(a.metrics.tokens_24h),
-                                if a.metrics.fresh(now) {
-                                    format!("{} /min", rate(a.metrics.velocity))
-                                } else {
-                                    "velocity unavailable".into()
-                                }
-                            )
-                        }),
-                        Entry::text(quota_summary(a, now)),
-                    ];
-                    for limit in &a.limits {
-                        children.push(Entry::text(format!(
-                            "{}: {:.1}% used · {}",
-                            limit.label,
-                            limit.used_pct,
-                            if limit.fresh(now) {
-                                "current"
-                            } else {
-                                "last known"
-                            }
-                        )));
-                    }
-                    (
-                        format!("{}{}", if running { "● " } else { "" }, a.label),
-                        children,
-                    )
-                }
-                Account::Cloud => (
-                    "OpenRouter".into(),
-                    vec![
-                        Entry::text(format!(
-                            "Account credit: {}",
-                            dollars(self.openrouter.balance())
-                        )),
-                        Entry::text(format!(
-                            "Key spend today: {}",
-                            dollars(self.openrouter.daily)
-                        )),
-                        Entry::text(accounts::model_count(&self.openrouter)),
-                    ],
-                ),
-            };
-            groups
-                .entry(account.provider())
-                .or_default()
-                .push(Entry::group(title, children));
-        }
-        let accounts = groups
-            .into_iter()
-            .map(|(p, entries)| Entry::group(appearance::provider_name(&p), entries))
-            .collect();
         let next = if self.routing_mode() == RoutingMode::Crew {
             vec![Entry::text("Crew decides next; Trogdor observes")]
         } else if self.routing_target.is_some() {
             vec![Entry::text("Routing mode changing; preview unavailable")]
         } else if let Some(routes) = &self.next_routes {
-            if now.saturating_sub(routes.at) > 15_000 {
+            if !routes.fresh(now) {
                 vec![Entry::text("Preview expired · refresh required")]
             } else {
                 ClientKind::ALL
@@ -189,19 +114,13 @@ impl App {
             vec![Entry::text("Checking eligible accounts…")]
         };
         vec![
-            Entry::text(self.routing_header()),
-            Entry::text(format!(
-                "{active} active accounts · {:.0} observed tokens/min",
-                self.live_burn()
-            )),
-            Entry::group("All accounts · usage & limits", accounts),
             Entry::group(
                 "Transfer alerts",
                 if self.routing_mode() == RoutingMode::Standalone {
                     self.next_routes.as_ref().map_or_else(
                         || vec![Entry::text("Checking active accounts…")],
                         |r| {
-                            if now.saturating_sub(r.at) > 15_000 {
+                            if !r.fresh(now) {
                                 return vec![Entry::text("Status expired · refresh required")];
                             }
                             if r.warnings.is_empty() {
@@ -218,30 +137,223 @@ impl App {
                 },
             ),
             Entry::group("Next account · provisional by client", next),
-            Entry::action("Open accounts", 1),
-            Entry::action("Routing & review transfers", 2),
-            Entry::action("Handoff activity", 3),
-            Entry::action("Settings", 4),
         ]
+    }
+    pub(super) fn menu_dashboard(&self) -> Dashboard {
+        let now = now_ms();
+        let mut cards = Vec::new();
+        for account in self.all_accounts() {
+            let mut card = AccountCard {
+                key: account.key(),
+                provider: account.provider(),
+                name: account.label(),
+                owner: account.owner().into(),
+                active: false,
+                headline: String::new(),
+                detail: String::new(),
+                history_label: String::new(),
+                history: vec![],
+                history_known: false,
+                gauges: vec![],
+            };
+            match account {
+                Account::Local(_, a) => {
+                    card.active = a.active || a.active_sessions > 0;
+                    card.headline = if a.metrics.last_activity.is_none() {
+                        "Usage not reported".into()
+                    } else {
+                        format!("{} tokens / 24h", amount(a.metrics.tokens_24h))
+                    };
+                    card.detail = if a.metrics.fresh(now) {
+                        format!(
+                            "{} tokens/min · {} sessions",
+                            rate(a.metrics.velocity),
+                            a.active_sessions
+                        )
+                    } else {
+                        "Velocity unavailable · refresh needed".into()
+                    };
+                    if a.coverage.to_lowercase().contains("partial") {
+                        card.detail.push_str(" · partial history");
+                    }
+                    card.history = a
+                        .metrics
+                        .minute_burn
+                        .iter()
+                        .take(60)
+                        .map(|n| *n as f64)
+                        .collect();
+                    card.history_known =
+                        a.metrics.last_activity.is_some() && !card.history.is_empty();
+                    card.history_label = format!(
+                        "Tokens / minute · last hour{}",
+                        if a.metrics.fresh(now) {
+                            ""
+                        } else {
+                            " · last known"
+                        }
+                    );
+                    card.gauges = accounts::quota_windows(a)
+                        .into_iter()
+                        .map(|(label, limit)| {
+                            let percent = limit.and_then(|l| valid_percent(l.used_pct));
+                            Gauge {
+                                label: label.into(),
+                                percent,
+                                value: percent.map_or_else(
+                                    || "Not reported".into(),
+                                    |p| format!("{p:.1}% used"),
+                                ),
+                                note: limit.map_or_else(
+                                    || "No allowance reported".into(),
+                                    |l| {
+                                        format!(
+                                            "{} · {}{}",
+                                            if l.fresh(now) {
+                                                "Current"
+                                            } else {
+                                                "Last known"
+                                            },
+                                            monitoring::reset(l.reset_at, now),
+                                            if l.local_budget {
+                                                " · local budget"
+                                            } else {
+                                                ""
+                                            }
+                                        )
+                                    },
+                                ),
+                                fresh: percent.is_some() && limit.is_some_and(|l| l.fresh(now)),
+                            }
+                        })
+                        .collect();
+                }
+                Account::Cloud => {
+                    let o = &self.openrouter;
+                    let key_fresh = now >= o.observed_at && o.fresh(now);
+                    let credit_fresh =
+                        o.credits_at > 0 && now >= o.credits_at && now - o.credits_at < 120_000;
+                    card.headline = format!("{} credit remaining", dollars(o.balance()));
+                    card.detail = format!(
+                        "{} spent today · {}",
+                        dollars(o.daily),
+                        if key_fresh { "current" } else { "not current" }
+                    );
+                    if let Some((label, values)) = self.cloud_burn() {
+                        card.history_label = label.into();
+                        card.history = values.into_iter().rev().take(60).collect::<Vec<_>>();
+                        card.history.reverse();
+                        card.history_known = !card.history.is_empty();
+                    } else {
+                        card.history_label = "Spend history · waiting for observations".into();
+                    }
+                    card.gauges = vec![
+                        Gauge {
+                            label: "Account credit".into(),
+                            value: dollars(o.balance()),
+                            percent: accounts::capacity_percent(o.total_usage, o.total_credits),
+                            fresh: credit_fresh,
+                            note: format!(
+                                "{} · gauge shows spent share",
+                                if credit_fresh {
+                                    "Current"
+                                } else {
+                                    "Last known / unavailable"
+                                }
+                            ),
+                        },
+                        Gauge {
+                            label: "API-key budget".into(),
+                            value: if o.key_has_no_cap() {
+                                "No key cap".into()
+                            } else {
+                                dollars(o.remaining)
+                            },
+                            percent: accounts::capacity_percent(
+                                o.limit.zip(o.remaining).map(|(l, r)| (l - r).max(0.)),
+                                o.limit,
+                            ),
+                            fresh: key_fresh,
+                            note: if o.key_has_no_cap() {
+                                "Account credit still applies".into()
+                            } else {
+                                "Remaining · gauge shows used share".into()
+                            },
+                        },
+                    ];
+                    if !o.configured {
+                        card.detail = "No accessible OpenRouter key · open account".into();
+                    }
+                }
+            }
+            cards.push(card);
+        }
+        cards.sort_by_key(|a| !a.active);
+        let entries = self.menu_sections();
+        let next = if self.routing_mode() == RoutingMode::Crew {
+            "Crew selects the next account".into()
+        } else if self.routing_target.is_some() {
+            "Changing routing mode…".into()
+        } else if let Some(r) = &self.next_routes {
+            if r.fresh(now) {
+                r.rows
+                    .iter()
+                    .filter(|(c, _, _)| *c == ClientKind::Trogdor)
+                    .map(|(_, p, label)| format!("From {p}: {label}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                "Route preview expired · refresh required".into()
+            }
+        } else {
+            "Checking the next eligible accounts…".into()
+        };
+        Dashboard {
+            theme: self.theme,
+            heading: self.routing_header(),
+            summary: format!(
+                "{} active · {} account{} · {:.0} tokens/min",
+                cards.iter().filter(|a| a.active).count(),
+                cards.len(),
+                if cards.len() == 1 { "" } else { "s" },
+                self.live_burn().max(0.)
+            ),
+            next,
+            next_label: if self.routing_mode() == RoutingMode::Crew {
+                "NEXT ACCOUNT · CREW ROUTING"
+            } else {
+                "NEXT ACCOUNT · TROGDOR CONVERSATIONS"
+            }
+            .into(),
+            accounts: cards,
+            sections: entries,
+        }
     }
     pub(super) fn menu_tick(&mut self) -> Task<Message> {
         if self.args.capture.is_some() {
             return Task::none();
         }
-        let entries = self.menu_entries();
-        #[cfg(not(target_os = "macos"))]
-        let _ = entries;
         #[cfg(target_os = "macos")]
         {
-            native::update(self.menu_bar_enabled, &entries, false);
-            if let Some(page) = native::take_action().and_then(|action| match action {
-                1 => Some(Page::Accounts),
-                2 => Some(Page::Routing),
-                3 => Some(Page::Activity),
-                4 => Some(Page::Settings),
-                _ => None,
-            }) {
+            let dashboard = self.menu_dashboard();
+            native::update(self.menu_bar_enabled, &dashboard, false);
+            if let Some(action) = native::take_action() {
+                if action == Action::Refresh {
+                    return self.update(Message::Refresh);
+                }
+                let page = match action {
+                    Action::Accounts | Action::Account(_) => Page::Accounts,
+                    Action::Routing => Page::Routing,
+                    Action::Handoffs => Page::Activity,
+                    Action::Settings => Page::Settings,
+                    Action::Refresh => unreachable!(),
+                };
                 let nav = self.update(Message::Navigate(page));
+                if let Action::Account(key) = action {
+                    self.show_removed = false;
+                    self.account_filter.clear();
+                    let _ = self.update(Message::ProviderAccountLimits(key));
+                }
                 native::activate();
                 return Task::batch([
                     nav,
@@ -253,184 +365,51 @@ impl App {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) mod native {
-    use super::Entry;
-    use objc2::{
-        ClassType, msg_send, msg_send_id,
-        rc::Retained,
-        runtime::{AnyClass, AnyObject, ClassBuilder, Sel},
-        sel,
-    };
-    use objc2_app_kit::{NSApplication, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
-    use objc2_foundation::{MainThreadMarker, NSObject, NSSize, NSString};
-    use std::{
-        cell::RefCell,
-        sync::{
-            OnceLock,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
-    };
-    static ACTION: AtomicUsize = AtomicUsize::new(0);
-    static OPEN: AtomicBool = AtomicBool::new(false);
-    thread_local! {static MENU:RefCell<Option<NativeMenu>>=const{RefCell::new(None)};}
-    struct NativeMenu {
-        item: Retained<NSStatusItem>,
-        target: Retained<AnyObject>,
-        menu: Retained<NSMenu>,
-        entries: Vec<Entry>,
-    }
-    impl Drop for NativeMenu {
-        fn drop(&mut self) {
-            if MainThreadMarker::new().is_some() {
-                unsafe {
-                    NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
-                }
-            }
-        }
-    }
-    extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
-        let tag: isize = unsafe { msg_send![sender, tag] };
-        if (1..=4).contains(&tag) {
-            ACTION.store(tag as usize, Ordering::Relaxed);
-        }
-    }
-    extern "C" fn opened(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
-        OPEN.store(true, Ordering::Relaxed);
-    }
-    extern "C" fn closed(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
-        OPEN.store(false, Ordering::Relaxed);
-    }
-    fn target() -> Retained<AnyObject> {
-        static CLASS: OnceLock<&AnyClass> = OnceLock::new();
-        let class = CLASS.get_or_init(|| {
-            let mut b = ClassBuilder::new("TrogdorStatusActions", NSObject::class())
-                .expect("unique status target");
-            // Each callback exactly matches AppKit's void(id, SEL, id) action/delegate ABI.
-            unsafe {
-                b.add_method(
-                    sel!(trogdorSelect:),
-                    clicked as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-                );
-                b.add_method(
-                    sel!(menuWillOpen:),
-                    opened as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-                );
-                b.add_method(
-                    sel!(menuDidClose:),
-                    closed as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-                );
-            }
-            b.register()
-        });
-        unsafe { msg_send_id![*class, new] }
-    }
-    fn build(
-        entries: &[Entry],
-        target: &AnyObject,
-        main: MainThreadMarker,
-        root: bool,
-    ) -> Retained<NSMenu> {
-        // AppKit objects are created and mutated only with a current main-thread marker.
-        unsafe {
-            let menu =
-                NSMenu::initWithTitle(main.alloc::<NSMenu>(), &NSString::from_str("Trogdor"));
-            menu.setAutoenablesItems(false);
-            // Only the root controls tracking. Closing a submenu must not unlock a
-            // rebuild while its parent is still open.
-            if root {
-                let _: () = msg_send![&*menu,setDelegate:target];
-            }
-            for entry in entries {
-                let title: String = entry
-                    .title
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(220)
-                    .collect();
-                let item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                    main.alloc::<NSMenuItem>(),
-                    &NSString::from_str(&title),
-                    (entry.action > 0).then_some(sel!(trogdorSelect:)),
-                    &NSString::from_str(""),
-                );
-                item.setEnabled(entry.action > 0 || !entry.children.is_empty());
-                item.setTag(entry.action as isize);
-                if entry.action > 0 {
-                    item.setTarget(Some(target));
-                }
-                if !entry.children.is_empty() {
-                    item.setSubmenu(Some(&build(&entry.children, target, main, false)));
-                }
-                menu.addItem(&item);
-            }
-            menu
-        }
-    }
-    pub fn update(enabled: bool, entries: &[Entry], hidden: bool) {
-        let Some(main) = MainThreadMarker::new() else {
-            return;
-        };
-        if OPEN.load(Ordering::Relaxed) {
-            return;
-        }
-        MENU.with(|state| {
-            let mut state=state.borrow_mut();
-            if !enabled {state.take();return;}
-            if state.as_ref().is_some_and(|m|m.entries==entries){return;}
-            if let Some(m)=state.as_mut(){m.menu=build(entries,&m.target,main,true);unsafe{m.item.setMenu(Some(&m.menu));}m.entries=entries.to_vec();return;}
-            let target=target();let menu=build(entries,&target,main,true);
-            unsafe {
-                let item=NSStatusBar::systemStatusBar().statusItemWithLength(-2.);
-                item.setVisible(!hidden);
-                if let Some(button)=item.button(main) {
-                    if let Some(image)=NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str("flame.fill"),Some(&NSString::from_str("Trogdor account and routing status"))) {
-                        image.setSize(NSSize::new(18.,18.));image.setTemplate(true);button.setImage(Some(&image));
-                    } else {button.setTitle(&NSString::from_str("T"));}
-                    button.setToolTip(Some(&NSString::from_str("Trogdor · accounts, usage and next routes")));
-                }
-                item.setMenu(Some(&menu));
-                *state=Some(NativeMenu{item,target,menu,entries:entries.to_vec()});
-            }
-        });
-    }
-    pub fn take_action() -> Option<usize> {
-        let n = ACTION.swap(0, Ordering::Relaxed);
-        (n > 0).then_some(n)
-    }
-    pub fn activate() {
-        if let Some(main) = MainThreadMarker::new() {
-            unsafe {
-                NSApplication::sharedApplication(main).activate();
-            }
-        }
-    }
-    pub fn verify(entries: &[Entry]) {
-        update(true, entries, true);
-        MENU.with(|state| {
-            let state = state.borrow();
-            let m = state.as_ref().expect("native menu on main thread");
-            unsafe {
-                assert_eq!(m.menu.numberOfItems(), entries.len() as isize);
-                m.menu
-                    .performActionForItemAtIndex((entries.len() - 1) as isize);
-                let _: () = msg_send![&*m.target, menuWillOpen: &*m.menu];
-            }
-        });
-        assert_eq!(take_action(), Some(4));
-        update(false, entries, true);
-        MENU.with(|state| {
-            let state = state.borrow();
-            let m = state.as_ref().expect("menu retained while tracking");
-            unsafe {
-                let _: () = msg_send![&*m.target, menuDidClose: &*m.menu];
-            }
-        });
-        update(false, entries, true);
-        MENU.with(|state| assert!(state.borrow().is_none()));
-        println!(
-            "Native menu: {} top-level entries; Settings action delivered; tracking defers removal; status item removed",
-            entries.len()
-        );
-    }
+fn valid_percent(value: f64) -> Option<f64> {
+    (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value)
 }
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(super) struct Gauge {
+    pub(super) label: String,
+    pub(super) value: String,
+    pub(super) note: String,
+    pub(super) percent: Option<f64>,
+    pub(super) fresh: bool,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(super) struct AccountCard {
+    pub(super) key: String,
+    pub(super) provider: String,
+    pub(super) name: String,
+    pub(super) owner: String,
+    pub(super) active: bool,
+    pub(super) headline: String,
+    pub(super) detail: String,
+    pub(super) history_label: String,
+    pub(super) history: Vec<f64>,
+    pub(super) history_known: bool,
+    pub(super) gauges: Vec<Gauge>,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(super) struct Dashboard {
+    pub(super) theme: DesktopTheme,
+    pub(super) heading: String,
+    pub(super) summary: String,
+    pub(super) next: String,
+    pub(super) next_label: String,
+    pub(super) accounts: Vec<AccountCard>,
+    pub(super) sections: Vec<Entry>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Action {
+    Accounts,
+    Routing,
+    Handoffs,
+    Settings,
+    Refresh,
+    Account(String),
+}
+
+#[cfg(target_os = "macos")]
+#[path = "status_panel.rs"]
+pub(super) mod native;

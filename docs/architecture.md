@@ -170,11 +170,22 @@ remain unchanged. `run --client` identifies a launcher; `chat --client` identifi
 managed context flow. This is an integration contract, not automatic interception
 of external Maestro/native sessions.
 
-The macOS menu uses a retained AppKit status item, menu and action target on the
-main thread. Callbacks queue navigation only. A worker computes advisory routes from
-the same evaluator every five seconds; previews expire at 15 seconds. Menu rebuilds
-pause while AppKit tracks an open menu. Disabling the preference releases the item.
-No daemon, second app or Dock icon is added. Crew mode never predicts Crew's target.
+The macOS status surface uses a retained AppKit status item, transient `NSPopover`,
+view controller and action target, all on the main thread. It decodes the existing
+transparent Burninator Ink mark for a full-color menu-bar icon. A bounded projection
+reuses account identity, quota-window selection, cloud spend and provider/theme
+colors. Native text controls and Quartz paths render eight account cards per page;
+unknown capacity is dashed and stale values remain explicitly last known.
+
+Callbacks queue navigation by stable account key or the existing manual-refresh
+message. They never query providers or mutate routing. A worker computes advisory
+routes from the same evaluator; previews expire after 15 seconds, including on a
+backwards clock. Open content rebuilds only when its projection changes, retaining
+scroll position and account-key keyboard focus. Closed popovers rebuild on the next
+click. The screen containing the status button determines the available height.
+Escape/outside clicks dismiss the popover; disabling the preference releases it
+and its status item. Painting state tolerates main-thread TLS shutdown order.
+No daemon, second app or Dock icon is added. Crew mode never predicts Crew’s target.
 
 Fire preferences are separate from routing policy: four validated, increasing
 token/minute thresholds map continuously to shader and Dock intensity. Old saved

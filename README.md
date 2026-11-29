@@ -247,12 +247,21 @@ target/debug/trogdor policy --exclude antigravity
 target/debug/trogdor route claude --client maestro --next
 ```
 
-On macOS the flame menu-bar icon shows the routing owner, all accounts grouped by
-provider, usage/allowances, active accounts, transfer alerts and provisional next
-accounts for each client/source. Actions open Accounts, Routing, Handoffs or Settings.
-In Crew mode the menu states that Crew decides the next account. Previews expire
-after 15 seconds and never start work. Disable the icon in **Settings → Appearance
-& fire**; closing Trogdor removes it. It lives in the desktop process.
+On macOS, click the **Trogdor dragon** in the menu bar for a visual account panel.
+It uses the same Burninator Ink artwork as the console and Dock. Provider-colored
+cards show token/spend history, quota or balance gauges, active-account status and
+source ownership. Missing and stale readings are labeled; they never look like
+fresh capacity. **Open account details** goes directly to that account’s full view.
+Scroll through eight accounts per page, then use Previous/Next for the rest.
+
+The panel updates while open, preserving scroll position and keyboard focus when
+the selected account remains on the page. The routing owner and provisional next
+accounts are visible above the cards; detailed client previews and transfer alerts
+follow them. In Crew mode, Crew selects the next account. Previews expire after
+15 seconds and never start work. Refresh, Accounts, Routing, Handoffs and Settings
+are available directly. Escape, another click on the icon, or an outside click
+closes the panel. Disable it in **Settings → Appearance & fire**. The panel and
+icon live in Trogdor’s desktop process and close with the app.
 
 Monitoring checks native quota about every 45 seconds by default, with at most four probes in parallel. Local usage scans default to five seconds. Both intervals are configurable independently per provider in Settings → Refresh rates. Limits govern routing decisions, not hard termination or guaranteed spend caps: in-flight work can continue past a threshold. Up to 20 accounts and 20 fresh session reservations are supported. After a machine sleeps, session accounting recovers without killing healthy processes; the count can temporarily omit a process whose reservation could not be restored.
 

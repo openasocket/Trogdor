@@ -1,0 +1,1006 @@
+//! AppKit-owned popover. Only navigation is queued; this module never reads providers.
+use super::{Action, Dashboard, Entry};
+use crate::{appearance, icon};
+use iced::Color;
+use objc2::{
+    ClassType, msg_send, msg_send_id,
+    rc::Retained,
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
+    sel,
+};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBezierPath,
+    NSBitmapImageFileType, NSButton, NSColor, NSFont, NSImage, NSImageScaling, NSImageView,
+    NSLineBreakMode, NSPopover, NSPopoverBehavior, NSScreen, NSScrollView, NSStatusBar,
+    NSStatusItem, NSTextField, NSView, NSViewController,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSData, NSDictionary, NSObject, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
+};
+use std::{cell::RefCell, collections::BTreeMap, path::Path, sync::OnceLock};
+const WIDTH: f64 = 480.;
+const PAGE_SIZE: usize = 8;
+thread_local! {
+    static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
+    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+    static PAINT: RefCell<BTreeMap<usize, Paint>> = const { RefCell::new(BTreeMap::new()) };
+}
+#[derive(Clone)]
+enum Paint {
+    Surface(Color, f64),
+    Bars {
+        ink: Color,
+        line: Color,
+        values: Vec<f64>,
+        known: bool,
+    },
+    Gauge {
+        ink: Color,
+        line: Color,
+        percent: Option<f64>,
+    },
+}
+#[derive(Clone)]
+enum Focus {
+    Button(isize),
+    Account(String),
+}
+struct Panel {
+    item: Retained<NSStatusItem>,
+    target: Retained<AnyObject>,
+    popover: Retained<NSPopover>,
+    controller: Retained<NSViewController>,
+    root: Retained<NSView>,
+    scroll: Retained<NSScrollView>,
+    buttons: Vec<Retained<NSButton>>,
+    model: Dashboard,
+    page: usize,
+    height: f64,
+    pending_focus: Option<Focus>,
+}
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // The entire owner is thread-local, created and dropped on AppKit's main thread.
+        unsafe {
+            self.popover.close();
+            self.item
+                .button(MainThreadMarker::new().unwrap())
+                .inspect(|b| {
+                    b.setTarget(None);
+                    b.setAction(None);
+                });
+            NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
+        }
+        // PAINT may already be destroyed during main-thread TLS teardown.
+        let _ = PAINT.try_with(|p| p.borrow_mut().clear());
+    }
+}
+fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+}
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(1024)
+        .collect()
+}
+unsafe fn color(c: Color) -> Retained<NSColor> {
+    unsafe {
+        NSColor::colorWithSRGBRed_green_blue_alpha(c.r as f64, c.g as f64, c.b as f64, c.a as f64)
+    }
+}
+unsafe fn fill(r: NSRect, c: Color, radius: f64) {
+    unsafe {
+        color(c).setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, radius, radius).fill();
+    }
+}
+extern "C" fn cancel(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+    let _ = PANEL.try_with(|state| {
+        if let Ok(state) = state.try_borrow()
+            && let Some(panel) = state.as_ref()
+        {
+            unsafe {
+                panel.popover.close();
+            }
+        }
+    });
+}
+extern "C" fn flipped(_: *mut AnyObject, _: Sel) -> Bool {
+    Bool::YES
+}
+extern "C" fn draw(view: *mut AnyObject, _: Sel, _: NSRect) {
+    // Objective-C must never see a Rust unwind; all callbacks use non-panicking borrows.
+    let address = view as usize;
+    let _ = std::panic::catch_unwind(|| {
+        PAINT.with(|paints| {
+            let Ok(paints) = paints.try_borrow() else {
+                return;
+            };
+            let Some(paint) = paints.get(&address) else {
+                return;
+            };
+            // Registered only on our NSView subclass, with the exact drawRect: ABI.
+            unsafe {
+                let bounds = (&*(address as *const NSView)).bounds();
+                let w = bounds.size.width;
+                let h = bounds.size.height;
+                match paint {
+                    Paint::Surface(c, radius) => fill(bounds, *c, *radius),
+                    Paint::Gauge { ink, line, percent } => {
+                        fill(bounds, *line, 4.);
+                        if let Some(p) = percent {
+                            if *p > 0. {
+                                fill(rect(0., 0., w * p / 100., h), *ink, 4.);
+                            }
+                        } else {
+                            // Unknown is a dashed track, never a numeric zero/full gauge.
+                            for x in (0..w as usize).step_by(12) {
+                                fill(rect(x as f64, h / 2. - 1., 6., 2.), *ink, 0.);
+                            }
+                        }
+                    }
+                    Paint::Bars {
+                        ink,
+                        line,
+                        values,
+                        known,
+                    } => {
+                        fill(rect(0., h - 1., w, 1.), *line, 0.);
+                        if *known && !values.is_empty() {
+                            let max = values.iter().copied().fold(0., f64::max).max(1.);
+                            let step = w / values.len() as f64;
+                            for (i, n) in values.iter().enumerate() {
+                                let bh = n / max * (h - 2.);
+                                if bh > 0. {
+                                    fill(
+                                        rect(i as f64 * step, h - bh - 1., (step - 2.).max(1.), bh),
+                                        *ink,
+                                        1.,
+                                    );
+                                }
+                            }
+                        } else {
+                            for x in (0..w as usize).step_by(16) {
+                                fill(rect(x as f64, h / 2., 8., 1.), *line, 0.);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+fn view_class() -> &'static AnyClass {
+    static CLASS: OnceLock<&AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        let mut c = ClassBuilder::new("TrogdorStatusVisualView", NSView::class())
+            .expect("unique visual view class");
+        unsafe {
+            c.add_method(
+                sel!(cancelOperation:),
+                cancel as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            c.add_method(
+                sel!(isFlipped),
+                flipped as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+            );
+            c.add_method(
+                sel!(drawRect:),
+                draw as extern "C" fn(*mut AnyObject, Sel, NSRect),
+            );
+        }
+        c.register()
+    })
+}
+fn view(frame: NSRect, paint: Option<Paint>, main: MainThreadMarker) -> Retained<NSView> {
+    let _ = main;
+    unsafe {
+        let v: Retained<NSView> = msg_send_id![view_class(), new];
+        v.setFrame(frame);
+        if let Some(paint) = paint {
+            PAINT.with(|p| p.borrow_mut().insert(&*v as *const NSView as usize, paint));
+        }
+        v
+    }
+}
+fn label(
+    parent: &NSView,
+    text: &str,
+    frame: NSRect,
+    size: f64,
+    bold: bool,
+    ink: Color,
+    main: MainThreadMarker,
+) {
+    unsafe {
+        let text = NSString::from_str(&clean(text));
+        let field = NSTextField::labelWithString(&text, main);
+        field.setFrame(frame);
+        let font = if bold {
+            NSFont::boldSystemFontOfSize(size)
+        } else {
+            NSFont::systemFontOfSize(size)
+        };
+        field.setFont(Some(&font));
+        field.setTextColor(Some(&color(ink)));
+        field.setMaximumNumberOfLines(if frame.size.height > size * 2. { 0 } else { 1 });
+        field.setLineBreakMode(if frame.size.height > size * 2. {
+            NSLineBreakMode::NSLineBreakByWordWrapping
+        } else {
+            NSLineBreakMode::NSLineBreakByTruncatingTail
+        });
+        field.setToolTip(Some(&text));
+        parent.addSubview(&field);
+    }
+}
+fn button(
+    parent: &NSView,
+    title: &str,
+    frame: NSRect,
+    tag: isize,
+    target: &AnyObject,
+    main: MainThreadMarker,
+) -> Retained<NSButton> {
+    unsafe {
+        let b = NSButton::initWithFrame(main.alloc(), frame);
+        b.setTitle(&NSString::from_str(title));
+        b.setFont(Some(&NSFont::systemFontOfSize(12.)));
+        b.setTag(tag);
+        b.setTarget(Some(target));
+        b.setAction(Some(sel!(trogdorSelect:)));
+        b.setToolTip(Some(&NSString::from_str(title)));
+        parent.addSubview(&b);
+        b
+    }
+}
+fn dragon() -> Retained<NSImage> {
+    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(icon::MARK))
+        .expect("validated embedded dragon");
+    unsafe {
+        image.setSize(NSSize::new(22., 22.));
+        image.setTemplate(false);
+        image.setAccessibilityDescription(Some(&NSString::from_str("Trogdor dragon")));
+    }
+    image
+}
+fn art(parent: &NSView, frame: NSRect, main: MainThreadMarker) {
+    unsafe {
+        let v = NSImageView::initWithFrame(main.alloc(), frame);
+        v.setImage(Some(&dragon()));
+        v.setImageScaling(NSImageScaling::NSImageScaleProportionallyUpOrDown);
+        parent.addSubview(&v);
+    }
+}
+fn graphic(
+    parent: &NSView,
+    frame: NSRect,
+    paint: Paint,
+    description: &str,
+    main: MainThreadMarker,
+) {
+    let v = view(frame, Some(paint), main);
+    unsafe {
+        let text = NSString::from_str(&clean(description));
+        v.setToolTip(Some(&text));
+        let _: () = msg_send![&*v,setAccessibilityElement: Bool::YES];
+        let _: () = msg_send![&*v,setAccessibilityRole: &*NSString::from_str("AXImage")];
+        let _: () = msg_send![&*v,setAccessibilityLabel: &*text];
+        parent.addSubview(&v);
+    }
+}
+fn section_lines(entry: &Entry, indent: usize, lines: &mut Vec<(String, bool)>) {
+    lines.push((
+        format!("{}{}", "  ".repeat(indent.min(2)), clean(&entry.title)),
+        !entry.children.is_empty(),
+    ));
+    for e in &entry.children {
+        section_lines(e, indent + 1, lines);
+    }
+}
+fn focused_control(panel: &Panel) -> Option<Focus> {
+    let responder = panel.root.window()?.firstResponder()?;
+    unsafe {
+        let button: Bool = msg_send![&*responder, isKindOfClass: NSButton::class()];
+        if !button.as_bool() {
+            return None;
+        }
+        let tag: isize = msg_send![&*responder, tag];
+        if tag >= 100 {
+            panel
+                .model
+                .accounts
+                .get((tag - 100) as usize)
+                .map(|a| Focus::Account(a.key.clone()))
+        } else {
+            Some(Focus::Button(tag))
+        }
+    }
+}
+fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
+    let focus = if unsafe { panel.popover.isShown() } {
+        panel
+            .pending_focus
+            .take()
+            .or_else(|| focused_control(panel))
+    } else {
+        panel.pending_focus = None;
+        None
+    };
+    let old_scroll = unsafe { panel.scroll.contentView().bounds().origin.y };
+    let c = appearance::colors(panel.model.theme);
+    let page_count = panel.model.accounts.len().div_ceil(PAGE_SIZE).max(1);
+    panel.page = panel.page.min(page_count - 1);
+    let start = panel.page * PAGE_SIZE;
+    let end = (start + PAGE_SIZE).min(panel.model.accounts.len());
+    PAINT.with(|p| p.borrow_mut().clear());
+    let root = view(
+        rect(0., 0., WIDTH, panel.height),
+        Some(Paint::Surface(c.background, 0.)),
+        main,
+    );
+    // Native controls inherit the app theme, not the OS's unrelated light/dark choice.
+    unsafe {
+        let name = if panel.model.theme == trogdor::model::DesktopTheme::Paper {
+            NSAppearanceNameAqua
+        } else {
+            NSAppearanceNameDarkAqua
+        };
+        if let Some(appearance) = NSAppearance::appearanceNamed(name) {
+            let _: () = msg_send![&*root, setAppearance: &*appearance];
+            let _: () = msg_send![&*panel.popover, setAppearance: &*appearance];
+        }
+    }
+    art(&root, rect(18., 14., 40., 40.), main);
+    label(
+        &root,
+        "TROGDOR",
+        rect(68., 13., 290., 28.),
+        22.,
+        true,
+        c.ink,
+        main,
+    );
+    label(
+        &root,
+        &panel.model.heading,
+        rect(68., 43., 390., 20.),
+        12.,
+        false,
+        c.accent,
+        main,
+    );
+    label(
+        &root,
+        &panel.model.summary,
+        rect(20., 72., 440., 24.),
+        15.,
+        true,
+        c.ink,
+        main,
+    );
+    label(
+        &root,
+        &panel.model.next_label,
+        rect(20., 102., 440., 18.),
+        10.,
+        true,
+        c.muted,
+        main,
+    );
+    label(
+        &root,
+        &panel.model.next,
+        rect(20., 121., 440., 60.),
+        12.,
+        false,
+        c.ink,
+        main,
+    );
+    let mut buttons = vec![button(
+        &root,
+        "Refresh",
+        rect(374., 15., 86., 30.),
+        5,
+        &panel.target,
+        main,
+    )];
+    let scroll = unsafe {
+        NSScrollView::initWithFrame(main.alloc(), rect(12., 186., 456., panel.height - 276.))
+    };
+    unsafe {
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(false);
+        scroll.setDrawsBackground(false);
+    }
+    let document = view(rect(0., 0., 438., 0.), None, main);
+    let mut y = 6.;
+    for (index, a) in panel
+        .model
+        .accounts
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(start)
+    {
+        let colors = appearance::provider_colors(&a.provider, c);
+        let rows = a.gauges.len().min(4).div_ceil(2);
+        let height = 186. + rows as f64 * 58.;
+        let card = view(
+            rect(6., y, 424., height),
+            Some(Paint::Surface(colors.surface, 10.)),
+            main,
+        );
+        label(
+            &card,
+            &a.name,
+            rect(12., 10., 340., 23.),
+            15.,
+            true,
+            colors.ink,
+            main,
+        );
+        label(
+            &card,
+            &format!(
+                "{} · {}{}",
+                appearance::provider_name(&a.provider),
+                a.owner,
+                if a.active { " · ACTIVE" } else { "" }
+            ),
+            rect(12., 34., 400., 18.),
+            11.,
+            true,
+            colors.accent,
+            main,
+        );
+        label(
+            &card,
+            &a.headline,
+            rect(12., 56., 400., 25.),
+            18.,
+            true,
+            colors.ink,
+            main,
+        );
+        label(
+            &card,
+            &a.detail,
+            rect(12., 82., 400., 18.),
+            12.,
+            false,
+            colors.muted,
+            main,
+        );
+        let values: Vec<_> = a
+            .history
+            .iter()
+            .rev()
+            .take(60)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|n| if n.is_finite() && n >= 0. { n } else { 0. })
+            .collect();
+        let peak = values.iter().copied().fold(0., f64::max);
+        let description = if a.history_known {
+            format!("{} · peak {peak:.2}", a.history_label)
+        } else {
+            format!("{} · no data to plot", a.history_label)
+        };
+        graphic(
+            &card,
+            rect(12., 106., 400., 28.),
+            Paint::Bars {
+                ink: colors.accent,
+                line: colors.line,
+                values,
+                known: a.history_known,
+            },
+            &description,
+            main,
+        );
+        label(
+            &card,
+            &description,
+            rect(12., 135., 400., 16.),
+            10.,
+            false,
+            colors.muted,
+            main,
+        );
+        for (i, g) in a.gauges.iter().take(4).enumerate() {
+            let x = 12. + (i % 2) as f64 * 204.;
+            let gy = 156. + (i / 2) as f64 * 58.;
+            label(
+                &card,
+                &g.label,
+                rect(x, gy, 196., 15.),
+                10.,
+                true,
+                colors.muted,
+                main,
+            );
+            label(
+                &card,
+                &g.value,
+                rect(x, gy + 16., 196., 19.),
+                13.,
+                true,
+                if g.fresh { colors.ink } else { colors.muted },
+                main,
+            );
+            graphic(
+                &card,
+                rect(x, gy + 37., 196., 7.),
+                Paint::Gauge {
+                    ink: if g.fresh { colors.accent } else { colors.muted },
+                    line: colors.line,
+                    percent: g.percent.and_then(super::valid_percent),
+                },
+                &format!("{}: {} · {}", g.label, g.value, g.note),
+                main,
+            );
+            // Always distinguish stale/unknown graph values without relying on hover or color.
+            label(
+                &card,
+                if g.percent.is_none() {
+                    if g.value == "No key cap" {
+                        if g.fresh {
+                            "Uncapped"
+                        } else {
+                            "Last known · uncapped"
+                        }
+                    } else {
+                        "No reported capacity"
+                    }
+                } else if a.provider == "openrouter" {
+                    if g.fresh {
+                        "Spent share · current"
+                    } else {
+                        "Spent share · last known"
+                    }
+                } else if g.fresh {
+                    "Current"
+                } else {
+                    "Last known · refresh needed"
+                },
+                rect(x, gy + 45., 196., 13.),
+                9.,
+                false,
+                colors.muted,
+                main,
+            );
+        }
+        let title = if a.gauges.len() > 4 {
+            format!("Open account · {} more limits", a.gauges.len() - 4)
+        } else {
+            "Open account details".into()
+        };
+        buttons.push(button(
+            &card,
+            &title,
+            rect(10., height - 30., 404., 25.),
+            100 + index as isize,
+            &panel.target,
+            main,
+        ));
+        unsafe {
+            document.addSubview(&card);
+        }
+        y += height + 10.;
+    }
+    if panel.model.accounts.is_empty() {
+        label(
+            &document,
+            "No monitored accounts yet. Open Accounts to connect one.",
+            rect(12., y, 410., 60.),
+            14.,
+            false,
+            c.muted,
+            main,
+        );
+        y += 76.;
+    }
+    for e in &panel.model.sections {
+        let mut lines = vec![];
+        section_lines(e, 0, &mut lines);
+        for (line, bold) in lines {
+            label(
+                &document,
+                &line,
+                rect(12., y, 412., 36.),
+                12.,
+                bold,
+                if bold { c.accent } else { c.muted },
+                main,
+            );
+            y += 38.;
+        }
+        y += 8.;
+    }
+    unsafe {
+        document.setFrameSize(NSSize::new(438., y.max(1.)));
+        scroll.setDocumentView(Some(&document));
+        root.addSubview(&scroll);
+        let clip = scroll.contentView();
+        clip.scrollToPoint(NSPoint::new(
+            0.,
+            if preserve {
+                old_scroll.min((y - clip.bounds().size.height).max(0.))
+            } else {
+                0.
+            },
+        ));
+        scroll.reflectScrolledClipView(&clip);
+    }
+    let previous = button(
+        &root,
+        "Previous",
+        rect(16., panel.height - 84., 90., 30.),
+        6,
+        &panel.target,
+        main,
+    );
+    let next = button(
+        &root,
+        "Next",
+        rect(374., panel.height - 84., 90., 30.),
+        7,
+        &panel.target,
+        main,
+    );
+    previous.setEnabled(panel.page > 0);
+    next.setEnabled(end < panel.model.accounts.len());
+    buttons.extend([previous, next]);
+    label(
+        &root,
+        &format!(
+            "Accounts {}–{} of {}",
+            if end == 0 { 0 } else { start + 1 },
+            end,
+            panel.model.accounts.len()
+        ),
+        rect(130., panel.height - 78., 240., 22.),
+        12.,
+        false,
+        c.muted,
+        main,
+    );
+    for (i, (title, tag)) in [
+        ("All accounts", 1),
+        ("Routing", 2),
+        ("Handoffs", 3),
+        ("Settings", 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        buttons.push(button(
+            &root,
+            title,
+            rect(14. + i as f64 * 115., panel.height - 44., 107., 30.),
+            tag,
+            &panel.target,
+            main,
+        ));
+    }
+    unsafe {
+        panel.controller.setView(&root);
+        panel
+            .popover
+            .setContentSize(NSSize::new(WIDTH, panel.height));
+    }
+    if let Some(focus) = focus {
+        let tag = match focus {
+            Focus::Button(tag) => Some(tag),
+            Focus::Account(key) => panel
+                .model
+                .accounts
+                .iter()
+                .position(|a| a.key == key)
+                .map(|i| 100 + i as isize),
+        };
+        if let Some(b) = buttons.iter().find(|b| Some(unsafe { b.tag() }) == tag)
+            && let Some(window) = root.window()
+        {
+            window.makeFirstResponder(Some(b));
+        }
+    }
+    panel.root = root;
+    panel.scroll = scroll;
+    panel.buttons = buttons;
+}
+extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
+    let address = sender as usize;
+    let _ = std::panic::catch_unwind(|| {
+        let sender = address as *mut AnyObject;
+        let Some(main) = MainThreadMarker::new() else {
+            return;
+        };
+        let tag: isize = unsafe { msg_send![sender, tag] };
+        PANEL.with(|state| {
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return;
+            };
+            let Some(panel) = state.as_mut() else {
+                return;
+            };
+            if tag == 0 {
+                // The status button itself toggles the anchored popover.
+                unsafe {
+                    if panel.popover.isShown() {
+                        panel.popover.close();
+                    } else if let Some(b) = panel.item.button(main) {
+                        panel.height = b
+                            .window()
+                            .and_then(|w| w.screen())
+                            .or_else(|| NSScreen::mainScreen(main))
+                            .map_or(720., |s| {
+                                (s.visibleFrame().size.height - 60.).clamp(360., 720.)
+                            });
+                        rebuild(panel, main, true);
+                        panel.popover.showRelativeToRect_ofView_preferredEdge(
+                            b.bounds(),
+                            &b,
+                            NSRectEdge::MinY,
+                        );
+                    }
+                }
+                return;
+            }
+            if tag == 6 || tag == 7 {
+                if tag == 6 {
+                    panel.page = panel.page.saturating_sub(1);
+                } else {
+                    panel.page += 1;
+                }
+                rebuild(panel, main, false);
+                return;
+            }
+            let action = match tag {
+                1 => Some(Action::Accounts),
+                2 => Some(Action::Routing),
+                3 => Some(Action::Handoffs),
+                4 => Some(Action::Settings),
+                5 => Some(Action::Refresh),
+                n if n >= 100 => panel
+                    .model
+                    .accounts
+                    .get((n - 100) as usize)
+                    .map(|a| Action::Account(a.key.clone())),
+                _ => None,
+            };
+            if let Some(action) = action {
+                if action != Action::Refresh {
+                    unsafe {
+                        panel.popover.close();
+                    }
+                }
+                ACTION.with(|a| {
+                    if let Ok(mut a) = a.try_borrow_mut() {
+                        *a = Some(action);
+                    }
+                });
+            }
+        });
+    });
+}
+fn target() -> Retained<AnyObject> {
+    static CLASS: OnceLock<&AnyClass> = OnceLock::new();
+    let class = CLASS.get_or_init(|| {
+        let mut c = ClassBuilder::new("TrogdorStatusPanelActions", NSObject::class())
+            .expect("unique status action class");
+        unsafe {
+            c.add_method(
+                sel!(trogdorSelect:),
+                clicked as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+        }
+        c.register()
+    });
+    unsafe { msg_send_id![*class, new] }
+}
+pub(super) fn update(enabled: bool, model: &Dashboard, hidden: bool) {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    PANEL.with(|state| {
+        let mut state = state.borrow_mut();
+        if !enabled {
+            state.take();
+            return;
+        }
+        if let Some(panel) = state.as_mut() {
+            if panel.model != *model {
+                // Keys, not display indices, survive an account insertion/removal.
+                let anchor = panel
+                    .model
+                    .accounts
+                    .get(panel.page * PAGE_SIZE)
+                    .map(|a| a.key.clone());
+                panel.pending_focus = focused_control(panel);
+                panel.model = model.clone();
+                if let Some(i) = anchor.and_then(|k| model.accounts.iter().position(|a| a.key == k))
+                {
+                    panel.page = i / PAGE_SIZE;
+                }
+                if unsafe { panel.popover.isShown() } {
+                    rebuild(panel, main, true);
+                }
+            }
+            return;
+        }
+        unsafe {
+            let target = target();
+            let item = NSStatusBar::systemStatusBar().statusItemWithLength(28.);
+            item.setVisible(!hidden);
+            if let Some(b) = item.button(main) {
+                b.setImage(Some(&dragon()));
+                b.setTitle(&NSString::from_str(""));
+                b.setToolTip(Some(&NSString::from_str(
+                    "Trogdor · account graphs and routing status",
+                )));
+                b.setTag(0);
+                b.setTarget(Some(&target));
+                b.setAction(Some(sel!(trogdorSelect:)));
+            }
+            let popover = NSPopover::new(main);
+            popover.setBehavior(NSPopoverBehavior::Transient);
+            popover.setAnimates(false);
+            let controller = NSViewController::new(main);
+            popover.setContentViewController(Some(&controller));
+            let height = NSScreen::mainScreen(main).map_or(720., |s| {
+                (s.visibleFrame().size.height - 60.).clamp(360., 720.)
+            });
+            let mut panel = Panel {
+                item,
+                target,
+                popover,
+                controller,
+                root: view(rect(0., 0., WIDTH, height), None, main),
+                scroll: NSScrollView::new(main),
+                buttons: vec![],
+                model: model.clone(),
+                page: 0,
+                height,
+                pending_focus: None,
+            };
+            rebuild(&mut panel, main, false);
+            *state = Some(panel);
+        }
+    });
+}
+pub(super) fn take_action() -> Option<Action> {
+    ACTION.with(|a| a.borrow_mut().take())
+}
+pub(super) fn activate() {
+    if let Some(main) = MainThreadMarker::new() {
+        unsafe {
+            NSApplication::sharedApplication(main).activate();
+        }
+    }
+}
+fn capture(view: &NSView, path: &Path) {
+    unsafe {
+        view.layoutSubtreeIfNeeded();
+        let bitmap = view
+            .bitmapImageRepForCachingDisplayInRect(view.bounds())
+            .expect("AppKit bitmap");
+        view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &bitmap);
+        let data = bitmap
+            .representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+            .expect("PNG encoding");
+        std::fs::write(path, data.bytes()).expect("capture path writable");
+    }
+}
+pub(crate) fn verify(model: &Dashboard, path: &Path) {
+    update(true, model, true);
+    let main = MainThreadMarker::new().unwrap();
+    let (root, settings, account) = PANEL.with(|state| {
+        let state = state.borrow();
+        let p = state.as_ref().unwrap();
+        assert_eq!(
+            unsafe { p.popover.behavior() },
+            NSPopoverBehavior::Transient
+        );
+        let b = unsafe { p.item.button(main).unwrap() };
+        assert!(unsafe { b.image().is_some() });
+        assert!(unsafe { b.title().is_empty() });
+        capture(&b, &path.with_extension("status-icon.png"));
+        (
+            p.root.clone(),
+            p.buttons
+                .iter()
+                .find(|b| unsafe { b.tag() == 4 })
+                .unwrap()
+                .clone(),
+            p.buttons
+                .iter()
+                .find(|b| unsafe { b.tag() >= 100 })
+                .cloned(),
+        )
+    });
+    capture(&root, &path.with_extension("menu.png"));
+    if let Some(account) = account {
+        let index = unsafe { account.tag() } as usize - 100;
+        unsafe {
+            account.performClick(None);
+        }
+        let mut reordered = model.clone();
+        reordered.accounts.reverse();
+        update(true, &reordered, true);
+        assert_eq!(
+            take_action(),
+            Some(Action::Account(model.accounts[index].key.clone()))
+        );
+        update(true, model, true);
+    }
+    unsafe {
+        settings.performClick(None);
+    }
+    assert_eq!(take_action(), Some(Action::Settings));
+    PANEL.with(|state| {
+        let mut state = state.borrow_mut();
+        let p = state.as_mut().unwrap();
+        if model.accounts.len() > PAGE_SIZE {
+            p.page = 1;
+            rebuild(p, main, false);
+            capture(&p.root, &path.with_extension("menu-page2.png"));
+            assert!(
+                p.buttons
+                    .iter()
+                    .any(|b| unsafe { b.tag() == 100 + PAGE_SIZE as isize })
+            );
+        }
+        // Exercise native scroll retention through a live content rebuild.
+        unsafe {
+            p.scroll.contentView().scrollToPoint(NSPoint::new(0., 100.));
+        }
+        rebuild(p, main, true);
+        assert!(unsafe { p.scroll.contentView().bounds().origin.y } > 0.);
+    });
+    PANEL.with(|state| {
+        let mut state = state.borrow_mut();
+        let p = state.as_mut().unwrap();
+        // Real AppKit handling of unknown/hostile chart data, long labels and small screens.
+        p.model = model.clone();
+        p.page = 0;
+        p.height = 360.;
+        if let Some(a) = p.model.accounts.first_mut() {
+            a.name = "Long account <script> $(not-a-command) ".repeat(40);
+            a.history = vec![f64::NAN, f64::INFINITY, -3., 20.];
+            a.gauges.iter_mut().for_each(|g| {
+                g.percent = Some(f64::NAN);
+                g.fresh = false;
+            });
+        }
+        rebuild(p, main, false);
+        capture(&p.root, &path.with_extension("menu-compact.png"));
+        for child in unsafe { p.root.subviews() }.iter() {
+            let frame = child.frame();
+            assert!(
+                frame.origin.x >= 0.
+                    && frame.origin.y >= 0.
+                    && frame.origin.x + frame.size.width <= WIDTH
+                    && frame.origin.y + frame.size.height <= p.height
+            );
+        }
+        p.model.accounts.clear();
+        p.model.sections.clear();
+        p.model.summary = "No accounts connected".into();
+        p.model.next = "Open Accounts to connect a provider.".into();
+        p.height = 560.;
+        rebuild(p, main, false);
+        capture(&p.root, &path.with_extension("menu-empty.png"));
+        assert!(p.buttons.iter().all(|b| unsafe { b.tag() < 100 }));
+    });
+    update(false, model, true);
+    PANEL.with(|s| assert!(s.borrow().is_none()));
+    PAINT.with(|s| assert!(s.borrow().is_empty()));
+    println!(
+        "Native visual menu: {} accounts; branded image; actual AppKit charts captured; account/Settings actions delivered; paging, stable identities, live-scroll retention and hostile/empty/compact states checked; popover/status item removed",
+        model.accounts.len()
+    );
+}

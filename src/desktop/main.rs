@@ -4,6 +4,8 @@ mod appearance;
 mod flame;
 mod icon;
 mod layout;
+// Projection types are used by the macOS popover and portable projection tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod menu;
 mod monitoring;
 mod music;
@@ -1837,8 +1839,8 @@ impl App {
                 }
                 #[cfg(target_os = "macos")]
                 if self.args.capture_menu {
-                    let entries = self.menu_entries();
-                    menu::native::verify(&entries);
+                    let entries = self.menu_dashboard();
+                    menu::native::verify(&entries, self.args.capture.as_ref().unwrap());
                     println!(
                         "Menu projection: {}",
                         serde_json::to_string(&entries).unwrap()
@@ -1987,6 +1989,109 @@ impl App {
 #[cfg(test)]
 mod ux_tests {
     use super::*;
+    #[test]
+    fn visual_menu_projects_every_provider_and_keeps_stale_unknown_and_budget_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        let now = now_ms();
+        let accounts = trogdor::refresh::PROVIDERS
+            .iter()
+            .filter(|p| **p != "openrouter")
+            .enumerate()
+            .map(|(i, p)| trogdor::crew::Account {
+                key: format!("{p}:fixture"),
+                harness: p.to_string(),
+                label: format!("{p} account"),
+                active: i == 0,
+                metrics: trogdor::analytics::Metrics {
+                    observed_at: now,
+                    last_activity: Some(now),
+                    minute_burn: vec![0, 40, 80],
+                    velocity: 12.,
+                    tokens_24h: 120,
+                    ..Default::default()
+                },
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly".into(),
+                    used_pct: 30.,
+                    reset_at: None,
+                    observed_at: now - 180_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                ..Default::default()
+            })
+            .collect();
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            accounts,
+            ..Default::default()
+        });
+        app.openrouter.configured = true;
+        app.openrouter.observed_at = now;
+        app.openrouter.credits_at = now;
+        app.openrouter.total_credits = Some(100.);
+        app.openrouter.total_usage = Some(25.);
+        app.openrouter.limit_known = true; // An uncapped key is not an empty/full numeric quota.
+        let before = app.store.policy().unwrap();
+        let model = app.menu_dashboard();
+        assert_eq!(model.accounts.len(), 9);
+        assert!(model.accounts[0].active);
+        for p in trogdor::refresh::PROVIDERS {
+            assert!(model.accounts.iter().any(|a| a.provider == p));
+        }
+        let claude = model
+            .accounts
+            .iter()
+            .find(|a| a.provider == "claude")
+            .unwrap();
+        assert!(claude.history_known);
+        assert!(
+            claude
+                .gauges
+                .iter()
+                .any(|g| g.label == "5-hour window" && g.percent.is_none())
+        );
+        assert!(
+            claude
+                .gauges
+                .iter()
+                .any(|g| g.label == "Weekly" && g.percent == Some(30.) && !g.fresh)
+        );
+        let cloud = model
+            .accounts
+            .iter()
+            .find(|a| a.provider == "openrouter")
+            .unwrap();
+        assert_eq!(cloud.gauges[0].percent, Some(25.));
+        assert_eq!(cloud.gauges[1].value, "No key cap");
+        assert_eq!(cloud.gauges[1].percent, None);
+        app.openrouter.observed_at = now + 60_000;
+        let future = app.menu_dashboard();
+        assert!(
+            !future
+                .accounts
+                .iter()
+                .find(|a| a.provider == "openrouter")
+                .unwrap()
+                .gauges[1]
+                .fresh
+        );
+        app.crew_inventory.as_mut().unwrap().accounts[0].limits[0].used_pct = f64::NAN;
+        let changed = app.menu_dashboard();
+        assert!(
+            changed.accounts[0]
+                .gauges
+                .iter()
+                .all(|g| g.percent.is_none())
+        );
+        app.next_routes = Some(menu::NextRoutes {
+            at: now + 60_000,
+            rows: vec![],
+            warnings: vec![],
+        });
+        assert!(app.menu_dashboard().next.contains("expired"));
+        assert_eq!(app.store.policy().unwrap(), before);
+    }
     #[test]
     fn refresh_settings_apply_per_provider_and_cloud_jobs_do_not_overlap() {
         let dir = tempfile::tempdir().unwrap();
