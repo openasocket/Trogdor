@@ -10,9 +10,9 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBezierPath,
-    NSBitmapImageFileType, NSButton, NSColor, NSFont, NSImage, NSImageScaling, NSImageView,
-    NSLineBreakMode, NSPopover, NSPopoverBehavior, NSScreen, NSScrollView, NSStatusBar,
-    NSStatusItem, NSTextField, NSView, NSViewController,
+    NSBitmapImageFileType, NSButton, NSColor, NSFont, NSGraphicsContext, NSImage, NSImageScaling,
+    NSImageView, NSLineBreakMode, NSPopover, NSPopoverBehavior, NSScreen, NSScrollView,
+    NSStatusBar, NSStatusItem, NSTextField, NSView, NSViewController,
 };
 use objc2_foundation::{
     MainThreadMarker, NSData, NSDictionary, NSObject, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
@@ -28,6 +28,12 @@ thread_local! {
 #[derive(Clone)]
 enum Paint {
     Surface(Color, f64),
+    Card {
+        fill: Color,
+        border: Color,
+        radius: f64,
+        rail: Option<Color>,
+    },
     Bars {
         ink: Color,
         line: Color,
@@ -127,11 +133,28 @@ extern "C" fn cancel(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
 extern "C" fn flipped(_: *mut AnyObject, _: Sel) -> Bool {
     Bool::YES
 }
+struct GraphicsStateGuard;
+impl GraphicsStateGuard {
+    unsafe fn save() -> Option<Self> {
+        unsafe {
+            NSGraphicsContext::currentContext()?;
+            NSGraphicsContext::saveGraphicsState_class();
+            Some(Self)
+        }
+    }
+}
+impl Drop for GraphicsStateGuard {
+    fn drop(&mut self) {
+        unsafe {
+            NSGraphicsContext::restoreGraphicsState_class();
+        }
+    }
+}
 extern "C" fn draw(view: *mut AnyObject, _: Sel, _: NSRect) {
     // Objective-C must never see a Rust unwind; all callbacks use non-panicking borrows.
     let address = view as usize;
     let _ = std::panic::catch_unwind(|| {
-        PAINT.with(|paints| {
+        let _ = PAINT.try_with(|paints| {
             let Ok(paints) = paints.try_borrow() else {
                 return;
             };
@@ -143,11 +166,43 @@ extern "C" fn draw(view: *mut AnyObject, _: Sel, _: NSRect) {
                 let bounds = (&*(address as *const NSView)).bounds();
                 let w = bounds.size.width;
                 let h = bounds.size.height;
-                if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+                if !bounds.origin.x.is_finite()
+                    || !bounds.origin.y.is_finite()
+                    || !w.is_finite()
+                    || !h.is_finite()
+                    || w <= 0.
+                    || h <= 0.
+                {
                     return;
                 }
                 match paint {
                     Paint::Surface(c, radius) => fill(bounds, *c, *radius),
+                    Paint::Card {
+                        fill: bg,
+                        border,
+                        radius,
+                        rail,
+                    } => {
+                        fill(bounds, *bg, *radius);
+                        if let Some(rc) = rail
+                            && let Some(_guard) = GraphicsStateGuard::save()
+                        {
+                            let clip = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                                bounds, *radius, *radius,
+                            );
+                            clip.addClip();
+                            fill(rect(0., 0., 3.5, h), *rc, 0.);
+                        }
+                        let inset = rect(0.5, 0.5, (w - 1.).max(0.), (h - 1.).max(0.));
+                        color(*border).setStroke();
+                        let stroke = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                            inset,
+                            (*radius - 0.5).max(0.),
+                            (*radius - 0.5).max(0.),
+                        );
+                        stroke.setLineWidth(1.0);
+                        stroke.stroke();
+                    }
                     Paint::Gauge { ink, line, percent } => {
                         fill(bounds, *line, 4.);
                         if let Some(p) = percent {
@@ -326,6 +381,11 @@ fn label(
 ) {
     let _ = make_label(parent, text, frame, size, bold, ink, main);
 }
+// AppKit NSTextAlignmentRight matches TARGET_ABI_USES_IOS_VALUES: 2 on arm64, 1 on x86_64.
+#[cfg(target_arch = "aarch64")]
+const NS_TEXT_ALIGNMENT_RIGHT: isize = 2;
+#[cfg(not(target_arch = "aarch64"))]
+const NS_TEXT_ALIGNMENT_RIGHT: isize = 1;
 fn label_right(
     parent: &NSView,
     text: &str,
@@ -336,8 +396,7 @@ fn label_right(
     main: MainThreadMarker,
 ) {
     let field = make_label(parent, text, frame, size, bold, ink, main);
-    // AppKit NSTextAlignmentRight = 2.
-    let _: () = unsafe { msg_send![&*field, setAlignment: 2isize] };
+    let _: () = unsafe { msg_send![&*field, setAlignment: NS_TEXT_ALIGNMENT_RIGHT] };
 }
 fn button(
     parent: &NSView,
@@ -553,7 +612,12 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
             };
         let burn_card = view(
             rect(6., y, 424., burn_height),
-            Some(Paint::Surface(c.surface, 10.)),
+            Some(Paint::Card {
+                fill: c.surface,
+                border: c.border_subtle,
+                radius: 10.,
+                rail: None,
+            }),
             main,
         );
         label(
@@ -736,7 +800,12 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
         let height = 196. + rows as f64 * 58.;
         let card = view(
             rect(6., y, 424., height),
-            Some(Paint::Surface(colors.surface, 10.)),
+            Some(Paint::Card {
+                fill: colors.surface,
+                border: colors.border_subtle,
+                radius: 10.,
+                rail: Some(colors.accent),
+            }),
             main,
         );
         label(

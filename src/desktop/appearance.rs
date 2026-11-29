@@ -1,61 +1,176 @@
 use iced::{
-    Color, Element, Fill, Theme,
-    widget::{button, container, text, tooltip},
+    Alignment, Border, Color, Element, Fill, Font, Length, Shadow, Theme, Vector,
+    font::Weight,
+    widget::{Space, button, column, container, row, text, tooltip},
 };
 use trogdor::model::DesktopTheme;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Colors {
     pub background: Color,
+    pub well: Color,
     pub surface: Color,
     pub raised: Color,
+    pub border_subtle: Color,
     pub ink: Color,
     pub muted: Color,
     pub line: Color,
     pub accent: Color,
     pub positive: Color,
+    pub warning: Color,
     pub negative: Color,
+    pub shadow: Color,
 }
+
 const fn hex(n: u32) -> Color {
     Color::from_rgb8((n >> 16) as u8, (n >> 8) as u8, n as u8)
 }
+
 pub fn colors(choice: DesktopTheme) -> Colors {
     match choice {
         DesktopTheme::Graphite => Colors {
-            background: hex(0x11151B),
-            surface: hex(0x1B212A),
-            raised: hex(0x272F3A),
-            ink: hex(0xF1F4F8),
-            muted: hex(0xA8B5C6),
-            line: hex(0x394655),
-            accent: hex(0xFFB078),
-            positive: hex(0x87D5AE),
-            negative: hex(0xFF9B9B),
+            background: hex(0x0E1217),
+            well: hex(0x0A0D12),
+            surface: hex(0x171D26),
+            raised: hex(0x202834),
+            border_subtle: hex(0x273140),
+            ink: hex(0xF2F5FA),
+            muted: hex(0xA4B2C4),
+            line: hex(0x3A4758),
+            accent: hex(0xFFA76B),
+            positive: hex(0x7CD8AA),
+            warning: hex(0xF2C264),
+            negative: hex(0xFF9494),
+            shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.28),
         },
         DesktopTheme::Paper => Colors {
-            background: hex(0xEEF1F5),
+            background: hex(0xECEFF4),
+            well: hex(0xE1E6EE),
             surface: hex(0xFFFFFF),
-            raised: hex(0xE3E9F0),
-            ink: hex(0x17202D),
-            muted: hex(0x536174),
+            raised: hex(0xF4F7FA),
+            border_subtle: hex(0xD3DCE6),
+            ink: hex(0x151E2B),
+            muted: hex(0x4D5B6E),
             line: hex(0xA6B2C2),
             accent: hex(0xA43D12),
-            positive: hex(0x216540),
+            positive: hex(0x1D6540),
+            warning: hex(0x8A4F00),
             negative: hex(0xAE2735),
+            shadow: Color::from_rgba(0.06, 0.09, 0.16, 0.07),
         },
         DesktopTheme::Midnight => Colors {
-            background: hex(0x0D1424),
-            surface: hex(0x152239),
-            raised: hex(0x20334F),
+            background: hex(0x0A101E),
+            well: hex(0x070C17),
+            surface: hex(0x121E33),
+            raised: hex(0x1B2C47),
+            border_subtle: hex(0x233756),
             ink: hex(0xEFF4FF),
-            muted: hex(0xAABBD7),
+            muted: hex(0xA7B9D6),
             line: hex(0x3E5576),
-            accent: hex(0x9CBFFF),
-            positive: hex(0x87D8B9),
-            negative: hex(0xFFA4AD),
+            accent: hex(0x8FC0FF),
+            positive: hex(0x7FDBBA),
+            warning: hex(0xF4CA6E),
+            negative: hex(0xFF9EA9),
+            shadow: Color::from_rgba(0.0, 0.02, 0.08, 0.34),
         },
     }
 }
+
+pub fn font_semibold() -> Font {
+    Font {
+        weight: Weight::Semibold,
+        ..Font::DEFAULT
+    }
+}
+
+pub fn font_mono_bold() -> Font {
+    Font {
+        weight: Weight::Bold,
+        ..Font::MONOSPACE
+    }
+}
+
+pub fn kicker<'a, M: 'a>(label: impl Into<String>, c: Colors) -> Element<'a, M> {
+    text(label.into().to_uppercase())
+        .size(10)
+        .font(font_semibold())
+        .color(c.muted)
+        .into()
+}
+
+pub fn status_dot<'a, M: 'a>(color: Color, size: f32) -> Element<'a, M> {
+    container(Space::new().width(size).height(size))
+        .style(move |_| container::Style {
+            background: Some(color.into()),
+            border: Border {
+                radius: (size * 0.5).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn divider<'a, M: 'a>(c: Colors) -> Element<'a, M> {
+    container(Space::new().width(Fill).height(1))
+        .style(move |_| container::Style {
+            background: Some(c.border_subtle.into()),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn pill<'a, M: 'a>(
+    label: impl Into<String>,
+    fg: Color,
+    bg: Color,
+    border: Color,
+) -> Element<'a, M> {
+    container(text(label.into()).size(11).font(font_semibold()).color(fg))
+        .padding([2, 8])
+        .style(move |_| container::Style {
+            background: Some(bg.into()),
+            border: Border {
+                radius: 999.into(),
+                width: 1.0,
+                color: border,
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn status_pill<'a, M: 'a>(
+    label: impl Into<String>,
+    dot_color: Color,
+    c: Colors,
+) -> Element<'a, M> {
+    let bg = mix(c.raised, dot_color, 0.14);
+    let border = mix(c.border_subtle, dot_color, 0.42);
+    container(
+        row![
+            status_dot(dot_color, 7.0),
+            text(label.into())
+                .size(11)
+                .font(font_semibold())
+                .color(c.ink),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([3, 9])
+    .style(move |_| container::Style {
+        background: Some(bg.into()),
+        border: Border {
+            radius: 999.into(),
+            width: 1.0,
+            color: border,
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
 pub fn provider_name(id: &str) -> &str {
     match id {
         "claude" => "Claude",
@@ -70,13 +185,15 @@ pub fn provider_name(id: &str) -> &str {
         _ => id,
     }
 }
-fn mix(a: Color, b: Color, amount: f32) -> Color {
+
+pub fn mix(a: Color, b: Color, amount: f32) -> Color {
     Color::from_rgb(
         a.r + (b.r - a.r) * amount,
         a.g + (b.g - a.g) * amount,
         a.b + (b.b - a.b) * amount,
     )
 }
+
 fn luminance(c: Color) -> f32 {
     let channel = |n: f32| {
         if n <= 0.04045 {
@@ -85,12 +202,14 @@ fn luminance(c: Color) -> f32 {
             ((n + 0.055) / 1.055).powf(2.4)
         }
     };
-    0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.7152 * 0.0 + 0.0722 * channel(c.b)
 }
+
 fn contrast(a: Color, b: Color) -> f32 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
+
 /// High-contrast ember alert banner palette (border, fill, dot) verified >= 4.5:1 across all themes.
 pub fn ember_banner(choice: DesktopTheme) -> (Color, Color, Color) {
     let c = colors(choice);
@@ -134,13 +253,13 @@ pub fn provider_colors(provider: &str, mut c: Colors) -> Colors {
         "openrouter" => 0x96A83A,
         _ => 0x85858B,
     });
-    c.surface = mix(c.surface, brand, 0.12);
-    c.raised = mix(c.raised, brand, 0.12);
+    c.surface = mix(c.surface, brand, 0.07);
+    c.raised = mix(c.raised, brand, 0.10);
     let readable = |color| {
         (0..=100)
             .map(|i| mix(color, c.ink, i as f32 / 100.))
             .find(|fg| {
-                [c.background, c.surface, c.raised]
+                [c.background, c.well, c.surface, c.raised]
                     .iter()
                     .all(|bg| contrast(*fg, *bg) >= 4.5)
             })
@@ -148,28 +267,30 @@ pub fn provider_colors(provider: &str, mut c: Colors) -> Colors {
     };
     c.accent = readable(brand);
     c.muted = readable(c.muted);
+    c.border_subtle = mix(c.border_subtle, brand, 0.28);
     c.line = mix(c.line, brand, 0.35);
     c
 }
+
 pub fn provider_button(c: Colors, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: Some(
-            if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                c.raised
-            } else {
-                c.surface
-            }
-            .into(),
-        ),
+        background: Some(if hovered { c.raised } else { c.surface }.into()),
         text_color: c.ink,
-        border: iced::Border {
-            radius: 8.into(),
-            width: 1.,
-            color: c.accent,
+        border: Border {
+            radius: 10.into(),
+            width: 1.0,
+            color: if hovered { c.accent } else { c.border_subtle },
+        },
+        shadow: Shadow {
+            color: c.shadow,
+            offset: Vector::new(0.0, if hovered { 3.0 } else { 1.5 }),
+            blur_radius: if hovered { 10.0 } else { 6.0 },
         },
         ..Default::default()
     }
 }
+
 pub fn theme(choice: DesktopTheme) -> Theme {
     let c = colors(choice);
     Theme::custom(
@@ -180,10 +301,11 @@ pub fn theme(choice: DesktopTheme) -> Theme {
             primary: c.accent,
             success: c.positive,
             danger: c.negative,
-            warning: c.accent,
+            warning: c.warning,
         },
     )
 }
+
 pub fn panel<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     c: Colors,
@@ -194,14 +316,212 @@ pub fn panel<'a, M: 'a>(
         .style(move |_| container::Style {
             background: Some(c.surface.into()),
             text_color: Some(c.ink),
-            border: iced::Border {
-                radius: 10.into(),
-                width: 1.,
-                color: c.line,
+            border: Border {
+                radius: 12.into(),
+                width: 1.0,
+                color: c.border_subtle,
+            },
+            shadow: Shadow {
+                color: c.shadow,
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 10.0,
             },
             ..Default::default()
         })
 }
+
+pub fn sub_card<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    c: Colors,
+) -> iced::widget::Container<'a, M> {
+    container(content)
+        .padding([10, 12])
+        .width(Fill)
+        .style(move |_| container::Style {
+            background: Some(c.raised.into()),
+            text_color: Some(c.ink),
+            border: Border {
+                radius: 9.into(),
+                width: 1.0,
+                color: c.border_subtle,
+            },
+            ..Default::default()
+        })
+}
+
+pub fn well_box<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    c: Colors,
+) -> iced::widget::Container<'a, M> {
+    container(content)
+        .padding([8, 10])
+        .width(Fill)
+        .style(move |_| container::Style {
+            background: Some(c.well.into()),
+            text_color: Some(c.ink),
+            border: Border {
+                radius: 8.into(),
+                width: 1.0,
+                color: c.border_subtle,
+            },
+            ..Default::default()
+        })
+}
+
+/// Editorial card with a crisp 3px colored left rail and subtle surface tint.
+pub fn rail_card<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    rail_color: Color,
+    c: Colors,
+) -> iced::widget::Container<'a, M> {
+    let rail = container(Space::new().width(3).height(Fill)).style(move |_| container::Style {
+        background: Some(rail_color.into()),
+        ..Default::default()
+    });
+    container(
+        row![
+            rail,
+            container(content)
+                .padding([10, 12])
+                .width(Fill)
+                .height(Fill)
+        ]
+        .width(Fill)
+        .height(Fill),
+    )
+    .clip(true)
+    .width(Fill)
+    .style(move |_| container::Style {
+        background: Some(c.surface.into()),
+        text_color: Some(c.ink),
+        border: Border {
+            radius: 10.into(),
+            width: 1.0,
+            color: c.border_subtle,
+        },
+        shadow: Shadow {
+            color: c.shadow,
+            offset: Vector::new(0.0, 1.5),
+            blur_radius: 6.0,
+        },
+        ..Default::default()
+    })
+}
+
+/// Recessed segmented control track (`well` pill) for navigation and sub-tab switches.
+pub fn segmented_track<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    c: Colors,
+) -> iced::widget::Container<'a, M> {
+    container(content)
+        .padding(3)
+        .style(move |_| container::Style {
+            background: Some(c.well.into()),
+            border: Border {
+                radius: 10.into(),
+                width: 1.0,
+                color: c.border_subtle,
+            },
+            ..Default::default()
+        })
+}
+
+/// Clean 2-row capacity gauge: label + bold mono value ABOVE a 6px rounded bar
+/// (dashed track when capacity is unknown/uncapped — zero text clipping!).
+pub fn quota_gauge<'a, M: 'a>(
+    label: impl Into<String>,
+    value_text: impl Into<String>,
+    pct: Option<f32>,
+    value_color: Color,
+    fill_color: Color,
+    c: Colors,
+) -> Element<'a, M> {
+    let header = row![
+        text(label.into()).size(11).color(c.muted),
+        Space::new().width(Fill),
+        text(value_text.into())
+            .size(11)
+            .font(font_mono_bold())
+            .color(value_color),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Fill);
+
+    let track: Element<'a, M> = match pct.filter(|r| r.is_finite() && (0.0..=1.0).contains(r)) {
+        Some(ratio) => {
+            let fill_ratio = ratio.clamp(0.0, 1.0);
+            let filled = ((fill_ratio * 1000.0).round() as u16).clamp(0, 1000);
+            let empty = 1000u16.saturating_sub(filled);
+            let mut bar = row![].width(Fill).height(6);
+            if filled > 0 {
+                bar = bar.push(
+                    container(Space::new().width(Fill).height(6))
+                        .width(Length::FillPortion(filled))
+                        .style(move |_| container::Style {
+                            background: Some(fill_color.into()),
+                            border: Border {
+                                radius: 3.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+            if empty > 0 {
+                bar = bar.push(Space::new().width(Length::FillPortion(empty)));
+            }
+            container(bar)
+                .width(Fill)
+                .height(6)
+                .clip(true)
+                .style(move |_| container::Style {
+                    background: Some(c.well.into()),
+                    border: Border {
+                        radius: 3.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .into()
+        }
+        None => {
+            let mut dashes = row![].spacing(4).width(Fill).height(6);
+            for _ in 0..8 {
+                dashes = dashes.push(
+                    container(Space::new().width(Fill).height(2))
+                        .width(Fill)
+                        .style(move |_| container::Style {
+                            background: Some(c.border_subtle.into()),
+                            border: Border {
+                                radius: 1.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+            container(dashes)
+                .width(Fill)
+                .height(6)
+                .align_y(Alignment::Center)
+                .into()
+        }
+    };
+
+    column![header, track].spacing(4).width(Fill).into()
+}
+
+pub fn semantic_quota_color(pct_used: f32, default_accent: Color, c: Colors) -> Color {
+    if pct_used >= 90.0 {
+        c.negative
+    } else if pct_used >= 70.0 {
+        c.warning
+    } else {
+        default_accent
+    }
+}
+
 fn themed_colors(theme: &Theme) -> Colors {
     let background = theme.palette().background;
     colors(if background == colors(DesktopTheme::Paper).background {
@@ -212,15 +532,84 @@ fn themed_colors(theme: &Theme) -> Colors {
         DesktopTheme::Graphite
     })
 }
+
+pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let c = themed_colors(theme);
+        if active {
+            button::Style {
+                background: Some(c.raised.into()),
+                text_color: c.ink,
+                border: Border {
+                    radius: 7.into(),
+                    width: 1.0,
+                    color: mix(c.border_subtle, c.accent, 0.55),
+                },
+                ..Default::default()
+            }
+        } else {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if hovered {
+                    Some(mix(c.well, c.raised, 0.65).into())
+                } else {
+                    None
+                },
+                text_color: if hovered { c.ink } else { c.muted },
+                border: Border {
+                    radius: 7.into(),
+                    width: 0.0,
+                    color: Color::TRANSPARENT,
+                },
+                ..Default::default()
+            }
+        }
+    }
+}
+
+pub fn segment_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let c = themed_colors(theme);
+        if active {
+            button::Style {
+                background: Some(c.raised.into()),
+                text_color: c.ink,
+                border: Border {
+                    radius: 7.into(),
+                    width: 1.0,
+                    color: c.line,
+                },
+                ..Default::default()
+            }
+        } else {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if hovered {
+                    Some(mix(c.well, c.raised, 0.55).into())
+                } else {
+                    None
+                },
+                text_color: if hovered { c.ink } else { c.muted },
+                border: Border {
+                    radius: 7.into(),
+                    width: 0.0,
+                    color: Color::TRANSPARENT,
+                },
+                ..Default::default()
+            }
+        }
+    }
+}
+
 pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     let c = themed_colors(theme);
     let disabled = matches!(status, button::Status::Disabled);
     button::Style {
         background: Some(if disabled { c.surface } else { c.raised }.into()),
         text_color: if disabled { c.muted } else { c.ink },
-        border: iced::Border {
-            radius: 6.into(),
-            width: 1.,
+        border: Border {
+            radius: 7.into(),
+            width: 1.0,
             color: if matches!(status, button::Status::Hovered) {
                 c.accent
             } else {
@@ -230,15 +619,17 @@ pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
         ..Default::default()
     }
 }
+
 pub fn primary(theme: &Theme, status: button::Status) -> button::Style {
     if matches!(status, button::Status::Disabled) {
         secondary(theme, status)
     } else {
         let mut style = button::primary(theme, status);
-        style.border.radius = 6.into();
+        style.border.radius = 7.into();
         style
     }
 }
+
 fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -246,6 +637,7 @@ fn is_unsafe_char(c: char) -> bool {
             '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
         )
 }
+
 pub fn sanitize_display(value: &str, limit: usize) -> String {
     value
         .chars()
@@ -253,6 +645,7 @@ pub fn sanitize_display(value: &str, limit: usize) -> String {
         .take(limit)
         .collect()
 }
+
 pub fn compact(value: &str, limit: usize) -> String {
     let flat = value
         .chars()
@@ -272,6 +665,7 @@ pub fn compact(value: &str, limit: usize) -> String {
         )
     }
 }
+
 pub fn hint<'a, M: 'a>(
     label: impl Into<String>,
     full: impl Into<String>,
@@ -287,10 +681,15 @@ pub fn hint<'a, M: 'a>(
             .style(move |_| container::Style {
                 background: Some(c.raised.into()),
                 text_color: Some(c.ink),
-                border: iced::Border {
-                    radius: 6.into(),
-                    width: 1.,
+                border: Border {
+                    radius: 7.into(),
+                    width: 1.0,
                     color: c.line,
+                },
+                shadow: Shadow {
+                    color: c.shadow,
+                    offset: Vector::new(0.0, 2.0),
+                    blur_radius: 8.0,
                 },
                 ..Default::default()
             }),
@@ -298,11 +697,13 @@ pub fn hint<'a, M: 'a>(
     )
     .into()
 }
+
 pub fn page_range(page: usize, len: usize, size: usize) -> std::ops::Range<usize> {
     let page = page.min(len.saturating_sub(1) / size);
     let start = page * size;
     start..(start + size).min(len)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,11 +724,12 @@ mod tests {
             ] {
                 let c = provider_colors(id, colors(theme));
                 for fg in [c.ink, c.muted, c.accent] {
-                    for bg in [c.background, c.surface, c.raised] {
+                    for bg in [c.background, c.well, c.surface, c.raised] {
                         assert!(contrast(fg, bg) >= 4.5, "{theme} {id}: {fg:?} on {bg:?}");
                     }
                 }
                 assert_eq!(c.positive, colors(theme).positive);
+                assert_eq!(c.warning, colors(theme).warning);
                 assert_eq!(c.negative, colors(theme).negative);
             }
         }
@@ -355,8 +757,8 @@ mod tests {
                     );
                 }
             }
-            for foreground in [c.ink, c.muted, c.accent, c.positive, c.negative] {
-                for background in [c.background, c.surface, c.raised] {
+            for foreground in [c.ink, c.muted, c.accent, c.positive, c.warning, c.negative] {
+                for background in [c.background, c.well, c.surface, c.raised] {
                     let (a, b) = (luminance(foreground), luminance(background));
                     assert!(
                         (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5,

@@ -1,5 +1,5 @@
 use super::*;
-use appearance::{Colors, compact, hint, page_range, panel, primary, secondary};
+use appearance::{Colors, compact, hint, page_range, panel, secondary};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length,
     widget::{
@@ -53,20 +53,6 @@ pub(super) fn reset(at: Option<i64>, now: i64) -> String {
         }
     }
 }
-fn change(current: u64, prior: u64) -> String {
-    if prior == 0 {
-        if current == 0 {
-            "No change".into()
-        } else {
-            "New activity".into()
-        }
-    } else {
-        format!(
-            "{:+.0}% vs prior",
-            (current as f64 / prior as f64 - 1.) * 100.
-        )
-    }
-}
 fn change_styled(current: u64, prior: u64, c: Colors) -> (String, Color) {
     if prior == 0 {
         if current == 0 {
@@ -90,17 +76,7 @@ fn sub_card<'a>(
     content: impl Into<Element<'a, Message>>,
     c: Colors,
 ) -> container::Container<'a, Message> {
-    container(content)
-        .padding([8, 10])
-        .style(move |_| container::Style {
-            background: Some(c.raised.into()),
-            border: Border {
-                width: 1.,
-                color: c.line,
-                radius: 8.into(),
-            },
-            ..Default::default()
-        })
+    appearance::sub_card(content, c)
 }
 fn swatch<'a>(color: Color, size: f32) -> Element<'a, Message> {
     container(Space::new().width(size).height(size))
@@ -140,11 +116,14 @@ fn metric<'a>(
 ) -> Element<'a, Message> {
     sub_card(
         column![
-            text(label.to_ascii_uppercase()).size(10).color(c.muted),
-            text(value).size(22).font(Font::MONOSPACE),
-            text(caption).size(10).color(caption_color)
+            appearance::kicker(label, c),
+            text(value).size(23).font(appearance::font_mono_bold()),
+            text(caption)
+                .size(11)
+                .font(appearance::font_semibold())
+                .color(caption_color)
         ]
-        .spacing(2)
+        .spacing(3)
         .width(Fill),
         c,
     )
@@ -189,37 +168,52 @@ impl App {
     pub fn monitoring_view(&self) -> Element<'_, Message> {
         let c = appearance::colors(self.theme);
         let snap = self.crew_snapshot.as_ref();
+        let crew_dot = if self.crew_availability.running == Some(true) {
+            c.positive
+        } else {
+            c.muted
+        };
         let header = row![
-            image(self.wordmark.clone()).width(42).height(42),
+            image(self.wordmark.clone()).width(38).height(38),
             column![
-                text("TROGDOR")
-                    .size(22)
-                    .line_height(1.0)
-                    .font(Font::MONOSPACE),
-                text(icon::TAGLINE)
-                    .size(12)
-                    .line_height(1.0)
-                    .color(c.accent),
-                text(self.routing_header())
-                    .size(11)
-                    .line_height(1.0)
-                    .color(c.muted)
+                row![
+                    text("TROGDOR")
+                        .size(19)
+                        .line_height(1.0)
+                        .font(appearance::font_mono_bold()),
+                    text(icon::TAGLINE)
+                        .size(12)
+                        .line_height(1.0)
+                        .font(appearance::font_semibold())
+                        .color(c.accent),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    appearance::status_dot(crew_dot, 6.0),
+                    text(self.routing_header())
+                        .size(11)
+                        .line_height(1.0)
+                        .color(c.muted),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             ]
-            .spacing(0),
+            .spacing(3),
             Space::new().width(Fill),
             self.crew_mode_toggle(),
             pick_list(DesktopTheme::ALL, Some(self.theme), Message::Appearance)
-                .width(132)
-                .padding(11),
-            button("Refresh")
-                .padding([12, 16])
+                .width(120)
+                .padding([8, 10]),
+            button(text("Refresh").size(13).font(appearance::font_semibold()))
+                .padding([9, 14])
                 .style(secondary)
                 .on_press_maybe((!self.polling).then_some(Message::Refresh))
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center)
-        .height(48);
-        let mut nav = row![].spacing(6).align_y(Alignment::Center);
+        .height(46);
+        let mut nav_items = row![].spacing(3).align_y(Alignment::Center);
         for (page, label) in [
             (Page::Usage, "Usage"),
             (Page::Accounts, "Accounts"),
@@ -235,19 +229,20 @@ impl App {
             } else {
                 Message::Navigate(page)
             };
-            nav = nav.push(
-                button(text(label).size(14))
-                    .padding([12, 14])
-                    .style(move |t, s| {
-                        if active {
-                            primary(t, s)
-                        } else {
-                            button::text(t, s)
-                        }
-                    })
-                    .on_press(target),
+            nav_items = nav_items.push(
+                button(text(label).size(13).font(if active {
+                    appearance::font_semibold()
+                } else {
+                    Font::DEFAULT
+                }))
+                .padding([7, 13])
+                .style(appearance::nav_button(active))
+                .on_press(target),
             );
         }
+        let mut nav = row![appearance::segmented_track(nav_items, c)]
+            .spacing(10)
+            .align_y(Alignment::Center);
         let mut providers = vec!["All providers".to_string()];
         if let Some(s) = snap {
             providers.extend(s.providers.iter().map(|p| p.harness.clone()));
@@ -262,8 +257,8 @@ impl App {
                     Some(self.usage_provider.clone()),
                     Message::UsageProvider,
                 )
-                .width(170)
-                .padding(11),
+                .width(164)
+                .padding([8, 10]),
             );
         }
         let content = if self.page == Page::Settings {
@@ -969,52 +964,46 @@ impl App {
             .height(Fill)
         };
 
-        let toggle = container(
+        let tokens_active = self.usage_detail != Detail::Routing;
+        let toggle = appearance::segmented_track(
             row![
                 button(
                     text("Tokens")
                         .size(13)
+                        .font(if tokens_active {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        })
                         .width(Fill)
                         .align_x(Alignment::Center)
                 )
                 .padding([7, 10])
                 .width(Length::FillPortion(1))
-                .style(if self.usage_detail != Detail::Routing {
-                    primary
-                } else {
-                    button::text
-                })
+                .style(appearance::segment_button(tokens_active))
                 .on_press(Message::UsageDetail(Detail::Usage)),
                 button(
                     text("Models & value")
                         .size(13)
+                        .font(if !tokens_active {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        })
                         .width(Fill)
                         .align_x(Alignment::Center)
                 )
                 .padding([7, 10])
                 .width(Length::FillPortion(1))
-                .style(if self.usage_detail == Detail::Routing {
-                    primary
-                } else {
-                    button::text
-                })
+                .style(appearance::segment_button(!tokens_active))
                 .on_press(Message::UsageDetail(Detail::Routing))
             ]
-            .spacing(4),
+            .spacing(3),
+            c,
         )
-        .padding(3)
-        .width(Fill)
-        .style(move |_| container::Style {
-            background: Some(c.raised.into()),
-            border: Border {
-                width: 1.,
-                color: c.line,
-                radius: 8.into(),
-            },
-            ..Default::default()
-        });
+        .width(Fill);
 
-        let mut detail = column![toggle].spacing(8);
+        let mut detail = column![toggle].spacing(10);
         if self.usage_detail != Detail::Routing {
             let fire_intensity = if pace_fresh {
                 self.fire.intensity(pace_velocity)
@@ -1023,27 +1012,21 @@ impl App {
             };
             let fire_time = if self.motion { self.elapsed } else { 2.7 };
             let stage = fire_stage_name(fire_intensity, pace_fresh);
-            let stage_pill = container(text(stage).size(11).color(
-                if pace_fresh && fire_intensity > 0.01 {
-                    c.accent
-                } else {
-                    c.muted
-                },
-            ))
-            .padding([2, 7])
-            .style(move |_| container::Style {
-                background: Some(c.surface.into()),
-                border: Border {
-                    width: 1.,
-                    color: c.line,
-                    radius: 5.into(),
-                },
-                ..Default::default()
-            });
+            let stage_color = if pace_fresh && fire_intensity > 0.01 {
+                c.accent
+            } else {
+                c.muted
+            };
+            let stage_pill = appearance::pill(
+                stage,
+                stage_color,
+                appearance::mix(c.surface, stage_color, 0.14),
+                appearance::mix(c.border_subtle, stage_color, 0.45),
+            );
             let pace_overlay = container(
                 column![
                     row![
-                        text("15-MIN PACE").size(10).color(c.muted),
+                        appearance::kicker("15-min pace", c),
                         Space::new().width(Fill),
                         stage_pill,
                     ]
@@ -1055,7 +1038,7 @@ impl App {
                             "—".into()
                         })
                         .size(30)
-                        .font(Font::MONOSPACE),
+                        .font(appearance::font_mono_bold()),
                         text("tok/m").size(11).color(c.muted)
                     ]
                     .spacing(5)
@@ -1069,7 +1052,7 @@ impl App {
                     .size(11)
                     .color(c.muted),
                     text(format!(
-                        "Last active: {} · 5h: {}",
+                        "Active {} · 5h {}",
                         m.last_activity.map_or("None".into(), |t| age(t, now)),
                         amount(m.tokens_5h)
                     ))
@@ -1078,51 +1061,89 @@ impl App {
                 ]
                 .spacing(4),
             )
-            .padding(10)
+            .padding(11)
             .width(Fill)
-            .height(114);
+            .height(122);
+            let hearth_bg = if self.theme == DesktopTheme::Paper {
+                c.raised
+            } else {
+                c.well
+            };
             let pace_card = container(
                 stack![
-                    shader(flame::Flame {
-                        time: fire_time,
-                        intensity: fire_intensity,
-                        theme: self.theme,
-                    })
+                    shader(flame::Flame::hearth(
+                        fire_time,
+                        fire_intensity,
+                        self.theme,
+                        !self.motion || self.args.capture.is_some(),
+                    ))
                     .width(Fill)
-                    .height(114),
+                    .height(122),
                     pace_overlay,
                 ]
                 .width(Fill)
-                .height(114),
+                .height(122),
             )
             .clip(true)
             .width(Fill)
             .style(move |_| container::Style {
-                background: Some(c.raised.into()),
+                background: Some(hearth_bg.into()),
                 border: Border {
                     width: 1.,
-                    color: c.line,
-                    radius: 8.into(),
+                    color: c.border_subtle,
+                    radius: 10.into(),
                 },
                 ..Default::default()
             });
 
-            detail = detail.push(pace_card).push(self.composition(m, c)).push(
-                text(format!(
-                    "{} usage {} · {} {} · {}",
-                    m.turns_5h,
-                    if m.turns_5h == 1 { "event" } else { "events" },
-                    m.sessions_5h,
-                    if m.sessions_5h == 1 {
-                        "session"
-                    } else {
-                        "sessions"
-                    },
-                    change(m.tokens_5h, m.previous_5h)
-                ))
-                .size(10)
-                .color(c.muted),
+            let (delta_label, delta_color) = change_styled(m.tokens_5h, m.previous_5h, c);
+            let activity_strip = sub_card(
+                column![
+                    appearance::kicker("5h session activity", c),
+                    row![
+                        column![
+                            text(m.turns_5h.to_string())
+                                .size(16)
+                                .font(appearance::font_mono_bold()),
+                            text(if m.turns_5h == 1 { "event" } else { "events" })
+                                .size(10)
+                                .color(c.muted),
+                        ]
+                        .width(Length::FillPortion(1)),
+                        column![
+                            text(m.sessions_5h.to_string())
+                                .size(16)
+                                .font(appearance::font_mono_bold()),
+                            text(if m.sessions_5h == 1 {
+                                "session"
+                            } else {
+                                "sessions"
+                            })
+                            .size(10)
+                            .color(c.muted),
+                        ]
+                        .width(Length::FillPortion(1)),
+                        column![
+                            text(delta_label.replace(" vs prior", ""))
+                                .size(14)
+                                .font(appearance::font_mono_bold())
+                                .color(delta_color),
+                            text("vs prior 5h").size(10).color(c.muted),
+                        ]
+                        .align_x(Alignment::End)
+                        .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6),
+                c,
             );
+
+            detail = detail
+                .push(pace_card)
+                .push(self.composition(m, c))
+                .push(activity_strip);
         } else {
             let mv = models_proj
                 .as_ref()
@@ -1130,24 +1151,24 @@ impl App {
             let value_pair = row![
                 sub_card(
                     column![
-                        text("API EQUIV · 5H").size(10).color(c.muted),
+                        appearance::kicker("API equiv · 5h", c),
                         text(format!("${:.2}", mv.estimated_api_5h))
-                            .size(20)
-                            .font(Font::MONOSPACE),
+                            .size(21)
+                            .font(appearance::font_mono_bold()),
                     ]
-                    .spacing(2),
+                    .spacing(3),
                     c,
                 )
                 .width(Length::FillPortion(1)),
                 sub_card(
                     column![
-                        text("CACHE SAVED · 5H").size(10).color(c.muted),
+                        appearance::kicker("Cache saved · 5h", c),
                         text(format!("${:.2}", mv.cache_savings_5h))
-                            .size(20)
-                            .font(Font::MONOSPACE)
+                            .size(21)
+                            .font(appearance::font_mono_bold())
                             .color(c.positive),
                     ]
-                    .spacing(2),
+                    .spacing(3),
                     c,
                 )
                 .width(Length::FillPortion(1)),
@@ -1157,22 +1178,22 @@ impl App {
             let week_card = sub_card(
                 row![
                     column![
-                        text("API EQUIV · 7 DAYS").size(10).color(c.muted),
+                        appearance::kicker("API equiv · 7 days", c),
                         text(format!("${:.2}", mv.estimated_api_7d))
                             .size(22)
-                            .font(Font::MONOSPACE),
+                            .font(appearance::font_mono_bold()),
                     ]
-                    .spacing(2)
+                    .spacing(3)
                     .width(Fill),
                     column![
-                        text("CACHE HIT").size(10).color(c.muted),
+                        appearance::kicker("Cache hit", c),
                         text(mv.cache_hit_pct.map_or("—".into(), |v| format!("{v:.0}%")))
-                            .size(18)
-                            .font(Font::MONOSPACE)
+                            .size(19)
+                            .font(appearance::font_mono_bold())
                             .color(c.positive),
                     ]
                     .align_x(Alignment::End)
-                    .spacing(2),
+                    .spacing(3),
                 ]
                 .align_y(Alignment::Center),
                 c,
@@ -1183,9 +1204,11 @@ impl App {
             let mix_card = sub_card(
                 column![
                     row![
-                        text("TOKEN MIX · 5H").size(10).color(c.muted),
+                        appearance::kicker("Token mix · 5h", c),
                         Space::new().width(Fill),
-                        text(amount(t.total())).size(10).font(Font::MONOSPACE),
+                        text(amount(t.total()))
+                            .size(11)
+                            .font(appearance::font_mono_bold()),
                     ],
                     charts::stacked_bar(
                         &[
@@ -1200,6 +1223,7 @@ impl App {
                     row![
                         text(format!("Cache rd {}", amount(t.cache_read)))
                             .size(10)
+                            .font(appearance::font_semibold())
                             .color(c.positive),
                         Space::new().width(Fill),
                         text(format!("In {} · Out {}", amount(t.input), amount(t.output)))
@@ -1207,12 +1231,65 @@ impl App {
                             .color(c.muted),
                     ],
                 ]
-                .spacing(5),
+                .spacing(6),
                 c,
             )
             .width(Fill);
 
-            detail = detail.push(value_pair).push(week_card).push(mix_card);
+            let multiplier = if mv.estimated_api_5h > 0.01 && mv.gross_uncached_5h.is_finite() {
+                let ratio = mv.gross_uncached_5h / mv.estimated_api_5h;
+                if !ratio.is_finite() || ratio < 0.0 {
+                    "—".into()
+                } else if ratio > 999.0 {
+                    ">999×".into()
+                } else {
+                    format!("{ratio:.1}×")
+                }
+            } else {
+                "—".into()
+            };
+            let efficiency_card = sub_card(
+                column![
+                    row![
+                        appearance::kicker("Cache leverage · 5h", c),
+                        Space::new().width(Fill),
+                        text(format!("{} active", mv.models.len()))
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(c.muted),
+                    ],
+                    row![
+                        column![
+                            text(multiplier)
+                                .size(22)
+                                .font(appearance::font_mono_bold())
+                                .color(c.positive),
+                            text("effective value").size(10).color(c.muted),
+                        ]
+                        .width(Length::FillPortion(1)),
+                        column![
+                            text(format!("${:.2}", mv.gross_uncached_5h))
+                                .size(16)
+                                .font(appearance::font_mono_bold()),
+                            text(format!("{:.0}% saved via cache", mv.savings_share * 100.0))
+                                .size(10)
+                                .color(c.muted),
+                        ]
+                        .align_x(Alignment::End)
+                        .width(Length::FillPortion(1)),
+                    ]
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6),
+                c,
+            )
+            .width(Fill);
+
+            detail = detail
+                .push(value_pair)
+                .push(week_card)
+                .push(mix_card)
+                .push(efficiency_card);
             if mv
                 .models
                 .iter()
@@ -1305,22 +1382,24 @@ impl App {
                         "Cache hit {}",
                         m.cache_hit().map_or("—".into(), |v| format!("{v:.0}%"))
                     ))
-                    .size(10)
-                    .font(Font::MONOSPACE)
+                    .size(11)
+                    .font(appearance::font_mono_bold())
                     .color(c.positive),
                     c,
                 )
-                .padding([4, 8]),
+                .width(Length::Shrink)
+                .padding([4, 9]),
                 Space::new().width(Fill),
                 tooltip(
                     sub_card(
                         text(format!("Reasoning {}", amount(t.reasoning)))
-                            .size(10)
+                            .size(11)
                             .font(Font::MONOSPACE)
                             .color(c.muted),
                         c,
                     )
-                    .padding([4, 8]),
+                    .width(Length::Shrink)
+                    .padding([4, 9]),
                     text("Reasoning tokens are included inside Output tokens.").size(11),
                     tooltip::Position::Top,
                 ),
@@ -1334,30 +1413,148 @@ impl App {
         s: Option<&'a crew::Snapshot>,
         c: Colors,
     ) -> Element<'a, Message> {
-        let mut left=column![text("Crew compatibility mode").size(24),text("Trogdor monitors this setup without changing it.").size(14).color(c.muted),text("Account selection, failover, credentials, shared context and active aliases remain managed by Crew.").size(14),text("Provider routing").size(17)].spacing(16);
-        for p in s
+        let mut left = column![
+            row![
+                column![
+                    text("Crew compatibility mode")
+                        .size(21)
+                        .font(appearance::font_semibold()),
+                    text("Trogdor monitors this setup read-only — Crew owns selection, failover, credentials, and shared context.")
+                        .size(12)
+                        .color(c.muted),
+                ]
+                .spacing(3)
+                .width(Fill),
+                appearance::status_pill(
+                    if self.crew_availability.running == Some(true) {
+                        "Crew active"
+                    } else {
+                        "Crew standby"
+                    },
+                    if self.crew_availability.running == Some(true) {
+                        c.positive
+                    } else {
+                        c.warning
+                    },
+                    c,
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            appearance::kicker("Provider routing strategies", c),
+        ]
+        .spacing(12);
+
+        let filtered: Vec<_> = s
             .into_iter()
             .flat_map(|snapshot| &snapshot.providers)
             .filter(|p| self.usage_provider == "All providers" || p.harness == self.usage_provider)
             .take(8)
-        {
-            let strategies: BTreeSet<_> = s
-                .into_iter()
-                .flat_map(|snapshot| &snapshot.accounts)
-                .filter(|a| a.harness == p.harness)
-                .map(|a| a.strategy.replace('_', " "))
-                .collect();
-            left = left.push(
-                row![
-                    text(&p.harness).width(110).size(14),
-                    text(strategies.into_iter().collect::<Vec<_>>().join(" / "))
+            .collect();
+
+        if filtered.is_empty() {
+            left = left.push(appearance::sub_card(
+                column![
+                    text("No Crew providers reported yet")
+                        .size(15)
+                        .font(appearance::font_semibold()),
+                    text("Refresh once Crew writes its local inventory, or switch Crew mode OFF to manage private Trogdor accounts.")
                         .size(12)
-                        .color(c.muted)
+                        .color(c.muted),
                 ]
-                .spacing(12),
-            );
+                .spacing(4),
+                c,
+            ));
+        } else {
+            for pair in filtered.chunks(2) {
+                let mut r = row![].spacing(10);
+                for p in pair {
+                    let pc = appearance::provider_colors(&p.harness, c);
+                    let strategies: BTreeSet<_> = s
+                        .into_iter()
+                        .flat_map(|snapshot| &snapshot.accounts)
+                        .filter(|a| a.harness == p.harness)
+                        .map(|a| a.strategy.replace('_', " "))
+                        .collect();
+                    let strat_label = if strategies.is_empty() {
+                        "Crew default".into()
+                    } else {
+                        strategies.into_iter().collect::<Vec<_>>().join(" / ")
+                    };
+                    let accts = s
+                        .into_iter()
+                        .flat_map(|snapshot| &snapshot.accounts)
+                        .filter(|a| a.harness == p.harness)
+                        .count();
+                    let card = appearance::rail_card(
+                        column![
+                            row![
+                                text(compact(appearance::provider_name(&p.harness), 22))
+                                    .size(14)
+                                    .font(appearance::font_semibold())
+                                    .color(pc.accent)
+                                    .width(Fill),
+                                text(format!(
+                                    "{accts} {}",
+                                    if accts == 1 { "acct" } else { "accts" }
+                                ))
+                                .size(11)
+                                .font(Font::MONOSPACE)
+                                .color(c.muted),
+                            ]
+                            .align_y(Alignment::Center),
+                            text(compact(&strat_label, 34)).size(12).color(c.ink),
+                        ]
+                        .spacing(5),
+                        pc.accent,
+                        pc,
+                    )
+                    .height(66)
+                    .width(Length::FillPortion(1));
+                    r = r.push(card);
+                }
+                if pair.len() == 1 {
+                    r = r.push(Space::new().width(Length::FillPortion(1)));
+                }
+                left = left.push(r);
+            }
         }
-        let right = column![self.routing_controls(false)].spacing(16);
+
+        let mode_ref = appearance::sub_card(
+            column![
+                appearance::kicker("Mode reference", c),
+                column![
+                    text("Crew mode (ON)")
+                        .size(12)
+                        .font(appearance::font_semibold())
+                        .color(c.accent),
+                    text("Read-only dashboard & telemetry. Crew manages credentials and switching.")
+                        .size(11)
+                        .color(c.muted),
+                ]
+                .spacing(2),
+                appearance::divider(c),
+                column![
+                    text("Trogdor mode (OFF)")
+                        .size(12)
+                        .font(appearance::font_semibold())
+                        .color(c.ink),
+                    text("Private isolated profiles, custom thresholds, and managed context handoffs.")
+                        .size(11)
+                        .color(c.muted),
+                ]
+                .spacing(2),
+            ]
+            .spacing(8),
+            c,
+        );
+
+        let right = column![
+            self.routing_controls(false),
+            Space::new().height(Fill),
+            mode_ref,
+        ]
+        .spacing(12);
         row![
             panel(left, c).height(Fill),
             panel(right, c).width(316).height(Fill)
@@ -1367,48 +1564,143 @@ impl App {
         .into()
     }
     fn crew_activity<'a>(&'a self, s: &'a crew::Snapshot, c: Colors) -> Element<'a, Message> {
-        let range = page_range(self.event_page, s.handoffs.len(), 4);
-        let page = range.start / 4;
-        let mut list=column![text("Crew handoffs").size(24),text("The recorded transition, resume method and outcome — observed without replaying work.").size(12).color(c.muted)].spacing(14);
-        for h in s.handoffs.iter().skip(range.start).take(range.len()) {
-            list = list.push(
+        let range = page_range(self.event_page, s.handoffs.len(), 3);
+        let page = range.start / 3;
+        let mut list = column![
+            row![
                 column![
-                    row![
-                        text(format!(
-                            "{} → {}",
-                            if h.from.is_empty() {
-                                "Unassigned"
-                            } else {
-                                &h.from
-                            },
-                            if h.to.is_empty() { "Unassigned" } else { &h.to }
-                        ))
-                        .size(15),
-                        Space::new().width(Fill),
-                        text(age(h.at, now_ms())).size(11).color(c.muted)
-                    ],
-                    hint(compact(&h.reason, 90), &h.reason, c),
-                    text(format!("{} · {}", h.resume_mode, h.status))
-                        .size(11)
-                        .color(c.muted)
+                    text("Crew handoffs")
+                        .size(21)
+                        .font(appearance::font_semibold()),
+                    text("Recorded account transitions, resume methods, and outcomes — observed without replaying work.")
+                        .size(12)
+                        .color(c.muted),
                 ]
-                .spacing(5),
+                .spacing(3)
+                .width(Fill),
+                appearance::pill(
+                    format!("{} recorded", s.handoffs.len()),
+                    c.muted,
+                    c.raised,
+                    c.border_subtle,
+                ),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12);
+        for h in s.handoffs.iter().skip(range.start).take(range.len()) {
+            let status_col = if h.status.to_lowercase().contains("fail")
+                || h.status.to_lowercase().contains("error")
+            {
+                c.negative
+            } else {
+                c.positive
+            };
+            let from_label = if h.from.is_empty() {
+                "Unassigned".into()
+            } else {
+                compact(&h.from, 28)
+            };
+            let to_label = if h.to.is_empty() {
+                "Unassigned".into()
+            } else {
+                compact(&h.to, 28)
+            };
+            list = list.push(
+                appearance::rail_card(
+                    column![
+                        row![
+                            text(format!("{from_label} → {to_label}"))
+                                .size(14)
+                                .font(appearance::font_semibold()),
+                            Space::new().width(Fill),
+                            appearance::status_pill(compact(&h.status, 24), status_col, c),
+                            text(age(h.at, now_ms()))
+                                .size(11)
+                                .font(Font::MONOSPACE)
+                                .color(c.muted)
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        hint(compact(&h.reason, 96), &h.reason, c),
+                        text(format!("Resume: {}", compact(&h.resume_mode, 32)))
+                            .size(11)
+                            .color(c.muted)
+                    ]
+                    .spacing(4),
+                    status_col,
+                    c,
+                )
+                .height(82),
             );
         }
         if s.handoffs.is_empty() {
-            list = list.push(text("No handoffs recorded yet").size(20)).push(
-                text("Crew’s next recorded account transition will appear here.").color(c.muted),
+            let step_chip = |num: &'static str, label: &'static str| {
+                appearance::well_box(
+                    row![
+                        text(num)
+                            .size(11)
+                            .font(appearance::font_mono_bold())
+                            .color(c.accent),
+                        text(label).size(11).color(c.ink),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                    c,
+                )
+                .padding([5, 9])
+                .width(Length::Shrink)
+            };
+            let empty_card = appearance::sub_card(
+                column![
+                    text("No Crew handoffs recorded yet")
+                        .size(17)
+                        .font(appearance::font_semibold()),
+                    text("When Crew rotates an active session to another account, the transition and resume summary appear here.")
+                        .size(12)
+                        .color(c.muted),
+                    row![
+                        step_chip("1", "Hit limit"),
+                        text("→").size(12).color(c.muted),
+                        step_chip("2", "Save context"),
+                        text("→").size(12).color(c.muted),
+                        step_chip("3", "Continue seamlessly"),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    button(
+                        text("Open Continue")
+                            .size(12)
+                            .font(appearance::font_semibold())
+                    )
+                    .padding([8, 14])
+                    .style(appearance::primary)
+                    .on_press(Message::OpenChat),
+                ]
+                .spacing(12),
+                c,
+            )
+            .padding(20)
+            .max_width(540);
+            list = list.push(
+                container(empty_card)
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill),
             );
+        } else {
+            list = list.push(Space::new().height(Fill));
         }
-        list = list
-            .push(Space::new().height(Fill))
-            .push(super::views::pager_for_monitor(
+        if s.handoffs.len() > 3 {
+            list = list.push(super::views::pager_for_monitor(
                 page,
                 s.handoffs.len(),
-                4,
+                3,
                 Message::EventsPage,
                 c,
             ));
+        }
         panel(list, c).height(Fill).into()
     }
 }

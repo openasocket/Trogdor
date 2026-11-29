@@ -4,6 +4,7 @@ mod appearance;
 mod burnination;
 mod charts;
 mod flame;
+mod fluid;
 mod handoff;
 mod icon;
 mod layout;
@@ -957,7 +958,10 @@ impl App {
                             return self.evaluate_burnination();
                         }
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
             }
             Message::QuotasLoaded(crew_owner, result) => {
@@ -1167,7 +1171,10 @@ impl App {
                             }
                         }
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
             }
             Message::ProviderInspect(id) => {
@@ -1175,6 +1182,9 @@ impl App {
             }
             Message::ProvidersPage(page) => self.provider_page = page,
             Message::ProviderAccounts(id) => {
+                if self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+                    return Task::none();
+                }
                 if self.provider_ids().contains(&id) {
                     let _ = self.update(Message::UsageProvider(id));
                     self.account_filter.clear();
@@ -1183,6 +1193,9 @@ impl App {
                 }
             }
             Message::ProviderAccountLimits(key) => {
+                if self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+                    return Task::none();
+                }
                 if self.all_accounts().iter().any(|a| a.key() == key) {
                     self.usage_provider = "All providers".into();
                     self.account_filter.clear();
@@ -1222,7 +1235,10 @@ impl App {
                         self.crew_snapshot = Some(s);
                         return self.evaluate_burnination();
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
             }
             Message::CrewLoaded(epoch, result) => {
@@ -1296,7 +1312,10 @@ impl App {
                             }
                         }
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
                 let burn_task = self.evaluate_burnination();
                 let quotas = self.load_quotas(false);
@@ -1545,7 +1564,10 @@ impl App {
                         self.chat_plan = Some(plan);
                         self.error = None;
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
             }
             Message::ConfigureProviders => {
@@ -1860,7 +1882,10 @@ impl App {
                         });
                         self.chat_request = text_editor::Content::new();
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
                 return self.update(Message::ChatReview);
             }
@@ -1896,7 +1921,10 @@ impl App {
                             return self.update(Message::ChatPreview);
                         }
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
             }
             Message::ChatRecover => {
@@ -1925,6 +1953,7 @@ impl App {
                 }
             }
             Message::Poll => {
+                self.cached_live_burn = self.fresh_burn_direct(now_ms());
                 let availability = self.check_crew();
                 if self.routing_target.is_some() {
                     return availability;
@@ -2147,7 +2176,10 @@ impl App {
                         }
                         return self.evaluate_burnination();
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
             }
             Message::Finished(result) => {
@@ -2359,7 +2391,10 @@ impl App {
                         self.notice = Some(reason);
                         return iced::clipboard::write(fallback_command);
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
             }
             Message::VerifyAuth(id) => {
@@ -2394,7 +2429,10 @@ impl App {
                         self.notice = Some(format!("{}: {}", v.account_id, v.detail));
                         return self.load(false);
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
                 }
             }
             Message::Login(id) => match service::cli_binary() {
@@ -2626,7 +2664,13 @@ impl App {
             && self.setup.is_none()
             && self.fire.intensity(self.cached_live_burn.unwrap_or(0.0)) > 0.001
         {
-            return Some(Duration::from_millis(33));
+            return Some(Duration::from_millis(16));
+        }
+        if self.page == Page::Settings
+            && self.settings_tab == settings::SettingsTab::Appearance
+            && self.setup.is_none()
+        {
+            return Some(Duration::from_millis(16));
         }
         None
     }

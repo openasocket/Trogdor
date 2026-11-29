@@ -149,6 +149,7 @@ impl App {
             || self.args.demo
     }
     pub(super) fn crew_mode_toggle(&self) -> Element<'_, Message> {
+        let c = appearance::colors(self.theme);
         let crew = self.routing_mode() == RoutingMode::Crew;
         let mut toggle = toggler(crew)
             .label(if self.routing_target.is_some() {
@@ -160,7 +161,34 @@ impl App {
             })
             .size(22)
             .text_size(12)
-            .spacing(8);
+            .spacing(8)
+            .style(move |_, status| {
+                let is_toggled = matches!(
+                    status,
+                    toggler::Status::Active { is_toggled: true }
+                        | toggler::Status::Hovered { is_toggled: true }
+                        | toggler::Status::Disabled { is_toggled: true }
+                );
+                let disabled = matches!(status, toggler::Status::Disabled { .. });
+                toggler::Style {
+                    background: if is_toggled { c.accent } else { c.well }.into(),
+                    background_border_width: 1.0,
+                    background_border_color: if is_toggled { c.accent } else { c.line },
+                    foreground: if is_toggled {
+                        iced::Color::WHITE
+                    } else if disabled {
+                        c.muted
+                    } else {
+                        c.ink
+                    }
+                    .into(),
+                    foreground_border_width: 0.0,
+                    foreground_border_color: iced::Color::TRANSPARENT,
+                    text_color: Some(if disabled { c.muted } else { c.ink }),
+                    border_radius: Some(11.0.into()),
+                    padding_ratio: 0.14,
+                }
+            });
         if !self.routing_locked() && (crew || self.crew_availability.detected) {
             toggle = toggle.on_toggle(Message::UseCrewRouting);
         }

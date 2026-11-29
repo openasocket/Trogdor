@@ -1,13 +1,46 @@
-//! Photorealistic 3D volumetric raymarched WGSL fire renderer with premultiplied alpha,
-//! physical Retina resolution, and per-theme fire color calibration.
+//! Real-time 2D GPU Navier-Stokes + Vorticity Confinement + MacCormack + Planckian Blackbody
+//! hearth fire renderer (`wgpu` compute + premultiplied alpha fragment composite).
+use super::fluid::{FluidSim, SimConfig, StepInput};
 use iced::{Rectangle, mouse, wgpu, widget::shader};
 use trogdor::model::DesktopTheme;
+
+const FIXED_DT: f32 = 1.0 / 60.0;
+const WARMUP_STEPS: u32 = 56;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Flame {
     pub time: f32,
     pub intensity: f32,
     pub theme: DesktopTheme,
+    /// When true (Settings preview strip), fills the entire widget width instead of reserving
+    /// the left 50% KPI clear zone on wide Usage cards.
+    pub full_stage: bool,
+    /// When true (headless capture or reduced-motion static frame), runs a deterministic
+    /// fixed-dt warmup latched by `(time, intensity)` instead of continuous live stepping.
+    pub frozen: bool,
+}
+
+impl Flame {
+    pub fn hearth(time: f32, intensity: f32, theme: DesktopTheme, frozen: bool) -> Self {
+        Self {
+            time,
+            intensity,
+            theme,
+            full_stage: false,
+            frozen,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn preview(time: f32, intensity: f32, theme: DesktopTheme, frozen: bool) -> Self {
+        Self {
+            time,
+            intensity,
+            theme,
+            full_stage: true,
+            frozen,
+        }
+    }
 }
 
 #[repr(C)]
@@ -20,7 +53,7 @@ struct BurnUniform {
     theme_mode: f32,
     is_srgb: f32,
     scale_factor: f32,
-    _pad: f32,
+    full_stage: f32,
 }
 
 fn sanitize_intensity(v: f32) -> f32 {
@@ -33,7 +66,7 @@ fn sanitize_intensity(v: f32) -> f32 {
 
 fn sanitize_time(t: f32) -> f32 {
     if t.is_finite() {
-        t.rem_euclid(600.0)
+        t.rem_euclid(6000.0)
     } else {
         0.0
     }
@@ -76,7 +109,7 @@ impl Flame {
             theme_mode: theme_mode(self.theme),
             is_srgb: if is_srgb { 1.0 } else { 0.0 },
             scale_factor: scale,
-            _pad: 0.0,
+            full_stage: if self.full_stage { 1.0 } else { 0.0 },
         }
     }
 
@@ -98,17 +131,24 @@ impl<Message> shader::Program<Message> for Flame {
 }
 
 pub struct Pipeline {
-    pipeline: wgpu::RenderPipeline,
+    sim: FluidSim,
+    render_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    binds: [wgpu::BindGroup; 2],
     is_srgb: bool,
     draw_active: bool,
+    warmed: bool,
+    last_time: Option<f32>,
+    frozen_latch: Option<(u32, u32)>,
 }
 
 impl shader::Pipeline for Pipeline {
-    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let mut sim = FluidSim::new(device, SimConfig::HEARTH, "Trogdor Hearth FluidSim");
+        sim.clear(device, queue);
+
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Trogdor 3D volumetric flame"),
+            label: Some("Trogdor Planckian Hearth Fire"),
             source: wgpu::ShaderSource::Wgsl(include_str!("flame.wgsl").into()),
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -119,32 +159,63 @@ impl shader::Pipeline for Pipeline {
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
+        let views = sim.scalar_views();
+        let binds = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(views[i]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(sim.sampler()),
+                    },
+                ],
+            })
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Procedural 3D volumetric fire"),
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Planckian 2D Fluid Fire"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
@@ -169,11 +240,15 @@ impl shader::Pipeline for Pipeline {
             cache: None,
         });
         Self {
-            pipeline,
+            sim,
+            render_pipeline,
             uniform,
-            bind,
+            binds,
             is_srgb: format.is_srgb(),
             draw_active: false,
+            warmed: false,
+            last_time: None,
+            frozen_latch: None,
         }
     }
 }
@@ -183,24 +258,89 @@ impl shader::Primitive for Flame {
     fn prepare(
         &self,
         pipeline: &mut Pipeline,
-        _: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
         viewport: &shader::Viewport,
     ) {
         pipeline.draw_active = self.should_draw(*bounds);
         if !pipeline.draw_active {
+            if pipeline.warmed {
+                pipeline.sim.clear(device, queue);
+                pipeline.warmed = false;
+                pipeline.last_time = None;
+                pipeline.frozen_latch = None;
+            }
             return;
         }
+
         let u = self.uniform(*bounds, viewport.scale_factor(), pipeline.is_srgb);
+
+        if self.frozen {
+            // Deterministic headless-capture / reduced-motion pre-warm latched by (time, intensity).
+            let key = (u.time.to_bits(), u.intensity.to_bits());
+            if pipeline.frozen_latch != Some(key) {
+                pipeline.sim.clear(device, queue);
+                let start_t = (u.time - WARMUP_STEPS as f32 * FIXED_DT).max(0.0);
+                for k in 0..WARMUP_STEPS {
+                    let st = start_t + (k as f32 + 1.0) * FIXED_DT;
+                    pipeline
+                        .sim
+                        .step(device, queue, StepInput::hearth(FIXED_DT, st, u.intensity));
+                }
+                pipeline.frozen_latch = Some(key);
+                pipeline.warmed = true;
+                pipeline.last_time = Some(u.time);
+            }
+        } else {
+            pipeline.frozen_latch = None;
+            if !pipeline.warmed {
+                // First active live frame: pre-warm so flames appear fully developed immediately!
+                let start_t = (u.time - 36.0 * FIXED_DT).max(0.0);
+                for k in 0..36 {
+                    let st = start_t + (k as f32 + 1.0) * FIXED_DT;
+                    pipeline
+                        .sim
+                        .step(device, queue, StepInput::hearth(FIXED_DT, st, u.intensity));
+                }
+                pipeline.warmed = true;
+                pipeline.last_time = Some(u.time);
+            } else {
+                // Step only when simulation time actually advances (capped at 2 substeps — INV-FIRE-02).
+                let prev = pipeline.last_time.unwrap_or(u.time);
+                let raw_dt = if u.time >= prev {
+                    u.time - prev
+                } else {
+                    FIXED_DT
+                };
+                if raw_dt > 0.002 {
+                    let steps = if raw_dt > 0.25 {
+                        1
+                    } else {
+                        ((raw_dt / FIXED_DT).round() as u32).clamp(1, 2)
+                    };
+                    for k in 0..steps {
+                        let st = prev + (k as f32 + 1.0) * FIXED_DT;
+                        pipeline.sim.step(
+                            device,
+                            queue,
+                            StepInput::hearth(FIXED_DT, st, u.intensity),
+                        );
+                    }
+                    pipeline.last_time = Some(u.time);
+                }
+            }
+        }
+
         queue.write_buffer(&pipeline.uniform, 0, bytemuck::bytes_of(&u));
     }
+
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         if !pipeline.draw_active {
             return false;
         }
-        pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(0, &pipeline.bind, &[]);
+        pass.set_pipeline(&pipeline.render_pipeline);
+        pass.set_bind_group(0, &pipeline.binds[pipeline.sim.scalar_index()], &[]);
         pass.draw(0..3, 0..1);
         true
     }
@@ -213,11 +353,7 @@ mod tests {
     #[test]
     fn burn_uniform_layout_sanitization_and_zero_bounds_skip() {
         assert_eq!(std::mem::size_of::<BurnUniform>(), 32);
-        let hostile = Flame {
-            time: f32::INFINITY,
-            intensity: f32::NAN,
-            theme: DesktopTheme::Paper,
-        };
+        let hostile = Flame::hearth(f32::INFINITY, f32::NAN, DesktopTheme::Paper, false);
         let u = hostile.uniform(
             Rectangle::new(iced::Point::ORIGIN, iced::Size::new(0.0, -5.0)),
             f32::NAN,
@@ -230,16 +366,13 @@ mod tests {
         assert_eq!(u.theme_mode, 2.0);
         assert_eq!(u.is_srgb, 1.0);
         assert_eq!(u.scale_factor, 1.0);
+        assert_eq!(u.full_stage, 0.0);
         assert!(!hostile.should_draw(Rectangle::new(
             iced::Point::ORIGIN,
             iced::Size::new(100.0, 50.0),
         )));
 
-        let active = Flame {
-            time: 1205.5,
-            intensity: 1.5,
-            theme: DesktopTheme::Midnight,
-        };
+        let active = Flame::preview(6005.5, 1.5, DesktopTheme::Midnight, true);
         let u2 = active.uniform(
             Rectangle::new(iced::Point::ORIGIN, iced::Size::new(280.0, 114.0)),
             2.0,
@@ -251,6 +384,7 @@ mod tests {
         assert_eq!(u2.height, 228.0);
         assert_eq!(u2.theme_mode, 1.0);
         assert_eq!(u2.scale_factor, 2.0);
+        assert_eq!(u2.full_stage, 1.0);
         assert!(active.should_draw(Rectangle::new(
             iced::Point::ORIGIN,
             iced::Size::new(116.0, 52.0),

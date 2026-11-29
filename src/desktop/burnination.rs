@@ -3,6 +3,7 @@
 //! GPU-textured high-res hero Trogdor with dynamic firelight rim lighting,
 //! 22-token charring swarm widget, and editorial HUD overlay.
 use super::appearance::{Colors, primary, secondary};
+use super::fluid::{FluidSim, SimConfig, StepInput};
 use super::{Message, icon};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Point, Rectangle, Shadow, Size, Vector,
@@ -695,13 +696,18 @@ fn choreography(t: f32, w: f32, h: f32) -> Choreography {
 }
 
 // ============================================================================
-// Z=2+3: Single-Pass WGSL Volumetric Flamethrower + GPU-Textured Hero Trogdor
+// Z=2+3: Real 2D GPU Navier-Stokes Flamethrower + GPU-Textured Hero Trogdor
 // ============================================================================
+
+const SPLASH_FIXED_DT: f32 = 1.0 / 60.0;
+const SPLASH_MAX_WARMUP_STEPS: u32 = 84;
 
 #[derive(Debug, Clone, Copy)]
 struct BurninationShader {
     time: f32,
     theme: DesktopTheme,
+    generation: u64,
+    frozen: bool,
 }
 
 #[repr(C)]
@@ -741,6 +747,26 @@ fn theme_mode(theme: DesktopTheme) -> f32 {
     }
 }
 
+fn splash_step_input(t: f32, width: f32, height: f32) -> StepInput {
+    let ch = choreography(t, width, height);
+    let dir_x = -ch.aim_rad.cos();
+    // Screen +y is DOWN while fluid sim +y is UP: negate sin(aim_rad)!
+    let dir_y = -ch.aim_rad.sin();
+    let jet_speed = 365.0 * (0.45 + 0.55 * ch.jet_reach);
+    StepInput {
+        dt: SPLASH_FIXED_DT,
+        time: t,
+        intensity: ch.jet_power,
+        emitter_x: ch.snout_uv.0,
+        emitter_y: 1.0 - ch.snout_uv.1,
+        dir_x,
+        dir_y,
+        jet_speed,
+        jet_radius: 0.025,
+        shockwave: ch.shockwave,
+    }
+}
+
 impl<M> shader::Program<M> for BurninationShader {
     type State = ();
     type Primitive = Self;
@@ -750,15 +776,26 @@ impl<M> shader::Program<M> for BurninationShader {
 }
 
 struct ShaderPipeline {
+    sim: FluidSim,
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    binds: [wgpu::BindGroup; 2],
     is_srgb: bool,
     draw_active: bool,
+    last_gen: Option<u64>,
+    last_time: Option<f32>,
+    frozen_latch: Option<(u64, u32)>,
 }
 
 impl shader::Pipeline for ShaderPipeline {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let mut sim = FluidSim::new(
+            device,
+            SimConfig::FLAMETHROWER,
+            "Trogdor Burnination FluidSim",
+        );
+        sim.clear(device, queue);
+
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Trogdor Burnination Flamethrower + Hero"),
             source: wgpu::ShaderSource::Wgsl(include_str!("burnination.wgsl").into()),
@@ -842,25 +879,52 @@ impl shader::Pipeline for ShaderPipeline {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
+        let fluid_views = sim.scalar_views();
+        let binds = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(fluid_views[i]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(sim.sampler()),
+                    },
+                ],
+            })
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -868,7 +932,7 @@ impl shader::Pipeline for ShaderPipeline {
             push_constant_ranges: &[],
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Trogdor Burnination Volumetric Jet + Hero"),
+            label: Some("Trogdor Burnination Fluid Jet + Hero"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
@@ -893,11 +957,15 @@ impl shader::Pipeline for ShaderPipeline {
             cache: None,
         });
         Self {
+            sim,
             pipeline,
             uniform,
-            bind,
+            binds,
             is_srgb: format.is_srgb(),
             draw_active: false,
+            last_gen: None,
+            last_time: None,
+            frozen_latch: None,
         }
     }
 }
@@ -907,7 +975,7 @@ impl shader::Primitive for BurninationShader {
     fn prepare(
         &self,
         pipeline: &mut ShaderPipeline,
-        _: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
         viewport: &shader::Viewport,
@@ -921,6 +989,63 @@ impl shader::Primitive for BurninationShader {
         if !valid {
             return;
         }
+
+        // Reset fluid grid cleanly whenever a new splash generation starts (INV-FIRE-06).
+        if pipeline.last_gen != Some(self.generation) {
+            pipeline.sim.clear(device, queue);
+            pipeline.last_gen = Some(self.generation);
+            pipeline.last_time = None;
+            pipeline.frozen_latch = None;
+        }
+
+        if self.frozen {
+            // Deterministic headless-capture pre-warm stepping real sweeping choreography!
+            let key = (self.generation, self.time.to_bits());
+            if pipeline.frozen_latch != Some(key) {
+                pipeline.sim.clear(device, queue);
+                let start_t = (self.time - 1.35).max(0.45);
+                if self.time > start_t {
+                    let steps = (((self.time - start_t) / SPLASH_FIXED_DT).ceil() as u32)
+                        .clamp(1, SPLASH_MAX_WARMUP_STEPS);
+                    let dt_span = (self.time - start_t) / steps as f32;
+                    for k in 0..steps {
+                        let st = start_t + (k as f32 + 1.0) * dt_span;
+                        pipeline.sim.step(
+                            device,
+                            queue,
+                            splash_step_input(st, bounds.width, bounds.height),
+                        );
+                    }
+                }
+                pipeline.frozen_latch = Some(key);
+                pipeline.last_time = Some(self.time);
+            }
+        } else {
+            pipeline.frozen_latch = None;
+            let prev = pipeline.last_time.unwrap_or(self.time);
+            let raw_dt = (self.time - prev).max(0.0);
+            if pipeline.last_time.is_none() || raw_dt > 0.002 {
+                let steps = if raw_dt > 0.25 || pipeline.last_time.is_none() {
+                    1
+                } else {
+                    ((raw_dt / SPLASH_FIXED_DT).round() as u32).clamp(1, 2)
+                };
+                for k in 0..steps {
+                    let st = if steps == 1 {
+                        self.time
+                    } else {
+                        prev + (k as f32 + 1.0) * (raw_dt / steps as f32)
+                    };
+                    pipeline.sim.step(
+                        device,
+                        queue,
+                        splash_step_input(st, bounds.width, bounds.height),
+                    );
+                }
+                pipeline.last_time = Some(self.time);
+            }
+        }
+
         let ch = choreography(self.time, bounds.width, bounds.height);
         let scale = if viewport.scale_factor().is_finite() && viewport.scale_factor() > 0.0 {
             viewport.scale_factor().clamp(0.5, 8.0)
@@ -961,7 +1086,7 @@ impl shader::Primitive for BurninationShader {
             return false;
         }
         pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(0, &pipeline.bind, &[]);
+        pass.set_bind_group(0, &pipeline.binds[pipeline.sim.scalar_index()], &[]);
         pass.draw(0..3, 0..1);
         true
     }
@@ -1839,9 +1964,14 @@ pub fn overlay_view<'a>(
     let anim_stack = mouse_area(
         stack![
             Element::new(TokenSwarmWidget { time: t, theme }),
-            shader(BurninationShader { time: t, theme })
-                .width(Fill)
-                .height(Fill),
+            shader(BurninationShader {
+                time: t,
+                theme,
+                generation: splash.generation,
+                frozen: matches!(splash.mode, Mode::CaptureFrozen(_)),
+            })
+            .width(Fill)
+            .height(Fill),
         ]
         .width(Fill)
         .height(Fill),

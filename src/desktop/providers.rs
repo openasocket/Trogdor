@@ -50,19 +50,25 @@ impl App {
         let mut body = column![
             row![
                 column![
-                    text("Providers").size(22),
-                    text("Usage, velocity and quota coverage · select a provider")
+                    text("Providers")
+                        .size(21)
+                        .font(appearance::font_semibold()),
+                    text("Usage, velocity and quota coverage · select any provider to inspect accounts")
                         .size(12)
                         .color(c.muted)
                 ]
-                .spacing(4)
+                .spacing(3)
                 .width(Fill),
-                button(if self.inventory_polling {
-                    "Reading…"
-                } else {
-                    "Refresh"
-                })
-                .padding(10)
+                button(
+                    text(if self.inventory_polling {
+                        "Reading…"
+                    } else {
+                        "Refresh"
+                    })
+                    .size(13)
+                    .font(appearance::font_semibold())
+                )
+                .padding([9, 14])
                 .style(secondary)
                 .on_press_maybe((!self.inventory_polling).then_some(Message::Refresh))
             ]
@@ -71,7 +77,7 @@ impl App {
         .spacing(12)
         .height(Fill);
         for chunk in ids[range.clone()].chunks(3) {
-            let mut line = row![].spacing(12).height(158);
+            let mut line = row![].spacing(12).height(166);
             for id in chunk {
                 let pc = provider_colors(id, c);
                 let accounts: Vec<_> = all
@@ -80,45 +86,52 @@ impl App {
                     .filter(|a| a.provider() == *id)
                     .collect();
                 let sources = self.provider_sources(id);
-                let mut card = column![
-                    text(provider_name(id).to_owned()).size(19).color(pc.accent),
-                    text(format!(
-                        "{} account{} · {}",
+                let count_pill = appearance::pill(
+                    format!(
+                        "{} {}",
                         accounts.len(),
-                        if accounts.len() == 1 { "" } else { "s" },
-                        if id == "openrouter" {
-                            "spend history"
+                        if accounts.len() == 1 {
+                            "account"
                         } else {
-                            "7-day burn"
+                            "accounts"
                         }
-                    ))
-                    .size(12)
-                    .color(pc.muted)
+                    ),
+                    pc.accent,
+                    appearance::mix(pc.surface, pc.accent, 0.14),
+                    appearance::mix(pc.border_subtle, pc.accent, 0.42),
+                );
+                let mut card = column![
+                    row![
+                        text(appearance::compact(provider_name(id), 24))
+                            .size(17)
+                            .font(appearance::font_semibold())
+                            .color(pc.accent)
+                            .width(Fill),
+                        count_pill,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 ]
-                .spacing(4);
+                .spacing(5);
                 if id == "openrouter" {
                     card = card
                         .push(
-                            text(format!("{} credit", dollars(self.openrouter.balance()))).size(14),
+                            row![
+                                text(format!("{} credit", dollars(self.openrouter.balance())))
+                                    .size(13)
+                                    .font(iced::Font::MONOSPACE)
+                                    .width(Fill),
+                                text(if self.openrouter.configured {
+                                    format!("{} models", self.openrouter.models.len())
+                                } else {
+                                    "Not linked".into()
+                                })
+                                .size(11)
+                                .color(pc.muted),
+                            ]
+                            .align_y(Alignment::Center),
                         )
-                        .push(self.provider_cloud_chart(16., pc))
-                        .push(
-                            text(if self.openrouter.configured {
-                                format!(
-                                    "{} models · {}",
-                                    self.openrouter.models.len(),
-                                    if self.openrouter.fresh(now_ms()) {
-                                        "current"
-                                    } else {
-                                        "refresh needed"
-                                    }
-                                )
-                            } else {
-                                "Credential not connected".into()
-                            })
-                            .size(11)
-                            .color(pc.muted),
-                        );
+                        .push(self.provider_cloud_chart(16., pc));
                 } else {
                     // Do not add overlapping imported and original histories together.
                     let source = sources
@@ -126,30 +139,39 @@ impl App {
                         .find(|(_, _, p)| p.metrics.last_activity.is_some())
                         .or(sources.first());
                     card = card.push(
-                        text(source.map_or("Usage not reported".into(), |(name, s, p)| {
-                            if p.metrics.last_activity.is_none() {
-                                format!("{name} · no usage observed")
-                            } else {
-                                format!(
-                                    "{name} · {} / 24h · {} /min{}",
-                                    amount(p.metrics.tokens_24h),
-                                    rate(p.metrics.velocity),
-                                    if s.fresh(now_ms()) && p.metrics.fresh(now_ms()) {
-                                        ""
-                                    } else {
-                                        " · stale"
-                                    }
-                                )
-                            }
-                        }))
-                        .size(12),
+                        row![
+                            text(source.map_or("No usage observed".into(), |(name, _, p)| {
+                                if p.metrics.last_activity.is_none() {
+                                    format!("{name} · idle")
+                                } else {
+                                    format!("{} / 24h", amount(p.metrics.tokens_24h))
+                                }
+                            }))
+                            .size(13)
+                            .font(iced::Font::MONOSPACE)
+                            .width(Fill),
+                            text(source.map_or("—".into(), |(_, s, p)| {
+                                if p.metrics.last_activity.is_some()
+                                    && s.fresh(now_ms())
+                                    && p.metrics.fresh(now_ms())
+                                {
+                                    format!("{} /min", rate(p.metrics.velocity))
+                                } else {
+                                    "—".into()
+                                }
+                            }))
+                            .size(12)
+                            .font(appearance::font_mono_bold())
+                            .color(pc.accent),
+                        ]
+                        .align_y(Alignment::Center),
                     );
                     if let Some((_, _, p)) = source {
                         card = card.push(bars(&p.metrics.daily_burn, 16., pc, "days"));
                     } else {
                         card = card.push(Space::new().height(16));
                     }
-                    card = card.push(text(coverage(&accounts, now_ms())).size(11).color(pc.muted));
+                    card = card.push(text(coverage(&accounts, now_ms())).size(10).color(pc.muted));
                 }
                 let limits: Vec<_> = accounts
                     .iter()
@@ -159,31 +181,65 @@ impl App {
                     })
                     .flat_map(|a| a.limits.iter().filter(|l| !l.local_budget))
                     .collect();
-                let peak = limits.iter().map(|l| l.used_pct).reduce(f64::max);
-                card = card.push(
-                    text(if id == "openrouter" {
-                        "Account credits spent".into()
-                    } else {
-                        peak.map_or("Peak window · unavailable".into(), |p| {
-                            format!("Peak reported window · {p:.0}% used")
-                        })
-                    })
-                    .size(11)
-                    .color(pc.muted),
-                );
-                card = card.push(if id == "openrouter" {
-                    self.account_gauge(Account::Cloud, pc)
-                } else {
-                    accounts::capacity_bar(
-                        peak,
-                        !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms())),
-                        12.,
+                let peak = accounts::peak_used_pct(&limits);
+                let fresh = !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms()));
+                if id == "openrouter" {
+                    let pct = accounts::capacity_percent(
+                        self.openrouter.total_usage,
+                        self.openrouter.total_credits,
+                    );
+                    let or_fresh = self.openrouter.credits_at > 0
+                        && now_ms().saturating_sub(self.openrouter.credits_at) < 120_000;
+                    let fill_col = pct.map_or(pc.muted, |p| {
+                        if or_fresh {
+                            appearance::semantic_quota_color(p as f32, pc.accent, pc)
+                        } else {
+                            pc.muted
+                        }
+                    });
+                    card = card.push(appearance::quota_gauge(
+                        "Account credits spent",
+                        pct.map_or("Not reported".into(), |p| format!("{p:.0}%")),
+                        pct.map(|p| (p / 100.0) as f32),
+                        if or_fresh { fill_col } else { pc.muted },
+                        fill_col,
                         pc,
-                    )
-                });
+                    ));
+                } else {
+                    let fill_col = peak.map_or(pc.muted, |p| {
+                        if fresh {
+                            appearance::semantic_quota_color(p as f32, pc.accent, pc)
+                        } else {
+                            pc.muted
+                        }
+                    });
+                    card = card.push(appearance::quota_gauge(
+                        "Peak window",
+                        peak.map_or("Unavailable".into(), |p| format!("{p:.0}% used")),
+                        peak.map(|p| (p / 100.0) as f32),
+                        if fresh { fill_col } else { pc.muted },
+                        fill_col,
+                        pc,
+                    ));
+                }
+                let inner = row![
+                    iced::widget::container(Space::new().width(3).height(Fill)).style(move |_| {
+                        iced::widget::container::Style {
+                            background: Some(pc.accent.into()),
+                            ..Default::default()
+                        }
+                    }),
+                    iced::widget::container(card)
+                        .padding([12, 13])
+                        .width(Fill)
+                        .height(Fill),
+                ]
+                .width(Fill)
+                .height(Fill);
                 line = line.push(
-                    button(card)
-                        .padding(10)
+                    button(inner)
+                        .padding(0)
+                        .clip(true)
                         .width(Length::FillPortion(1))
                         .height(Fill)
                         .style(move |_, s| provider_button(pc, s))
@@ -195,15 +251,62 @@ impl App {
             }
             body = body.push(line);
         }
-        body.push(Space::new().height(Fill))
-            .push(super::views::pager_for_monitor(
+        if ids.len() <= 2 && !self.args.demo && self.routing_mode() == RoutingMode::Standalone {
+            let mut chips = row![].spacing(8);
+            for pid in [
+                "claude",
+                "codex",
+                "antigravity",
+                "gemini",
+                "grok",
+                "copilot",
+            ] {
+                if !ids.iter().any(|x| x == pid) {
+                    let pc = provider_colors(pid, c);
+                    chips = chips.push(appearance::status_pill(provider_name(pid), pc.accent, c));
+                }
+            }
+            body = body.push(appearance::sub_card(
+                column![
+                    row![
+                        column![
+                            text("Supported local & cloud providers")
+                                .size(14)
+                                .font(appearance::font_semibold()),
+                            text("Connect CLI profiles or import Crew metadata to monitor usage, burn velocity, and quota windows.")
+                                .size(11)
+                                .color(c.muted),
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        button(
+                            text("Setup / import")
+                                .size(12)
+                                .font(appearance::font_semibold())
+                        )
+                        .padding([8, 14])
+                        .style(appearance::primary)
+                        .on_press_maybe((!self.busy).then_some(Message::OpenSetup)),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    chips,
+                ]
+                .spacing(10),
+                c,
+            ));
+        }
+        body = body.push(Space::new().height(Fill));
+        if ids.len() > PER_PAGE {
+            body = body.push(super::views::pager_for_monitor(
                 range.start / PER_PAGE,
                 ids.len(),
                 PER_PAGE,
                 Message::ProvidersPage,
                 c,
-            ))
-            .into()
+            ));
+        }
+        body.into()
     }
     fn provider_detail<'a>(&'a self, id: &'a str, c: Colors) -> Element<'a, Message> {
         let c = provider_colors(id, c);

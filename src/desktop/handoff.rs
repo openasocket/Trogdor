@@ -611,7 +611,7 @@ impl App {
                 background: Some(c.raised.into()),
                 border: Border {
                     width: 1.,
-                    color: c.line,
+                    color: c.border_subtle,
                     radius: 8.into(),
                 },
                 ..Default::default()
@@ -674,27 +674,41 @@ impl App {
                         .color(c.muted),
                 );
 
-                let card_body = column![
-                    top_row,
-                    hint(
-                        compact(&sess.title, 46),
-                        &sess.title,
-                        Colors { ink: c.muted, ..c },
-                    ),
+                let card_body = row![
+                    container(Space::new().width(3).height(Fill)).style(move |_| {
+                        container::Style {
+                            background: Some(pc.accent.into()),
+                            ..Default::default()
+                        }
+                    }),
+                    container(
+                        column![
+                            top_row,
+                            hint(
+                                compact(&sess.title, 46),
+                                &sess.title,
+                                Colors { ink: c.muted, ..c },
+                            ),
+                        ]
+                        .spacing(5),
+                    )
+                    .padding([9, 11])
+                    .width(Fill),
                 ]
-                .spacing(5);
+                .width(Fill);
 
                 let card_bg = if selected {
                     selected_card_bg(self.theme, pc.accent)
                 } else {
                     c.raised
                 };
-                let card_border = if selected { pc.accent } else { c.line };
+                let card_border = if selected { pc.accent } else { c.border_subtle };
                 let border_w = if selected { 1.5 } else { 1.0 };
 
                 session_list = session_list.push(
                     button(card_body)
-                        .padding([9, 11])
+                        .padding(0)
+                        .clip(true)
                         .width(Fill)
                         .style(move |_, status| button::Style {
                             background: Some(
@@ -708,7 +722,7 @@ impl App {
                             border: Border {
                                 width: border_w,
                                 color: card_border,
-                                radius: 8.into(),
+                                radius: 9.into(),
                             },
                             ..Default::default()
                         })
@@ -850,7 +864,7 @@ impl App {
                 background: Some(c.raised.into()),
                 border: Border {
                     width: 1.,
-                    color: c.line,
+                    color: c.border_subtle,
                     radius: 8.into(),
                 },
                 ..Default::default()
@@ -907,7 +921,7 @@ impl App {
                 background: Some(c.raised.into()),
                 border: Border {
                     width: 1.,
-                    color: c.line,
+                    color: c.border_subtle,
                     radius: 8.into(),
                 },
                 ..Default::default()
@@ -930,7 +944,7 @@ impl App {
                 .handoff_preview
                 .as_ref()
                 .filter(|ctx| preview_matches(ctx, sess));
-            let (ctx_headline, ctx_layers_line) = match matching_preview {
+            let (ctx_headline, ctx_chips) = match matching_preview {
                 Some(ctx) => {
                     let headline = format!(
                         "Full context · {} {} · {}",
@@ -974,20 +988,18 @@ impl App {
                             }
                         ));
                     }
-                    let layers_str = if layers.is_empty() {
-                        "Includes: full conversation history".to_string()
-                    } else {
-                        format!("Includes: {}", layers.join(" · "))
-                    };
-                    (headline, layers_str)
+                    if layers.is_empty() {
+                        layers.push("Full history".to_string());
+                    }
+                    (headline, layers)
                 }
                 None => (
                     format!(
-                        "Harvesting {} operating context ({})…",
+                        "Harvesting {} context ({})…",
                         sess.harness.display_name(),
                         format_kb(sess.file_bytes as usize)
                     ),
-                    "Reading git state, project rules, checkpoint & history…".to_string(),
+                    vec!["Scanning git, rules & history…".to_string()],
                 ),
             };
             let effective_ws = matching_preview
@@ -1009,36 +1021,46 @@ impl App {
                 ),
             };
 
+            let mut chip_row = row![].spacing(6).align_y(Alignment::Center);
+            for chip in ctx_chips.iter().take(5) {
+                chip_row = chip_row.push(appearance::pill(
+                    chip,
+                    c.accent,
+                    appearance::mix(c.surface, c.accent, 0.14),
+                    appearance::mix(c.border_subtle, c.accent, 0.42),
+                ));
+            }
+
             let mut ctx_card_col = column![
                 row![
                     text(ctx_headline)
                         .size(12)
-                        .font(Font::MONOSPACE)
+                        .font(appearance::font_mono_bold())
                         .color(c.ink)
                         .width(Fill),
-                    button(if self.handoff_preview_expanded {
-                        "Hide preview ▾"
-                    } else {
-                        "Preview ▸"
-                    })
-                    .padding([2, 6])
-                    .style(button::text)
+                    button(
+                        text(if self.handoff_preview_expanded {
+                            "Hide preview ▾"
+                        } else {
+                            "Preview ▸"
+                        })
+                        .size(12)
+                        .font(appearance::font_semibold())
+                    )
+                    .padding([3, 8])
+                    .style(secondary)
                     .on_press(Message::ToggleHandoffPreview),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
+                chip_row,
                 hint(
-                    compact(&ctx_layers_line, 62),
-                    ctx_layers_line,
-                    Colors { ink: c.accent, ..c },
-                ),
-                hint(
-                    compact(&cross_note, 62),
+                    compact(&cross_note, 64),
                     ws_full,
                     Colors { ink: c.muted, ..c }
                 ),
             ]
-            .spacing(4);
+            .spacing(6);
 
             if self.handoff_preview_expanded {
                 let preview_text = matching_preview
@@ -1052,12 +1074,15 @@ impl App {
                     .height(Fill),
                 );
             } else {
-                // Show the latest user goal right inside the card so the right panel feels grounded.
-                ctx_card_col = ctx_card_col.push(
-                    text(format!("Latest: {}", compact(&sess.title, 58)))
-                        .size(11)
-                        .color(c.muted),
-                );
+                // Ground the collapsed card with a recessed well showing the latest user goal.
+                ctx_card_col = ctx_card_col.push(appearance::well_box(
+                    column![
+                        appearance::kicker("Latest goal", c),
+                        text(compact(&sess.title, 96)).size(12).color(c.ink),
+                    ]
+                    .spacing(3),
+                    c,
+                ));
             }
 
             let ctx_card = container(ctx_card_col)

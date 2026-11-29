@@ -144,19 +144,28 @@ pub(super) fn model_count(o: &openrouter::Overview) -> String {
     }
 }
 pub(super) fn stat<'a>(label: &str, value: String, c: Colors) -> Element<'a, Message> {
-    column![
-        text(label.to_string()).size(11).color(c.muted),
-        text(value).size(20)
-    ]
-    .spacing(4)
-    .width(Fill)
+    appearance::sub_card(
+        column![
+            appearance::kicker(label, c),
+            text(value).size(20).font(appearance::font_mono_bold()),
+        ]
+        .spacing(3)
+        .width(Fill),
+        c,
+    )
+    .width(Length::FillPortion(1))
     .into()
 }
 pub(super) fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a, Message> {
-    let peak = values.iter().copied().fold(0.001, f64::max);
+    let peak = values
+        .iter()
+        .copied()
+        .map(trogdor::analytics::finite_non_neg)
+        .fold(0.001_f64, f64::max);
     let mut chart = row![].spacing(8).height(height);
-    for (i, value) in values.iter().copied().enumerate() {
-        let h = (f64::from(height) * value / peak).max(1.) as f32;
+    for (i, raw) in values.iter().copied().enumerate() {
+        let value = trogdor::analytics::finite_non_neg(raw);
+        let h = ((value / peak).clamp(0.0, 1.0) * f64::from(height)).max(1.0) as f32;
         let bar = container(Space::new().height(h))
             .width(Fill)
             .style(move |_| container::Style {
@@ -173,6 +182,24 @@ pub(super) fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a
     }
     chart.into()
 }
+/// Peak valid utilization percentage across quota windows.
+/// Returns `None` if no limits exist or if any window reports a non-finite or out-of-range value
+/// so corrupted telemetry can never masquerade as safe capacity.
+pub(super) fn peak_used_pct(limits: &[&trogdor::usage::Limit]) -> Option<f64> {
+    if limits.is_empty() {
+        return None;
+    }
+    let mut peak = 0.0_f64;
+    for limit in limits {
+        if !limit.used_pct.is_finite() || !(0.0..=100.0).contains(&limit.used_pct) {
+            return None;
+        }
+        if limit.used_pct > peak {
+            peak = limit.used_pct;
+        }
+    }
+    Some(peak)
+}
 /// A capacity share is not a time series. Missing values never become a zero-use graph.
 pub(super) fn capacity_percent(used: Option<f64>, total: Option<f64>) -> Option<f64> {
     let (used, total) = (used?, total?);
@@ -185,40 +212,50 @@ pub(super) fn capacity_bar<'a>(
     height: f32,
     c: Colors,
 ) -> Element<'a, Message> {
+    let h = height.clamp(5.0, 10.0);
+    let r = (h * 0.5).min(4.0);
     match used.filter(|n| n.is_finite() && (0.0..=100.).contains(n)) {
-        Some(value) => progress_bar(0.0..=100., value as f32)
-            .girth(height)
-            .style(move |_| progress_bar::Style {
-                background: c.line.into(),
-                bar: if fresh { c.accent } else { c.muted }.into(),
-                border: iced::Border {
-                    radius: 4.into(),
-                    ..Default::default()
-                },
-            })
-            .into(),
-        None => container(
-            text(if fresh {
-                "No finite percentage"
+        Some(value) => {
+            let fill = if fresh {
+                appearance::semantic_quota_color(value as f32, c.accent, c)
             } else {
-                "Not reported"
-            })
-            .size(11)
-            .color(c.muted),
-        )
-        .center_x(Fill)
-        .center_y(height)
-        .height(height)
-        .style(move |_| container::Style {
-            background: Some(c.raised.into()),
-            border: iced::Border {
-                width: 1.,
-                color: c.line,
-                radius: 4.into(),
-            },
-            ..Default::default()
-        })
-        .into(),
+                c.muted
+            };
+            progress_bar(0.0..=100., value as f32)
+                .girth(h)
+                .style(move |_| progress_bar::Style {
+                    background: c.well.into(),
+                    bar: fill.into(),
+                    border: iced::Border {
+                        radius: r.into(),
+                        ..Default::default()
+                    },
+                })
+                .into()
+        }
+        None => {
+            // Dashed neutral track when quota is unavailable/uncapped — zero text clipping!
+            let mut dashes = row![].spacing(4).width(Fill).height(h);
+            for _ in 0..8 {
+                dashes = dashes.push(
+                    container(Space::new().width(Fill).height(2))
+                        .width(Fill)
+                        .style(move |_| container::Style {
+                            background: Some(c.border_subtle.into()),
+                            border: iced::Border {
+                                radius: 1.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+            container(dashes)
+                .width(Fill)
+                .height(h)
+                .align_y(Alignment::Center)
+                .into()
+        }
     }
 }
 fn capacity_card<'a>(
@@ -244,6 +281,7 @@ fn capacity_card_with_badge<'a>(
     fresh: bool,
     c: Colors,
 ) -> Element<'a, Message> {
+    let used = used.filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
     let badge_text = badge.unwrap_or(if used.is_none() && fresh {
         "No percentage"
     } else if used.is_none() {
@@ -255,7 +293,7 @@ fn capacity_card_with_badge<'a>(
     });
     container(
         column![
-            text(title.to_owned()).size(14),
+            text(compact(title, 44)).size(14),
             row![
                 text(value).size(24).width(Fill),
                 text(badge_text).size(11).color(c.muted)
@@ -317,28 +355,35 @@ fn quota_cards<'a>(a: &crew::Account, c: Colors) -> Element<'a, Message> {
             let (used, value, badge, legend, footer, fresh) = match limit {
                 Some(l) => {
                     let fresh = l.fresh(now);
+                    let valid_pct = l
+                        .used_pct
+                        .is_finite()
+                        .then_some(l.used_pct)
+                        .filter(|v| (0.0..=100.0).contains(v));
                     let standby = !fresh && !l.unconfirmed && a.quota_status == "standby_daily";
                     (
-                        Some(l.used_pct),
-                        if fresh || standby {
-                            format!("{:.1}% remaining", 100. - l.used_pct)
-                        } else {
-                            "Refresh needed".into()
+                        valid_pct,
+                        match valid_pct {
+                            Some(v) if fresh || standby => format!("{:.1}% remaining", 100. - v),
+                            Some(_) => "Refresh needed".into(),
+                            None => "Not available".into(),
                         },
                         standby.then_some("Standby · daily"),
-                        format!(
-                            "{:.1}% used{}",
-                            l.used_pct,
-                            if l.local_budget {
-                                " · your local budget"
-                            } else if fresh {
-                                " · filled portion"
-                            } else if standby {
-                                " · daily standby check (refresh before routing)"
-                            } else {
-                                " · last report, not verified capacity"
-                            }
-                        ),
+                        match valid_pct {
+                            Some(v) => format!(
+                                "{v:.1}% used{}",
+                                if l.local_budget {
+                                    " · your local budget"
+                                } else if fresh {
+                                    " · filled portion"
+                                } else if standby {
+                                    " · daily standby check (refresh before routing)"
+                                } else {
+                                    " · last report, not verified capacity"
+                                }
+                            ),
+                            None => "No valid percentage reported".into(),
+                        },
                         format!(
                             "{} · observed {}",
                             reset(l.reset_at, now),
@@ -630,7 +675,7 @@ impl App {
             Account::Local(_, a) => {
                 let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
                 (
-                    limits.iter().map(|l| l.used_pct).reduce(f64::max),
+                    peak_used_pct(&limits),
                     !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms())),
                 )
             }
@@ -734,26 +779,41 @@ impl App {
         if let Some(a) = selected {
             let c = provider_colors(&a.provider(), c);
             let title = row![
+                container(Space::new().width(3).height(34)).style(move |_| container::Style {
+                    background: Some(c.accent.into()),
+                    border: iced::Border {
+                        radius: 2.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
                 column![
-                    hint(compact(&a.label(), 64), a.label(), c),
+                    text(compact(&a.label(), 64))
+                        .size(18)
+                        .font(appearance::font_semibold()),
                     text(format!("{} · {}", provider_name(&a.provider()), a.owner()))
                         .size(11)
-                        .color(c.muted)
+                        .font(appearance::font_semibold())
+                        .color(c.accent)
                 ]
-                .spacing(4)
+                .spacing(2)
                 .width(Fill),
-                button("Remove")
-                    .padding(10)
+                button(text("Remove").size(12))
+                    .padding([8, 12])
                     .style(secondary)
                     .on_press_maybe((!self.busy).then(|| Message::RemoveAccount(a.key()))),
-                button("Collapse account")
-                    .padding(10)
-                    .style(secondary)
-                    .on_press(Message::CloseInspector)
+                button(
+                    text("← All accounts")
+                        .size(12)
+                        .font(appearance::font_semibold())
+                )
+                .padding([8, 12])
+                .style(secondary)
+                .on_press(Message::CloseInspector)
             ]
             .align_y(Alignment::Center)
-            .spacing(12);
-            let mut tabs = row![].spacing(6);
+            .spacing(10);
+            let mut tab_items = row![].spacing(3);
             let choices = if matches!(a, Account::Cloud) {
                 [
                     (Detail::Models, "Balance & models"),
@@ -771,19 +831,18 @@ impl App {
             };
             for (detail, label) in choices {
                 let active = detail == self.account_tab;
-                tabs = tabs.push(
-                    button(label)
-                        .padding([10, 14])
-                        .style(move |t, s| {
-                            if active {
-                                primary(t, s)
-                            } else {
-                                secondary(t, s)
-                            }
-                        })
-                        .on_press(Message::AccountTab(detail)),
+                tab_items = tab_items.push(
+                    button(text(label).size(12).font(if active {
+                        appearance::font_semibold()
+                    } else {
+                        iced::Font::DEFAULT
+                    }))
+                    .padding([7, 12])
+                    .style(appearance::segment_button(active))
+                    .on_press(Message::AccountTab(detail)),
                 );
             }
+            let tabs = appearance::segmented_track(tab_items, c);
             if self.removal.as_deref() == Some(&a.key()) {
                 let effect = if matches!(a, Account::Local(false, _)) {
                     "Remove this account from Trogdor routing? Running sessions keep their profile. Credentials and history are kept for restoration."
@@ -859,6 +918,39 @@ impl App {
             }
             grid = grid.push(line);
         }
+        if !paged
+            && rows.len() <= 2
+            && self.account_filter.trim().is_empty()
+            && !self.args.demo
+            && self.routing_mode() == RoutingMode::Standalone
+        {
+            let connect_strip = appearance::sub_card(
+                row![
+                    column![
+                        text("Connect more accounts for automatic failover")
+                            .size(13)
+                            .font(appearance::font_semibold()),
+                        text("Add isolated Claude, Codex, Antigravity, or Grok profiles — or import discovered Crew metadata.")
+                            .size(11)
+                            .color(c.muted),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    button(
+                        text("Setup / import")
+                            .size(12)
+                            .font(appearance::font_semibold())
+                    )
+                    .padding([8, 14])
+                    .style(primary)
+                    .on_press_maybe((!self.busy).then_some(Message::OpenSetup)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                c,
+            );
+            grid = grid.push(connect_strip);
+        }
         grid = grid.push(Space::new().height(Fill));
         if paged {
             grid = grid.push(super::views::pager_for_monitor(
@@ -872,14 +964,46 @@ impl App {
         grid.into()
     }
     fn account_tile<'a>(&'a self, a: Account<'a>, c: Colors) -> Element<'a, Message> {
-        let c = provider_colors(&a.provider(), c);
+        let pc = provider_colors(&a.provider(), c);
+        let (badge_label, badge_color) = match a {
+            Account::Local(_, acc) => {
+                let limits: Vec<_> = acc.limits.iter().filter(|l| !l.local_budget).collect();
+                let peak = peak_used_pct(&limits);
+                let current = !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms()));
+                match (peak, current) {
+                    (Some(p), true) if p >= 90.0 => (format!("{p:.0}% limit"), c.negative),
+                    (Some(p), true) if p >= 70.0 => (format!("{p:.0}% used"), c.warning),
+                    (Some(p), true) => (format!("{p:.0}%"), c.positive),
+                    (Some(_), false) => ("Stale".into(), c.warning),
+                    (None, _) => ("Unconfirmed".into(), c.muted),
+                }
+            }
+            Account::Cloud => {
+                if self.openrouter.fresh(now_ms()) {
+                    ("Connected".into(), c.positive)
+                } else if self.openrouter.configured {
+                    ("Refresh".into(), c.warning)
+                } else {
+                    ("Not linked".into(), c.muted)
+                }
+            }
+        };
         let mut content = column![
-            text(compact(&a.label(), 30)).size(17),
+            row![
+                text(compact(&a.label(), 26))
+                    .size(15)
+                    .font(appearance::font_semibold())
+                    .width(Fill),
+                appearance::status_pill(badge_label, badge_color, pc),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             text(format!("{} · {}", provider_name(&a.provider()), a.owner()))
                 .size(11)
-                .color(c.accent)
+                .font(appearance::font_semibold())
+                .color(pc.accent)
         ]
-        .spacing(5);
+        .spacing(4);
         match a {
             Account::Local(owner, a) => {
                 let fresh = if owner {
@@ -894,11 +1018,12 @@ impl App {
                 content = content
                     .push(row![
                         text(if observed {
-                            format!("{} tokens / 24h", amount(a.metrics.tokens_24h))
+                            format!("{} / 24h", amount(a.metrics.tokens_24h))
                         } else {
-                            "Usage not reported".into()
+                            "No 24h usage".into()
                         })
                         .size(13)
+                        .font(iced::Font::MONOSPACE)
                         .width(Fill),
                         text(if observed && fresh {
                             format!("{} /min", rate(a.metrics.velocity))
@@ -906,66 +1031,108 @@ impl App {
                             "—".into()
                         })
                         .size(12)
-                        .color(c.accent)
+                        .font(appearance::font_mono_bold())
+                        .color(pc.accent)
                     ])
-                    .push(bars(&a.metrics.daily_burn, 16., c, "days"));
+                    .push(bars(&a.metrics.daily_burn, 16., pc, "days"));
                 let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
-                let peak = limits.iter().map(|l| l.used_pct).reduce(f64::max);
+                let peak = peak_used_pct(&limits);
                 let current = !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms()));
-                content = content
-                    .push(capacity_bar(peak, current, 12., c))
-                    .push(text(quota_summary(a, now_ms())).size(10).color(c.muted));
+                let val_text = peak.map_or("Not reported".into(), |p| format!("{p:.0}% peak"));
+                let fill_col = peak.map_or(pc.muted, |p| {
+                    if current {
+                        appearance::semantic_quota_color(p as f32, pc.accent, pc)
+                    } else {
+                        pc.muted
+                    }
+                });
+                content = content.push(appearance::quota_gauge(
+                    if current {
+                        "Quota · current"
+                    } else if peak.is_some() {
+                        "Quota · last known"
+                    } else {
+                        "Provider quota"
+                    },
+                    val_text,
+                    peak.map(|p| (p / 100.0) as f32),
+                    if current { fill_col } else { pc.muted },
+                    fill_col,
+                    pc,
+                ));
             }
             Account::Cloud => {
                 content = content.push(row![
                     text(format!("{} credit", dollars(self.openrouter.balance())))
                         .size(13)
+                        .font(iced::Font::MONOSPACE)
                         .width(Fill),
-                    text(model_count(&self.openrouter)).size(12).color(c.accent)
+                    text(model_count(&self.openrouter))
+                        .size(12)
+                        .font(appearance::font_semibold())
+                        .color(pc.accent)
                 ]);
                 if let Some((_, values)) = self.cloud_burn() {
-                    content = content.push(usd_bars(&values, 16., c));
+                    content = content.push(usd_bars(&values, 16., pc));
                 } else {
                     content = content.push(
                         container(
                             text("Recorded model burn not yet available")
                                 .size(10)
-                                .color(c.muted),
+                                .color(pc.muted),
                         )
                         .height(16)
                         .center_y(16),
                     );
                 }
-                content = content.push(capacity_bar(
-                    capacity_percent(self.openrouter.total_usage, self.openrouter.total_credits),
-                    self.openrouter.credits_at > 0
-                        && now_ms() - self.openrouter.credits_at < 120_000,
-                    12.,
-                    c,
-                ));
-                content = content.push(
-                    text(if self.openrouter_polling {
-                        "Reading OpenRouter…".into()
-                    } else if self.openrouter.fresh(now_ms()) {
-                        format!(
-                            "Key spend · updated {}",
-                            age(self.openrouter.observed_at, now_ms())
-                        )
-                    } else if self.openrouter.configured {
-                        "Configured · needs attention".into()
+                let pct =
+                    capacity_percent(self.openrouter.total_usage, self.openrouter.total_credits);
+                let fresh = self.openrouter.credits_at > 0
+                    && now_ms().saturating_sub(self.openrouter.credits_at) < 120_000;
+                let fill_col = pct.map_or(pc.muted, |p| {
+                    if fresh {
+                        appearance::semantic_quota_color(p as f32, pc.accent, pc)
                     } else {
-                        "Connect through Crew or OPENROUTER_API_KEY".into()
-                    })
-                    .size(10)
-                    .color(c.muted),
-                );
+                        pc.muted
+                    }
+                });
+                let sub = if self.openrouter_polling {
+                    "Reading OpenRouter…"
+                } else if self.openrouter.fresh(now_ms()) {
+                    "Key spend · current"
+                } else if self.openrouter.configured {
+                    "Configured · needs refresh"
+                } else {
+                    "Link via Crew or API key"
+                };
+                content = content.push(appearance::quota_gauge(
+                    sub,
+                    pct.map_or("Not reported".into(), |p| format!("{p:.0}% spent")),
+                    pct.map(|p| (p / 100.0) as f32),
+                    if fresh { fill_col } else { pc.muted },
+                    fill_col,
+                    pc,
+                ));
             }
         }
-        button(content)
-            .padding(14)
+        let inner = row![
+            container(Space::new().width(3).height(Fill)).style(move |_| container::Style {
+                background: Some(pc.accent.into()),
+                ..Default::default()
+            }),
+            container(content)
+                .padding([12, 13])
+                .width(Fill)
+                .height(Fill),
+        ]
+        .width(Fill)
+        .height(Fill);
+        button(inner)
+            .padding(0)
+            .clip(true)
             .width(Length::FillPortion(1))
             .height(Fill)
-            .style(move |_, status| provider_button(c, status))
+            .style(move |_, status| provider_button(pc, status))
             .on_press(Message::Inspect(a.key()))
             .into()
     }
@@ -1613,11 +1780,10 @@ fn quota_state(a: &crew::Account) -> Option<String> {
 
 pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
     let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
-    if limits.is_empty() {
+    let Some(peak) = peak_used_pct(&limits) else {
         return "Provider quota unavailable".into();
-    }
+    };
     let stale = limits.iter().any(|l| !l.fresh(now));
-    let peak = limits.iter().map(|l| l.used_pct).fold(0.0, f64::max);
     if stale && a.quota_status == "standby_daily" {
         let newest = limits.iter().map(|l| l.observed_at).max().unwrap_or(0);
         return format!("Standby {:.0}% used · {}", peak, age(newest, now));
@@ -1947,5 +2113,25 @@ mod tests {
             Default::default(),
         ));
         assert_eq!(app.private_inventory.as_ref().unwrap().accounts.len(), 1);
+    }
+
+    #[test]
+    fn peak_used_pct_rejects_non_finite_and_out_of_range_values() {
+        let make = |pct: f64| trogdor::usage::Limit {
+            label: "5h".into(),
+            used_pct: pct,
+            reset_at: None,
+            observed_at: 1,
+            local_budget: false,
+            unconfirmed: false,
+        };
+        assert_eq!(peak_used_pct(&[]), None);
+        let a = make(42.0);
+        let b = make(88.5);
+        assert_eq!(peak_used_pct(&[&a, &b]), Some(88.5));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 100.1] {
+            let corrupt = make(bad);
+            assert_eq!(peak_used_pct(&[&a, &corrupt]), None);
+        }
     }
 }

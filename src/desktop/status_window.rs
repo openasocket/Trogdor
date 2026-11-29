@@ -1,9 +1,7 @@
 //! Cross-platform native Iced visual status panel (used by Windows & Ubuntu Linux tray icons,
 //! and capturable via `--capture-view status-panel` on every platform).
 use super::*;
-use appearance::{
-    Colors, compact, page_range, panel, primary, provider_colors, provider_name, secondary,
-};
+use appearance::{Colors, compact, page_range, panel, provider_colors, provider_name, secondary};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length,
     widget::{Space, button, column, container, image, row, scrollable, text},
@@ -323,22 +321,27 @@ impl App {
         let page = range.start / PAGE_SIZE;
 
         let header = row![
-            image(self.wordmark.clone()).width(36).height(36),
+            image(self.wordmark.clone()).width(34).height(34),
             column![
-                text("TROGDOR").size(20).font(iced::Font::MONOSPACE),
-                text(icon::TAGLINE).size(12).color(c.accent),
-                text(compact(&clean(&model.heading), 40))
+                row![
+                    text("TROGDOR").size(18).font(appearance::font_mono_bold()),
+                    text("·").size(12).color(c.muted),
+                    text(icon::TAGLINE).size(11).color(c.accent),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text(compact(&clean(&model.heading), 44))
                     .size(11)
                     .color(c.muted),
             ]
-            .spacing(1)
+            .spacing(2)
             .width(Fill),
             button("Refresh")
-                .padding([8, 12])
+                .padding([7, 11])
                 .style(secondary)
                 .on_press(Message::TrayAction(Action::Refresh)),
             button("Close")
-                .padding([8, 10])
+                .padding([7, 10])
                 .style(secondary)
                 .on_press(Message::CloseTrayPanel),
         ]
@@ -397,49 +400,54 @@ impl App {
         ]
         .align_y(Alignment::Center);
 
-        let nav = row![
-            button(
-                text("Accounts")
-                    .size(13)
-                    .width(Fill)
-                    .align_x(Alignment::Center)
-            )
-            .padding([8, 10])
-            .width(Length::FillPortion(1))
-            .style(primary)
-            .on_press(Message::TrayAction(Action::Accounts)),
-            button(
-                text("Routing")
-                    .size(13)
-                    .width(Fill)
-                    .align_x(Alignment::Center)
-            )
-            .padding([8, 10])
-            .width(Length::FillPortion(1))
-            .style(secondary)
-            .on_press(Message::TrayAction(Action::Routing)),
-            button(
-                text("Handoffs")
-                    .size(13)
-                    .width(Fill)
-                    .align_x(Alignment::Center)
-            )
-            .padding([8, 10])
-            .width(Length::FillPortion(1))
-            .style(secondary)
-            .on_press(Message::TrayAction(Action::Handoffs)),
-            button(
-                text("Settings")
-                    .size(13)
-                    .width(Fill)
-                    .align_x(Alignment::Center)
-            )
-            .padding([8, 10])
-            .width(Length::FillPortion(1))
-            .style(secondary)
-            .on_press(Message::TrayAction(Action::Settings)),
-        ]
-        .spacing(6);
+        let nav = appearance::segmented_track(
+            row![
+                button(
+                    text("Accounts")
+                        .size(12)
+                        .font(appearance::font_semibold())
+                        .width(Fill)
+                        .align_x(Alignment::Center)
+                )
+                .padding([7, 10])
+                .width(Length::FillPortion(1))
+                .style(appearance::nav_button(true))
+                .on_press(Message::TrayAction(Action::Accounts)),
+                button(
+                    text("Routing")
+                        .size(12)
+                        .width(Fill)
+                        .align_x(Alignment::Center)
+                )
+                .padding([7, 10])
+                .width(Length::FillPortion(1))
+                .style(appearance::nav_button(false))
+                .on_press(Message::TrayAction(Action::Routing)),
+                button(
+                    text("Handoffs")
+                        .size(12)
+                        .width(Fill)
+                        .align_x(Alignment::Center)
+                )
+                .padding([7, 10])
+                .width(Length::FillPortion(1))
+                .style(appearance::nav_button(false))
+                .on_press(Message::TrayAction(Action::Handoffs)),
+                button(
+                    text("Settings")
+                        .size(12)
+                        .width(Fill)
+                        .align_x(Alignment::Center)
+                )
+                .padding([7, 10])
+                .width(Length::FillPortion(1))
+                .style(appearance::nav_button(false))
+                .on_press(Message::TrayAction(Action::Settings)),
+            ]
+            .spacing(4),
+            c,
+        )
+        .width(Fill);
 
         container(
             column![

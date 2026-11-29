@@ -3,8 +3,8 @@ use appearance::{Colors, compact, hint, page_range, panel, primary, secondary};
 use iced::{
     Alignment, Fill, Font,
     widget::{
-        Space, button, column, container, image, pick_list, progress_bar, row, scrollable, text,
-        text_editor, text_input,
+        Space, button, column, container, image, pick_list, row, scrollable, text, text_editor,
+        text_input,
     },
 };
 
@@ -26,37 +26,56 @@ impl App {
         } else {
             "Monitor off"
         };
+        let status_color = if self.args.demo {
+            c.accent
+        } else if running {
+            c.positive
+        } else {
+            c.muted
+        };
         let header = row![
-            image(self.wordmark.clone()).width(42).height(42),
+            image(self.wordmark.clone()).width(38).height(38),
             column![
-                text("TROGDOR")
-                    .size(22)
-                    .line_height(1.0)
-                    .font(Font::MONOSPACE),
-                text(icon::TAGLINE)
-                    .size(12)
-                    .line_height(1.0)
-                    .color(c.accent),
-                text(self.routing_header())
-                    .size(11)
-                    .line_height(1.0)
-                    .color(c.muted)
+                row![
+                    text("TROGDOR")
+                        .size(19)
+                        .line_height(1.0)
+                        .font(appearance::font_mono_bold()),
+                    text(icon::TAGLINE)
+                        .size(12)
+                        .line_height(1.0)
+                        .font(appearance::font_semibold())
+                        .color(c.accent),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    appearance::status_dot(status_color, 6.0),
+                    text(self.routing_header())
+                        .size(11)
+                        .line_height(1.0)
+                        .color(c.muted),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             ]
-            .spacing(0),
+            .spacing(3),
             Space::new().width(Fill),
-            text(status)
-                .size(12)
-                .color(if running { c.positive } else { c.muted }),
+            appearance::status_pill(status, status_color, c),
             self.crew_mode_toggle(),
             pick_list(DesktopTheme::ALL, Some(self.theme), Message::Appearance)
-                .width(132)
-                .padding(11),
-            button(if running {
-                "Stop monitor"
-            } else {
-                "Start monitor"
-            })
-            .padding([12, 14])
+                .width(120)
+                .padding([8, 10]),
+            button(
+                text(if running {
+                    "Stop monitor"
+                } else {
+                    "Start monitor"
+                })
+                .size(13)
+                .font(appearance::font_semibold())
+            )
+            .padding([9, 14])
             .style(secondary)
             .on_press_maybe(
                 (!self.busy && !locked && !self.args.demo).then_some(if running {
@@ -66,10 +85,10 @@ impl App {
                 })
             )
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center)
-        .height(48);
-        let mut nav = row![].spacing(6).align_y(Alignment::Center);
+        .height(46);
+        let mut nav_items = row![].spacing(3).align_y(Alignment::Center);
         for (page, label) in [
             (Page::Usage, "Usage"),
             (Page::Accounts, "Accounts"),
@@ -85,27 +104,33 @@ impl App {
             } else {
                 Message::Navigate(page)
             };
-            nav = nav.push(
-                button(text(label).size(14))
-                    .padding([12, 14])
-                    .on_press_maybe((!locked).then_some(target))
-                    .style(move |theme, status| {
-                        if active {
-                            primary(theme, status)
-                        } else {
-                            button::text(theme, status)
-                        }
-                    }),
+            nav_items = nav_items.push(
+                button(text(label).size(13).font(if active {
+                    appearance::font_semibold()
+                } else {
+                    Font::DEFAULT
+                }))
+                .padding([7, 13])
+                .on_press_maybe((!locked).then_some(target))
+                .style(appearance::nav_button(active)),
             );
         }
-        nav = nav.push(Space::new().width(Fill)).push(
-            button("Setup / import")
-                .padding([12, 16])
-                .style(secondary)
-                .on_press_maybe(
-                    (!self.busy && !locked && !self.args.demo).then_some(Message::OpenSetup),
-                ),
-        );
+        let nav = row![
+            appearance::segmented_track(nav_items, c),
+            Space::new().width(Fill),
+            button(
+                text("Setup / import")
+                    .size(13)
+                    .font(appearance::font_semibold())
+            )
+            .padding([9, 14])
+            .style(secondary)
+            .on_press_maybe(
+                (!self.busy && !locked && !self.args.demo).then_some(Message::OpenSetup),
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
         let content: Element<'_, Message> = if let Some(setup) = &self.setup {
             setup.view(self.snapshot.as_ref(), c).map(Message::Setup)
         } else if self.page == Page::Settings {
@@ -242,6 +267,8 @@ impl App {
         .spacing(8);
         if let Some(o) = &a.observation {
             for w in o.windows.iter().take(3) {
+                let valid_pct = (w.used_pct.is_finite() && (0.0..=100.0).contains(&w.used_pct))
+                    .then_some(w.used_pct);
                 body = body.push(
                     column![
                         row![
@@ -256,12 +283,12 @@ impl App {
                                 c
                             ))
                             .width(Fill),
-                            text(format!("{:.0}%", w.used_pct))
+                            text(valid_pct.map_or("Unavailable".into(), |p| format!("{p:.0}%")))
                                 .size(12)
                                 .font(Font::MONOSPACE)
                         ]
                         .spacing(6),
-                        progress_bar(0.0..=100.0, w.used_pct as f32).girth(4)
+                        accounts::capacity_bar(valid_pct, true, 5.0, c),
                     ]
                     .spacing(4),
                 );
@@ -400,30 +427,55 @@ impl App {
         if self.client_controls {
             return self.client_policy_view(s, c);
         }
-        let valid = self
+        let parsed_threshold = self
             .threshold
             .trim()
             .parse::<f64>()
-            .is_ok_and(|n| n.is_finite() && (1.0..=100.0).contains(&n));
+            .ok()
+            .filter(|n| n.is_finite() && (1.0..=100.0).contains(n));
+        let valid = parsed_threshold.is_some();
+        let preview_summary = format!(
+            "When {} reaches {}%, Trogdor picks the next verified account using {}.",
+            if self.window == "All windows" {
+                "any allowance window"
+            } else {
+                self.window.as_str()
+            },
+            parsed_threshold.map_or("—".into(), |n| format!("{n:.0}")),
+            self.strategy,
+        );
         let controls = column![
             row![
-                text("Routing rules").size(24),
-                Space::new().width(Fill),
-                text(if self.policy_edited {
-                    "Unsaved changes"
-                } else {
-                    "Saved"
-                })
-                .size(12)
-                .color(c.muted)
+                column![
+                    text("Routing rules")
+                        .size(21)
+                        .font(appearance::font_semibold()),
+                    text("Choose when the next turn moves to another eligible account.")
+                        .size(12)
+                        .color(c.muted),
+                ]
+                .spacing(3)
+                .width(Fill),
+                appearance::status_pill(
+                    if self.policy_edited {
+                        "Unsaved changes"
+                    } else if s.policy.paused {
+                        "Routing paused"
+                    } else {
+                        "Saved"
+                    },
+                    if self.policy_edited || s.policy.paused {
+                        c.warning
+                    } else {
+                        c.positive
+                    },
+                    c,
+                ),
             ]
             .align_y(Alignment::Center),
-            text("Choose when the next turn moves to another account.")
-                .size(13)
-                .color(c.muted),
             row![
                 column![
-                    text("Allowance").size(12).color(c.muted),
+                    appearance::kicker("Allowance window", c),
                     pick_list(
                         vec![
                             "All windows".to_string(),
@@ -434,22 +486,22 @@ impl App {
                         Some(self.window.clone()),
                         Message::Window
                     )
-                    .padding(12)
+                    .padding(11)
                     .width(Fill)
                 ]
                 .spacing(6),
                 column![
-                    text("Switch at % used").size(12).color(c.muted),
+                    appearance::kicker("Switch at % used", c),
                     text_input("1–100", &self.threshold)
                         .on_input(Message::Threshold)
-                        .padding(12)
+                        .padding(11)
                 ]
-                .width(140)
+                .width(148)
                 .spacing(6)
             ]
-            .spacing(16),
+            .spacing(14),
             column![
-                text("Account selection").size(12).color(c.muted),
+                appearance::kicker("Account selection strategy", c),
                 pick_list(
                     [
                         Strategy::FillThenSwitch,
@@ -459,199 +511,444 @@ impl App {
                     Some(self.strategy),
                     Message::Strategy
                 )
-                .padding(12)
+                .padding(11)
                 .width(Fill)
             ]
             .spacing(6),
+            appearance::well_box(
+                column![
+                    appearance::kicker("Active rule preview", c),
+                    text(preview_summary).size(13).color(c.ink),
+                ]
+                .spacing(4),
+                c,
+            )
+            .padding([10, 12]),
             Space::new().height(Fill),
             row![
-                button("Save routing rules")
-                    .padding(12)
-                    .style(primary)
-                    .on_press_maybe((!self.busy && valid).then_some(Message::Save)),
-                button("Reset").padding(12).style(secondary).on_press_maybe(
-                    (!self.busy && self.policy_edited).then_some(Message::ResetRouting)
-                ),
+                button(
+                    text("Save routing rules")
+                        .size(13)
+                        .font(appearance::font_semibold())
+                )
+                .padding([10, 14])
+                .style(primary)
+                .on_press_maybe((!self.busy && valid).then_some(Message::Save)),
+                button("Reset")
+                    .padding([10, 14])
+                    .style(secondary)
+                    .on_press_maybe(
+                        (!self.busy && self.policy_edited).then_some(Message::ResetRouting)
+                    ),
                 button(if s.policy.paused {
                     "Resume routing"
                 } else {
                     "Pause routing"
                 })
-                .padding(12)
+                .padding([10, 14])
                 .style(secondary)
                 .on_press_maybe((!self.busy).then_some(Message::Pause))
             ]
             .spacing(10)
         ]
-        .spacing(18);
+        .spacing(14);
         let controls = if valid {
             controls
         } else {
             controls.push(
                 text("Enter a number between 1 and 100.")
-                    .size(13)
+                    .size(12)
                     .color(c.negative),
             )
         };
-        let order = if s.policy.provider_order.is_empty() {
-            "Within each provider".into()
+        let order_chips: Element<'_, Message> = if s.policy.provider_order.is_empty() {
+            appearance::well_box(text("Within each provider only").size(12).color(c.muted), c)
+                .into()
         } else {
-            s.policy
-                .provider_order
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" → ")
+            let mut chips = row![].spacing(6).align_y(Alignment::Center);
+            for (idx, p) in s.policy.provider_order.iter().enumerate() {
+                let pc = appearance::provider_colors(&p.to_string(), c);
+                if idx > 0 {
+                    chips = chips.push(text("→").size(11).color(c.muted));
+                }
+                chips = chips.push(appearance::status_pill(
+                    format!("{}. {}", idx + 1, appearance::provider_name(&p.to_string())),
+                    pc.accent,
+                    c,
+                ));
+            }
+            chips.into()
         };
-        row![panel(controls,c).height(Fill),panel(column![text("Provider order").size(20),text(order).size(18),
-            text("Context only crosses providers you approved. Existing conversations keep their own sharing choices.").size(14).color(c.muted),
-            button("Providers & client policies").padding(12).style(primary).on_press(Message::RoutingClients(true)),
-            button("Configure provider order").padding(12).style(secondary).on_press_maybe((!self.busy&&!self.args.demo).then_some(Message::ConfigureProviders)),
-            Space::new().height(Fill),self.routing_controls(true)
-        ].spacing(14),c).width(310).height(Fill)].spacing(14).height(Fill).into()
+        let ready_count = s
+            .accounts
+            .iter()
+            .filter(|a| a.readiness == Readiness::Ready && s.policy.permits(a.account.provider))
+            .count();
+        let total_count = s.accounts.len();
+        let pool_card = appearance::sub_card(
+            column![
+                row![
+                    appearance::kicker("Pool readiness", c),
+                    Space::new().width(Fill),
+                    appearance::status_pill(
+                        if s.policy.paused {
+                            "Paused"
+                        } else if ready_count > 0 {
+                            "Ready"
+                        } else {
+                            "Waiting"
+                        },
+                        if s.policy.paused {
+                            c.warning
+                        } else if ready_count > 0 {
+                            c.positive
+                        } else {
+                            c.muted
+                        },
+                        c,
+                    ),
+                ]
+                .align_y(Alignment::Center),
+                text(format!("{ready_count} of {total_count} eligible"))
+                    .size(16)
+                    .font(appearance::font_mono_bold()),
+                text(if total_count == 0 {
+                    "Connect accounts to enable automatic switching."
+                } else if ready_count == 0 {
+                    "Refresh capacity readings before automatic routing."
+                } else {
+                    "Verified accounts ready to catch the next threshold."
+                })
+                .size(11)
+                .color(c.muted),
+            ]
+            .spacing(5),
+            c,
+        );
+        row![
+            panel(controls, c).height(Fill),
+            panel(
+                column![
+                    appearance::kicker("Provider failover order", c),
+                    order_chips,
+                    text("Context only crosses providers you approved. Existing conversations keep their own sharing choices.")
+                        .size(12)
+                        .color(c.muted),
+                    button(
+                        text("Providers & client policies")
+                            .size(13)
+                            .font(appearance::font_semibold())
+                    )
+                    .padding([10, 14])
+                    .width(Fill)
+                    .style(secondary)
+                    .on_press(Message::RoutingClients(true)),
+                    button("Configure provider order")
+                        .padding([10, 14])
+                        .width(Fill)
+                        .style(secondary)
+                        .on_press_maybe(
+                            (!self.busy && !self.args.demo).then_some(Message::ConfigureProviders)
+                        ),
+                    pool_card,
+                    Space::new().height(Fill),
+                    appearance::divider(c),
+                    self.routing_controls(true)
+                ]
+                .spacing(10),
+                c,
+            )
+            .width(316)
+            .height(Fill)
+        ]
+        .spacing(14)
+        .height(Fill)
+        .into()
     }
     fn activity_view<'a>(&'a self, s: &'a Snapshot, c: Colors) -> Element<'a, Message> {
-        let tabs = row![
-            button("Context handoffs")
-                .padding(10)
+        let tabs = appearance::segmented_track(
+            row![
+                button(
+                    text("Context handoffs")
+                        .size(12)
+                        .font(if !self.routing_decisions {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        })
+                )
+                .padding([6, 12])
                 .on_press(Message::RoutingDecisions(false))
-                .style(if self.routing_decisions {
-                    secondary
-                } else {
-                    primary
-                }),
-            button("Account decisions")
-                .padding(10)
+                .style(appearance::segment_button(!self.routing_decisions)),
+                button(
+                    text("Account decisions")
+                        .size(12)
+                        .font(if self.routing_decisions {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        })
+                )
+                .padding([6, 12])
                 .on_press(Message::RoutingDecisions(true))
-                .style(if self.routing_decisions {
-                    primary
-                } else {
-                    secondary
-                }),
-        ]
-        .spacing(8);
+                .style(appearance::segment_button(self.routing_decisions)),
+            ]
+            .spacing(3),
+            c,
+        );
         if !self.routing_decisions {
             let range = page_range(self.event_page, s.handoffs.len(), 3);
             let page = range.start / 3;
             let mut body = column![
-                text("Trogdor handoffs").size(24),
-                text("Account changes with a saved context checkpoint. Delivery and completion are recorded separately.").size(12).color(c.muted),
-                tabs,
-            ].spacing(10);
+                row![
+                    column![
+                        text("Trogdor handoffs")
+                            .size(21)
+                            .font(appearance::font_semibold()),
+                        text("Account changes with a saved context checkpoint. Delivery and completion are recorded separately.")
+                            .size(12)
+                            .color(c.muted),
+                    ]
+                    .spacing(3)
+                    .width(Fill),
+                    tabs,
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12);
             for h in &s.handoffs[range] {
                 let route = format!(
                     "{} · {} → {} · {}",
                     h.from_provider, h.from_account, h.to_provider, h.to_account
                 );
+                let status_col = if h.status == HandoffStatus::ReviewRequired {
+                    c.negative
+                } else {
+                    c.positive
+                };
                 body = body.push(
-                    row![
-                        column![
-                            hint(compact(&route, 85), route, c),
-                            text(format!(
-                                "{} · {} prior turns · {} bytes of context",
-                                h.conversation, h.completed_turns, h.context_bytes
-                            ))
-                            .size(12)
-                            .color(c.muted),
-                            text(h.status.to_string()).size(12).color(
-                                if h.status == HandoffStatus::ReviewRequired {
-                                    c.negative
-                                } else {
-                                    c.accent
-                                }
-                            ),
-                        ]
-                        .spacing(4)
-                        .width(Fill),
-                        button("Review context")
-                            .padding(10)
+                    appearance::rail_card(
+                        row![
+                            column![
+                                row![
+                                    hint(compact(&route, 76), route, c),
+                                    appearance::status_pill(h.status.to_string(), status_col, c),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                                text(format!(
+                                    "{} · {} prior turns · {} bytes of context",
+                                    compact(&h.conversation, 36),
+                                    h.completed_turns,
+                                    h.context_bytes
+                                ))
+                                .size(12)
+                                .font(Font::MONOSPACE)
+                                .color(c.muted),
+                            ]
+                            .spacing(5)
+                            .width(Fill),
+                            button(
+                                text("Review context")
+                                    .size(12)
+                                    .font(appearance::font_semibold())
+                            )
+                            .padding([8, 12])
                             .style(secondary)
                             .on_press_maybe(
                                 (!self.busy)
                                     .then(|| Message::ReviewHandoff(h.conversation.clone()))
                             ),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                        status_col,
+                        c,
+                    )
+                    .height(72),
                 );
             }
             if s.handoffs.is_empty() {
-                body = body.push(text("No managed conversation has changed accounts yet.").size(18))
-                    .push(text("Trogdor hands off before the next turn when its routing rules select another eligible account. Saved requests, responses and tool activity go with it.").size(13).color(c.muted))
-                    .push(button(if s.accounts.is_empty() {"Connect accounts"} else {"Open conversation"}).padding(12).style(primary)
-                        .on_press_maybe((!self.busy && !self.args.demo).then_some(if s.accounts.is_empty() {Message::OpenSetup} else {Message::OpenChat})));
-            }
-            return panel(
-                body.push(Space::new().height(Fill)).push(pager(
-                    page,
-                    s.handoffs.len(),
-                    3,
-                    Message::EventsPage,
+                let step_chip = |num: &'static str, label: &'static str| {
+                    appearance::well_box(
+                        row![
+                            text(num)
+                                .size(11)
+                                .font(appearance::font_mono_bold())
+                                .color(c.accent),
+                            text(label).size(11).color(c.ink),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                        c,
+                    )
+                    .padding([5, 9])
+                    .width(iced::Length::Shrink)
+                };
+                let empty_card = appearance::sub_card(
+                    column![
+                        text("No context handoffs yet")
+                            .size(17)
+                            .font(appearance::font_semibold()),
+                        text("When an account reaches its threshold, Trogdor harvests the full context and lets you continue on the next eligible account.")
+                            .size(12)
+                            .color(c.muted),
+                        row![
+                            step_chip("1", "Hit threshold"),
+                            text("→").size(12).color(c.muted),
+                            step_chip("2", "Save checkpoint"),
+                            text("→").size(12).color(c.muted),
+                            step_chip("3", "Resume on next account"),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        button(
+                            text(if s.accounts.is_empty() {
+                                "Connect accounts"
+                            } else {
+                                "Open Continue"
+                            })
+                            .size(12)
+                            .font(appearance::font_semibold())
+                        )
+                        .padding([9, 14])
+                        .style(primary)
+                        .on_press_maybe((!self.busy).then_some(
+                            if s.accounts.is_empty() {
+                                (!self.args.demo).then_some(Message::OpenSetup)
+                            } else {
+                                Some(Message::OpenChat)
+                            }
+                        ).flatten()),
+                    ]
+                    .spacing(12),
                     c,
-                )),
-                c,
-            )
-            .height(Fill)
-            .into();
+                )
+                .padding(20)
+                .max_width(540);
+                body = body.push(
+                    container(empty_card)
+                        .width(Fill)
+                        .height(Fill)
+                        .center_x(Fill)
+                        .center_y(Fill),
+                );
+            } else {
+                body = body.push(Space::new().height(Fill));
+            }
+            if s.handoffs.len() > 3 {
+                body = body.push(pager(page, s.handoffs.len(), 3, Message::EventsPage, c));
+            }
+            return panel(body, c).height(Fill).into();
         }
         let range = page_range(self.event_page, s.events.len(), 4);
         let page = range.start / 4;
         let mut body = column![
-            text("Trogdor account decisions").size(24),
-            text("Selections for new work. Context delivery is recorded under Context handoffs.")
-                .size(13)
-                .color(c.muted),
-            tabs,
+            row![
+                column![
+                    text("Account decisions")
+                        .size(21)
+                        .font(appearance::font_semibold()),
+                    text("Routing selections for new work. Saved context checkpoints live under Context handoffs.")
+                        .size(12)
+                        .color(c.muted),
+                ]
+                .spacing(3)
+                .width(Fill),
+                tabs,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
         ]
-        .spacing(8);
+        .spacing(10);
+        if !s.events.is_empty() {
+            body = body.push(
+                container(
+                    row![
+                        container(appearance::kicker("Time (UTC)", c)).width(90),
+                        container(appearance::kicker("Route", c)).width(270),
+                        container(appearance::kicker("Reason", c)).width(Fill),
+                    ]
+                    .spacing(16),
+                )
+                .padding([4, 12]),
+            );
+        }
         for e in &s.events[range] {
             let stamp = chrono::DateTime::from_timestamp_millis(e.at_ms)
                 .map(|d| d.format("%H:%M UTC").to_string())
                 .unwrap_or_default();
+            let pc = appearance::provider_colors(&e.provider.to_string(), c);
             body = body.push(
-                container(
+                appearance::sub_card(
                     row![
-                        text(stamp).size(12).font(Font::MONOSPACE).width(90),
-                        container(hint(
-                            compact(
-                                &format!(
+                        text(stamp)
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .color(c.muted)
+                            .width(90),
+                        row![
+                            appearance::status_dot(pc.accent, 7.0),
+                            hint(
+                                compact(
+                                    &format!(
+                                        "{} → {}",
+                                        e.provider,
+                                        e.to.as_deref().unwrap_or("waiting")
+                                    ),
+                                    32
+                                ),
+                                format!(
                                     "{} → {}",
                                     e.provider,
                                     e.to.as_deref().unwrap_or("waiting")
                                 ),
-                                35
-                            ),
-                            format!("{} → {}", e.provider, e.to.as_deref().unwrap_or("waiting")),
-                            c
-                        ))
+                                c
+                            )
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
                         .width(270),
                         container(hint(compact(&e.reason, 72), &e.reason, c)).width(Fill)
                     ]
                     .spacing(16)
                     .align_y(Alignment::Center),
+                    c,
                 )
-                .padding(12)
-                .height(52),
+                .height(48),
             );
         }
         if s.events.is_empty() {
             body = body.push(
-                text("No routing changes yet. Decisions will appear here as you use Trogdor.")
-                    .color(c.muted),
+                container(
+                    appearance::sub_card(
+                        column![
+                            text("No routing decisions yet")
+                                .size(16)
+                                .font(appearance::font_semibold()),
+                            text("Account selections and threshold triggers will be logged here as Trogdor routes work.")
+                                .size(12)
+                                .color(c.muted),
+                        ]
+                        .spacing(6),
+                        c,
+                    )
+                    .padding(18)
+                    .max_width(480),
+                )
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill),
             );
+        } else {
+            body = body.push(Space::new().height(Fill));
         }
-        panel(
-            body.push(Space::new().height(Fill)).push(pager(
-                page,
-                s.events.len(),
-                4,
-                Message::EventsPage,
-                c,
-            )),
-            c,
-        )
-        .height(Fill)
-        .into()
+        if s.events.len() > 4 {
+            body = body.push(pager(page, s.events.len(), 4, Message::EventsPage, c));
+        }
+        panel(body, c).height(Fill).into()
     }
     pub(super) fn conversation_view(&self, c: Colors) -> Element<'_, Message> {
         let can_send = !self.busy

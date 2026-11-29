@@ -366,11 +366,7 @@ impl App {
         } else {
             "Checking the next eligible accounts…".into()
         };
-        let live_burn = if self.args.demo {
-            trogdor::analytics::finite_non_neg(self.live_burn())
-        } else {
-            burn_breakdown.total_live_velocity
-        };
+        let live_burn = burn_breakdown.total_live_velocity;
         Dashboard {
             theme: self.theme,
             heading: self.routing_header(),
@@ -400,6 +396,12 @@ impl App {
             _ => {}
         }
         let close = self.close_tray_panel();
+        if self.routing_target.is_some() || self.setup.as_ref().is_some_and(setup::Setup::is_locked)
+        {
+            #[cfg(target_os = "macos")]
+            native::activate();
+            return Task::batch([close, iced::window::gain_focus(self.main_window)]);
+        }
         let page = match action {
             Action::Accounts | Action::Account(_) => Page::Accounts,
             Action::Routing => Page::Routing,

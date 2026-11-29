@@ -452,26 +452,28 @@ impl Setup {
         c: super::appearance::Colors,
     ) -> Element<'a, Message> {
         use super::appearance::{compact, hint, page_range, panel, primary, secondary};
+        let step_badge = |idx: usize, label: &'static str| {
+            let active = self.step == idx;
+            let done = self.step > idx;
+            let dot_col = if done {
+                c.positive
+            } else if active {
+                c.accent
+            } else {
+                c.muted
+            };
+            super::appearance::status_pill(label, dot_col, c)
+        };
         let header = row![
-            text("Set up Trogdor").size(22),
+            text("Set up Trogdor")
+                .size(21)
+                .font(super::appearance::font_semibold()),
             Space::new().width(Fill),
-            text(if self.step == 0 { "1  Discover" } else { "1" }).color(if self.step == 0 {
-                c.accent
-            } else {
-                c.muted
-            }),
-            text(" / ").color(c.muted),
-            text(if self.step == 1 { "2  Accounts" } else { "2" }).color(if self.step == 1 {
-                c.accent
-            } else {
-                c.muted
-            }),
-            text(" / ").color(c.muted),
-            text(if self.step == 2 { "3  Routing" } else { "3" }).color(if self.step == 2 {
-                c.accent
-            } else {
-                c.muted
-            })
+            step_badge(0, "1 Discover"),
+            text("—").size(11).color(c.muted),
+            step_badge(1, "2 Accounts"),
+            text("—").size(11).color(c.muted),
+            step_badge(2, "3 Routing"),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -611,15 +613,16 @@ impl Setup {
                                 .color(c.muted),
                         );
                     }
-                    found = found
-                        .push(Space::new().height(Fill))
-                        .push(super::views::pager(
+                    found = found.push(Space::new().height(Fill));
+                    if r.accounts.len() > 4 {
+                        found = found.push(super::views::pager(
                             page,
                             r.accounts.len(),
                             4,
                             Message::Page,
                             c,
                         ));
+                    }
                 } else {
                     found = found.push(
                         text(if self.busy {
@@ -764,43 +767,72 @@ impl Setup {
                         .height(44),
                     );
                 }
-                accounts
-                    .push(Space::new().height(Fill))
-                    .push(super::views::pager(
+                accounts = accounts.push(Space::new().height(Fill));
+                if items.len() > 3 {
+                    accounts = accounts.push(super::views::pager(
                         page,
                         items.len(),
                         3,
                         Message::AccountsPage,
                         c,
-                    ))
-                    .into()
+                    ));
+                }
+                accounts.into()
             }
             _ => {
-                let valid = self
+                let parsed_pct = self
                     .threshold
                     .trim()
                     .parse::<f64>()
-                    .is_ok_and(|n| n.is_finite() && (1.0..=100.0).contains(&n));
+                    .ok()
+                    .filter(|n| n.is_finite() && (1.0..=100.0).contains(n));
+                let valid = parsed_pct.is_some();
+                let summary_text = format!(
+                    "Start on {} and switch when usage reaches {}%. {}",
+                    super::appearance::provider_name(&self.provider.to_string()),
+                    parsed_pct.map_or("—".into(), |n| format!("{n:.0}")),
+                    if self.fallback {
+                        "Context may move across approved providers."
+                    } else {
+                        "Stay within the same provider."
+                    }
+                );
                 let mut form = column![
-                    text("Choose your routing").size(18),
-                    text("Preferred provider").size(12).color(c.muted),
-                    pick_list(Provider::ALL, Some(self.provider), Message::Provider)
-                        .padding(12)
-                        .width(Fill),
+                    text("Choose your routing")
+                        .size(18)
+                        .font(super::appearance::font_semibold()),
+                    column![
+                        super::appearance::kicker("Preferred provider", c),
+                        pick_list(Provider::ALL, Some(self.provider), Message::Provider)
+                            .padding(11)
+                            .width(Fill),
+                    ]
+                    .spacing(6),
                     checkbox(self.fallback)
                         .label("Allow context sharing across Codex, Claude and Antigravity")
                         .on_toggle(Message::Fallback),
                     row![
-                        text("Switch at % used").size(14),
+                        text("Switch at % used")
+                            .size(13)
+                            .font(super::appearance::font_semibold()),
                         text_input("90", &self.threshold)
-                            .padding(12)
+                            .padding(10)
                             .on_input(Message::Threshold)
-                            .width(90)
+                            .width(96)
                     ]
-                    .spacing(16)
+                    .spacing(14)
                     .align_y(Alignment::Center),
+                    super::appearance::well_box(
+                        column![
+                            super::appearance::kicker("Starting routing rule", c),
+                            text(summary_text).size(13).color(c.ink),
+                        ]
+                        .spacing(4),
+                        c,
+                    )
+                    .padding([10, 12]),
                 ]
-                .spacing(16)
+                .spacing(14)
                 .width(Fill);
                 if !valid {
                     form = form.push(
@@ -808,27 +840,52 @@ impl Setup {
                             .size(12)
                             .color(c.negative),
                     );
+                } else if !can_finish(snapshot, self.provider, self.fallback, &self.threshold) {
+                    form = form.push(
+                        text(format!(
+                            "Connect at least one {} account (or enable cross-provider sharing) before starting.",
+                            super::appearance::provider_name(&self.provider.to_string())
+                        ))
+                        .size(12)
+                        .color(c.muted),
+                    );
                 }
+                let guarantee = |title: &'static str, body: &'static str| {
+                    super::appearance::sub_card(
+                        column![
+                            text(title)
+                                .size(13)
+                                .font(super::appearance::font_semibold())
+                                .color(c.ink),
+                            text(body).size(12).color(c.muted),
+                        ]
+                        .spacing(3),
+                        c,
+                    )
+                };
                 row![
                     form,
-                    panel(
-                        column![
-                            text("What moves with you").size(18),
-                            text("Saved requests, responses and reported tool activity follow each managed turn.")
-                                .size(14),
-                            text("Running work stays on its account. Interrupted turns require review before continuing.")
-                                .size(13)
-                                .color(c.muted),
-                            text("Sign in to each account, then refresh. Routing waits for a fresh capacity reading.")
-                                .size(13)
-                                .color(c.muted)
-                        ]
-                        .spacing(18),
-                        c
-                    )
-                    .width(320)
+                    column![
+                        text("What moves with you")
+                            .size(17)
+                            .font(super::appearance::font_semibold()),
+                        guarantee(
+                            "Portable checkpoints",
+                            "Saved requests, responses, and reported tool activity follow each managed turn."
+                        ),
+                        guarantee(
+                            "Isolated profiles",
+                            "Running work stays pinned on its account. Interrupted turns require review before continuing."
+                        ),
+                        guarantee(
+                            "Fresh-quota gating",
+                            "Sign in to each account, then refresh. Routing waits for a verified capacity reading."
+                        ),
+                    ]
+                    .spacing(10)
+                    .width(336)
                 ]
-                .spacing(28)
+                .spacing(24)
                 .height(Fill)
                 .into()
             }
