@@ -426,6 +426,30 @@ pub fn segmented_track<'a, M: 'a>(
         })
 }
 
+/// Compact segmented chart-style switcher matching `timeframe_selector` styling.
+pub fn chart_switcher<'a, T: Copy + PartialEq + 'a, M: Clone + 'a>(
+    options: &[(T, &'static str)],
+    active: T,
+    on_select: impl Fn(T) -> M,
+    c: Colors,
+) -> Element<'a, M> {
+    let mut items = row![].spacing(2);
+    for &(opt, label) in options {
+        let is_active = opt == active;
+        items = items.push(
+            iced::widget::button(text(label).size(11).font(if is_active {
+                font_semibold()
+            } else {
+                iced::Font::DEFAULT
+            }))
+            .padding([4, 9])
+            .style(segment_button(is_active))
+            .on_press(on_select(opt)),
+        );
+    }
+    segmented_track(items, c).into()
+}
+
 /// Clean 2-row capacity gauge: label + bold mono value ABOVE a 6px rounded bar
 /// (dashed track when capacity is unknown/uncapped — zero text clipping!).
 pub fn quota_gauge<'a, M: 'a>(

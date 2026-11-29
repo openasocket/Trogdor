@@ -113,8 +113,8 @@ struct AreaUniform {
     has_data: u32,
     width: f32,
     height: f32,
-    _pad0: f32,
-    _pad1: f32,
+    unobs_count: u32,
+    _pad1: u32,
     cool_color: vec4f,
     mid_color: vec4f,
     hot_color: vec4f,
@@ -279,6 +279,16 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
     let stroke_a = clamp(stroke, 0.0, 1.0);
     col = mix(col, bright_line, stroke_a);
     alpha = max(alpha, stroke_a);
+
+    // Softly dim pre-history unobserved prefix so Area never pretends missing history is measured 0.
+    if (area.unobs_count > 0u && area.count > 1u) {
+        let cutoff_x = (f32(area.unobs_count) - 0.5) / max(n_f - 1.0, 1.0);
+        if (uv.x < cutoff_x) {
+            let unobs_dash = step(0.42, fract(uv.x * w / 8.0));
+            col = mix(area.line_color.rgb, col, 0.28);
+            alpha = max(grid_alpha * 0.45, min(alpha * 0.35, 0.40) * unobs_dash);
+        }
+    }
 
     let peak_col = thermal_color(1.0, is_paper);
     let dot_col = mix(peak_col, vec3f(1.0), select(0.52, 0.08, is_paper));

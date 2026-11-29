@@ -3,9 +3,12 @@
 use crate::appearance::Colors;
 use iced::{
     Alignment, Border, Color, Element, Fill, Length, Rectangle, mouse, wgpu,
-    widget::{Space, column, container, row, shader, text, tooltip},
+    widget::{Space, column, container, row, shader, stack, text, tooltip},
 };
-use trogdor::model::DesktopTheme;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use trogdor::model::{DesktopTheme, TimeSeriesViz};
+
+const MAX_SHADER_SLOTS: usize = 16;
 
 fn color_vec(c: Color, is_srgb: bool) -> [f32; 4] {
     if is_srgb {
@@ -24,14 +27,14 @@ fn mix_color(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
-/// Restrained cohesive 6-slot palette derived from theme tokens (no rainbow slop).
+/// Restrained cohesive 6-slot palette derived from theme tokens (separable even on neutral Grok slate).
 pub(crate) fn model_slot_color(slot: usize, c: Colors) -> Color {
     match slot {
         0 => c.accent,
         1 => c.positive,
-        2 => mix_color(c.accent, c.ink, 0.34),
+        2 => mix_color(c.warning, c.accent, 0.35),
         3 => mix_color(c.positive, c.accent, 0.50),
-        4 => mix_color(c.muted, c.ink, 0.28),
+        4 => mix_color(c.ink, c.muted, 0.35),
         _ => c.muted,
     }
 }
@@ -120,20 +123,56 @@ impl DonutChart {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct DonutPrimitive {
+    chart: DonutChart,
+    slot: AtomicUsize,
+}
+
 impl<Message> shader::Program<Message> for DonutChart {
     type State = ();
-    type Primitive = Self;
-    fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> Self {
-        self.clone()
+    type Primitive = DonutPrimitive;
+    fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> DonutPrimitive {
+        DonutPrimitive {
+            chart: self.clone(),
+            slot: AtomicUsize::new(usize::MAX),
+        }
     }
 }
 
 pub(crate) struct DonutPipeline {
     pipeline: wgpu::RenderPipeline,
-    uniform: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    slots: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
+    next_slot: usize,
     is_srgb: bool,
-    draw_active: bool,
+}
+
+impl DonutPipeline {
+    fn alloc_slot(&mut self, device: &wgpu::Device) -> usize {
+        let idx = self.next_slot % MAX_SHADER_SLOTS;
+        self.next_slot = self.next_slot.wrapping_add(1);
+        if idx >= self.slots.len() {
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Donut uniform"),
+                size: std::mem::size_of::<DonutUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                }],
+            });
+            self.slots.push((uniform, bind));
+            self.slots.len() - 1
+        } else {
+            idx
+        }
+    }
 }
 
 impl shader::Pipeline for DonutPipeline {
@@ -141,12 +180,6 @@ impl shader::Pipeline for DonutPipeline {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Trogdor donut chart"),
             source: wgpu::ShaderSource::Wgsl(include_str!("charts.wgsl").into()),
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Donut uniform"),
-            size: std::mem::size_of::<DonutUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -159,14 +192,6 @@ impl shader::Pipeline for DonutPipeline {
                     min_binding_size: None,
                 },
                 count: None,
-            }],
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
             }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -201,40 +226,44 @@ impl shader::Pipeline for DonutPipeline {
         });
         Self {
             pipeline,
-            uniform,
-            bind,
+            layout,
+            slots: Vec::with_capacity(4),
+            next_slot: 0,
             is_srgb: format.is_srgb(),
-            draw_active: false,
         }
     }
 }
 
-impl shader::Primitive for DonutChart {
+impl shader::Primitive for DonutPrimitive {
     type Pipeline = DonutPipeline;
     fn prepare(
         &self,
         pipeline: &mut DonutPipeline,
-        _: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
         _: &shader::Viewport,
     ) {
-        pipeline.draw_active = bounds.width.is_finite()
+        let valid = bounds.width.is_finite()
             && bounds.height.is_finite()
             && bounds.width >= 1.0
             && bounds.height >= 1.0;
-        if !pipeline.draw_active {
+        if !valid {
+            self.slot.store(usize::MAX, Ordering::Release);
             return;
         }
-        let u = self.uniform(*bounds, pipeline.is_srgb);
-        queue.write_buffer(&pipeline.uniform, 0, bytemuck::bytes_of(&u));
+        let idx = pipeline.alloc_slot(device);
+        let u = self.chart.uniform(*bounds, pipeline.is_srgb);
+        queue.write_buffer(&pipeline.slots[idx].0, 0, bytemuck::bytes_of(&u));
+        self.slot.store(idx, Ordering::Release);
     }
     fn draw(&self, pipeline: &DonutPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        if !pipeline.draw_active {
+        let idx = self.slot.load(Ordering::Acquire);
+        let Some((_, bind)) = pipeline.slots.get(idx) else {
             return false;
-        }
+        };
         pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(0, &pipeline.bind, &[]);
+        pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
         true
     }
@@ -270,8 +299,8 @@ struct AreaUniform {
     has_data: u32,
     width: f32,
     height: f32,
-    _pad0: f32,
-    _pad1: f32,
+    unobs_count: u32,
+    _pad1: u32,
     cool_color: [f32; 4],
     mid_color: [f32; 4],
     hot_color: [f32; 4],
@@ -282,17 +311,15 @@ struct AreaUniform {
 #[derive(Debug, Clone)]
 pub(crate) struct AreaChart {
     pub values: Vec<u64>,
+    pub unobs: usize,
     pub theme: DesktopTheme,
     pub colors: Colors,
 }
 
 impl AreaChart {
     fn uniform(&self, bounds: Rectangle, is_srgb: bool) -> AreaUniform {
-        let slice: &[u64] = if self.values.len() > 60 {
-            &self.values[self.values.len() - 60..]
-        } else {
-            &self.values
-        };
+        let skipped = self.values.len().saturating_sub(60);
+        let slice: &[u64] = &self.values[skipped..];
         let max_val = slice.iter().copied().max().unwrap_or(0);
         let mut peak_idx = 0usize;
         if max_val > 0 {
@@ -314,8 +341,10 @@ impl AreaChart {
             DesktopTheme::Midnight => 1,
             DesktopTheme::Paper => 2,
         };
+        let count = slice.len().max(1);
+        let unobs_count = self.unobs.saturating_sub(skipped).min(count) as u32;
         AreaUniform {
-            count: slice.len().max(1) as u32,
+            count: count as u32,
             peak_idx: peak_idx as u32,
             theme_mode,
             has_data: u32::from(max_val > 0),
@@ -329,8 +358,8 @@ impl AreaChart {
             } else {
                 1.0
             },
-            _pad0: 0.0,
-            _pad1: 0.0,
+            unobs_count,
+            _pad1: 0,
             cool_color: color_vec(cool, is_srgb),
             mid_color: color_vec(mid, is_srgb),
             hot_color: color_vec(hot, is_srgb),
@@ -340,20 +369,56 @@ impl AreaChart {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct AreaPrimitive {
+    chart: AreaChart,
+    slot: AtomicUsize,
+}
+
 impl<Message> shader::Program<Message> for AreaChart {
     type State = ();
-    type Primitive = Self;
-    fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> Self {
-        self.clone()
+    type Primitive = AreaPrimitive;
+    fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> AreaPrimitive {
+        AreaPrimitive {
+            chart: self.clone(),
+            slot: AtomicUsize::new(usize::MAX),
+        }
     }
 }
 
 pub(crate) struct AreaPipeline {
     pipeline: wgpu::RenderPipeline,
-    uniform: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+    slots: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
+    next_slot: usize,
     is_srgb: bool,
-    draw_active: bool,
+}
+
+impl AreaPipeline {
+    fn alloc_slot(&mut self, device: &wgpu::Device) -> usize {
+        let idx = self.next_slot % MAX_SHADER_SLOTS;
+        self.next_slot = self.next_slot.wrapping_add(1);
+        if idx >= self.slots.len() {
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Area uniform"),
+                size: std::mem::size_of::<AreaUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                }],
+            });
+            self.slots.push((uniform, bind));
+            self.slots.len() - 1
+        } else {
+            idx
+        }
+    }
 }
 
 impl shader::Pipeline for AreaPipeline {
@@ -361,12 +426,6 @@ impl shader::Pipeline for AreaPipeline {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Trogdor area chart"),
             source: wgpu::ShaderSource::Wgsl(include_str!("charts.wgsl").into()),
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Area uniform"),
-            size: std::mem::size_of::<AreaUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -379,14 +438,6 @@ impl shader::Pipeline for AreaPipeline {
                     min_binding_size: None,
                 },
                 count: None,
-            }],
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
             }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -421,40 +472,44 @@ impl shader::Pipeline for AreaPipeline {
         });
         Self {
             pipeline,
-            uniform,
-            bind,
+            layout,
+            slots: Vec::with_capacity(4),
+            next_slot: 0,
             is_srgb: format.is_srgb(),
-            draw_active: false,
         }
     }
 }
 
-impl shader::Primitive for AreaChart {
+impl shader::Primitive for AreaPrimitive {
     type Pipeline = AreaPipeline;
     fn prepare(
         &self,
         pipeline: &mut AreaPipeline,
-        _: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
         _: &shader::Viewport,
     ) {
-        pipeline.draw_active = bounds.width.is_finite()
+        let valid = bounds.width.is_finite()
             && bounds.height.is_finite()
             && bounds.width >= 1.0
             && bounds.height >= 1.0;
-        if !pipeline.draw_active {
+        if !valid {
+            self.slot.store(usize::MAX, Ordering::Release);
             return;
         }
-        let u = self.uniform(*bounds, pipeline.is_srgb);
-        queue.write_buffer(&pipeline.uniform, 0, bytemuck::bytes_of(&u));
+        let idx = pipeline.alloc_slot(device);
+        let u = self.chart.uniform(*bounds, pipeline.is_srgb);
+        queue.write_buffer(&pipeline.slots[idx].0, 0, bytemuck::bytes_of(&u));
+        self.slot.store(idx, Ordering::Release);
     }
     fn draw(&self, pipeline: &AreaPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        if !pipeline.draw_active {
+        let idx = self.slot.load(Ordering::Acquire);
+        let Some((_, bind)) = pipeline.slots.get(idx) else {
             return false;
-        }
+        };
         pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(0, &pipeline.bind, &[]);
+        pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
         true
     }
@@ -609,14 +664,22 @@ pub(crate) fn bucket_columns<'a, M: 'a>(
 ) -> Element<'a, M> {
     let max = values.iter().copied().max().unwrap_or(0).max(1);
     let len = values.len();
-    let spacing = if len >= 24 {
+    let spacing = if len >= 40 {
+        1
+    } else if len >= 24 {
         3
     } else if len >= 12 {
         6
     } else {
         8
     };
-    let radius = if len >= 24 { 2 } else { 3 };
+    let radius = if len >= 40 {
+        1
+    } else if len >= 24 {
+        2
+    } else {
+        3
+    };
     let mut chart = row![].spacing(spacing).height(height);
     for (i, &v) in values.iter().enumerate() {
         let is_latest = i + 1 == len;
@@ -753,6 +816,481 @@ pub(crate) fn daily_columns<'a, M: 'a>(values: &[u64], height: f32, c: Colors) -
     chart.into()
 }
 
+/// 100% proportional stacked strip with per-segment hover tooltips (dashed fallback when empty).
+pub(crate) fn stacked_bar_titled<'a, M: 'a>(
+    segments: &[(Color, f32, String)],
+    height: f32,
+    c: Colors,
+) -> Element<'a, M> {
+    let clean: Vec<(Color, f32, String)> = segments
+        .iter()
+        .filter(|(_, s, _)| s.is_finite() && *s > 0.0)
+        .cloned()
+        .collect();
+    let max_v = clean.iter().map(|(_, s, _)| *s).fold(0.0f32, f32::max);
+    let scaled_sum: f64 = if max_v > 0.0 {
+        clean
+            .iter()
+            .map(|(_, s, _)| f64::from(*s) / f64::from(max_v))
+            .sum()
+    } else {
+        0.0
+    };
+    if !scaled_sum.is_finite() || scaled_sum <= 0.0 {
+        return dashed_track(height, c);
+    }
+    let mut bar = row![].spacing(2).height(height);
+    for (col, share, tip) in clean {
+        let ratio = (f64::from(share) / f64::from(max_v)) / scaled_sum;
+        let portion = (ratio * 1000.0).round().clamp(18.0, 1000.0) as u16;
+        let seg = container(Space::new().height(height))
+            .width(Fill)
+            .height(height)
+            .style(move |_| container::Style {
+                background: Some(col.into()),
+                border: Border {
+                    radius: (height * 0.35).into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        bar = bar.push(
+            container(tooltip(seg, text(tip).size(12), tooltip::Position::Top))
+                .width(Length::FillPortion(portion))
+                .height(height),
+        );
+    }
+    container(bar)
+        .width(Fill)
+        .height(height)
+        .style(move |_| container::Style {
+            background: Some(c.raised.into()),
+            border: Border {
+                radius: (height * 0.4).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Horizontal capacity bar with a crisp 2px vertical routing-threshold marker; dashed when unknown.
+pub(crate) fn threshold_bar<'a, M: 'a>(
+    used_pct: Option<f32>,
+    threshold_pct: Option<f32>,
+    fresh: bool,
+    height: f32,
+    c: Colors,
+) -> Element<'a, M> {
+    let Some(used) = used_pct.filter(|v| v.is_finite()) else {
+        return dashed_track(height, c);
+    };
+    let clamped = used.clamp(0.0, 100.0);
+    let fill_col = if fresh {
+        crate::appearance::semantic_quota_color(clamped, c.accent, c)
+    } else {
+        c.muted
+    };
+    let base = rank_bar(clamped / 100.0, fill_col, true, height, c);
+    let Some(thresh) = threshold_pct.filter(|v| v.is_finite() && *v > 2.0 && *v < 99.0) else {
+        return base;
+    };
+    let left_p = (thresh * 10.0).round().clamp(10.0, 990.0) as u16;
+    let right_p = 1000u16.saturating_sub(left_p);
+    let marker =
+        container(Space::new().width(2.0).height(height + 4.0)).style(move |_| container::Style {
+            background: Some(c.warning.into()),
+            border: Border {
+                radius: 1.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    let overlay = row![
+        Space::new().width(Length::FillPortion(left_p)),
+        marker,
+        Space::new().width(Length::FillPortion(right_p.max(1))),
+    ]
+    .width(Fill)
+    .height(height + 4.0)
+    .align_y(Alignment::Center);
+    stack![
+        container(base)
+            .width(Fill)
+            .height(height + 4.0)
+            .center_y(height + 4.0),
+        overlay,
+    ]
+    .width(Fill)
+    .height(height + 4.0)
+    .into()
+}
+
+/// Tufte-style stem + dot lollipop time-series with horizontal average reference line and hover tooltips.
+pub(crate) fn lollipop_columns<'a, M: 'a>(
+    values: &[u64],
+    labels: &[String],
+    unobserved_prefix: usize,
+    height: Length,
+    c: Colors,
+) -> Element<'a, M> {
+    let max = values.iter().copied().max().unwrap_or(0);
+    let len = values.len();
+    if len == 0 {
+        return dashed_track(8.0, c);
+    }
+    let spacing = if len >= 40 {
+        1
+    } else if len >= 24 {
+        2
+    } else if len >= 12 {
+        4
+    } else {
+        6
+    };
+    let dot_size = if len <= 16 {
+        8.0
+    } else if len <= 32 {
+        6.0
+    } else {
+        5.0
+    };
+    let obs_slice = &values[unobserved_prefix.min(len)..];
+    let obs_sum: u128 = obs_slice.iter().map(|&v| u128::from(v)).sum();
+    let obs_avg = (obs_sum / obs_slice.len().max(1) as u128) as u64;
+
+    let mut cols = row![].spacing(spacing).height(height).width(Fill);
+    for (i, &v) in values.iter().enumerate() {
+        let is_latest = i + 1 == len;
+        let is_peak = max > 0 && v == max;
+        let unobserved = i < unobserved_prefix && v == 0;
+        let dot_col = if unobserved {
+            c.border_subtle
+        } else if v == 0 {
+            c.line
+        } else if is_peak || is_latest {
+            c.accent
+        } else {
+            mix_color(c.accent, c.positive, 0.35)
+        };
+        let stem_col = mix_color(dot_col, c.line, 0.45);
+        let inner: Element<'a, M> = if unobserved || v == 0 || max == 0 {
+            let dot = container(Space::new().width(dot_size * 0.65).height(dot_size * 0.65)).style(
+                move |_| container::Style {
+                    background: Some(dot_col.into()),
+                    border: Border {
+                        radius: (dot_size * 0.5).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            column![Space::new().height(Fill), dot]
+                .align_x(Alignment::Center)
+                .width(Fill)
+                .height(Fill)
+                .into()
+        } else {
+            let fill_p = ((v as f64 / max as f64) * 1000.0)
+                .round()
+                .clamp(45.0, 1000.0) as u16;
+            let empty_p = 1000u16.saturating_sub(fill_p);
+            let dot = container(Space::new().width(dot_size).height(dot_size)).style(move |_| {
+                container::Style {
+                    background: Some(dot_col.into()),
+                    border: Border {
+                        radius: (dot_size * 0.5).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            });
+            let stem = container(Space::new().width(2.0).height(Fill))
+                .width(2.0)
+                .height(Fill)
+                .style(move |_| container::Style {
+                    background: Some(stem_col.into()),
+                    border: Border {
+                        radius: 1.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            let stem_col_widget = column![dot, stem]
+                .align_x(Alignment::Center)
+                .width(Fill)
+                .height(Length::FillPortion(fill_p));
+            if empty_p > 0 {
+                column![
+                    Space::new().height(Length::FillPortion(empty_p)),
+                    stem_col_widget
+                ]
+                .align_x(Alignment::Center)
+                .width(Fill)
+                .height(Fill)
+                .into()
+            } else {
+                column![stem_col_widget]
+                    .align_x(Alignment::Center)
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            }
+        };
+        let slot = container(inner).width(Length::FillPortion(1)).height(Fill);
+        let label = labels
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| format!("Bucket {}", i + 1));
+        let tip = if unobserved {
+            format!("{label} · before local log history")
+        } else {
+            format!("{label} · {} tokens", crate::monitoring::amount(v))
+        };
+        cols = cols.push(tooltip(slot, text(tip).size(12), tooltip::Position::Top));
+    }
+
+    if max == 0 || obs_avg == 0 {
+        return cols.into();
+    }
+    // Subtle dashed horizontal average reference line behind the stems.
+    let avg_p = ((obs_avg as f64 / max as f64) * 1000.0)
+        .round()
+        .clamp(40.0, 960.0) as u16;
+    let above_p = 1000u16.saturating_sub(avg_p).max(1);
+    let mut avg_dashes = row![].spacing(5).width(Fill).height(1.0);
+    for _ in 0..24 {
+        avg_dashes = avg_dashes.push(
+            container(Space::new().height(1.0))
+                .width(Length::FillPortion(1))
+                .height(1.0)
+                .style(move |_| container::Style {
+                    background: Some(c.line.into()),
+                    ..Default::default()
+                }),
+        );
+    }
+    let avg_overlay = column![
+        Space::new().height(Length::FillPortion(above_p)),
+        avg_dashes,
+        Space::new().height(Length::FillPortion(avg_p)),
+    ]
+    .width(Fill)
+    .height(height);
+    stack![avg_overlay, cols].width(Fill).height(height).into()
+}
+
+/// Unified time-series dispatcher across Bars, GPU Area, and Lollipop visualizations.
+pub(crate) fn time_series_chart<'a, M: 'a>(
+    viz: TimeSeriesViz,
+    values: &[u64],
+    labels: &[String],
+    unobserved_prefix: usize,
+    height: Length,
+    theme: DesktopTheme,
+    c: Colors,
+) -> Element<'a, M> {
+    match viz {
+        TimeSeriesViz::Bars => bucket_columns(values, labels, unobserved_prefix, height, c),
+        TimeSeriesViz::Area => shader(AreaChart {
+            values: values.to_vec(),
+            unobs: unobserved_prefix,
+            theme,
+            colors: c,
+        })
+        .width(Fill)
+        .height(height)
+        .into(),
+        TimeSeriesViz::Lollipop => lollipop_columns(values, labels, unobserved_prefix, height, c),
+    }
+}
+
+/// Scale sanitized USD values into `[0..=100_000]` without intermediate `+Inf` overflow on subnormals.
+fn scale_usd_for_area(clean: &[f64], max: f64) -> Vec<u64> {
+    if !(max.is_finite() && max > 0.0) {
+        return vec![0; clean.len()];
+    }
+    clean
+        .iter()
+        .map(|&v| ((v / max) * 100_000.0).round().clamp(0.0, 100_000.0) as u64)
+        .collect()
+}
+
+/// USD-denominated series chart (for OpenRouter deltas & 7-day burn) supporting Bars, Area, and Lollipop.
+pub(crate) fn usd_series_chart<'a, M: 'a>(
+    viz: TimeSeriesViz,
+    values: &[f64],
+    labels: &[String],
+    height: f32,
+    theme: DesktopTheme,
+    c: Colors,
+) -> Element<'a, M> {
+    let clean: Vec<f64> = values
+        .iter()
+        .map(|&v| if v.is_finite() && v > 0.0 { v } else { 0.0 })
+        .collect();
+    let max = clean.iter().copied().fold(0.0f64, f64::max);
+    if matches!(viz, TimeSeriesViz::Area) {
+        let scaled = scale_usd_for_area(&clean, max);
+        return shader(AreaChart {
+            values: scaled,
+            unobs: 0,
+            theme,
+            colors: c,
+        })
+        .width(Fill)
+        .height(height)
+        .into();
+    }
+    let len = clean.len();
+    if len == 0 {
+        return dashed_track(8.0, c);
+    }
+    let spacing = if len >= 20 { 3 } else { 6 };
+    let mut row_el = row![].spacing(spacing).height(height).width(Fill);
+    for (i, &v) in clean.iter().enumerate() {
+        let is_latest = i + 1 == len;
+        let is_peak = max > 0.0 && (v - max).abs() < 1e-12;
+        let col_color = if v <= 0.0 {
+            c.line
+        } else if is_latest || is_peak {
+            c.accent
+        } else {
+            mix_color(c.accent, c.muted, 0.25)
+        };
+        let ratio = if max > 0.0 {
+            (v / max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let inner: Element<'a, M> = match viz {
+            TimeSeriesViz::Lollipop => {
+                let dot_sz = if len <= 12 { 7.0 } else { 5.0 };
+                if v <= 0.0 {
+                    let dot = container(Space::new().width(dot_sz * 0.7).height(dot_sz * 0.7))
+                        .style(move |_| container::Style {
+                            background: Some(col_color.into()),
+                            border: Border {
+                                radius: (dot_sz * 0.5).into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
+                    column![Space::new().height(Fill), dot]
+                        .align_x(Alignment::Center)
+                        .height(Fill)
+                        .into()
+                } else {
+                    let fill_p = (ratio * 1000.0).round().clamp(50.0, 1000.0) as u16;
+                    let empty_p = 1000u16.saturating_sub(fill_p);
+                    let dot =
+                        container(Space::new().width(dot_sz).height(dot_sz)).style(move |_| {
+                            container::Style {
+                                background: Some(col_color.into()),
+                                border: Border {
+                                    radius: (dot_sz * 0.5).into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        });
+                    let stem = container(Space::new().width(2.0).height(Fill))
+                        .width(2.0)
+                        .height(Fill)
+                        .style(move |_| container::Style {
+                            background: Some(mix_color(col_color, c.line, 0.45).into()),
+                            ..Default::default()
+                        });
+                    let body = column![dot, stem]
+                        .align_x(Alignment::Center)
+                        .width(Fill)
+                        .height(Length::FillPortion(fill_p));
+                    if empty_p > 0 {
+                        column![Space::new().height(Length::FillPortion(empty_p)), body]
+                            .align_x(Alignment::Center)
+                            .width(Fill)
+                            .height(Fill)
+                            .into()
+                    } else {
+                        column![body]
+                            .align_x(Alignment::Center)
+                            .width(Fill)
+                            .height(Fill)
+                            .into()
+                    }
+                }
+            }
+            _ => {
+                let fill_p = if v <= 0.0 {
+                    0u16
+                } else {
+                    (ratio * 1000.0).round().clamp(30.0, 1000.0) as u16
+                };
+                if fill_p == 0 {
+                    let hairline = container(Space::new().height(2.0))
+                        .width(Fill)
+                        .height(2.0)
+                        .style(move |_| container::Style {
+                            background: Some(c.line.into()),
+                            ..Default::default()
+                        });
+                    column![Space::new().height(Fill), hairline]
+                        .height(Fill)
+                        .into()
+                } else {
+                    let empty_p = 1000u16.saturating_sub(fill_p);
+                    let bar = container(Space::new().height(Fill))
+                        .width(Fill)
+                        .height(Length::FillPortion(fill_p))
+                        .style(move |_| container::Style {
+                            background: Some(col_color.into()),
+                            border: Border {
+                                radius: 3.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
+                    if empty_p > 0 {
+                        column![Space::new().height(Length::FillPortion(empty_p)), bar]
+                            .height(Fill)
+                            .into()
+                    } else {
+                        column![bar].height(Fill).into()
+                    }
+                }
+            }
+        };
+        let slot = container(inner)
+            .width(Length::FillPortion(1))
+            .height(Fill)
+            .style(move |_| container::Style {
+                background: Some(
+                    if matches!(viz, TimeSeriesViz::Lollipop) {
+                        Color::TRANSPARENT
+                    } else {
+                        c.raised
+                    }
+                    .into(),
+                ),
+                border: Border {
+                    radius: 3.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let label = labels
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| format!("Bucket {}", i + 1));
+        row_el = row_el.push(tooltip(
+            slot,
+            text(format!("{label} · ${v:.4}")).size(12),
+            tooltip::Position::Top,
+        ));
+    }
+    row_el.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,6 +1332,7 @@ mod tests {
 
         let area = AreaChart {
             values: vec![0, 10, 50, 25],
+            unobs: 99,
             theme: DesktopTheme::Paper,
             colors: colors(DesktopTheme::Paper),
         };
@@ -804,6 +1343,30 @@ mod tests {
         assert_eq!(au.has_data, 1);
         assert_eq!(au.peak_idx, 2);
         assert_eq!(au.theme_mode, 2);
+        assert_eq!(au.unobs_count, 4, "unobs_count must clamp to count");
         assert!((au.samples[0][2] - 1.0).abs() < 1e-5);
+
+        // Model slot colors stay visually separable even on Grok's neutral slate palette.
+        for theme in [
+            DesktopTheme::Graphite,
+            DesktopTheme::Midnight,
+            DesktopTheme::Paper,
+        ] {
+            let grok_c = crate::appearance::provider_colors("grok", colors(theme));
+            let s0 = model_slot_color(0, grok_c);
+            let s1 = model_slot_color(1, grok_c);
+            let s2 = model_slot_color(2, grok_c);
+            let dist = |a: Color, b: Color| {
+                ((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2)).sqrt()
+            };
+            assert!(
+                dist(s0, s1) > 0.14 && dist(s0, s2) > 0.14 && dist(s1, s2) > 0.14,
+                "Grok model slots 0..2 must remain visually distinct on {theme:?}"
+            );
+        }
+
+        // Subnormal/tiny positive USD values must preserve exact proportions without +Inf overflow.
+        let sub = [0.0, 1e-306, 2e-306];
+        assert_eq!(scale_usd_for_area(&sub, 2e-306), vec![0, 50_000, 100_000]);
     }
 }

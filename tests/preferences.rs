@@ -324,3 +324,62 @@ fn burnination_splash_migrates_default_true_persists_false_and_sanitizes_snapsho
     assert_eq!(overflow_snap.burn(), f64::MAX);
     assert_eq!(overflow_snap.burn_at(now), Some(f64::MAX));
 }
+
+#[test]
+fn chart_preferences_migrate_persist_per_screen_and_reject_hostile_fields() {
+    use trogdor::model::{AccountDetailsViz, ChartPreferences, ModelMixViz, TimeSeriesViz};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let policy = store.policy().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+
+    // Legacy preferences JSON without `charts` must load defaults cleanly.
+    db.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+        [r#"{"theme":"graphite","motion":true}"#],
+    )
+    .unwrap();
+    let mut prefs = store.desktop_preferences().unwrap();
+    assert_eq!(prefs.charts, ChartPreferences::default());
+    // Default charts must omit the key to keep serialization compact.
+    let default_json = serde_json::to_string(&prefs).unwrap();
+    assert!(!default_json.contains("\"charts\""));
+
+    // Customize all 6 per-screen visualization choices independently.
+    prefs.charts = ChartPreferences {
+        usage_burn: TimeSeriesViz::Lollipop,
+        usage_models: ModelMixViz::Share,
+        account_usage: TimeSeriesViz::Area,
+        account_models: ModelMixViz::Donut,
+        account_details: AccountDetailsViz::Gauges,
+        cloud_usage: TimeSeriesViz::Lollipop,
+    };
+    let full_json = serde_json::to_string(&prefs).unwrap();
+    assert!(
+        full_json.len() < 1024,
+        "serialized preferences with all charts set must remain well under 4096 bytes, got {}",
+        full_json.len()
+    );
+    store.save_desktop_preferences(&prefs).unwrap();
+    let reloaded = Store::open(dir.path())
+        .unwrap()
+        .desktop_preferences()
+        .unwrap();
+    assert_eq!(reloaded.charts, prefs.charts);
+    // Policy remains completely isolated.
+    assert_eq!(store.policy().unwrap(), policy);
+
+    // Hostile unknown fields and unknown enum variants must fail closed.
+    for bad in [
+        r#"{"theme":"graphite","motion":true,"charts":{"usage_burn":"pie3d"}}"#,
+        r#"{"theme":"graphite","motion":true,"charts":{"usage_burn":"bars","extra":"evil"}}"#,
+        r#"{"theme":"graphite","motion":true,"charts":{"account_details":"radar"}}"#,
+    ] {
+        db.execute(
+            "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+            [bad],
+        )
+        .unwrap();
+        assert!(store.desktop_preferences().is_err());
+    }
+}

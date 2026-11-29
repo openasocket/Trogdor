@@ -165,6 +165,7 @@ impl Store {
                     serde_json::from_str(&raw).context("Desktop preferences could not be read.")?;
                 preferences.fire.validate()?;
                 preferences.refresh.validate()?;
+                preferences.charts.validate()?;
                 ensure!(
                     preferences.music.volume <= 100,
                     "Music volume must be between 0 and 100."
@@ -176,6 +177,7 @@ impl Store {
     pub fn save_desktop_preferences(&self, preferences: &DesktopPreferences) -> Result<()> {
         preferences.fire.validate()?;
         preferences.refresh.validate()?;
+        preferences.charts.validate()?;
         ensure!(
             preferences.music.volume <= 100,
             "Music volume must be between 0 and 100."

@@ -949,42 +949,38 @@ impl App {
                 }
             };
 
-            let chart_content: Element<'_, Message> = if tf.is_realtime() {
-                if tf == trogdor::analytics::Timeframe::Hours24
-                    && series.iter().all(|&v| v == 0)
-                    && m.tokens_24h > 0
-                {
-                    container(
-                        column![
-                            text(
-                                "Hourly 24h series is not included in this Crew telemetry snapshot."
-                            )
+            let chart_content: Element<'_, Message> = if tf
+                == trogdor::analytics::Timeframe::Hours24
+                && series.iter().all(|&v| v == 0)
+                && m.tokens_24h > 0
+            {
+                container(
+                    column![
+                        text("Hourly 24h series is not included in this Crew telemetry snapshot.")
                             .size(12)
                             .color(c.muted),
-                            text("Use 1h for minute-by-minute pace or 7d for daily totals.")
-                                .size(11)
-                                .color(c.muted),
-                        ]
-                        .align_x(Alignment::Center)
-                        .spacing(4),
-                    )
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .center_y(Fill)
-                    .into()
-                } else {
-                    shader(charts::AreaChart {
-                        values: series.clone(),
-                        theme: self.theme,
-                        colors: c,
-                    })
-                    .width(Fill)
-                    .height(Fill)
-                    .into()
-                }
+                        text("Use 1h for minute-by-minute pace or 7d for daily totals.")
+                            .size(11)
+                            .color(c.muted),
+                    ]
+                    .align_x(Alignment::Center)
+                    .spacing(4),
+                )
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .into()
             } else {
-                charts::bucket_columns(&series, &bucket_labels, unobs_prefix, Fill, c)
+                charts::time_series_chart(
+                    self.charts.usage_burn,
+                    &series,
+                    &bucket_labels,
+                    unobs_prefix,
+                    Fill,
+                    self.theme,
+                    c,
+                )
             };
             let area_well = container(chart_content)
                 .padding([8, 10])
@@ -1130,6 +1126,17 @@ impl App {
                 .into()
             };
 
+            let burn_viz_switcher = appearance::chart_switcher(
+                &[
+                    (trogdor::model::TimeSeriesViz::Bars, "Bars"),
+                    (trogdor::model::TimeSeriesViz::Area, "Area"),
+                    (trogdor::model::TimeSeriesViz::Lollipop, "Lollipop"),
+                ],
+                self.charts.usage_burn,
+                Message::UsageBurnViz,
+                c,
+            );
+
             panel(
                 column![
                     header_bar,
@@ -1145,8 +1152,11 @@ impl App {
                         ))
                         .size(10)
                         .font(Font::MONOSPACE)
-                        .color(c.muted)
-                    ],
+                        .color(c.muted),
+                        burn_viz_switcher,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
                     burn_plot,
                     row![
                         Space::new().width(50),
@@ -1167,111 +1177,283 @@ impl App {
                 .as_ref()
                 .expect("models_value computed for Routing tab");
             let tf_upper = tf.short_label().to_uppercase();
-            let donut_segments: Vec<(Color, f32)> = mv
-                .models
-                .iter()
-                .map(|row| (charts::model_slot_color(row.slot, c), row.share as f32))
-                .collect();
-            let donut = container(
-                stack![
-                    shader(charts::DonutChart {
-                        segments: donut_segments,
-                        theme: self.theme,
-                        colors: c,
-                    })
-                    .width(146)
-                    .height(146),
-                    container(
-                        column![
-                            text(amount(mv.total_5h_tokens))
-                                .size(18)
-                                .font(Font::MONOSPACE),
-                            text(format!("{} tokens", tf.short_label()))
-                                .size(10)
-                                .color(c.muted),
-                        ]
-                        .align_x(Alignment::Center)
-                        .spacing(1),
-                    )
-                    .width(146)
-                    .height(146)
-                    .center_x(146)
-                    .center_y(146),
-                ]
-                .width(146)
-                .height(146),
-            )
-            .width(156)
-            .center_x(156);
+            let models_viz_switcher = appearance::chart_switcher(
+                &[
+                    (trogdor::model::ModelMixViz::Bars, "Bars"),
+                    (trogdor::model::ModelMixViz::Donut, "Donut"),
+                    (trogdor::model::ModelMixViz::Share, "Share"),
+                ],
+                self.charts.usage_models,
+                Message::UsageModelsViz,
+                c,
+            );
 
-            let mut model_rows = column![row![
+            let models_header = row![
                 text(format!("TOP MODELS · {}", tf.title().to_uppercase()))
                     .size(10)
                     .color(c.muted),
-                Space::new().width(Fill),
-                text(format!("{} active", mv.active_model_count))
+                text(format!("· {} active", mv.active_model_count))
                     .size(10)
                     .font(Font::MONOSPACE)
                     .color(c.muted),
-            ]]
+                Space::new().width(Fill),
+                models_viz_switcher,
+            ]
             .spacing(6)
-            .width(Fill);
+            .align_y(Alignment::Center);
 
-            if mv.models.is_empty() {
-                model_rows = model_rows.push(
-                    sub_card(
-                        text(format!(
-                            "No model usage reported in {}.",
-                            tf.title().to_lowercase()
-                        ))
-                        .size(12)
-                        .color(c.muted),
-                        c,
-                    )
-                    .width(Fill),
-                );
-            } else {
-                for row_data in &mv.models {
-                    let slot_col = charts::model_slot_color(row_data.slot, c);
-                    let (pricing_tag, tag_col) = match row_data.pricing {
-                        ModelPricing::Priced => ("Priced", c.muted),
-                        ModelPricing::LocalFree => ("Local $0", c.positive),
-                        ModelPricing::Unpriced => ("Unpriced", c.accent),
-                    };
-                    let pct_str = format!("{:.0}%", row_data.share * 100.0);
-                    model_rows = model_rows.push(
-                        column![
-                            row![
-                                swatch(slot_col, 8.),
-                                hint(compact(&row_data.name, 34), row_data.name.clone(), c),
-                                Space::new().width(Fill),
-                                text(pricing_tag).size(10).color(tag_col),
-                                text(format!("{} · {pct_str}", amount(row_data.tokens)))
+            let models_visual: Element<'_, Message> = if mv.models.is_empty() {
+                let mut empty_col = column![
+                    text(format!(
+                        "No model usage reported in {}.",
+                        tf.title().to_lowercase()
+                    ))
+                    .size(13)
+                    .font(appearance::font_semibold()),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center);
+                if let Some((next_tf, count, tok)) = m.nearest_nonempty_models_window(tf) {
+                    empty_col = empty_col
+                        .push(
+                            text(format!(
+                                "{count} {} ({} tokens) recorded in {}",
+                                if count == 1 { "model" } else { "models" },
+                                amount(tok),
+                                next_tf.title().to_lowercase()
+                            ))
+                            .size(11)
+                            .color(c.muted),
+                        )
+                        .push(
+                            button(
+                                text(format!("Switch to {}", next_tf.short_label()))
                                     .size(11)
-                                    .font(Font::MONOSPACE),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                            row![
-                                charts::rank_bar(row_data.bar_ratio as f32, slot_col, true, 5., c),
-                                text(format!(
-                                    "{} {}",
-                                    row_data.turns,
-                                    if row_data.turns == 1 { "turn" } else { "turns" }
-                                ))
-                                .size(10)
-                                .font(Font::MONOSPACE)
-                                .color(c.muted)
-                                .width(56)
-                                .align_x(Alignment::End),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(3),
-                    );
+                                    .font(appearance::font_semibold()),
+                            )
+                            .padding([6, 12])
+                            .style(secondary)
+                            .on_press(Message::UsageTimeframe(next_tf)),
+                        );
                 }
-            }
+                container(sub_card(empty_col, c))
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill)
+                    .into()
+            } else {
+                match self.charts.usage_models {
+                    trogdor::model::ModelMixViz::Donut => {
+                        let donut_segments: Vec<(Color, f32)> = mv
+                            .models
+                            .iter()
+                            .map(|row| (charts::model_slot_color(row.slot, c), row.share as f32))
+                            .collect();
+                        let donut = container(
+                            stack![
+                                shader(charts::DonutChart {
+                                    segments: donut_segments,
+                                    theme: self.theme,
+                                    colors: c,
+                                })
+                                .width(146)
+                                .height(146),
+                                container(
+                                    column![
+                                        text(amount(mv.total_5h_tokens))
+                                            .size(18)
+                                            .font(Font::MONOSPACE),
+                                        text(format!("{} tokens", tf.short_label()))
+                                            .size(10)
+                                            .color(c.muted),
+                                    ]
+                                    .align_x(Alignment::Center)
+                                    .spacing(1),
+                                )
+                                .width(146)
+                                .height(146)
+                                .center_x(146)
+                                .center_y(146),
+                            ]
+                            .width(146)
+                            .height(146),
+                        )
+                        .width(156)
+                        .center_x(156);
+
+                        let mut model_rows = column![].spacing(6).width(Fill);
+                        for row_data in &mv.models {
+                            let slot_col = charts::model_slot_color(row_data.slot, c);
+                            let (pricing_tag, tag_col) = match row_data.pricing {
+                                ModelPricing::Priced => ("Priced", c.muted),
+                                ModelPricing::LocalFree => ("Local $0", c.positive),
+                                ModelPricing::Unpriced => ("Unpriced", c.accent),
+                            };
+                            let pct_str = format!("{:.0}%", row_data.share * 100.0);
+                            model_rows = model_rows.push(
+                                column![
+                                    row![
+                                        swatch(slot_col, 8.),
+                                        hint(compact(&row_data.name, 34), row_data.name.clone(), c),
+                                        Space::new().width(Fill),
+                                        text(pricing_tag).size(10).color(tag_col),
+                                        text(format!("{} · {pct_str}", amount(row_data.tokens)))
+                                            .size(11)
+                                            .font(Font::MONOSPACE),
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center),
+                                    row![
+                                        charts::rank_bar(
+                                            row_data.bar_ratio as f32,
+                                            slot_col,
+                                            true,
+                                            5.,
+                                            c,
+                                        ),
+                                        text(format!(
+                                            "{} {}",
+                                            row_data.turns,
+                                            if row_data.turns == 1 { "turn" } else { "turns" }
+                                        ))
+                                        .size(10)
+                                        .font(Font::MONOSPACE)
+                                        .color(c.muted)
+                                        .width(56)
+                                        .align_x(Alignment::End),
+                                    ]
+                                    .spacing(8)
+                                    .align_y(Alignment::Center),
+                                ]
+                                .spacing(3),
+                            );
+                        }
+                        row![donut, model_rows]
+                            .spacing(14)
+                            .align_y(Alignment::Center)
+                            .height(Fill)
+                            .into()
+                    }
+                    trogdor::model::ModelMixViz::Bars => {
+                        let mut bars_col = column![].spacing(8).width(Fill);
+                        for row_data in &mv.models {
+                            let slot_col = charts::model_slot_color(row_data.slot, c);
+                            let (pricing_tag, tag_col) = match row_data.pricing {
+                                ModelPricing::Priced => ("Priced", c.muted),
+                                ModelPricing::LocalFree => ("Local $0", c.positive),
+                                ModelPricing::Unpriced => ("Unpriced", c.accent),
+                            };
+                            let avg_turn = row_data.tokens / row_data.turns.max(1);
+                            bars_col = bars_col.push(
+                                column![
+                                    row![
+                                        swatch(slot_col, 8.),
+                                        hint(compact(&row_data.name, 44), row_data.name.clone(), c),
+                                        Space::new().width(Fill),
+                                        text(pricing_tag).size(10).color(tag_col),
+                                        text(format!(
+                                            "{} · {:.0}% · {}t ({}/t)",
+                                            amount(row_data.tokens),
+                                            row_data.share * 100.0,
+                                            row_data.turns,
+                                            amount(avg_turn)
+                                        ))
+                                        .size(11)
+                                        .font(Font::MONOSPACE),
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center),
+                                    charts::rank_bar(
+                                        row_data.bar_ratio as f32,
+                                        slot_col,
+                                        true,
+                                        8.,
+                                        c,
+                                    ),
+                                ]
+                                .spacing(4),
+                            );
+                        }
+                        container(bars_col)
+                            .width(Fill)
+                            .height(Fill)
+                            .center_y(Fill)
+                            .into()
+                    }
+                    trogdor::model::ModelMixViz::Share => {
+                        let segs: Vec<(Color, f32, String)> = mv
+                            .models
+                            .iter()
+                            .map(|row_data| {
+                                (
+                                    charts::model_slot_color(row_data.slot, c),
+                                    row_data.share as f32,
+                                    format!(
+                                        "{} · {} ({:.0}%) · {} {}",
+                                        compact(&row_data.name, 48),
+                                        amount(row_data.tokens),
+                                        row_data.share * 100.0,
+                                        row_data.turns,
+                                        if row_data.turns == 1 { "turn" } else { "turns" }
+                                    ),
+                                )
+                            })
+                            .collect();
+                        let mut grid = column![charts::stacked_bar_titled(&segs, 22., c)]
+                            .spacing(10)
+                            .width(Fill);
+                        for pair in mv.models.chunks(2) {
+                            let mut line = row![].spacing(8).width(Fill);
+                            for row_data in pair {
+                                let slot_col = charts::model_slot_color(row_data.slot, c);
+                                let avg_turn = row_data.tokens / row_data.turns.max(1);
+                                let chip = appearance::well_box(
+                                    column![
+                                        row![
+                                            swatch(slot_col, 8.),
+                                            hint(
+                                                compact(&row_data.name, 26),
+                                                row_data.name.clone(),
+                                                c,
+                                            ),
+                                            Space::new().width(Fill),
+                                            text(format!("{:.0}%", row_data.share * 100.0))
+                                                .size(12)
+                                                .font(appearance::font_mono_bold()),
+                                        ]
+                                        .spacing(6)
+                                        .align_y(Alignment::Center),
+                                        text(format!(
+                                            "{} · {} {} · {}/t",
+                                            amount(row_data.tokens),
+                                            row_data.turns,
+                                            if row_data.turns == 1 { "turn" } else { "turns" },
+                                            amount(avg_turn)
+                                        ))
+                                        .size(10)
+                                        .font(Font::MONOSPACE)
+                                        .color(c.muted),
+                                    ]
+                                    .spacing(3),
+                                    c,
+                                )
+                                .width(Length::FillPortion(1));
+                                line = line.push(chip);
+                            }
+                            if pair.len() == 1 {
+                                line = line.push(Space::new().width(Length::FillPortion(1)));
+                            }
+                            grid = grid.push(line);
+                        }
+                        container(grid)
+                            .width(Fill)
+                            .height(Fill)
+                            .center_y(Fill)
+                            .into()
+                    }
+                }
+            };
 
             let mut value_card_col = column![
                 row![
@@ -1344,16 +1526,7 @@ impl App {
             let value_card = sub_card(value_card_col, c).width(Fill);
 
             panel(
-                column![
-                    header_bar,
-                    tf_row,
-                    row![donut, model_rows]
-                        .spacing(14)
-                        .align_y(Alignment::Center)
-                        .height(Fill),
-                    value_card,
-                ]
-                .spacing(8),
+                column![header_bar, tf_row, models_header, models_visual, value_card,].spacing(8),
                 c,
             )
             .height(Fill)

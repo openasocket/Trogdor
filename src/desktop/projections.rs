@@ -534,7 +534,9 @@ pub(crate) fn models_value_for_timeframe(m: &Metrics, tf: Timeframe) -> ModelsVa
     let w = m.window(tf);
     let source_models = if !w.top_models.is_empty() {
         &w.top_models
-    } else if tf == Timeframe::Hour1 {
+    } else if tf == Timeframe::Hour1
+        && (m.from_crew || m.window(Timeframe::Hours24).top_models.is_empty())
+    {
         &m.top_models
     } else {
         &w.top_models

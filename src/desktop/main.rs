@@ -88,6 +88,8 @@ struct Args {
     #[arg(long, requires = "capture", hide = true)]
     capture_timeframe: Option<String>,
     #[arg(long, requires = "capture", hide = true)]
+    capture_viz: Option<String>,
+    #[arg(long, requires = "capture", hide = true)]
     capture_fire_stage: Option<usize>,
     #[arg(long, value_enum, requires = "capture", hide = true)]
     capture_stick: Option<fluid::CaptureStick>,
@@ -202,6 +204,12 @@ enum Message {
     UsageProvider(String),
     UsageAccount(String),
     UsageDetail(monitoring::Detail),
+    UsageBurnViz(trogdor::model::TimeSeriesViz),
+    UsageModelsViz(trogdor::model::ModelMixViz),
+    AccountUsageViz(trogdor::model::TimeSeriesViz),
+    AccountModelsViz(trogdor::model::ModelMixViz),
+    AccountDetailsViz(trogdor::model::AccountDetailsViz),
+    CloudUsageViz(trogdor::model::TimeSeriesViz),
     Navigate(Page),
     Appearance(DesktopTheme),
     AppearanceSaved(Result<(), String>),
@@ -353,6 +361,7 @@ struct App {
     usage_account: String,
     usage_detail: monitoring::Detail,
     usage_timeframe: trogdor::analytics::Timeframe,
+    charts: trogdor::model::ChartPreferences,
     dock_heat: Option<(u8, DesktopTheme)>,
     main_window: iced::window::Id,
     tray_window: Option<iced::window::Id>,
@@ -795,6 +804,47 @@ impl App {
                 Some("90d") => trogdor::analytics::Timeframe::Days90,
                 Some("1y") => trogdor::analytics::Timeframe::Year1,
                 _ => trogdor::analytics::Timeframe::Hour1,
+            },
+            charts: {
+                let mut ch = preferences.charts;
+                if let Some(v) = args.capture_viz.as_deref() {
+                    match v {
+                        "bars" => {
+                            ch.usage_burn = trogdor::model::TimeSeriesViz::Bars;
+                            ch.account_usage = trogdor::model::TimeSeriesViz::Bars;
+                            ch.cloud_usage = trogdor::model::TimeSeriesViz::Bars;
+                            ch.usage_models = trogdor::model::ModelMixViz::Bars;
+                            ch.account_models = trogdor::model::ModelMixViz::Bars;
+                            ch.account_details = trogdor::model::AccountDetailsViz::Bars;
+                        }
+                        "area" => {
+                            ch.usage_burn = trogdor::model::TimeSeriesViz::Area;
+                            ch.account_usage = trogdor::model::TimeSeriesViz::Area;
+                            ch.cloud_usage = trogdor::model::TimeSeriesViz::Area;
+                        }
+                        "lollipop" => {
+                            ch.usage_burn = trogdor::model::TimeSeriesViz::Lollipop;
+                            ch.account_usage = trogdor::model::TimeSeriesViz::Lollipop;
+                            ch.cloud_usage = trogdor::model::TimeSeriesViz::Lollipop;
+                        }
+                        "donut" => {
+                            ch.usage_models = trogdor::model::ModelMixViz::Donut;
+                            ch.account_models = trogdor::model::ModelMixViz::Donut;
+                        }
+                        "share" => {
+                            ch.usage_models = trogdor::model::ModelMixViz::Share;
+                            ch.account_models = trogdor::model::ModelMixViz::Share;
+                        }
+                        "gauges" => {
+                            ch.account_details = trogdor::model::AccountDetailsViz::Gauges;
+                        }
+                        "breakdown" => {
+                            ch.account_details = trogdor::model::AccountDetailsViz::Breakdown;
+                        }
+                        _ => {}
+                    }
+                }
+                ch
             },
             dock_heat: None,
             main_window,
@@ -1263,6 +1313,30 @@ impl App {
             }
             Message::UsageTimeframe(tf) => {
                 self.usage_timeframe = tf;
+            }
+            Message::UsageBurnViz(v) => {
+                self.charts.usage_burn = v;
+                return self.persist_preferences();
+            }
+            Message::UsageModelsViz(v) => {
+                self.charts.usage_models = v;
+                return self.persist_preferences();
+            }
+            Message::AccountUsageViz(v) => {
+                self.charts.account_usage = v;
+                return self.persist_preferences();
+            }
+            Message::AccountModelsViz(v) => {
+                self.charts.account_models = v;
+                return self.persist_preferences();
+            }
+            Message::AccountDetailsViz(v) => {
+                self.charts.account_details = v;
+                return self.persist_preferences();
+            }
+            Message::CloudUsageViz(v) => {
+                self.charts.cloud_usage = v;
+                return self.persist_preferences();
             }
             Message::MusicScrub(secs) => {
                 if secs.is_finite() && secs >= 0.0 {
@@ -3176,6 +3250,7 @@ impl App {
             menu_bar: self.menu_bar_enabled,
             burnination_splash: self.burnination_splash,
             refresh: self.refresh.clone(),
+            charts: self.charts,
         };
         Task::perform(
             async move {
@@ -3925,5 +4000,66 @@ mod ux_tests {
             ..Default::default()
         });
         assert_eq!(app.fresh_burn_direct(now), Some(1_200_000.0));
+    }
+
+    #[test]
+    fn per_screen_chart_switchers_update_independently_and_trigger_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        assert_eq!(app.charts.usage_burn, trogdor::model::TimeSeriesViz::Bars);
+        assert_eq!(app.charts.usage_models, trogdor::model::ModelMixViz::Donut);
+        assert_eq!(app.charts.account_models, trogdor::model::ModelMixViz::Bars);
+        assert_eq!(
+            app.charts.account_details,
+            trogdor::model::AccountDetailsViz::Bars
+        );
+
+        // Changing account_models must NOT mutate usage_models, and must schedule persistence.
+        let _ = app.update(Message::AccountModelsViz(
+            trogdor::model::ModelMixViz::Donut,
+        ));
+        assert_eq!(
+            app.charts.account_models,
+            trogdor::model::ModelMixViz::Donut
+        );
+        assert_eq!(app.charts.usage_models, trogdor::model::ModelMixViz::Donut);
+        assert!(app.preferences_saving);
+
+        // Coalesced dirty flag triggers when another chart screen changes mid-save.
+        let _ = app.update(Message::AccountDetailsViz(
+            trogdor::model::AccountDetailsViz::Gauges,
+        ));
+        let _ = app.update(Message::UsageBurnViz(
+            trogdor::model::TimeSeriesViz::Lollipop,
+        ));
+        let _ = app.update(Message::AccountUsageViz(
+            trogdor::model::TimeSeriesViz::Area,
+        ));
+        let _ = app.update(Message::UsageModelsViz(trogdor::model::ModelMixViz::Share));
+        let _ = app.update(Message::CloudUsageViz(
+            trogdor::model::TimeSeriesViz::Lollipop,
+        ));
+        assert!(app.preferences_dirty);
+        assert_eq!(
+            app.charts.account_details,
+            trogdor::model::AccountDetailsViz::Gauges
+        );
+        assert_eq!(
+            app.charts.usage_burn,
+            trogdor::model::TimeSeriesViz::Lollipop
+        );
+        assert_eq!(
+            app.charts.account_usage,
+            trogdor::model::TimeSeriesViz::Area
+        );
+        assert_eq!(app.charts.usage_models, trogdor::model::ModelMixViz::Share);
+        assert_eq!(
+            app.charts.cloud_usage,
+            trogdor::model::TimeSeriesViz::Lollipop
+        );
+        assert_eq!(
+            app.charts.account_models,
+            trogdor::model::ModelMixViz::Donut
+        );
     }
 }

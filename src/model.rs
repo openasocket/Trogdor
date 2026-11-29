@@ -36,6 +36,66 @@ impl std::fmt::Display for DesktopTheme {
         })
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimeSeriesViz {
+    #[default]
+    Bars,
+    Area,
+    Lollipop,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelMixViz {
+    #[default]
+    Bars,
+    Donut,
+    Share,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountDetailsViz {
+    #[default]
+    Bars,
+    Gauges,
+    Breakdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChartPreferences {
+    pub usage_burn: TimeSeriesViz,
+    pub usage_models: ModelMixViz,
+    pub account_usage: TimeSeriesViz,
+    pub account_models: ModelMixViz,
+    pub account_details: AccountDetailsViz,
+    pub cloud_usage: TimeSeriesViz,
+}
+
+impl Default for ChartPreferences {
+    fn default() -> Self {
+        Self {
+            usage_burn: TimeSeriesViz::Bars,
+            usage_models: ModelMixViz::Donut,
+            account_usage: TimeSeriesViz::Bars,
+            account_models: ModelMixViz::Bars,
+            account_details: AccountDetailsViz::Bars,
+            cloud_usage: TimeSeriesViz::Bars,
+        }
+    }
+}
+
+impl ChartPreferences {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPreferences {
     pub theme: DesktopTheme,
@@ -50,6 +110,8 @@ pub struct DesktopPreferences {
     pub burnination_splash: bool,
     #[serde(default)]
     pub refresh: crate::refresh::Settings,
+    #[serde(default, skip_serializing_if = "ChartPreferences::is_default")]
+    pub charts: ChartPreferences,
 }
 impl Default for DesktopPreferences {
     fn default() -> Self {
@@ -61,6 +123,7 @@ impl Default for DesktopPreferences {
             menu_bar: true,
             burnination_splash: true,
             refresh: Default::default(),
+            charts: ChartPreferences::default(),
         }
     }
 }

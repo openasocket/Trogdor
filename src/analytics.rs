@@ -759,6 +759,26 @@ impl Metrics {
         }
     }
 
+    /// When `tf` has no attributed model rows, find the narrowest wider timeframe that DOES
+    /// have attributed model usage so the UI can offer a truthful one-click timeframe switch.
+    pub fn nearest_nonempty_models_window(&self, tf: Timeframe) -> Option<(Timeframe, usize, u64)> {
+        let start = Timeframe::ALL.iter().position(|&t| t == tf)?;
+        for &candidate in &Timeframe::ALL[start + 1..] {
+            let w = self.window(candidate);
+            let positive_count = w.top_models.iter().filter(|m| m.tokens > 0).count();
+            if positive_count > 0 {
+                let tok = w.tokens.max(
+                    w.top_models
+                        .iter()
+                        .map(|m| m.tokens)
+                        .fold(0u64, u64::saturating_add),
+                );
+                return Some((candidate, positive_count, tok));
+            }
+        }
+        None
+    }
+
     pub fn cache_hit(&self) -> Option<f64> {
         self.composition_5h.cache_hit()
     }
@@ -973,5 +993,24 @@ mod tests {
         };
         assert_eq!(huge.series(Timeframe::Days90), vec![u64::MAX; 13]);
         assert_eq!(huge.series(Timeframe::Year1), vec![u64::MAX; 12]);
+    }
+
+    #[test]
+    fn nearest_nonempty_models_window_surfaces_13h_old_activity_from_1h() {
+        let now = 1_800_000_000_000_i64;
+        let samples = [
+            sample(now - 13 * HOUR, "grok-4", 1_000, 250),
+            sample(now - 13 * HOUR + 1_000, "grok-3-mini", 400, 100),
+        ];
+        let m = Metrics::from_samples(samples.iter(), now);
+        assert!(m.window(Timeframe::Hour1).top_models.is_empty());
+        assert_eq!(
+            m.nearest_nonempty_models_window(Timeframe::Hour1),
+            Some((Timeframe::Hours24, 2, 1_750))
+        );
+        assert_eq!(m.nearest_nonempty_models_window(Timeframe::Year1), None);
+
+        let empty = Metrics::default();
+        assert_eq!(empty.nearest_nonempty_models_window(Timeframe::Hour1), None);
     }
 }

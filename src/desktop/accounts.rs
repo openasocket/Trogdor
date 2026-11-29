@@ -4,10 +4,10 @@ use appearance::{
     provider_name, secondary,
 };
 use iced::{
-    Alignment, Fill, Length,
+    Alignment, Color, Fill, Font, Length,
     widget::{
         Space, button, column, combo_box, container, pick_list, progress_bar, responsive, row,
-        scrollable, text, text_input, tooltip,
+        scrollable, shader, stack, text, text_input, tooltip,
     },
 };
 use monitoring::{age, amount, bars, rate, reset};
@@ -1142,6 +1142,16 @@ impl App {
         let mut body = column![].spacing(12);
         match self.account_tab {
             Detail::Usage => {
+                let cloud_switcher = appearance::chart_switcher(
+                    &[
+                        (trogdor::model::TimeSeriesViz::Bars, "Bars"),
+                        (trogdor::model::TimeSeriesViz::Area, "Area"),
+                        (trogdor::model::TimeSeriesViz::Lollipop, "Lollipop"),
+                    ],
+                    self.charts.cloud_usage,
+                    Message::CloudUsageViz,
+                    c,
+                );
                 body = body.push(
                     row![
                         stat("Key spend today", dollars(o.daily), c),
@@ -1152,13 +1162,57 @@ impl App {
                     .spacing(12),
                 );
                 let deltas = o.spend_deltas();
-                body =
-                    body.push(text("Live key burn · USD between one-minute observations").size(14));
+                body = body.push(
+                    row![
+                        text("Live key burn · USD between one-minute observations")
+                            .size(14)
+                            .width(Fill),
+                        cloud_switcher,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
                 if deltas.is_empty() {
                     body = body.push(text("Collecting observations. The first live burn interval appears after the next successful refresh.").size(12).color(c.muted));
                 } else {
-                    body = body.push(usd_bars(&deltas, 36., c));
+                    let d_labels: Vec<String> = (0..deltas.len())
+                        .map(|i| {
+                            let rem = deltas.len().saturating_sub(1 + i);
+                            if rem == 0 {
+                                "Latest interval".into()
+                            } else {
+                                format!("{rem}m ago")
+                            }
+                        })
+                        .collect();
+                    body = body.push(appearance::well_box(
+                        charts::usd_series_chart(
+                            self.charts.cloud_usage,
+                            &deltas,
+                            &d_labels,
+                            56.,
+                            self.theme,
+                            c,
+                        ),
+                        c,
+                    ));
                 }
+                let daily_usd = &self
+                    .openrouter
+                    .api_activity
+                    .as_ref()
+                    .unwrap_or(&self.openrouter_activity)
+                    .daily_usd;
+                let day_labels: Vec<String> = (0..daily_usd.len())
+                    .map(|i| {
+                        let ago = daily_usd.len().saturating_sub(1 + i);
+                        if ago == 0 {
+                            "Latest UTC day".into()
+                        } else {
+                            format!("{ago}d ago")
+                        }
+                    })
+                    .collect();
                 body = body
                     .push(
                         text(if o.api_activity.is_some() {
@@ -1168,14 +1222,15 @@ impl App {
                         })
                         .size(14),
                     )
-                    .push(usd_bars(
-                        &self
-                            .openrouter
-                            .api_activity
-                            .as_ref()
-                            .unwrap_or(&self.openrouter_activity)
-                            .daily_usd,
-                        48.,
+                    .push(appearance::well_box(
+                        charts::usd_series_chart(
+                            self.charts.cloud_usage,
+                            daily_usd,
+                            &day_labels,
+                            72.,
+                            self.theme,
+                            c,
+                        ),
                         c,
                     ));
                 if activity.models.is_empty() {
@@ -1201,43 +1256,68 @@ impl App {
                     .size(11)
                     .color(c.muted),
                 );
+                let max_usd = activity
+                    .models
+                    .iter()
+                    .map(|m| if m.usd.is_finite() { m.usd } else { 0.0 })
+                    .fold(0.0f64, f64::max);
+                let max_req = activity
+                    .models
+                    .iter()
+                    .map(|m| m.requests)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
                 let activity_range = page_range(self.model_page, activity.models.len(), 4);
-                for m in activity
+                for (idx, m) in activity
                     .models
                     .iter()
                     .skip(activity_range.start)
                     .take(activity_range.len())
+                    .enumerate()
                 {
+                    let slot_col = charts::model_slot_color((activity_range.start + idx) % 6, c);
+                    let ratio = if max_usd > 0.0 && m.priced_requests > 0 && m.usd.is_finite() {
+                        (m.usd / max_usd).clamp(0.0, 1.0) as f32
+                    } else {
+                        (m.requests as f64 / max_req as f64).clamp(0.0, 1.0) as f32
+                    };
                     body = body.push(
-                        row![
-                            hint(compact(&m.model, 50), &m.model, c),
-                            Space::new().width(Fill),
-                            text(format!(
-                                "{} requests · {} · {}",
-                                m.requests,
-                                if m.token_requests > 0 {
-                                    format!(
-                                        "{} in / {} out ({}/{} measured)",
-                                        amount(m.input),
-                                        amount(m.output),
-                                        m.token_requests,
-                                        m.requests
-                                    )
-                                } else {
-                                    "tokens unreported".into()
-                                },
-                                if m.priced_requests > 0 {
-                                    format!(
-                                        "${:.4} ({}/{} priced)",
-                                        m.usd, m.priced_requests, m.requests
-                                    )
-                                } else {
-                                    "cost unreported".into()
-                                }
-                            ))
-                            .size(12)
+                        column![
+                            row![
+                                appearance::status_dot(slot_col, 7.0),
+                                hint(compact(&m.model, 48), &m.model, c),
+                                Space::new().width(Fill),
+                                text(format!(
+                                    "{} requests · {} · {}",
+                                    m.requests,
+                                    if m.token_requests > 0 {
+                                        format!(
+                                            "{} in / {} out ({}/{} measured)",
+                                            amount(m.input),
+                                            amount(m.output),
+                                            m.token_requests,
+                                            m.requests
+                                        )
+                                    } else {
+                                        "tokens unreported".into()
+                                    },
+                                    if m.priced_requests > 0 {
+                                        format!(
+                                            "${:.4} ({}/{} priced)",
+                                            m.usd, m.priced_requests, m.requests
+                                        )
+                                    } else {
+                                        "cost unreported".into()
+                                    }
+                                ))
+                                .size(12)
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            charts::rank_bar(ratio, slot_col, true, 5.0, c),
                         ]
-                        .spacing(10),
+                        .spacing(4),
                     );
                 }
                 if activity.models.len() > 4 {
@@ -1420,36 +1500,68 @@ impl App {
                         .width(Fill),
                     );
                     if let Some(model) = self.openrouter_models.model(o) {
+                        let mut detail_col = column![
+                            text(&model.name).size(17).font(appearance::font_semibold()),
+                            text(&model.id)
+                                .size(12)
+                                .font(Font::MONOSPACE)
+                                .color(c.muted),
+                            row![
+                                stat(
+                                    "Context · tokens",
+                                    model
+                                        .context
+                                        .map_or("Not reported".into(), |n| n.to_string()),
+                                    c
+                                ),
+                                stat(
+                                    "Input · USD / million tokens",
+                                    dollars(model.input_usd_per_million),
+                                    c
+                                ),
+                                stat(
+                                    "Output · USD / million tokens",
+                                    dollars(model.output_usd_per_million),
+                                    c
+                                )
+                            ]
+                            .spacing(12),
+                        ]
+                        .spacing(8);
+                        if let (Some(inp), Some(outp)) =
+                            (model.input_usd_per_million, model.output_usd_per_million)
+                            && inp.is_finite()
+                            && outp.is_finite()
+                            && (inp > 0.0 || outp > 0.0)
+                        {
+                            let out_col = charts::model_slot_color(2, c);
+                            detail_col = detail_col
+                                .push(
+                                    text("Input vs output price ratio (per 1M tokens)")
+                                        .size(11)
+                                        .color(c.muted),
+                                )
+                                .push(charts::stacked_bar_titled(
+                                    &[
+                                        (
+                                            c.accent,
+                                            inp.max(0.0) as f32,
+                                            format!("Input · ${inp:.4} / 1M"),
+                                        ),
+                                        (
+                                            out_col,
+                                            outp.max(0.0) as f32,
+                                            format!("Output · ${outp:.4} / 1M"),
+                                        ),
+                                    ],
+                                    8.0,
+                                    c,
+                                ));
+                        }
                         content = content.push(
-                            scrollable(
-                                column![
-                                    text(&model.name).size(17),
-                                    text(&model.id).size(12).color(c.muted),
-                                    row![
-                                        stat(
-                                            "Context · tokens",
-                                            model
-                                                .context
-                                                .map_or("Not reported".into(), |n| n.to_string()),
-                                            c
-                                        ),
-                                        stat(
-                                            "Input · USD / million tokens",
-                                            dollars(model.input_usd_per_million),
-                                            c
-                                        ),
-                                        stat(
-                                            "Output · USD / million tokens",
-                                            dollars(model.output_usd_per_million),
-                                            c
-                                        )
-                                    ]
-                                    .spacing(12),
-                                ]
-                                .spacing(6),
-                            )
-                            .height(Fill)
-                            .width(Fill),
+                            scrollable(appearance::sub_card(detail_col, c))
+                                .height(Fill)
+                                .width(Fill),
                         );
                     } else {
                         content = content.push(
@@ -1469,36 +1581,75 @@ impl App {
                 return content.into();
             }
             Detail::Routing => {
-                body = body
-                    .push(text("OpenRouter · shared cloud API account").size(20))
-                    .push(
-                        text(format!(
-                            "Credential source: {}",
-                            if o.source.is_empty() {
-                                "Not resolved"
-                            } else {
-                                &o.source
-                            }
-                        ))
-                        .size(14),
-                    )
-                    .push(
-                        text(
-                            "Read-only key metadata from Crew · no inference requests are issued.",
-                        )
-                        .size(13)
-                        .color(c.muted),
-                    )
-                    .push(
-                        text(format!(
-                            "Key observed {} · catalog {} · recorded usage {}",
-                            age(o.observed_at, now_ms()),
-                            age(o.catalog_at, now_ms()),
-                            age(self.openrouter_activity.observed_at, now_ms())
-                        ))
-                        .size(12)
-                        .color(c.muted),
-                    );
+                let now = now_ms();
+                let key_fresh = o.fresh(now);
+                let cat_fresh = o.catalog_at > 0 && now.saturating_sub(o.catalog_at) < 120_000;
+                let act_fresh = self.openrouter_activity.observed_at > 0
+                    && now.saturating_sub(self.openrouter_activity.observed_at) < 120_000;
+                body =
+                    body.push(appearance::sub_card(
+                        column![
+                        row![
+                            column![
+                                text("OpenRouter · shared cloud API account")
+                                    .size(17)
+                                    .font(appearance::font_semibold()),
+                                text(format!(
+                                    "Credential source: {}",
+                                    if o.source.is_empty() {
+                                        "Not resolved"
+                                    } else {
+                                        &o.source
+                                    }
+                                ))
+                                .size(12)
+                                .color(c.muted),
+                            ]
+                            .spacing(3)
+                            .width(Fill),
+                            appearance::status_pill(
+                                if key_fresh { "Key fresh" } else { "Key stale" },
+                                if key_fresh { c.positive } else { c.warning },
+                                c,
+                            ),
+                            appearance::status_pill(
+                                if cat_fresh {
+                                    "Catalog fresh"
+                                } else {
+                                    "Catalog stale"
+                                },
+                                if cat_fresh { c.positive } else { c.muted },
+                                c,
+                            ),
+                            appearance::status_pill(
+                                if act_fresh {
+                                    "Usage fresh"
+                                } else {
+                                    "Usage stale"
+                                },
+                                if act_fresh { c.positive } else { c.muted },
+                                c,
+                            ),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text("Read-only key metadata from Crew · no inference requests are issued.")
+                            .size(12)
+                            .color(c.muted),
+                        row![
+                            stat("Key observed", age(o.observed_at, now), c),
+                            stat("Catalog observed", age(o.catalog_at, now), c),
+                            stat(
+                                "Usage observed",
+                                age(self.openrouter_activity.observed_at, now),
+                                c
+                            ),
+                        ]
+                        .spacing(10),
+                    ]
+                        .spacing(10),
+                        c,
+                    ));
             }
         }
         for notice in o
@@ -1566,6 +1717,16 @@ impl App {
                         "Not reported".into()
                     }
                 };
+                let usage_switcher = appearance::chart_switcher(
+                    &[
+                        (trogdor::model::TimeSeriesViz::Bars, "Bars"),
+                        (trogdor::model::TimeSeriesViz::Area, "Area"),
+                        (trogdor::model::TimeSeriesViz::Lollipop, "Lollipop"),
+                    ],
+                    self.charts.account_usage,
+                    Message::AccountUsageViz,
+                    c,
+                );
                 let mut tf_bar = row![
                     text(format!("{} token burn", tf.title()))
                         .size(14)
@@ -1577,20 +1738,19 @@ impl App {
                 if let Some(badge) = monitoring::coverage_badge(tf, m, now, c) {
                     tf_bar = tf_bar.push(badge);
                 }
-                tf_bar = tf_bar.push(monitoring::timeframe_selector(tf, c));
+                tf_bar = tf_bar
+                    .push(usage_switcher)
+                    .push(monitoring::timeframe_selector(tf, c));
 
-                let chart_widget: Element<'_, Message> = if tf.is_realtime() {
-                    iced::widget::shader(charts::AreaChart {
-                        values: series,
-                        theme: self.theme,
-                        colors: c,
-                    })
-                    .width(Fill)
-                    .height(104)
-                    .into()
-                } else {
-                    charts::bucket_columns(&series, &labels, unobs, Length::Fixed(104.0), c)
-                };
+                let chart_widget: Element<'_, Message> = charts::time_series_chart(
+                    self.charts.account_usage,
+                    &series,
+                    &labels,
+                    unobs,
+                    Length::Fixed(124.0),
+                    self.theme,
+                    c,
+                );
                 let chart_well =
                     container(chart_widget)
                         .padding([8, 10])
@@ -1606,6 +1766,12 @@ impl App {
                         });
                 let comp = &win.composition;
                 let out_col = charts::model_slot_color(2, c);
+                let comp_total = comp
+                    .cache_read
+                    .saturating_add(comp.input)
+                    .saturating_add(comp.output)
+                    .saturating_add(comp.cache_write)
+                    .max(1) as f64;
                 body = body
                     .push(tf_bar)
                     .push(
@@ -1645,26 +1811,64 @@ impl App {
                         Space::new().width(Fill),
                         text(x_r).size(10).color(c.muted),
                     ])
-                    .push(charts::stacked_bar(
+                    .push(charts::stacked_bar_titled(
                         &[
-                            (c.positive, comp.cache_read as f32),
-                            (c.accent, comp.input as f32),
-                            (out_col, comp.output as f32),
-                            (c.muted, comp.cache_write as f32),
+                            (
+                                c.positive,
+                                comp.cache_read as f32,
+                                format!(
+                                    "Cache read · {} ({:.0}%)",
+                                    amount(comp.cache_read),
+                                    comp.cache_read as f64 / comp_total * 100.0
+                                ),
+                            ),
+                            (
+                                c.accent,
+                                comp.input as f32,
+                                format!(
+                                    "Input · {} ({:.0}%)",
+                                    amount(comp.input),
+                                    comp.input as f64 / comp_total * 100.0
+                                ),
+                            ),
+                            (
+                                out_col,
+                                comp.output as f32,
+                                format!(
+                                    "Output · {} ({:.0}%)",
+                                    amount(comp.output),
+                                    comp.output as f64 / comp_total * 100.0
+                                ),
+                            ),
+                            (
+                                c.muted,
+                                comp.cache_write as f32,
+                                format!(
+                                    "Cache write · {} ({:.0}%)",
+                                    amount(comp.cache_write),
+                                    comp.cache_write as f64 / comp_total * 100.0
+                                ),
+                            ),
                         ],
-                        8.,
+                        10.,
                         c,
                     ))
                     .push(
                         text(format!(
-                            "{} mix: input {} · output {} · cached {} · reasoning {} · {} turns · {} sessions",
+                            "{} mix: input {} · output {} · cached {} · reasoning {} · {} {} · {} {}",
                             tf.short_label(),
                             amount(comp.input),
                             amount(comp.output),
                             amount(comp.cache_read),
                             amount(comp.reasoning),
                             win.turns,
-                            win.sessions
+                            if win.turns == 1 { "turn" } else { "turns" },
+                            win.sessions,
+                            if win.sessions == 1 {
+                                "session"
+                            } else {
+                                "sessions"
+                            }
                         ))
                         .size(11)
                         .color(c.muted),
@@ -1738,11 +1942,11 @@ impl App {
                     body = body.push(text(summary).size(12));
                 }
                 if !a.limits.iter().any(|l| !l.local_budget)
-                    && let Some(used) = a.cached_quota
+                    && let Some(used) = a.cached_quota.and_then(valid_quota_pct)
                 {
                     body = body.push(capacity_card(
                         "Cached account aggregate",
-                        Some(used),
+                        Some(f64::from(used)),
                         "Unverified".into(),
                         format!("{used:.1}% last reported · not a subscription window"),
                         "Original observation time unavailable; refresh required".into(),
@@ -1784,92 +1988,429 @@ impl App {
             }
             Detail::Models => {
                 let tf = self.usage_timeframe;
+                // Gate the 1h -> 5h fallback strictly to Crew-only snapshots so local logs never
+                // mislabel 5h models as 1h; instead surface the nearest non-empty wider timeframe.
                 let source_models = {
                     let wm = &m.window(tf).top_models;
-                    if wm.is_empty() && tf == trogdor::analytics::Timeframe::Hour1 {
+                    if wm.is_empty() && tf == trogdor::analytics::Timeframe::Hour1 && m.from_crew {
                         &m.top_models
                     } else {
                         wm
                     }
                 };
-                let filter = self.model_filter.to_lowercase();
+                let filter = self.model_filter.trim().to_lowercase();
                 let models: Vec<_> = source_models
                     .iter()
-                    .filter(|m| m.model.to_lowercase().contains(&filter))
+                    .filter(|item| item.tokens > 0 && item.model.to_lowercase().contains(&filter))
                     .collect();
                 let max_tok = models.iter().map(|x| x.tokens).max().unwrap_or(1).max(1);
                 let total_tok: u64 = models
                     .iter()
                     .map(|x| x.tokens)
                     .fold(0u64, u64::saturating_add);
-                let range = page_range(self.model_page, models.len(), 5);
+                let total_turns: u64 = models
+                    .iter()
+                    .map(|x| x.turns)
+                    .fold(0u64, u64::saturating_add);
+                let models_switcher = appearance::chart_switcher(
+                    &[
+                        (trogdor::model::ModelMixViz::Bars, "Bars"),
+                        (trogdor::model::ModelMixViz::Donut, "Donut"),
+                        (trogdor::model::ModelMixViz::Share, "Share"),
+                    ],
+                    self.charts.account_models,
+                    Message::AccountModelsViz,
+                    c,
+                );
+                let active_label = if !filter.is_empty() && source_models.len() != models.len() {
+                    format!("{}/{}", models.len(), source_models.len())
+                } else {
+                    models.len().to_string()
+                };
+                let top_label = models.first().map_or_else(
+                    || "—".into(),
+                    |top| {
+                        let pct = if total_tok > 0 {
+                            top.tokens as f64 / total_tok as f64 * 100.0
+                        } else {
+                            0.0
+                        };
+                        format!("{} ({pct:.0}%)", compact(&top.model, 16))
+                    },
+                );
+                let avg_turn_label = total_tok.checked_div(total_turns).map_or_else(
+                    || "—".into(),
+                    |avg| format!("{} ({}t)", amount(avg), total_turns),
+                );
+
                 body = body
                     .push(
                         row![
-                            text(format!("Models in {} usage", tf.title().to_lowercase()))
-                                .size(17)
+                            text(format!("Models · {}", tf.title().to_lowercase()))
+                                .size(16)
                                 .font(appearance::font_semibold())
                                 .width(Fill),
+                            models_switcher,
                             monitoring::timeframe_selector(tf, c),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
                     )
                     .push(
+                        row![
+                            stat("Active models", active_label, c),
+                            stat("Top model", top_label, c),
+                            stat(
+                                &format!("{} tokens", tf.short_label()),
+                                amount(total_tok),
+                                c
+                            ),
+                            stat("Avg tok / turn", avg_turn_label, c),
+                        ]
+                        .spacing(10),
+                    );
+
+                if models.is_empty() {
+                    let mut empty_col = column![].spacing(6).align_x(Alignment::Center);
+                    if !filter.is_empty() {
+                        empty_col = empty_col
+                            .push(
+                                text(format!(
+                                    "No models match \"{}\"",
+                                    compact(&self.model_filter, 40)
+                                ))
+                                .size(13)
+                                .font(appearance::font_semibold()),
+                            )
+                            .push(
+                                button(
+                                    text("Clear filter")
+                                        .size(11)
+                                        .font(appearance::font_semibold()),
+                                )
+                                .padding([6, 12])
+                                .style(secondary)
+                                .on_press(Message::ModelFilter(String::new())),
+                            );
+                    } else if let Some((next_tf, count, tok)) = m.nearest_nonempty_models_window(tf)
+                    {
+                        empty_col = empty_col
+                            .push(
+                                text(format!("No models recorded in {}", tf.short_label()))
+                                    .size(14)
+                                    .font(appearance::font_semibold()),
+                            )
+                            .push(
+                                text(format!(
+                                    "{count} {} ({} tokens) recorded in {}",
+                                    if count == 1 { "model" } else { "models" },
+                                    amount(tok),
+                                    next_tf.title().to_lowercase()
+                                ))
+                                .size(12)
+                                .color(c.muted),
+                            )
+                            .push(
+                                button(
+                                    text(format!("Switch to {}", next_tf.short_label()))
+                                        .size(11)
+                                        .font(appearance::font_semibold()),
+                                )
+                                .padding([7, 14])
+                                .style(secondary)
+                                .on_press(Message::UsageTimeframe(next_tf)),
+                            );
+                    } else if a.coverage.contains("Partial") && m.last_activity.is_none() {
+                        empty_col = empty_col
+                            .push(
+                                text("Indexing local history…")
+                                    .size(13)
+                                    .font(appearance::font_semibold()),
+                            )
+                            .push(text(&a.coverage).size(11).color(c.muted));
+                    } else {
+                        empty_col = empty_col
+                            .push(
+                                text("No attributed model usage recorded for this account yet.")
+                                    .size(13)
+                                    .color(c.muted),
+                            )
+                            .push(text(&a.coverage).size(11).color(c.muted));
+                    }
+                    body = body.push(appearance::sub_card(
+                        container(empty_col)
+                            .width(Fill)
+                            .center_x(Fill)
+                            .padding([12, 8]),
+                        c,
+                    ));
+                } else {
+                    // Build top-5 + "Other" rollup slice for clean hero visualizations.
+                    let mut viz_items: Vec<(String, u64, u64, usize)> = Vec::new();
+                    if models.len() <= 6 {
+                        for (idx, item) in models.iter().enumerate() {
+                            viz_items.push((item.model.clone(), item.tokens, item.turns, idx));
+                        }
+                    } else {
+                        for (idx, item) in models.iter().take(5).enumerate() {
+                            viz_items.push((item.model.clone(), item.tokens, item.turns, idx));
+                        }
+                        let other_tok: u64 = models
+                            .iter()
+                            .skip(5)
+                            .map(|x| x.tokens)
+                            .fold(0u64, u64::saturating_add);
+                        let other_turns: u64 = models
+                            .iter()
+                            .skip(5)
+                            .map(|x| x.turns)
+                            .fold(0u64, u64::saturating_add);
+                        viz_items.push((
+                            format!("Other ({} models)", models.len() - 5),
+                            other_tok,
+                            other_turns,
+                            5,
+                        ));
+                    }
+                    let viz_max = viz_items.iter().map(|x| x.1).max().unwrap_or(1).max(1);
+                    let hero_viz: Element<'_, Message> = match self.charts.account_models {
+                        trogdor::model::ModelMixViz::Bars => {
+                            let mut col = column![].spacing(8).width(Fill);
+                            for (name, tok, turns, slot) in &viz_items {
+                                let slot_col = charts::model_slot_color(*slot % 6, c);
+                                let share = if total_tok > 0 {
+                                    *tok as f64 / total_tok as f64 * 100.0
+                                } else {
+                                    0.0
+                                };
+                                let ratio = (*tok as f64 / viz_max as f64).clamp(0.0, 1.0) as f32;
+                                let avg_t = *tok / (*turns).max(1);
+                                col = col.push(
+                                    column![
+                                        row![
+                                            appearance::status_dot(slot_col, 8.0),
+                                            container(hint(compact(name, 46), name, c)).width(Fill),
+                                            text(format!(
+                                                "{} · {share:.0}% · {}t ({}/t)",
+                                                amount(*tok),
+                                                turns,
+                                                amount(avg_t)
+                                            ))
+                                            .size(11)
+                                            .font(Font::MONOSPACE),
+                                        ]
+                                        .spacing(8)
+                                        .align_y(Alignment::Center),
+                                        charts::rank_bar(ratio, slot_col, true, 10.0, c),
+                                    ]
+                                    .spacing(4),
+                                );
+                            }
+                            col.into()
+                        }
+                        trogdor::model::ModelMixViz::Donut => {
+                            let segs: Vec<(Color, f32)> = viz_items
+                                .iter()
+                                .map(|(_, tok, _, slot)| {
+                                    (
+                                        charts::model_slot_color(*slot % 6, c),
+                                        if total_tok > 0 {
+                                            (*tok as f64 / total_tok as f64) as f32
+                                        } else {
+                                            0.0
+                                        },
+                                    )
+                                })
+                                .collect();
+                            let ring = container(
+                                stack![
+                                    shader(charts::DonutChart {
+                                        segments: segs,
+                                        theme: self.theme,
+                                        colors: c,
+                                    })
+                                    .width(148)
+                                    .height(148),
+                                    container(
+                                        column![
+                                            text(amount(total_tok))
+                                                .size(17)
+                                                .font(appearance::font_mono_bold()),
+                                            text(format!("{} tokens", tf.short_label()))
+                                                .size(10)
+                                                .color(c.muted),
+                                        ]
+                                        .align_x(Alignment::Center)
+                                        .spacing(1),
+                                    )
+                                    .width(148)
+                                    .height(148)
+                                    .center_x(148)
+                                    .center_y(148),
+                                ]
+                                .width(148)
+                                .height(148),
+                            )
+                            .width(156)
+                            .center_x(156);
+                            let mut legend = column![].spacing(7).width(Fill);
+                            for (name, tok, turns, slot) in &viz_items {
+                                let slot_col = charts::model_slot_color(*slot % 6, c);
+                                let share = if total_tok > 0 {
+                                    *tok as f64 / total_tok as f64 * 100.0
+                                } else {
+                                    0.0
+                                };
+                                legend = legend.push(
+                                    row![
+                                        appearance::status_dot(slot_col, 8.0),
+                                        container(hint(compact(name, 34), name, c)).width(Fill),
+                                        text(format!("{share:.0}%"))
+                                            .size(12)
+                                            .font(appearance::font_mono_bold()),
+                                        text(format!("{} · {}t", amount(*tok), turns))
+                                            .size(11)
+                                            .font(Font::MONOSPACE)
+                                            .color(c.muted),
+                                    ]
+                                    .spacing(8)
+                                    .align_y(Alignment::Center),
+                                );
+                            }
+                            row![ring, legend]
+                                .spacing(16)
+                                .align_y(Alignment::Center)
+                                .width(Fill)
+                                .into()
+                        }
+                        trogdor::model::ModelMixViz::Share => {
+                            let segs: Vec<(Color, f32, String)> = viz_items
+                                .iter()
+                                .map(|(name, tok, turns, slot)| {
+                                    let share = if total_tok > 0 {
+                                        *tok as f64 / total_tok as f64 * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    (
+                                        charts::model_slot_color(*slot % 6, c),
+                                        *tok as f32,
+                                        format!(
+                                            "{} · {} ({share:.0}%) · {turns} {}",
+                                            compact(name, 48),
+                                            amount(*tok),
+                                            if *turns == 1 { "turn" } else { "turns" }
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            let mut grid = column![charts::stacked_bar_titled(&segs, 22.0, c)]
+                                .spacing(10)
+                                .width(Fill);
+                            for pair in viz_items.chunks(2) {
+                                let mut line = row![].spacing(8).width(Fill);
+                                for (name, tok, turns, slot) in pair {
+                                    let slot_col = charts::model_slot_color(*slot % 6, c);
+                                    let share = if total_tok > 0 {
+                                        *tok as f64 / total_tok as f64 * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let avg_t = *tok / (*turns).max(1);
+                                    let chip = appearance::well_box(
+                                        column![
+                                            row![
+                                                appearance::status_dot(slot_col, 8.0),
+                                                container(hint(compact(name, 26), name, c))
+                                                    .width(Fill),
+                                                text(format!("{share:.0}%"))
+                                                    .size(12)
+                                                    .font(appearance::font_mono_bold()),
+                                            ]
+                                            .spacing(6)
+                                            .align_y(Alignment::Center),
+                                            text(format!(
+                                                "{} · {} {} · {}/turn",
+                                                amount(*tok),
+                                                turns,
+                                                if *turns == 1 { "turn" } else { "turns" },
+                                                amount(avg_t)
+                                            ))
+                                            .size(10)
+                                            .font(Font::MONOSPACE)
+                                            .color(c.muted),
+                                        ]
+                                        .spacing(3),
+                                        c,
+                                    )
+                                    .width(Length::FillPortion(1));
+                                    line = line.push(chip);
+                                }
+                                if pair.len() == 1 {
+                                    line = line.push(Space::new().width(Length::FillPortion(1)));
+                                }
+                                grid = grid.push(line);
+                            }
+                            grid.into()
+                        }
+                    };
+                    body = body.push(appearance::sub_card(hero_viz, c));
+                }
+
+                // Searchable full model detail table when filtering or when >6 models roll into "Other".
+                if source_models.len() > 3 || !filter.is_empty() {
+                    body = body.push(
                         text_input("Find a model…", &self.model_filter)
                             .on_input(Message::ModelFilter)
                             .padding(9),
                     );
-                for (idx, model) in models
-                    .iter()
-                    .skip(range.start)
-                    .take(range.len())
-                    .enumerate()
-                {
-                    let slot_col = charts::model_slot_color((range.start + idx) % 6, c);
-                    let share = if total_tok > 0 {
-                        model.tokens as f64 / total_tok as f64 * 100.0
-                    } else {
-                        0.0
-                    };
-                    let ratio = (model.tokens as f64 / max_tok as f64).clamp(0.0, 1.0) as f32;
-                    body = body.push(
-                        column![
-                            row![
-                                appearance::status_dot(slot_col, 7.0),
-                                container(hint(compact(&model.model, 52), &model.model, c))
-                                    .width(Fill),
-                                text(format!(
-                                    "{} · {:.0}% · {} turns",
-                                    amount(model.tokens),
-                                    share,
-                                    model.turns
-                                ))
-                                .size(12)
-                                .font(iced::Font::MONOSPACE)
+                }
+                if models.len() > 6 || !filter.is_empty() {
+                    let range = page_range(self.model_page, models.len(), 5);
+                    for (idx, model) in models
+                        .iter()
+                        .skip(range.start)
+                        .take(range.len())
+                        .enumerate()
+                    {
+                        let slot_col = charts::model_slot_color((range.start + idx) % 6, c);
+                        let share = if total_tok > 0 {
+                            model.tokens as f64 / total_tok as f64 * 100.0
+                        } else {
+                            0.0
+                        };
+                        let ratio = (model.tokens as f64 / max_tok as f64).clamp(0.0, 1.0) as f32;
+                        body = body.push(
+                            column![
+                                row![
+                                    appearance::status_dot(slot_col, 7.0),
+                                    container(hint(compact(&model.model, 52), &model.model, c))
+                                        .width(Fill),
+                                    text(format!(
+                                        "{} · {:.0}% · {} turns",
+                                        amount(model.tokens),
+                                        share,
+                                        model.turns
+                                    ))
+                                    .size(12)
+                                    .font(Font::MONOSPACE)
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                                charts::rank_bar(ratio, slot_col, true, 5.0, c),
                             ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                            charts::rank_bar(ratio, slot_col, true, 5.0, c),
-                        ]
-                        .spacing(4),
-                    );
-                }
-                if models.is_empty() {
-                    body = body.push(
-                        text("No attributed model usage matches this view.")
-                            .size(13)
-                            .color(c.muted),
-                    );
-                }
-                if models.len() > 5 {
-                    body = body.push(super::views::pager_for_monitor(
-                        range.start / 5,
-                        models.len(),
-                        5,
-                        Message::ModelPage,
-                        c,
-                    ));
+                            .spacing(4),
+                        );
+                    }
+                    if models.len() > 5 {
+                        body = body.push(super::views::pager_for_monitor(
+                            range.start / 5,
+                            models.len(),
+                            5,
+                            Message::ModelPage,
+                            c,
+                        ));
+                    }
                 }
             }
             Detail::Routing => {
@@ -1880,33 +2421,28 @@ impl App {
                         .as_ref()
                         .and_then(|s| s.accounts.iter().find(|v| v.account.id == a.id))
                 {
+                    let left = scrollable(
+                        self.account_details_overview(owner, a, true, c)
+                            .padding(iced::Padding {
+                                top: 0.,
+                                right: 16.,
+                                bottom: 0.,
+                                left: 4.,
+                            }),
+                    )
+                    .width(Fill)
+                    .height(Fill);
                     return row![
-                        panel(
-                            column![
-                                text("Trogdor-managed account").size(20),
-                                text(format!("{} · {}", a.id, a.harness)).size(14),
-                                text(format!(
-                                    "Strategy: {} · {} live sessions",
-                                    a.strategy, a.active_sessions
-                                ))
-                                .size(13),
-                                text(&a.coverage).size(12).color(c.muted)
-                            ]
-                            .spacing(12),
-                            c
-                        )
-                        .height(Fill),
-                        self.account_detail(view, c)
+                        panel(left, c).width(Fill).height(Fill),
+                        container(self.account_detail(view, c))
+                            .width(332)
+                            .height(Fill),
                     ]
                     .spacing(12)
                     .height(Fill)
                     .into();
                 }
-                body=body.push(text(format!("{} owns this account",if owner{"Crew"}else{"Trogdor"})).size(20))
-                    .push(text(format!("ID: {} · provider: {} · status: {}",a.id,a.harness,a.health)).size(14))
-                    .push(text(format!("Strategy: {} · {} live sessions · {}",a.strategy,a.active_sessions,if a.active{"Active account"}else{"Inactive account"})).size(13))
-                    .push(text(format!("Crew recorded tokens: {} · API-value estimate: {} · verified value: {:.2}",amount(a.crew_tokens),dollars(a.estimated_api_usd),a.verified_value)).size(12))
-                    .push(text(if owner{"Manage this account in Crew. Trogdor observes without changing its credentials, routing or sessions."}else{"Switch Crew mode off to manage this private Trogdor account."}).size(13));
+                body = body.push(self.account_details_overview(owner, a, false, c));
             }
         }
         scrollable(body.padding(iced::Padding {
@@ -1919,7 +2455,791 @@ impl App {
         .height(Fill)
         .into()
     }
+
+    fn account_details_overview<'a>(
+        &'a self,
+        owner: bool,
+        a: &'a crew::Account,
+        compact_split: bool,
+        c: Colors,
+    ) -> iced::widget::Container<'a, Message> {
+        let now = now_ms();
+        let m = &a.metrics;
+        let tf = self.usage_timeframe;
+        let win = m.window(tf);
+        let comp = &win.composition;
+        let comp_total = comp
+            .cache_read
+            .saturating_add(comp.input)
+            .saturating_add(comp.output)
+            .saturating_add(comp.cache_write);
+        let out_col = charts::model_slot_color(2, c);
+        let provider_limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+        let peak_used = peak_used_pct(&provider_limits);
+        let limits_fresh =
+            !provider_limits.is_empty() && provider_limits.iter().all(|l| l.fresh(now));
+        let policy_thresh = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.policy.threshold_pct as f32);
+
+        let health_clean = compact(&a.health, 28);
+        let health_col = match health_clean.to_lowercase().as_str() {
+            "healthy" | "ready" | "active" | "ok" => c.positive,
+            "degraded" | "warning" | "stale" | "standby" => c.warning,
+            "limited" | "exhausted" | "error" | "blocked" => c.negative,
+            _ => c.muted,
+        };
+        let active_col = if a.active { c.positive } else { c.muted };
+        let strategy_clean = compact(&a.strategy, 32);
+        let strategy_label = if strategy_clean.trim().is_empty() {
+            "Default strategy"
+        } else {
+            strategy_clean.as_str()
+        };
+
+        // 1. Identity & Readiness Strip
+        let identity_row = row![
+            column![
+                text(if owner {
+                    "Crew-managed account"
+                } else {
+                    "Trogdor private profile"
+                })
+                .size(16)
+                .font(appearance::font_semibold()),
+                text(format!(
+                    "{} · {}",
+                    compact(&a.id, 36),
+                    provider_name(&a.harness)
+                ))
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(c.muted),
+            ]
+            .spacing(2)
+            .width(Fill),
+            appearance::status_pill(
+                if health_clean.is_empty() {
+                    "Unknown"
+                } else {
+                    health_clean.as_str()
+                },
+                health_col,
+                c,
+            ),
+            appearance::status_pill(if a.active { "Active" } else { "Standby" }, active_col, c),
+            appearance::pill(strategy_label, c.ink, c.raised, c.border_subtle),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        // 2. Hero KPI Strip (4-up row in full width, 2x2 grid in Standalone split pane)
+        let headroom_val = match (peak_used, limits_fresh) {
+            (Some(p), true) => format!("{:.0}% left", (100.0 - p).clamp(0.0, 100.0)),
+            (Some(_), false) => "Stale".into(),
+            (None, _) => "Unverified".into(),
+        };
+        let api_val_opt = a
+            .estimated_api_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                (win.estimated_api_usd.is_finite() && win.estimated_api_usd > 0.0)
+                    .then_some(win.estimated_api_usd)
+            });
+        let saved_usd = if win.cache_savings_usd.is_finite() && win.cache_savings_usd > 0.0 {
+            win.cache_savings_usd
+        } else {
+            0.0
+        };
+        let api_kpi_text = format_usd_compact(api_val_opt);
+        let cache_hit_label = comp
+            .cache_hit()
+            .or_else(|| m.cache_hit())
+            .map_or_else(|| "—".into(), |h| format!("{h:.0}%"));
+        let kpi_strip: Element<'_, Message> = if compact_split {
+            column![
+                row![
+                    stat("Quota headroom", headroom_val.clone(), c),
+                    stat("Live sessions", a.active_sessions.to_string(), c),
+                ]
+                .spacing(8),
+                row![
+                    stat("Est. API value", api_kpi_text.clone(), c),
+                    stat("Cache hit", cache_hit_label.clone(), c),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            row![
+                stat("Quota headroom", headroom_val.clone(), c),
+                stat("Live sessions", a.active_sessions.to_string(), c),
+                stat("Est. API value", api_kpi_text, c),
+                stat("Cache hit", cache_hit_label.clone(), c),
+            ]
+            .spacing(10)
+            .into()
+        };
+
+        // 3. Switchable Account Telemetry Visualization Card (`Bars | Gauges | Breakdown`)
+        let details_switcher = appearance::chart_switcher(
+            &[
+                (trogdor::model::AccountDetailsViz::Bars, "Bars"),
+                (trogdor::model::AccountDetailsViz::Gauges, "Gauges"),
+                (trogdor::model::AccountDetailsViz::Breakdown, "Breakdown"),
+            ],
+            self.charts.account_details,
+            Message::AccountDetailsViz,
+            c,
+        );
+        let viz_header = row![
+            text("Capacity, mix & value")
+                .size(13)
+                .font(appearance::font_semibold())
+                .width(Fill),
+            details_switcher,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let viz_body: Element<'_, Message> = match self.charts.account_details {
+            trogdor::model::AccountDetailsViz::Bars => {
+                let mut col = column![].spacing(10).width(Fill);
+                // Sub-block 1: Quota windows vs routing threshold
+                let mut q_head = row![
+                    appearance::kicker(
+                        if policy_thresh.is_some() {
+                            "Quota windows vs routing threshold"
+                        } else {
+                            "Quota windows"
+                        },
+                        c,
+                    ),
+                    Space::new().width(Fill),
+                ]
+                .align_y(Alignment::Center);
+                if let Some(t) = policy_thresh {
+                    q_head = q_head.push(
+                        text(format!("Switch at {t:.0}%"))
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(c.warning),
+                    );
+                }
+                let mut q_col = column![q_head].spacing(6);
+                if !provider_limits.is_empty() {
+                    for lim in &provider_limits {
+                        let fresh = lim.fresh(now);
+                        let valid_pct = valid_quota_pct(lim.used_pct);
+                        let (val_text, val_col) = match valid_pct {
+                            Some(used) => (
+                                format!("{used:.0}% used"),
+                                if fresh {
+                                    appearance::semantic_quota_color(used, c.accent, c)
+                                } else {
+                                    c.muted
+                                },
+                            ),
+                            None => ("Not available".into(), c.muted),
+                        };
+                        q_col = q_col.push(
+                            column![
+                                row![
+                                    text(compact(&lim.label, 36))
+                                        .size(12)
+                                        .font(appearance::font_semibold()),
+                                    text(format!(
+                                        "· {} · {}",
+                                        if fresh { "fresh" } else { "stale" },
+                                        reset(lim.reset_at, now)
+                                    ))
+                                    .size(10)
+                                    .color(c.muted)
+                                    .width(Fill),
+                                    text(val_text)
+                                        .size(11)
+                                        .font(appearance::font_mono_bold())
+                                        .color(val_col),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                                charts::threshold_bar(valid_pct, policy_thresh, fresh, 8.0, c,),
+                            ]
+                            .spacing(3),
+                        );
+                    }
+                } else if let Some(cached) = a.cached_quota.and_then(valid_quota_pct) {
+                    q_col = q_col.push(
+                        column![
+                            row![
+                                text("Cached aggregate · unverified")
+                                    .size(12)
+                                    .color(c.muted)
+                                    .width(Fill),
+                                text(format!("{cached:.0}% last reported"))
+                                    .size(11)
+                                    .font(Font::MONOSPACE)
+                                    .color(c.muted),
+                            ],
+                            charts::threshold_bar(Some(cached), policy_thresh, false, 8.0, c,),
+                        ]
+                        .spacing(3),
+                    );
+                } else {
+                    q_col = q_col.push(
+                        column![
+                            text("No verified provider quota windows reported.")
+                                .size(11)
+                                .color(c.muted),
+                            charts::dashed_track(8.0, c),
+                        ]
+                        .spacing(4),
+                    );
+                }
+                col = col.push(q_col);
+
+                // Sub-block 2: Token composition bars
+                let mut mix_col = column![
+                    row![
+                        appearance::kicker(format!("Token composition · {}", tf.short_label()), c),
+                        Space::new().width(Fill),
+                        text(format!("{} total", amount(comp_total)))
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(c.muted),
+                    ]
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6);
+                let mix_max = comp
+                    .cache_read
+                    .max(comp.input)
+                    .max(comp.output)
+                    .max(comp.cache_write)
+                    .max(1) as f64;
+                let mix_denom = comp_total.max(1) as f64;
+                for (label, val, col_bar) in [
+                    ("Cache read", comp.cache_read, c.positive),
+                    ("Input", comp.input, c.accent),
+                    ("Output", comp.output, out_col),
+                    ("Cache write", comp.cache_write, c.muted),
+                ] {
+                    let ratio = if comp_total > 0 {
+                        (val as f64 / mix_max).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let pct = if comp_total > 0 {
+                        val as f64 / mix_denom * 100.0
+                    } else {
+                        0.0
+                    };
+                    mix_col = mix_col.push(
+                        row![
+                            appearance::status_dot(col_bar, 7.0),
+                            text(label).size(11).width(78),
+                            container(charts::rank_bar(ratio, col_bar, comp_total > 0, 7.0, c))
+                                .width(Fill),
+                            text(format!("{} · {pct:.0}%", amount(val)))
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(c.muted)
+                                .width(86)
+                                .align_x(Alignment::End),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                }
+                col = col.push(mix_col);
+
+                // Sub-block 3: Comparative Value / Attribution bar
+                let net_usd = api_val_opt.unwrap_or(0.0);
+                if net_usd > 0.0 || saved_usd > 0.0 {
+                    let (s_net, s_saved) = safe_pair_shares(net_usd, saved_usd);
+                    col = col.push(
+                        column![
+                            row![
+                                appearance::kicker("Value split · API estimate vs cache saved", c),
+                                Space::new().width(Fill),
+                                text(format!(
+                                    "{} API · {} saved",
+                                    format_usd_compact(Some(net_usd)),
+                                    format_usd_compact(Some(saved_usd))
+                                ))
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(c.positive),
+                            ],
+                            charts::stacked_bar_titled(
+                                &[
+                                    (
+                                        c.accent,
+                                        s_net,
+                                        format!("Estimated API value · ${net_usd:.4}"),
+                                    ),
+                                    (
+                                        c.positive,
+                                        s_saved,
+                                        format!("Cache savings · ${saved_usd:.4}"),
+                                    ),
+                                ],
+                                10.0,
+                                c,
+                            ),
+                        ]
+                        .spacing(5),
+                    );
+                } else {
+                    col = col.push(
+                        column![
+                            row![
+                                appearance::kicker("Attribution · Crew recorded vs local 7d", c),
+                                Space::new().width(Fill),
+                                text(format!(
+                                    "Crew {} · Local 7d {}",
+                                    amount(a.crew_tokens),
+                                    amount(m.tokens_7d)
+                                ))
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(c.muted),
+                            ],
+                            charts::stacked_bar_titled(
+                                &[
+                                    (
+                                        c.accent,
+                                        a.crew_tokens as f32,
+                                        format!("Crew recorded · {}", amount(a.crew_tokens)),
+                                    ),
+                                    (
+                                        c.positive,
+                                        m.tokens_7d as f32,
+                                        format!("Local 7d · {}", amount(m.tokens_7d)),
+                                    ),
+                                ],
+                                10.0,
+                                c,
+                            ),
+                        ]
+                        .spacing(5),
+                    );
+                }
+                col.into()
+            }
+            trogdor::model::AccountDetailsViz::Gauges => {
+                // 3-up executive GPU ring cockpit (108x108 each, fits comfortably even in split pane)
+                let ring_tile = |title: &str,
+                                 segs: Vec<(Color, f32)>,
+                                 center_val: String,
+                                 center_sub: String,
+                                 caption: String|
+                 -> Element<'_, Message> {
+                    appearance::well_box(
+                        column![
+                            text(title.to_string())
+                                .size(11)
+                                .font(appearance::font_semibold()),
+                            container(
+                                stack![
+                                    shader(charts::DonutChart {
+                                        segments: segs,
+                                        theme: self.theme,
+                                        colors: c,
+                                    })
+                                    .width(108)
+                                    .height(108),
+                                    container(
+                                        column![
+                                            text(center_val)
+                                                .size(14)
+                                                .font(appearance::font_mono_bold()),
+                                            text(center_sub).size(9).color(c.muted),
+                                        ]
+                                        .align_x(Alignment::Center)
+                                        .spacing(1),
+                                    )
+                                    .width(108)
+                                    .height(108)
+                                    .center_x(108)
+                                    .center_y(108),
+                                ]
+                                .width(108)
+                                .height(108),
+                            )
+                            .width(Fill)
+                            .center_x(Fill),
+                            text(caption).size(10).color(c.muted),
+                        ]
+                        .align_x(Alignment::Center)
+                        .spacing(6),
+                        c,
+                    )
+                    .width(Length::FillPortion(1))
+                    .into()
+                };
+
+                // Ring 1: Quota
+                let (q_segs, q_val, q_sub, q_cap) = match (peak_used, limits_fresh) {
+                    (Some(p), true) => {
+                        let used = p.clamp(0.0, 100.0) as f32;
+                        let col = appearance::semantic_quota_color(used, c.accent, c);
+                        (
+                            vec![(col, used.max(0.5)), (c.raised, (100.0 - used).max(0.5))],
+                            format!("{used:.0}%"),
+                            "peak used".into(),
+                            format!("{:.0}% headroom", (100.0 - used).max(0.0)),
+                        )
+                    }
+                    (Some(p), false) => (
+                        vec![],
+                        format!("{p:.0}%"),
+                        "stale".into(),
+                        "Refresh required".into(),
+                    ),
+                    (None, _) => (
+                        vec![],
+                        "—".into(),
+                        "unverified".into(),
+                        "No live quota window".into(),
+                    ),
+                };
+
+                // Ring 2: Token Mix
+                let mix_segs = if comp_total > 0 {
+                    vec![
+                        (c.positive, comp.cache_read as f32),
+                        (c.accent, comp.input as f32),
+                        (out_col, comp.output as f32),
+                        (c.muted, comp.cache_write as f32),
+                    ]
+                } else {
+                    vec![]
+                };
+                let (m_val, m_sub, m_cap) = if comp_total > 0 {
+                    (
+                        comp.cache_hit()
+                            .map_or_else(|| amount(comp_total), |h| format!("{h:.0}%")),
+                        if comp.cache_hit().is_some() {
+                            "cache hit".into()
+                        } else {
+                            format!("{} tok", tf.short_label())
+                        },
+                        format!("{} in · {} out", amount(comp.input), amount(comp.output)),
+                    )
+                } else {
+                    (
+                        "—".into(),
+                        "no tokens".into(),
+                        format!("No {} mix", tf.short_label()),
+                    )
+                };
+
+                // Ring 3: Value Split (or Crew vs Local attribution when USD unreported)
+                let net_usd = api_val_opt.unwrap_or(0.0);
+                let (v_title, v_segs, v_val, v_sub, v_cap) = if net_usd > 0.0 || saved_usd > 0.0 {
+                    let (s_net, s_saved) = safe_pair_shares(net_usd, saved_usd);
+                    let gross = saturating_sum_usd(net_usd, saved_usd);
+                    (
+                        "Value split",
+                        vec![(c.accent, s_net), (c.positive, s_saved)],
+                        format_usd_compact(gross),
+                        "gross value".into(),
+                        format!("{} cache saved", format_usd_compact(Some(saved_usd))),
+                    )
+                } else if a.crew_tokens > 0 || m.tokens_7d > 0 {
+                    let (s_crew, s_local) =
+                        safe_pair_shares(a.crew_tokens as f64, m.tokens_7d as f64);
+                    (
+                        "Attribution",
+                        vec![(c.accent, s_crew), (c.positive, s_local)],
+                        amount(a.crew_tokens.max(m.tokens_7d)),
+                        "tracked tok".into(),
+                        format!(
+                            "Crew {} · Local {}",
+                            amount(a.crew_tokens),
+                            amount(m.tokens_7d)
+                        ),
+                    )
+                } else {
+                    (
+                        "Value split",
+                        vec![],
+                        "—".into(),
+                        "unreported".into(),
+                        "No priced usage yet".into(),
+                    )
+                };
+
+                row![
+                    ring_tile("Quota", q_segs, q_val, q_sub, q_cap),
+                    ring_tile("Token mix", mix_segs, m_val, m_sub, m_cap),
+                    ring_tile(v_title, v_segs, v_val, v_sub, v_cap),
+                ]
+                .spacing(10)
+                .width(Fill)
+                .into()
+            }
+            trogdor::model::AccountDetailsViz::Breakdown => {
+                let mut col = column![].spacing(10).width(Fill);
+                // Quota headroom ribbon
+                let quota_ribbon: Element<'_, Message> = match (peak_used, limits_fresh) {
+                    (Some(p), true) => {
+                        let used = p.clamp(0.0, 100.0) as f32;
+                        let used_col = appearance::semantic_quota_color(used, c.accent, c);
+                        if let Some(t) = policy_thresh {
+                            let to_thresh = (t - used).max(0.0);
+                            let reserve = (100.0 - used.max(t)).max(0.0);
+                            charts::stacked_bar_titled(
+                                &[
+                                    (used_col, used, format!("Used · {used:.0}%")),
+                                    (
+                                        c.positive,
+                                        to_thresh,
+                                        format!("Headroom to {t:.0}% threshold · {to_thresh:.0}%"),
+                                    ),
+                                    (
+                                        c.muted,
+                                        reserve,
+                                        format!("Reserve above threshold · {reserve:.0}%"),
+                                    ),
+                                ],
+                                14.0,
+                                c,
+                            )
+                        } else {
+                            let rem = (100.0 - used).max(0.0);
+                            charts::stacked_bar_titled(
+                                &[
+                                    (used_col, used, format!("Used · {used:.0}%")),
+                                    (c.positive, rem, format!("Remaining headroom · {rem:.0}%")),
+                                ],
+                                14.0,
+                                c,
+                            )
+                        }
+                    }
+                    _ => charts::dashed_track(14.0, c),
+                };
+                col = col.push(
+                    column![
+                        row![
+                            appearance::kicker("Quota headroom ribbon", c),
+                            Space::new().width(Fill),
+                            text(headroom_val)
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(c.muted),
+                        ],
+                        quota_ribbon,
+                    ]
+                    .spacing(4),
+                );
+
+                // Token composition ribbon
+                let mix_denom = comp_total.max(1) as f64;
+                col = col.push(
+                    column![
+                        row![
+                            appearance::kicker(
+                                format!("Token composition · {}", tf.short_label()),
+                                c,
+                            ),
+                            Space::new().width(Fill),
+                            text(format!("Reasoning {}", amount(comp.reasoning)))
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(c.muted),
+                        ],
+                        charts::stacked_bar_titled(
+                            &[
+                                (
+                                    c.positive,
+                                    comp.cache_read as f32,
+                                    format!(
+                                        "Cache read · {} ({:.0}%)",
+                                        amount(comp.cache_read),
+                                        comp.cache_read as f64 / mix_denom * 100.0
+                                    ),
+                                ),
+                                (
+                                    c.accent,
+                                    comp.input as f32,
+                                    format!(
+                                        "Input · {} ({:.0}%)",
+                                        amount(comp.input),
+                                        comp.input as f64 / mix_denom * 100.0
+                                    ),
+                                ),
+                                (
+                                    out_col,
+                                    comp.output as f32,
+                                    format!(
+                                        "Output · {} ({:.0}%)",
+                                        amount(comp.output),
+                                        comp.output as f64 / mix_denom * 100.0
+                                    ),
+                                ),
+                                (
+                                    c.muted,
+                                    comp.cache_write as f32,
+                                    format!(
+                                        "Cache write · {} ({:.0}%)",
+                                        amount(comp.cache_write),
+                                        comp.cache_write as f64 / mix_denom * 100.0
+                                    ),
+                                ),
+                            ],
+                            14.0,
+                            c,
+                        ),
+                    ]
+                    .spacing(4),
+                );
+
+                // 2-column Structured Metadata Ledger
+                let kv = |k: &str, v: String| -> Element<'_, Message> {
+                    row![
+                        text(k.to_string()).size(11).color(c.muted).width(92),
+                        text(v).size(11).font(Font::MONOSPACE).width(Fill),
+                    ]
+                    .spacing(6)
+                    .into()
+                };
+                let ledger = appearance::well_box(
+                    row![
+                        column![
+                            kv("Account ID", compact(&a.id, 24)),
+                            kv(
+                                "Plan",
+                                a.plan_type
+                                    .as_deref()
+                                    .map(|p| compact(p, 26))
+                                    .unwrap_or_else(|| "Not reported".into())
+                            ),
+                            kv(
+                                "Quota source",
+                                if a.vendor_source.is_empty() {
+                                    "Unavailable".into()
+                                } else {
+                                    compact(&a.vendor_source, 26)
+                                }
+                            ),
+                            kv("Strategy", strategy_label.to_string()),
+                        ]
+                        .spacing(5)
+                        .width(Length::FillPortion(1)),
+                        column![
+                            kv("Crew tokens", amount(a.crew_tokens)),
+                            kv(
+                                "Verified val",
+                                if a.verified_value.is_finite() && a.verified_value > 0.0 {
+                                    format!("{:.2}", a.verified_value)
+                                } else {
+                                    "—".into()
+                                }
+                            ),
+                            kv("Updated", age(a.updated_at, now)),
+                            kv("Coverage", compact(&a.coverage, 26)),
+                        ]
+                        .spacing(5)
+                        .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(12),
+                    c,
+                );
+                col = col.push(ledger);
+                col.into()
+            }
+        };
+
+        let mut stack_col = column![
+            identity_row,
+            kpi_strip,
+            appearance::sub_card(column![viz_header, viz_body].spacing(10), c),
+        ]
+        .spacing(12)
+        .width(Fill);
+
+        if !compact_split {
+            let gov_note = if owner {
+                "Managed by Crew — Trogdor observes telemetry and quota without modifying credentials, routing, or running sessions."
+            } else {
+                "Switch Crew mode off in Settings to edit credentials, pause/enable routing, or launch sessions for this private profile."
+            };
+            stack_col = stack_col.push(appearance::well_box(
+                row![
+                    text(gov_note).size(12).color(c.muted).width(Fill),
+                    button(
+                        text("View limits")
+                            .size(11)
+                            .font(appearance::font_semibold())
+                    )
+                    .padding([6, 10])
+                    .style(secondary)
+                    .on_press(Message::AccountTab(Detail::Limits)),
+                    button(
+                        text("View usage")
+                            .size(11)
+                            .font(appearance::font_semibold())
+                    )
+                    .padding([6, 10])
+                    .style(secondary)
+                    .on_press(Message::AccountTab(Detail::Usage)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                c,
+            ));
+        }
+        container(stack_col).width(Fill)
+    }
 }
+/// Fail-closed validation for quota percentages: rejects `NaN`, `±Inf`, `< 0`, and `> 100`.
+fn valid_quota_pct(v: f64) -> Option<f32> {
+    (v.is_finite() && (0.0..=100.0).contains(&v)).then_some(v as f32)
+}
+
+/// Normalize a non-negative `f64` pair into finite `[0.0, 1.0]` `f32` proportions without `f32::MAX` overflow.
+fn safe_pair_shares(a: f64, b: f64) -> (f32, f32) {
+    let a = if a.is_finite() && a > 0.0 { a } else { 0.0 };
+    let b = if b.is_finite() && b > 0.0 { b } else { 0.0 };
+    let max = a.max(b);
+    if max <= 0.0 {
+        (0.0, 0.0)
+    } else {
+        ((a / max) as f32, (b / max) as f32)
+    }
+}
+
+/// Finite-safe USD addition that never produces `+Inf` or `NaN`.
+fn saturating_sum_usd(a: f64, b: f64) -> Option<f64> {
+    let a = if a.is_finite() && a >= 0.0 { a } else { 0.0 };
+    let b = if b.is_finite() && b >= 0.0 { b } else { 0.0 };
+    let sum = a + b;
+    if sum.is_finite() {
+        Some(sum)
+    } else {
+        Some(f64::MAX)
+    }
+}
+
+/// Compact, consistent USD formatter (`$5.32`, `$0.0042` when sub-cent, `"Not reported"` when absent/invalid).
+fn format_usd_compact(v: Option<f64>) -> String {
+    match v {
+        Some(x) if x.is_finite() && x >= 0.0 => {
+            if x == 0.0 || x >= 0.01 {
+                format!("${x:.2}")
+            } else {
+                format!("${x:.4}")
+            }
+        }
+        _ => "Not reported".into(),
+    }
+}
+
 fn quota_state(a: &crew::Account) -> Option<String> {
     match a.quota_status.as_str() {
         "" | "fresh" => None,
@@ -2306,6 +3626,14 @@ mod tests {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 100.1] {
             let corrupt = make(bad);
             assert_eq!(peak_used_pct(&[&a, &corrupt]), None);
+            assert_eq!(valid_quota_pct(bad), None);
         }
+        assert_eq!(valid_quota_pct(0.0), Some(0.0));
+        assert_eq!(valid_quota_pct(100.0), Some(100.0));
+        assert_eq!(safe_pair_shares(f64::MAX, f64::MAX), (1.0, 1.0));
+        assert_eq!(safe_pair_shares(f64::NAN, -5.0), (0.0, 0.0));
+        assert_eq!(saturating_sum_usd(f64::MAX, f64::MAX), Some(f64::MAX));
+        assert_eq!(format_usd_compact(Some(5.325)), "$5.33");
+        assert_eq!(format_usd_compact(Some(f64::NAN)), "Not reported");
     }
 }

@@ -13,13 +13,76 @@ use std::{
     time::SystemTime,
 };
 const MAX_LINE: usize = 1024 * 1024;
-const MAX_FILES: usize = 2_048;
+const MAX_FILES: usize = 4_096;
 const MAX_FILES_PER_PROVIDER: usize = 512;
+const MAX_DIR_ENTRIES_PER_SOURCE: usize = 50_000;
 const MAX_SAMPLES: usize = 12_000;
 const MAX_ROLLED_SESSIONS: usize = 1_024;
 const MAX_COLD_DEDUP: usize = 2_048;
 const SAMPLE_BUDGET: usize = 100_000;
 const READ_BUDGET: u64 = 128 * 1024 * 1024;
+const MIN_REDIST_CHUNK: u64 = 64 * 1024;
+
+/// Fast zero-dependency byte-slice containment using first-byte jump.
+#[inline]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    let nlen = needle.len();
+    if haystack.len() < nlen {
+        return false;
+    }
+    let last = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= last {
+        let Some(rel) = haystack[i..=last].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = i + rel;
+        if &haystack[pos..pos + nlen] == needle {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+/// Provider-scoped fast byte pre-filter so irrelevant JSONL lines skip serde_json parsing.
+#[inline]
+fn line_relevant_for_provider(harness: &str, line: &[u8]) -> bool {
+    match harness {
+        "claude" => contains_bytes(line, b"usage"),
+        "codex" => {
+            contains_bytes(line, b"token_count")
+                || contains_bytes(line, b"turn_context")
+                || contains_bytes(line, b"session_meta")
+        }
+        "grok" => contains_bytes(line, b"turn_completed") && contains_bytes(line, b"usage"),
+        "antigravity" => contains_bytes(line, b"PLANNER_RESPONSE"),
+        _ => {
+            contains_bytes(line, b"usage")
+                || contains_bytes(line, b"token_count")
+                || contains_bytes(line, b"turn_context")
+                || contains_bytes(line, b"session_meta")
+        }
+    }
+}
+
+/// Depth-bounded zero-allocation check for a string marker inside a parsed JSON Value.
+fn value_contains_str(v: &Value, needle: &str, depth: u8) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match v {
+        Value::String(s) => s.contains(needle),
+        Value::Array(arr) => arr.iter().any(|x| value_contains_str(x, needle, depth + 1)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, val)| k.contains(needle) || value_contains_str(val, needle, depth + 1)),
+        _ => false,
+    }
+}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Limit {
     pub label: String,
@@ -257,12 +320,12 @@ impl Parsed {
                 )
             }
             "grok" => {
-                if !v.to_string().contains("turn_completed") {
-                    return;
-                }
                 let Some(u) = v.pointer("/params/update/usage") else {
                     return;
                 };
+                if !value_contains_str(v, "turn_completed", 0) {
+                    return;
+                }
                 (
                     v.get("timestamp_us").or_else(|| v.get("timestamp")),
                     v.pointer("/params/update/model"),
@@ -479,6 +542,39 @@ fn identity(meta: &fs::Metadata) -> u64 {
             .map_or(0, |x| x.as_nanos() as u64)
     }
 }
+/// Exact O(m log m) max-min water-filling allocation of `budget` across provider sample counts.
+/// Guarantees every provider receives at least `min(count, budget / m)` while summing to `<= budget`.
+fn water_fill_caps(counts: &BTreeMap<String, usize>, budget: usize) -> BTreeMap<String, usize> {
+    let mut ordered: Vec<(&String, usize)> = counts.iter().map(|(h, &c)| (h, c)).collect();
+    ordered.sort_by_key(|&(h, c)| (c, h.as_str()));
+    let total_providers = ordered.len();
+    let mut rem = budget;
+    let mut caps = BTreeMap::new();
+    for (idx, (h, cnt)) in ordered.into_iter().enumerate() {
+        let left = total_providers - idx;
+        let fair = rem / left;
+        let alloc = cnt.min(fair);
+        caps.insert(h.clone(), alloc);
+        rem = rem.saturating_sub(alloc);
+    }
+    caps
+}
+
+struct SliceCtx<'a> {
+    now: i64,
+    sample_cap: usize,
+    line_buf: &'a mut Vec<u8>,
+    out: &'a mut Scan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileSlice {
+    Done,
+    DeferredPartialLine,
+    SkippedOversized,
+    BudgetExhausted,
+}
+
 impl Scanner {
     pub fn scan(&mut self, sources: &[Source], now: i64) -> Result<Scan> {
         self.scan_scheduled(sources, now, &Default::default(), true)
@@ -489,6 +585,183 @@ impl Scanner {
         now: i64,
         settings: &crate::refresh::Settings,
         force: bool,
+    ) -> Result<Scan> {
+        self.scan_with_budgets(sources, now, settings, force, READ_BUDGET, SAMPLE_BUDGET)
+    }
+
+    fn scan_file_slice(
+        &mut self,
+        path: &std::path::Path,
+        h: &str,
+        modified: SystemTime,
+        slice_budget: &mut u64,
+        ctx: &mut SliceCtx<'_>,
+    ) -> Result<(FileSlice, u64)> {
+        let now = ctx.now;
+        let sample_cap = ctx.sample_cap;
+        let line_buf = &mut *ctx.line_buf;
+        let out = &mut *ctx.out;
+        let mut file = profiles::read_file(path)?;
+        let meta = file.metadata()?;
+        let len = meta.len();
+        let identity = identity(&meta);
+        let modified = meta.modified().unwrap_or(modified);
+        let p = self.files.entry(path.to_path_buf()).or_default();
+        if identity != p.identity
+            || len < p.offset
+            || (p.modified != Some(modified) && len == p.len)
+        {
+            *p = Parsed::default();
+        }
+        if p.session.is_empty() {
+            p.session = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session")
+                .into();
+            if matches!(h, "grok" | "antigravity") {
+                p.session = path
+                    .parent()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+        }
+        p.limit_samples(sample_cap);
+        p.identity = identity;
+        p.modified = Some(modified);
+        p.len = len;
+        let hot_cutoff = now.saturating_sub(7 * DAY);
+        let aged: Vec<(String, Sample)> = p
+            .samples
+            .iter()
+            .filter(|(_, s)| s.at < hot_cutoff)
+            .map(|(k, s)| (k.clone(), s.clone()))
+            .collect();
+        p.samples.retain(|_, s| s.at >= hot_cutoff);
+        for (k, s) in aged {
+            if h == "claude" && p.cold_dedup.len() < MAX_COLD_DEDUP {
+                p.cold_dedup.entry(k).or_insert_with(|| s.tokens.clone());
+            }
+            p.fold_into_rollup(&s, now);
+        }
+        let min_bucket = now
+            .saturating_sub(MAX_HISTORY_DAYS as i64 * DAY)
+            .div_euclid(DAY);
+        p.daily_rollups.retain(|&b, _| b >= min_bucket);
+        p.rolled_sessions.retain(|&(b, _)| b >= min_bucket);
+
+        let start_offset = p.offset;
+        if h == "gemini" && p.offset < len {
+            if len > 8 * 1024 * 1024 {
+                p.bad = true;
+                return Ok((FileSlice::SkippedOversized, 0));
+            }
+            if len > *slice_budget {
+                return Ok((FileSlice::BudgetExhausted, 0));
+            }
+            let mut raw = vec![];
+            file.take(len).read_to_end(&mut raw)?;
+            *slice_budget -= len;
+            out.bytes_read += len;
+            let v: Value = serde_json::from_slice(&raw)?;
+            p.samples.clear();
+            p.daily_rollups.clear();
+            p.rolled_sessions.clear();
+            p.cold_dedup.clear();
+            if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
+                p.session = clean(s, 160);
+            }
+            if let Some(messages) = v.get("messages").and_then(Value::as_array) {
+                for (i, m) in messages.iter().take(MAX_SAMPLES).enumerate() {
+                    p.line(h, m, i.to_string(), now);
+                }
+                if messages.len() > MAX_SAMPLES {
+                    p.bad = true;
+                }
+            }
+            p.offset = len;
+            return Ok((FileSlice::Done, p.offset.saturating_sub(start_offset)));
+        }
+
+        let remaining_file = len.saturating_sub(p.offset);
+        let budget_limited = remaining_file > *slice_budget;
+        let mut saw_unterminated = false;
+        if p.offset < len && *slice_budget > 0 {
+            file.seek(SeekFrom::Start(p.offset))?;
+            let mut reader = BufReader::new(file.take(remaining_file.min(*slice_budget)));
+            loop {
+                line_buf.clear();
+                if line_buf.capacity() > 128 * 1024 {
+                    line_buf.shrink_to(4096);
+                }
+                let n = reader
+                    .by_ref()
+                    .take((MAX_LINE + 1) as u64)
+                    .read_until(b'\n', line_buf)?;
+                if n == 0 {
+                    break;
+                }
+                *slice_budget = slice_budget.saturating_sub(n as u64);
+                out.bytes_read += n as u64;
+                if n > MAX_LINE {
+                    p.bad = true;
+                    let mut skipped = n as u64;
+                    while line_buf.last() != Some(&b'\n') {
+                        line_buf.clear();
+                        let n = reader
+                            .by_ref()
+                            .take((MAX_LINE + 1) as u64)
+                            .read_until(b'\n', line_buf)?;
+                        *slice_budget = slice_budget.saturating_sub(n as u64);
+                        out.bytes_read += n as u64;
+                        skipped += n as u64;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    if line_buf.last() == Some(&b'\n') {
+                        p.offset += skipped;
+                    } else {
+                        saw_unterminated = true;
+                        break;
+                    }
+                    continue;
+                }
+                if line_buf.last() != Some(&b'\n') {
+                    saw_unterminated = true;
+                    break;
+                }
+                let key = p.offset.to_string();
+                p.offset += n as u64;
+                if line_relevant_for_provider(h, line_buf) {
+                    match serde_json::from_slice::<Value>(line_buf) {
+                        Ok(v) => p.line(h, &v, key, now),
+                        Err(_) => p.bad = true,
+                    }
+                }
+            }
+        }
+        let advanced = p.offset.saturating_sub(start_offset);
+        let status = if p.offset >= len {
+            FileSlice::Done
+        } else if !budget_limited && saw_unterminated {
+            // Reached EOF on an in-progress trailing line: retain `p.offset` for the next
+            // scan without stalling sibling files behind this file.
+            FileSlice::DeferredPartialLine
+        } else {
+            FileSlice::BudgetExhausted
+        };
+        Ok((status, advanced))
+    }
+
+    fn scan_with_budgets(
+        &mut self,
+        sources: &[Source],
+        now: i64,
+        settings: &crate::refresh::Settings,
+        force: bool,
+        read_budget: u64,
+        sample_budget: usize,
     ) -> Result<Scan> {
         let changed = self.inventory_sources != sources;
         let due: BTreeSet<_> = sources
@@ -548,9 +821,10 @@ impl Scanner {
                         out.partial.insert(source.harness.clone());
                         continue;
                     };
+                    let mut subdirs: Vec<PathBuf> = Vec::new();
                     for entry in rd {
                         entries += 1;
-                        if entries > 20_000 {
+                        if entries > MAX_DIR_ENTRIES_PER_SOURCE {
                             out.partial.insert(source.harness.clone());
                             break;
                         }
@@ -575,7 +849,7 @@ impl Scanner {
                                 continue;
                             }
                             if depth < 8 {
-                                pending.push((e.path(), depth + 1));
+                                subdirs.push(e.path());
                             } else {
                                 out.partial.insert(source.harness.clone());
                             }
@@ -608,29 +882,38 @@ impl Scanner {
                             .or_insert_with(|| (source.harness.clone(), BTreeSet::new(), modified));
                         f.1.extend(source.accounts.iter().cloned());
                     }
-                    if entries > 20_000 {
+                    // Sort child directories ascending so LIFO pop visits newest date-named dirs first.
+                    subdirs.sort();
+                    for sub in subdirs {
+                        pending.push((sub, depth + 1));
+                    }
+                    if entries > MAX_DIR_ENTRIES_PER_SOURCE {
                         break;
                     }
                 }
             }
-            let mut files: Vec<_> = files.into_iter().collect();
-            files.sort_by_key(|(_, (_, _, mtime))| std::cmp::Reverse(*mtime));
-            let mut per_provider: BTreeMap<String, usize> = BTreeMap::new();
-            files.retain(|(_, (h, _, _))| {
-                let n = per_provider.entry(h.clone()).or_default();
-                *n += 1;
-                if *n > MAX_FILES_PER_PROVIDER {
-                    out.partial.insert(h.clone());
-                    false
-                } else {
-                    true
+            // Enforce per-provider file caps independently so giant providers never evict smaller ones.
+            let mut by_provider: BTreeMap<String, Inventory> = BTreeMap::new();
+            for entry in files {
+                by_provider
+                    .entry(entry.1.0.clone())
+                    .or_default()
+                    .push(entry);
+            }
+            let mut flat: Inventory = Vec::new();
+            for (h, mut list) in by_provider {
+                list.sort_by(|a, b| b.1.2.cmp(&a.1.2).then_with(|| a.0.cmp(&b.0)));
+                if list.len() > MAX_FILES_PER_PROVIDER {
+                    out.partial.insert(h);
+                    list.truncate(MAX_FILES_PER_PROVIDER);
                 }
-            });
-            for (_, (h, _, _)) in files.iter().skip(MAX_FILES) {
+                flat.extend(list);
+            }
+            for (_, (h, _, _)) in flat.iter().skip(MAX_FILES) {
                 out.partial.insert(h.clone());
             }
-            files.truncate(MAX_FILES);
-            self.inventory = files;
+            flat.truncate(MAX_FILES);
+            self.inventory = flat;
             self.inventory_sources = sources.to_vec();
             self.inventory_partial = out.partial.clone();
         }
@@ -644,160 +927,166 @@ impl Scanner {
         );
         let seen: BTreeSet<_> = files.iter().map(|(p, _)| p.clone()).collect();
         self.files.retain(|p, _| seen.contains(p));
-        let mut budget = READ_BUDGET;
-        let mut sample_budget = SAMPLE_BUDGET;
-        let mut merged_rollups: BTreeMap<(String, Vec<String>, i64), DailyRollup> = BTreeMap::new();
-        for (path, (h, owners, modified)) in files {
-            let result = (|| -> Result<()> {
-                if due.contains(&h) {
-                    let mut file = profiles::read_file(&path)?;
-                    let meta = file.metadata()?;
-                    let len = meta.len();
-                    let identity = identity(&meta);
-                    let modified = meta.modified().unwrap_or(modified);
-                    let p = self.files.entry(path.clone()).or_default();
-                    if identity != p.identity
-                        || len < p.offset
-                        || (p.modified != Some(modified) && len == p.len)
-                    {
-                        *p = Parsed::default();
-                    }
-                    if p.session.is_empty() {
-                        p.session = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("session")
-                            .into();
-                        if matches!(h.as_str(), "grok" | "antigravity") {
-                            p.session = path
-                                .parent()
-                                .map(|x| x.to_string_lossy().into_owned())
-                                .unwrap_or_default();
+
+        // Group newest-first file lists by provider for fair-share scanning and sample allocation.
+        let mut by_provider: BTreeMap<String, Inventory> = BTreeMap::new();
+        for entry in files {
+            by_provider
+                .entry(entry.1.0.clone())
+                .or_default()
+                .push(entry);
+        }
+        let due_providers: Vec<String> = by_provider
+            .keys()
+            .filter(|h| due.contains(*h))
+            .cloned()
+            .collect();
+
+        if !due_providers.is_empty() && read_budget > 0 {
+            let mut cursors: BTreeMap<String, usize> =
+                due_providers.iter().map(|h| (h.clone(), 0usize)).collect();
+            let mut line_buf = Vec::with_capacity(4096);
+            let live_file_cap = sample_budget.min(MAX_SAMPLES);
+
+            // Phase 1: guaranteed equal read-budget floor per due provider (Cycle-1 anti-starvation).
+            let floor = (read_budget / due_providers.len() as u64).max(1);
+            for h in &due_providers {
+                let remaining_global = read_budget.saturating_sub(out.bytes_read);
+                if remaining_global == 0 {
+                    break;
+                }
+                let mut slice = floor.min(remaining_global);
+                let Some(list) = by_provider.get(h) else {
+                    continue;
+                };
+                let cursor = cursors.get_mut(h).expect("cursor initialized");
+                while *cursor < list.len() && slice > 0 {
+                    let (ref path, (_, _, modified)) = list[*cursor];
+                    let mut ctx = SliceCtx {
+                        now,
+                        sample_cap: live_file_cap,
+                        line_buf: &mut line_buf,
+                        out: &mut out,
+                    };
+                    match self.scan_file_slice(path, h, modified, &mut slice, &mut ctx) {
+                        Ok((FileSlice::Done | FileSlice::DeferredPartialLine, _)) => {
+                            *cursor += 1;
                         }
-                    }
-                    p.limit_samples(sample_budget);
-                    p.identity = identity;
-                    p.modified = Some(modified);
-                    p.len = len;
-                    let hot_cutoff = now.saturating_sub(7 * DAY);
-                    let aged: Vec<(String, Sample)> = p
-                        .samples
-                        .iter()
-                        .filter(|(_, s)| s.at < hot_cutoff)
-                        .map(|(k, s)| (k.clone(), s.clone()))
-                        .collect();
-                    p.samples.retain(|_, s| s.at >= hot_cutoff);
-                    for (k, s) in aged {
-                        if h == "claude" && p.cold_dedup.len() < MAX_COLD_DEDUP {
-                            p.cold_dedup.entry(k).or_insert_with(|| s.tokens.clone());
+                        Ok((FileSlice::SkippedOversized, _)) => {
+                            out.partial.insert(h.clone());
+                            *cursor += 1;
                         }
-                        p.fold_into_rollup(&s, now);
-                    }
-                    let min_bucket = now
-                        .saturating_sub(MAX_HISTORY_DAYS as i64 * DAY)
-                        .div_euclid(DAY);
-                    p.daily_rollups.retain(|&b, _| b >= min_bucket);
-                    p.rolled_sessions.retain(|&(b, _)| b >= min_bucket);
-                    if h == "gemini" && p.offset < len {
-                        if len <= 8 * 1024 * 1024 && len <= budget {
-                            let mut raw = vec![];
-                            file.take(len).read_to_end(&mut raw)?;
-                            budget -= len;
-                            out.bytes_read += len;
-                            let v: Value = serde_json::from_slice(&raw)?;
-                            p.samples.clear();
-                            p.daily_rollups.clear();
-                            p.rolled_sessions.clear();
-                            p.cold_dedup.clear();
-                            if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
-                                p.session = clean(s, 160);
-                            }
-                            if let Some(messages) = v.get("messages").and_then(Value::as_array) {
-                                for (i, m) in messages.iter().take(MAX_SAMPLES).enumerate() {
-                                    p.line(&h, m, i.to_string(), now);
-                                }
-                                if messages.len() > MAX_SAMPLES {
-                                    p.bad = true;
-                                }
-                            }
-                            p.offset = len;
+                        Ok((FileSlice::BudgetExhausted, _)) => break,
+                        Err(_) => {
+                            out.partial.insert(h.clone());
+                            *cursor += 1;
                         }
-                    } else if p.offset < len && budget > 0 {
-                        file.seek(SeekFrom::Start(p.offset))?;
-                        let mut reader = BufReader::new(file.take((len - p.offset).min(budget)));
-                        loop {
-                            let mut line = vec![];
-                            let n = reader
-                                .by_ref()
-                                .take((MAX_LINE + 1) as u64)
-                                .read_until(b'\n', &mut line)?;
-                            if n == 0 {
-                                break;
-                            }
-                            budget = budget.saturating_sub(n as u64);
-                            out.bytes_read += n as u64;
-                            if n > MAX_LINE {
-                                p.bad = true;
-                                let mut skipped = n as u64;
-                                while line.last() != Some(&b'\n') {
-                                    line.clear();
-                                    let n = reader
-                                        .by_ref()
-                                        .take((MAX_LINE + 1) as u64)
-                                        .read_until(b'\n', &mut line)?;
-                                    budget = budget.saturating_sub(n as u64);
-                                    out.bytes_read += n as u64;
-                                    skipped += n as u64;
-                                    if n == 0 {
-                                        break;
-                                    }
-                                }
-                                if line.last() == Some(&b'\n') {
-                                    p.offset += skipped;
-                                } else {
-                                    break;
-                                }
-                                continue;
-                            }
-                            if line.last() != Some(&b'\n') {
-                                break;
-                            }
-                            let key = p.offset.to_string();
-                            p.offset += n as u64;
-                            let relevant = [
-                                b"token_count".as_slice(),
-                                b"turn_context",
-                                b"session_meta",
-                                b"usage",
-                                b"PLANNER_RESPONSE",
-                                b"turn_completed",
-                            ]
-                            .iter()
-                            .any(|needle| line.windows(needle.len()).any(|w| w == *needle));
-                            if relevant {
-                                match serde_json::from_slice::<Value>(&line) {
-                                    Ok(v) => p.line(&h, &v, key, now),
-                                    Err(_) => p.bad = true,
-                                }
-                            }
-                        }
-                    }
-                    if p.offset < len || p.bad {
-                        out.partial.insert(h.clone());
                     }
                 }
+            }
+
+            // Phase 2: work-conserving round-robin redistribution of unused bytes.
+            loop {
+                let remaining_global = read_budget.saturating_sub(out.bytes_read);
+                if remaining_global == 0 {
+                    break;
+                }
+                let unfinished: Vec<String> = due_providers
+                    .iter()
+                    .filter(|h| {
+                        let c = cursors.get(*h).copied().unwrap_or(0);
+                        by_provider.get(*h).is_some_and(|list| c < list.len())
+                    })
+                    .cloned()
+                    .collect();
+                if unfinished.is_empty() {
+                    break;
+                }
+                let share = (remaining_global / unfinished.len() as u64)
+                    .max(MIN_REDIST_CHUNK)
+                    .min(remaining_global);
+                let mut round_advanced = 0u64;
+                for h in unfinished {
+                    let rem = read_budget.saturating_sub(out.bytes_read);
+                    if rem == 0 {
+                        break;
+                    }
+                    let mut slice = share.min(rem);
+                    let Some(list) = by_provider.get(&h) else {
+                        continue;
+                    };
+                    let cursor = cursors.get_mut(&h).expect("cursor initialized");
+                    while *cursor < list.len() && slice > 0 {
+                        let (ref path, (_, _, modified)) = list[*cursor];
+                        let mut ctx = SliceCtx {
+                            now,
+                            sample_cap: live_file_cap,
+                            line_buf: &mut line_buf,
+                            out: &mut out,
+                        };
+                        match self.scan_file_slice(path, &h, modified, &mut slice, &mut ctx) {
+                            Ok((FileSlice::Done | FileSlice::DeferredPartialLine, adv)) => {
+                                round_advanced = round_advanced.saturating_add(adv);
+                                *cursor += 1;
+                            }
+                            Ok((FileSlice::SkippedOversized, _)) => {
+                                out.partial.insert(h.clone());
+                                *cursor += 1;
+                            }
+                            Ok((FileSlice::BudgetExhausted, adv)) => {
+                                round_advanced = round_advanced.saturating_add(adv);
+                                break;
+                            }
+                            Err(_) => {
+                                out.partial.insert(h.clone());
+                                *cursor += 1;
+                            }
+                        }
+                    }
+                }
+                if round_advanced == 0 {
+                    break;
+                }
+            }
+
+            // Mark partial strictly for due providers that still have unread bytes or files.
+            for h in &due_providers {
+                let c = cursors.get(h).copied().unwrap_or(0);
+                if by_provider.get(h).is_some_and(|list| c < list.len()) {
+                    out.partial.insert(h.clone());
+                }
+            }
+        }
+
+        // Exact max-min fair-share water-filling over SAMPLE_BUDGET across ALL providers.
+        let mut provider_sample_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (h, list) in &by_provider {
+            let total: usize = list
+                .iter()
+                .filter_map(|(path, _)| self.files.get(path))
+                .map(|p| p.samples.len())
+                .sum();
+            provider_sample_counts.insert(h.clone(), total);
+        }
+        let provider_caps = water_fill_caps(&provider_sample_counts, sample_budget);
+
+        let mut merged_rollups: BTreeMap<(String, Vec<String>, i64), DailyRollup> = BTreeMap::new();
+        for (h, list) in by_provider {
+            let mut rem_samples = provider_caps.get(&h).copied().unwrap_or(0);
+            for (path, (_, owners, _)) in list {
                 let Some(p) = self.files.get_mut(&path) else {
-                    return Ok(());
+                    continue;
                 };
-                // A faster provider can grow ahead of cached, non-due files in
-                // inventory order. Those files still share the same memory bound.
-                p.limit_samples(sample_budget);
+                if p.samples.len() > rem_samples {
+                    out.partial.insert(h.clone());
+                }
+                p.limit_samples(rem_samples);
                 if p.bad {
                     out.partial.insert(h.clone());
                 }
                 let owners_vec: Vec<String> = owners.into_iter().collect();
                 let owners = std::sync::Arc::new(owners_vec.clone());
-                sample_budget = sample_budget.saturating_sub(p.samples.len());
+                rem_samples = rem_samples.saturating_sub(p.samples.len());
                 for s in p.samples.values() {
                     out.samples.push((h.clone(), owners.clone(), s.clone()));
                 }
@@ -818,10 +1107,6 @@ impl Scanner {
                     }
                 }
                 out.files += 1;
-                Ok(())
-            })();
-            if result.is_err() {
-                out.partial.insert(h);
             }
         }
         let mut owners_cache: BTreeMap<Vec<String>, std::sync::Arc<Vec<String>>> = BTreeMap::new();
@@ -833,7 +1118,7 @@ impl Scanner {
             out.daily_rollups.push((h, owners, day_bucket, rollup));
         }
         ensure!(
-            out.samples.len() <= SAMPLE_BUDGET,
+            out.samples.len() <= sample_budget,
             "Usage sample bound exceeded."
         );
         self.last_partial = out.partial.clone();
@@ -1005,6 +1290,248 @@ mod tests {
             },
             i64::MIN,
             false,
+        );
+    }
+
+    #[test]
+    fn fair_share_read_budget_indexes_grok_on_first_cycle_despite_heavy_claude_and_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("claude");
+        let codex_dir = dir.path().join("codex");
+        let grok_sess = dir.path().join("grok").join("sess-1");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&grok_sess).unwrap();
+
+        let now = crate::now_ms();
+        // Write Grok first (older mtime), then write huge newer Claude & Codex logs exceeding read_budget.
+        let grok_line = format!(
+            "{{\"timestamp\":{},\"params\":{{\"update\":{{\"sessionUpdate\":\"turn_completed\",\"model\":\"grok-4\",\"usage\":{{\"inputTokens\":1200,\"outputTokens\":300,\"cachedReadTokens\":100,\"cacheCreationTokens\":0,\"reasoningTokens\":50}}}}}}}}\n",
+            now - 13 * HOUR
+        );
+        fs::write(grok_sess.join("updates.jsonl"), &grok_line).unwrap();
+
+        let pad = "x".repeat(4_000);
+        let claude_line = format!(
+            "{{\"timestamp\":{},\"sessionId\":\"c1\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}},\"pad\":\"{pad}\"}}\n",
+            now - 60_000
+        );
+        let mut big_claude = String::new();
+        for i in 0..80 {
+            big_claude.push_str(&claude_line.replace("\"m1\"", &format!("\"m{i}\"")));
+        }
+        fs::write(claude_dir.join("big.jsonl"), &big_claude).unwrap();
+
+        let codex_line = format!(
+            "{{\"timestamp\":{},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":100,\"output_tokens\":20,\"cached_input_tokens\":0,\"reasoning_output_tokens\":0}}}}}},\"pad\":\"{pad}\"}}\n",
+            now - 30_000
+        );
+        let mut big_codex = String::new();
+        for _ in 0..80 {
+            big_codex.push_str(&codex_line);
+        }
+        fs::write(codex_dir.join("big.jsonl"), &big_codex).unwrap();
+
+        let sources = vec![
+            Source {
+                root: claude_dir,
+                harness: "claude".into(),
+                accounts: vec!["claude:work".into()],
+            },
+            Source {
+                root: codex_dir,
+                harness: "codex".into(),
+                accounts: vec!["codex:work".into()],
+            },
+            Source {
+                root: dir.path().join("grok"),
+                harness: "grok".into(),
+                accounts: vec!["grok:local".into()],
+            },
+        ];
+
+        // Total Claude+Codex is ~660 KiB, far above read_budget (120 KiB), yet Grok MUST index on Cycle 1!
+        let mut scanner = Scanner::default();
+        let read_cap = 120 * 1024;
+        let scan1 = scanner
+            .scan_with_budgets(&sources, now, &Default::default(), true, read_cap, 10_000)
+            .unwrap();
+        assert!(scan1.bytes_read <= read_cap);
+        let grok_samples: Vec<_> = scan1
+            .samples
+            .iter()
+            .filter(|(h, _, _)| h == "grok")
+            .collect();
+        assert_eq!(grok_samples.len(), 1, "Grok must appear on Cycle 1");
+        assert_eq!(grok_samples[0].2.model, "grok-4");
+        assert!(
+            !scan1.partial.contains("grok"),
+            "Small Grok log must finish completely on Cycle 1"
+        );
+        assert!(
+            scan1.partial.contains("claude") || scan1.partial.contains("codex"),
+            "Oversized providers stay truthfully marked partial until caught up"
+        );
+    }
+
+    #[test]
+    fn fair_share_sample_budget_water_filling_protects_smaller_providers() {
+        let mut counts = BTreeMap::new();
+        counts.insert("claude".into(), 90_000);
+        counts.insert("codex".into(), 90_000);
+        counts.insert("grok".into(), 1_500);
+        let caps = water_fill_caps(&counts, 100_000);
+        assert_eq!(caps["grok"], 1_500);
+        assert_eq!(caps["claude"], 49_250);
+        assert_eq!(caps["codex"], 49_250);
+        assert!(caps.values().sum::<usize>() <= 100_000);
+
+        // End-to-end scanner anti-eviction with tight sample_budget = 30.
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("claude");
+        let grok_sess = dir.path().join("grok").join("sess-1");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&grok_sess).unwrap();
+        let now = crate::now_ms();
+
+        let mut claude_buf = String::new();
+        for i in 0..50 {
+            claude_buf.push_str(&format!(
+                "{{\"timestamp\":{},\"sessionId\":\"c1\",\"message\":{{\"id\":\"m{i}\",\"model\":\"claude-opus-4\",\"usage\":{{\"input_tokens\":50,\"output_tokens\":10,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}}}}\n",
+                now - (i as i64) * 1_000
+            ));
+        }
+        fs::write(claude_dir.join("many.jsonl"), &claude_buf).unwrap();
+
+        let mut grok_buf = String::new();
+        for i in 0..8 {
+            grok_buf.push_str(&format!(
+                "{{\"timestamp\":{},\"params\":{{\"update\":{{\"sessionUpdate\":\"turn_completed\",\"model\":\"grok-4\",\"usage\":{{\"inputTokens\":100,\"outputTokens\":20,\"cachedReadTokens\":0,\"cacheCreationTokens\":0,\"reasoningTokens\":0}}}}}}}}\n",
+                now - 5 * HOUR + (i as i64) * 1_000
+            ));
+        }
+        fs::write(grok_sess.join("updates.jsonl"), &grok_buf).unwrap();
+
+        let sources = vec![
+            Source {
+                root: claude_dir,
+                harness: "claude".into(),
+                accounts: vec!["claude:work".into()],
+            },
+            Source {
+                root: dir.path().join("grok"),
+                harness: "grok".into(),
+                accounts: vec!["grok:local".into()],
+            },
+        ];
+        let mut scanner = Scanner::default();
+        let scan = scanner
+            .scan_with_budgets(&sources, now, &Default::default(), true, READ_BUDGET, 30)
+            .unwrap();
+        assert!(scan.samples.len() <= 30);
+        let grok_n = scan.samples.iter().filter(|(h, _, _)| h == "grok").count();
+        let claude_n = scan
+            .samples
+            .iter()
+            .filter(|(h, _, _)| h == "claude")
+            .count();
+        assert_eq!(
+            grok_n, 8,
+            "Grok must keep all 8 samples under water-filling"
+        );
+        assert_eq!(claude_n, 22, "Claude receives remaining 22 samples");
+    }
+
+    #[test]
+    fn newest_partial_jsonl_line_and_oversized_gemini_do_not_starve_older_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("claude");
+        let gemini_dir = dir.path().join("gemini");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&gemini_dir).unwrap();
+        let now = crate::now_ms();
+
+        let older_path = claude_dir.join("older.jsonl");
+        fs::write(
+            &older_path,
+            format!(
+                "{{\"timestamp\":{},\"sessionId\":\"c-old\",\"message\":{{\"id\":\"m-old\",\"model\":\"claude-sonnet-4-5\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":100,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}}}}\n",
+                now - 120_000
+            ),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let newest_path = claude_dir.join("newest.jsonl");
+        fs::write(
+            &newest_path,
+            format!(
+                "{{\"timestamp\":{},\"sessionId\":\"c-new\",\"message\":{{\"id\":\"m-new\",\"model\":\"claude-opus-4\",\"usage\":{{\"input_tokens\":200,\"output_tokens\":50,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}}}}\n{{\"timestamp\":{},\"partial_in_flight\":",
+                now - 10_000,
+                now - 1_000
+            ),
+        )
+        .unwrap();
+
+        let gem_old = gemini_dir.join("session-old.json");
+        let gem_valid = serde_json::json!({
+            "sessionId": "gem-ok",
+            "messages": [{
+                "timestamp": now - 60_000,
+                "model": "gemini-2.5-pro",
+                "tokens": { "input": 300, "output": 80, "cached": 0, "cache_write": 0, "thoughts": 0 }
+            }]
+        });
+        fs::write(&gem_old, serde_json::to_vec(&gem_valid).unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let gem_big = gemini_dir.join("session-big.json");
+        {
+            let f = fs::File::create(&gem_big).unwrap();
+            f.set_len(8 * 1024 * 1024 + 64).unwrap();
+        }
+
+        let sources = vec![
+            Source {
+                root: claude_dir,
+                harness: "claude".into(),
+                accounts: vec!["claude:work".into()],
+            },
+            Source {
+                root: gemini_dir,
+                harness: "gemini".into(),
+                accounts: vec!["gemini:work".into()],
+            },
+        ];
+        let mut scanner = Scanner::default();
+        let scan = scanner.scan(&sources, now).unwrap();
+
+        let claude_models: BTreeSet<&str> = scan
+            .samples
+            .iter()
+            .filter(|(h, _, _)| h == "claude")
+            .map(|(_, _, s)| s.model.as_str())
+            .collect();
+        assert!(
+            claude_models.contains("claude-sonnet-4-5") && claude_models.contains("claude-opus-4"),
+            "Trailing partial line in newest.jsonl must not starve older.jsonl: {claude_models:?}"
+        );
+        assert!(
+            !scan.partial.contains("claude"),
+            "EOF partial line with ample budget must not falsely mark provider partial"
+        );
+
+        let gem_models: BTreeSet<&str> = scan
+            .samples
+            .iter()
+            .filter(|(h, _, _)| h == "gemini")
+            .map(|(_, _, s)| s.model.as_str())
+            .collect();
+        assert!(
+            gem_models.contains("gemini-2.5-pro"),
+            "Oversized >8 MiB Gemini file must not starve older valid Gemini session"
+        );
+        assert!(
+            scan.partial.contains("gemini"),
+            "Oversized >8 MiB Gemini file must still truthfully mark gemini partial"
         );
     }
 }
