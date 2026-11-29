@@ -416,8 +416,13 @@ fn validate_launch_workspace(store: &Store, workspace: &Path) -> Result<PathBuf>
     }
     let storage = store.root.canonicalize()?;
     ensure!(
-        !canonical.starts_with(&storage) && !storage.starts_with(&canonical),
-        "Workspace and Trogdor storage must be separate directories."
+        !canonical.starts_with(&storage),
+        "Workspace cannot reside inside Trogdor's storage directory."
+    );
+    ensure!(
+        !storage.starts_with(&canonical),
+        "Workspace contains Trogdor's data directory ({}). Relaunch Trogdor with its default data directory outside this project folder.",
+        storage.display()
     );
     Ok(canonical)
 }
@@ -721,6 +726,19 @@ pub fn launch_terminal(store: &Store, prepared: &PreparedHandoff) -> Result<Laun
     }
 }
 
+fn antigravity_uses_file_token_storage(env_home_canon: &Path, native_home: Option<&Path>) -> bool {
+    if native_home != Some(env_home_canon) {
+        return true;
+    }
+    let cli_dir = env_home_canon.join(".gemini/antigravity-cli");
+    ["antigravity-oauth-token", "jetski-standalone-oauth-token"]
+        .iter()
+        .any(|name| {
+            fs::symlink_metadata(cli_dir.join(name))
+                .is_ok_and(|m| !profiles::is_link(&m) && m.is_file() && m.len() > 0)
+        })
+}
+
 /// Build the isolated destination CLI command using canonicalized, validated paths only.
 fn build_destination_command(
     harness: Harness,
@@ -745,10 +763,16 @@ fn build_destination_command(
             cmd.arg(bootstrap);
         }
         Harness::Antigravity => {
+            let native_home =
+                directories_next::BaseDirs::new().and_then(|d| d.home_dir().canonicalize().ok());
             cmd.env("HOME", env_home_canon)
                 .env("USERPROFILE", env_home_canon)
-                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
                 .env("AGY_CONFIG_DIR", env_home_canon.join(".gemini/config"));
+            if antigravity_uses_file_token_storage(env_home_canon, native_home.as_deref()) {
+                cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+            } else {
+                cmd.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+            }
             cmd.arg("-i").arg(bootstrap);
         }
         Harness::Grok => {
@@ -1086,6 +1110,38 @@ mod tests {
         let demo = Store::open(dir.path().join("demo")).unwrap();
         demo.mark_demo().unwrap();
         assert!(prepare_handoff(&demo, &ctx, &dest, &ws, crate::now_ms()).is_err());
+
+        // Antigravity isolated homes force file token storage; native home uses Keychain unless a token file exists.
+        let fake_native = dir.path().join("native-home");
+        let fake_iso = dir.path().join("iso-home");
+        fs::create_dir_all(fake_native.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(&fake_iso).unwrap();
+        assert!(antigravity_uses_file_token_storage(
+            &fake_iso,
+            Some(&fake_native)
+        ));
+        assert!(!antigravity_uses_file_token_storage(
+            &fake_native,
+            Some(&fake_native)
+        ));
+        fs::write(
+            fake_native.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+            r#"{"access_token":"x"}"#,
+        )
+        .unwrap();
+        assert!(antigravity_uses_file_token_storage(
+            &fake_native,
+            Some(&fake_native)
+        ));
+
+        // Ancestor workspace containing store.root gives actionable guidance.
+        let err = prepare_handoff(&store, &ctx, &dest, dir.path(), crate::now_ms())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("contains Trogdor's data directory"),
+            "unexpected overlap error: {err}"
+        );
     }
 
     #[test]
