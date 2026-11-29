@@ -326,9 +326,10 @@ impl App {
             image(self.wordmark.clone()).width(36).height(36),
             column![
                 text("TROGDOR").size(20).font(iced::Font::MONOSPACE),
+                text(icon::TAGLINE).size(12).color(c.accent),
                 text(compact(&clean(&model.heading), 40))
                     .size(11)
-                    .color(c.accent),
+                    .color(c.muted),
             ]
             .spacing(1)
             .width(Fill),

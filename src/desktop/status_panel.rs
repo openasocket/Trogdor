@@ -460,7 +460,7 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     label(
         &root,
         "TROGDOR",
-        rect(68., 13., 290., 28.),
+        rect(68., 8., 290., 26.),
         22.,
         true,
         c.ink,
@@ -468,11 +468,20 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     );
     label(
         &root,
-        &panel.model.heading,
-        rect(68., 43., 390., 20.),
+        icon::TAGLINE,
+        rect(68., 34., 390., 16.),
         12.,
         false,
         c.accent,
+        main,
+    );
+    label(
+        &root,
+        &panel.model.heading,
+        rect(68., 52., 390., 16.),
+        11.,
+        false,
+        c.muted,
         main,
     );
     label(

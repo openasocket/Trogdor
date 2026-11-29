@@ -29,8 +29,18 @@ impl App {
         let header = row![
             image(self.wordmark.clone()).width(42).height(42),
             column![
-                text("TROGDOR").size(22).font(Font::MONOSPACE),
-                text(self.routing_header()).size(11).color(c.accent)
+                text("TROGDOR")
+                    .size(22)
+                    .line_height(1.0)
+                    .font(Font::MONOSPACE),
+                text(icon::TAGLINE)
+                    .size(12)
+                    .line_height(1.0)
+                    .color(c.accent),
+                text(self.routing_header())
+                    .size(11)
+                    .line_height(1.0)
+                    .color(c.muted)
             ]
             .spacing(0),
             Space::new().width(Fill),

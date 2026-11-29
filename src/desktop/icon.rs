@@ -22,6 +22,8 @@ pub fn decode(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     }
     (info.width, info.height, out)
 }
+pub const TAGLINE: &str = "The Token Burninator!";
+
 pub const MARK: &[u8] =
     include_bytes!("../../assets/brand/options/02-burninator-ink/mark-transparent.png");
 pub fn mark() -> iced::widget::image::Handle {

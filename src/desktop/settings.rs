@@ -295,7 +295,8 @@ impl App {
                     column![
                         text("TROGDOR").size(24).font(Font::MONOSPACE),
                         text(format!(
-                            "Burninating the tokens · v{}",
+                            "{} · v{}",
+                            icon::TAGLINE,
                             env!("CARGO_PKG_VERSION")
                         ))
                         .size(12)
