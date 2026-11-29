@@ -108,6 +108,8 @@ pub enum Commands {
     },
     /// Sign in using the provider's native CLI in this account's profile.
     Login { account: String },
+    /// Verify captured credentials (profile file or OS Keychain) for one or all private accounts.
+    VerifyAuth { account: Option<String> },
     /// Show accounts, quota freshness, and routing status.
     Status {
         #[arg(long)]
@@ -167,6 +169,9 @@ pub enum Commands {
     /// Internal single-use trampoline invoked inside a freshly launched terminal for handoff.
     #[command(hide = true)]
     HandoffExec { token: String },
+    /// Internal single-use trampoline invoked inside a freshly launched terminal for account login.
+    #[command(hide = true)]
+    LoginExec { token: String },
 }
 pub async fn run(cli: Cli) -> std::process::ExitCode {
     match execute(cli).await {
@@ -443,25 +448,21 @@ async fn execute(cli: Cli) -> Result<u8> {
         Commands::Login { account } => {
             store.require_live()?;
             let account = store.account(&account)?;
-            let mut command = std::process::Command::new(profiles::executable(account.provider)?);
-            profiles::configure(&mut command, &store.root, &account)?;
-            match account.provider {
-                Provider::Codex => {
-                    command.arg("login");
-                }
-                Provider::Claude => {
-                    command.args(["auth", "login"]);
-                }
-                Provider::Antigravity => {
-                    command.args(["acp", "--login"]);
-                }
+            return crate::onboarding::run_interactive_login(&store, &account).await;
+        }
+        Commands::LoginExec { token } => {
+            return crate::onboarding::exec_login_manifest(&store, &token).await;
+        }
+        Commands::VerifyAuth { account } => {
+            if let Some(id) = account {
+                let res = crate::onboarding::verify_account(&store, &id)?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(if res.authenticated { 0 } else { 1 });
             }
-            let status = tokio::process::Command::from(command).status().await?;
-            if status.success() {
-                store.mark_authenticated(&account.id)?;
-                service::refresh(&store).await?;
-            }
-            return Ok(status.code().unwrap_or(1).clamp(0, 255) as u8);
+            let results = crate::onboarding::verify_all_accounts(&store)?;
+            println!("{}", serde_json::to_string_pretty(&results)?);
+            let all_ok = results.iter().all(|r| r.authenticated);
+            return Ok(if all_ok { 0 } else { 1 });
         }
         Commands::Status { json } => {
             let s = store.snapshot(now_ms())?;

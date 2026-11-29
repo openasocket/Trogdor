@@ -61,8 +61,8 @@ fn get_share(i: u32) -> f32 {
         return vec4f(col, ring * 0.75);
     }
 
-    // Start at 12 o'clock and sweep clockwise in screen UV space.
-    var angle = atan2(p.x, -p.y);
+    // Start at 12 o'clock and sweep clockwise in screen UV space (guarded at origin).
+    var angle = select(atan2(p.x, -p.y), 0.0, r < 1e-5);
     if (angle < 0.0) {
         angle = angle + 6.28318530718;
     }
@@ -109,15 +109,16 @@ fn get_share(i: u32) -> f32 {
 struct AreaUniform {
     count: u32,
     peak_idx: u32,
-    is_paper: u32,
+    theme_mode: u32,
     has_data: u32,
     width: f32,
     height: f32,
     _pad0: f32,
     _pad1: f32,
-    accent: vec4f,
+    cool_color: vec4f,
+    mid_color: vec4f,
+    hot_color: vec4f,
     line_color: vec4f,
-    surface: vec4f,
     // 60 normalized samples in [0.0, 1.0] packed into 15 vec4f.
     samples: array<vec4f, 15>,
 }
@@ -125,8 +126,8 @@ struct AreaUniform {
 @group(0) @binding(0) var<uniform> area: AreaUniform;
 
 fn sample_at(idx_in: i32) -> f32 {
-    let n = i32(max(area.count, 1u));
-    let idx = clamp(idx_in, 0, min(n - 1, 59));
+    let n = i32(clamp(area.count, 1u, 60u));
+    let idx = clamp(idx_in, 0, n - 1);
     let v = area.samples[idx / 4];
     let lane = idx % 4;
     if (lane == 0) { return v.x; }
@@ -135,30 +136,59 @@ fn sample_at(idx_in: i32) -> f32 {
     return v.w;
 }
 
-// Monotone-clamped cubic Catmull-Rom interpolation prevents negative overshoot.
+// Monotone Fritsch-Carlson cubic Hermite tangent prevents overshoot, undershoot,
+// and hard clamping corners outside the plotted curve.
+fn mono_slope(ym: f32, y0: f32, yp: f32) -> f32 {
+    let d0 = y0 - ym;
+    let d1 = yp - y0;
+    if (d0 * d1 <= 0.0) {
+        return 0.0;
+    }
+    let denom = d0 + d1;
+    if (abs(denom) < 1e-6) {
+        return 0.0;
+    }
+    return (2.0 * d0 * d1) / denom;
+}
+
 fn eval_curve(x_norm: f32) -> f32 {
     let n = i32(area.count);
     if (n <= 1) {
         return sample_at(0);
     }
     let pos = clamp(x_norm, 0.0, 1.0) * f32(n - 1);
-    let i1 = i32(floor(pos));
-    let t = fract(pos);
+    let i1 = min(i32(floor(pos)), max(n - 2, 0));
+    let t = clamp(pos - f32(i1), 0.0, 1.0);
 
     let y0 = sample_at(i1 - 1);
     let y1 = sample_at(i1);
     let y2 = sample_at(i1 + 1);
     let y3 = sample_at(i1 + 2);
 
+    let m1 = select(mono_slope(y0, y1, y2), y2 - y1, i1 == 0);
+    let m2 = select(mono_slope(y1, y2, y3), y2 - y1, i1 >= n - 2);
+
     let t2 = t * t;
     let t3 = t2 * t;
-    let cr = 0.5 * (
-        (2.0 * y1)
-        + (-y0 + y2) * t
-        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
-        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3
-    );
-    return clamp(cr, min(y1, y2) * 0.92, max(y1, y2));
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+
+    let val = h00 * y1 + h10 * m1 + h01 * y2 + h11 * m2;
+    return clamp(val, min(y1, y2), max(y1, y2));
+}
+
+// Theme-calibrated cool-to-fire-hot thermal ramp:
+// low values render cool; higher burn rises smoothly into fiery theme flame tones.
+fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
+    let h = clamp(heat_in, 0.0, 1.0);
+    var col = mix(area.cool_color.rgb, area.mid_color.rgb, smoothstep(0.06, 0.52, h));
+    col = mix(col, area.hot_color.rgb, smoothstep(0.48, 0.88, h));
+    // Incandescent flame-tip highlight on high peaks (restrained on light Paper for contrast).
+    let peak_glow = smoothstep(0.80, 1.00, h) * select(0.42, 0.10, is_paper);
+    let flare_tip = select(vec3f(1.0, 0.96, 0.86), vec3f(0.98, 0.62, 0.14), is_paper);
+    return clamp(mix(col, flare_tip, peak_glow), vec3f(0.0), vec3f(1.0));
 }
 
 @fragment fn fragment_area(in: Vertex) -> @location(0) vec4f {
@@ -168,15 +198,16 @@ fn eval_curve(x_norm: f32) -> f32 {
     let y = 1.0 - uv.y; // 0 at bottom, 1 at top
     let px_y = 1.0 / h;
     let px_x = 1.0 / w;
+    let is_paper = area.theme_mode == 2u;
 
     // Subtle horizontal reference lines at 50% and 90% height (strict low < high smoothstep).
     let g50 = 1.0 - smoothstep(0.0, px_y * 1.1, abs(y - 0.46));
     let g90 = 1.0 - smoothstep(0.0, px_y * 1.1, abs(y - 0.88));
     let dash = step(0.45, fract(uv.x * w / 10.0));
-    let grid_alpha = (g50 * 0.35 + g90 * 0.25) * dash;
+    let grid_alpha = (g50 * 0.28 + g90 * 0.20) * dash;
 
     // Baseline rule at bottom.
-    let base_line = 1.0 - smoothstep(0.0, px_y * 1.5, abs(y - 0.04));
+    let base_line = 1.0 - smoothstep(0.0, px_y * 1.4, abs(y - 0.04));
 
     if (area.has_data == 0u) {
         let base_dash = step(0.35, fract(uv.x * w / 12.0));
@@ -184,55 +215,73 @@ fn eval_curve(x_norm: f32) -> f32 {
         return vec4f(area.line_color.rgb, clamp(alpha, 0.0, 1.0));
     }
 
-    // Map curve into [0.05, 0.90] vertical band for crisp top headroom.
+    // Map smooth spline into [0.05, 0.90] vertical band for crisp top headroom.
     let curve_val = eval_curve(uv.x);
     let curve_y = 0.05 + curve_val * 0.84;
 
-    // Subtle micro-bar histogram silhouette behind the spline for exact bucket readability.
-    let n_f = f32(max(area.count, 1u));
-    let cell = uv.x * n_f;
-    let cell_idx = i32(clamp(floor(cell), 0.0, min(n_f - 1.0, 59.0)));
-    let cell_f = fract(cell);
-    let bar_h = 0.05 + sample_at(cell_idx) * 0.84;
-    let in_bar_x = smoothstep(0.08, 0.18, cell_f) * (1.0 - smoothstep(0.82, 0.92, cell_f));
-    let in_bar_y = (1.0 - smoothstep(bar_h - px_y, bar_h + px_y, y)) * smoothstep(0.03, 0.05, y);
-    let bar_mask = in_bar_x * in_bar_y * select(0.18, 0.22, area.is_paper != 0u);
-
-    // Smooth translucent gradient fill under the spline curve.
-    let under = (1.0 - smoothstep(curve_y - px_y * 1.2, curve_y + px_y * 1.2, y))
-        * smoothstep(0.03, 0.05, y);
-    let grad = pow(clamp((y - 0.04) / max(curve_y - 0.04, 0.05), 0.0, 1.0), 1.35);
-    let fill_alpha = under * mix(0.04, select(0.34, 0.24, area.is_paper != 0u), grad);
+    // Pure under-curve thermal fill — strictly bounded beneath the spline (ZERO bars or 90-deg boxes).
+    let under = (1.0 - smoothstep(curve_y - px_y * 1.1, curve_y + px_y * 0.6, y))
+        * smoothstep(0.035, 0.05, y);
+    let rel_h = clamp((y - 0.04) / max(curve_y - 0.04, 0.04), 0.0, 1.0);
+    let abs_heat = clamp((y - 0.05) / 0.84, 0.0, 1.0);
+    // Blend absolute vertical elevation (cool bottom -> fiery top) with local crest heat.
+    let fill_heat = clamp(abs_heat * 0.82 + curve_val * rel_h * 0.28, 0.0, 1.0);
+    let fill_col = thermal_color(fill_heat, is_paper);
+    let fill_grad = pow(rel_h, 1.25);
+    let fill_alpha = under * mix(0.06, select(0.42, 0.26, is_paper), fill_grad)
+        * mix(0.70, 1.12, curve_val);
 
     // Estimate curve slope for uniform-thickness anti-aliased stroke.
-    let y_l = 0.05 + eval_curve(max(uv.x - px_x * 1.5, 0.0)) * 0.84;
-    let y_r = 0.05 + eval_curve(min(uv.x + px_x * 1.5, 1.0)) * 0.84;
-    let slope = (y_r - y_l) / max(3.0 * px_x, 1e-4) * (h / w);
-    let dist_px = abs(y - curve_y) * h / sqrt(1.0 + slope * slope);
+    let y_l = 0.05 + eval_curve(max(uv.x - px_x * 1.25, 0.0)) * 0.84;
+    let y_r = 0.05 + eval_curve(min(uv.x + px_x * 1.25, 1.0)) * 0.84;
+    let slope = (y_r - y_l) / max(2.5 * px_x, 1e-4) * (h / w);
+    let clamped_slope = clamp(slope, -4.5, 4.5);
+    let dist_px = abs(y - curve_y) * h / sqrt(1.0 + clamped_slope * clamped_slope);
 
-    let stroke = 1.0 - smoothstep(0.65, 2.15, dist_px);
-    let halo = exp(-(dist_px * dist_px) * 0.08) * select(0.32, 0.10, area.is_paper != 0u);
+    let stroke = 1.0 - smoothstep(0.75, 2.05, dist_px);
+    // Smooth flame-flare glow hugged tightly to the plotted curve (clamped slope + upper
+    // bound prevents any vertical flare streak above sharp cliffs).
+    let halo_slope = clamp(slope, -1.6, 1.6);
+    let halo_dist = abs(y - curve_y) * h / sqrt(1.0 + halo_slope * halo_slope);
+    let upper_cap = 1.0 - smoothstep(curve_y + px_y * 1.5, curve_y + px_y * 7.5, y);
+    let flare_strength = mix(0.14, 0.42, smoothstep(0.25, 0.95, curve_val))
+        * select(1.0, 0.34, is_paper);
+    let inside_bias = select(0.45, 1.0, y <= curve_y);
+    let halo = exp(-(halo_dist * halo_dist) * 0.11) * flare_strength * inside_bias * upper_cap
+        * smoothstep(0.035, 0.055, y);
+
+    let line_col = thermal_color(curve_val, is_paper);
+    let bright_line = mix(
+        line_col,
+        vec3f(1.0, 0.97, 0.90),
+        select(0.16 + 0.20 * smoothstep(0.65, 1.0, curve_val), 0.02, is_paper),
+    );
 
     // Peak beacon dot aligned exactly with eval_curve's i / (n - 1) domain.
+    let n_f = f32(max(area.count, 1u));
     let peak_x = select(0.5, f32(area.peak_idx) / max(n_f - 1.0, 1.0), area.count > 1u);
     let peak_y = 0.05 + sample_at(i32(area.peak_idx)) * 0.84;
     let pd = length(vec2f((uv.x - peak_x) * w, (y - peak_y) * h));
-    let dot_core = 1.0 - smoothstep(2.4, 4.2, pd);
-    let dot_ring = (1.0 - smoothstep(3.8, 7.5, pd)) * (1.0 - dot_core) * 0.45;
+    let dot_core = 1.0 - smoothstep(2.2, 3.8, pd);
+    let dot_ring = (1.0 - smoothstep(3.4, 7.0, pd)) * (1.0 - dot_core) * 0.48;
 
     var col = area.line_color.rgb;
-    var alpha = max(grid_alpha, base_line * 0.55);
+    var alpha = max(grid_alpha, base_line * 0.50);
 
-    let area_a = clamp(max(fill_alpha, bar_mask), 0.0, 1.0);
-    col = mix(col, area.accent.rgb, smoothstep(0.0, 0.12, area_a));
+    let area_a = clamp(fill_alpha, 0.0, 1.0);
+    col = mix(col, fill_col, smoothstep(0.0, 0.10, area_a));
     alpha = max(alpha, area_a);
 
-    let bright = mix(area.accent.rgb, vec3f(1.0), select(0.24, 0.02, area.is_paper != 0u));
-    let stroke_a = clamp(max(stroke, halo), 0.0, 1.0);
-    col = mix(col, bright, stroke_a);
+    let flare_a = clamp(halo, 0.0, 1.0);
+    col = mix(col, line_col, flare_a * 0.85);
+    alpha = max(alpha, flare_a);
+
+    let stroke_a = clamp(stroke, 0.0, 1.0);
+    col = mix(col, bright_line, stroke_a);
     alpha = max(alpha, stroke_a);
 
-    let dot_col = mix(area.accent.rgb, vec3f(1.0), select(0.55, 0.08, area.is_paper != 0u));
+    let peak_col = thermal_color(1.0, is_paper);
+    let dot_col = mix(peak_col, vec3f(1.0), select(0.52, 0.08, is_paper));
     let dot_a = clamp(dot_core + dot_ring, 0.0, 1.0);
     col = mix(col, dot_col, dot_a);
     alpha = max(alpha, dot_a);

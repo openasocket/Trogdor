@@ -104,22 +104,82 @@ fn config_hash(config: &Path) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn account_credentials(provider: Provider, config: &Path, native: bool) -> Result<SecretJson> {
+/// Zero-secret summary of a profile's readable credentials (file or OS Keychain).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialMetadata {
+    pub storage: &'static str,
+    pub has_token: bool,
+    pub expires_at_ms: Option<i64>,
+}
+
+const MAX_REASONABLE_EXPIRY_MS: i64 = 32_503_680_000_000; // year 3000 UTC
+
+fn parse_expiry_value(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => {
+            let raw = n.as_i64().or_else(|| {
+                let f = n.as_f64()?;
+                (f.is_finite() && f >= 0.0 && f <= MAX_REASONABLE_EXPIRY_MS as f64)
+                    .then_some(f as i64)
+            })?;
+            let ms = if raw <= 0 {
+                return None;
+            } else if raw >= 100_000_000_000 {
+                raw
+            } else if raw >= 1_000_000_000 {
+                raw.checked_mul(1_000)?
+            } else {
+                return None;
+            };
+            (ms <= MAX_REASONABLE_EXPIRY_MS).then_some(ms)
+        }
+        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s.trim())
+            .ok()
+            .map(|dt| dt.timestamp_millis())
+            .filter(|&ms| ms > 86_400_000 && ms <= MAX_REASONABLE_EXPIRY_MS),
+        _ => None,
+    }
+}
+
+fn jwt_exp_ms(raw_token: &str) -> Option<i64> {
+    let mut parts = raw_token.split('.');
+    let _hdr = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() || payload_b64.len() > 16 * 1024 {
+        return None;
+    }
+    let decoded = Zeroizing::new(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+            .ok()?,
+    );
+    let json = document(&decoded).ok()?;
+    parse_expiry_value(&json["exp"])
+}
+
+fn account_credentials_with_source(
+    provider: Provider,
+    config: &Path,
+    native: bool,
+) -> Result<(SecretJson, &'static str)> {
     match provider {
         Provider::Codex => {
             let path = config.join("auth.json");
             if path.try_exists()? {
-                return file(&path);
+                return Ok((file(&path)?, "Profile file"));
             }
             let hash = config_hash(config);
             saved("Codex Auth", &format!("cli|{}", &hash[..16]))?
+                .map(|c| (c, "OS Keychain"))
                 .context("Codex sign-in is unavailable.")
         }
         Provider::Claude => {
             // A profile's credential file takes precedence; never fall back to another account.
             let path = config.join(".credentials.json");
             if path.try_exists()? {
-                return file(&path);
+                return Ok((file(&path)?, "Profile file"));
             }
             let suffix = if native {
                 String::new()
@@ -130,18 +190,77 @@ fn account_credentials(provider: Provider, config: &Path, native: bool) -> Resul
                 .or_else(|_| std::env::var("USERNAME"))
                 .unwrap_or_else(|_| "claude-code-user".into());
             saved(&format!("Claude Code-credentials{suffix}"), &user)?
+                .map(|c| (c, "OS Keychain"))
                 .context("Claude sign-in is unavailable.")
         }
         Provider::Antigravity => {
             for name in ["antigravity-oauth-token", "jetski-standalone-oauth-token"] {
                 let path = config.join(name);
                 if path.try_exists()? {
-                    return file(&path);
+                    return Ok((file(&path)?, "Profile file"));
                 }
             }
             ensure!(native, "This Antigravity profile has no readable sign-in.");
             saved("gemini", "antigravity")?
+                .map(|c| (c, "OS Keychain"))
                 .context("Antigravity sign-in is unavailable to Trogdor.")
+        }
+    }
+}
+
+fn account_credentials(provider: Provider, config: &Path, native: bool) -> Result<SecretJson> {
+    account_credentials_with_source(provider, config, native).map(|(c, _)| c)
+}
+
+/// Read-only, zero-secret inspection of a profile's credentials (file or OS Keychain).
+pub(super) fn inspect_credential_metadata(
+    provider: Provider,
+    config: &Path,
+    native: bool,
+) -> Option<CredentialMetadata> {
+    let (cred, storage) = account_credentials_with_source(provider, config, native).ok()?;
+    match provider {
+        Provider::Codex => {
+            let tok = token(&cred["tokens"]["access_token"]).ok();
+            let has_token = tok.is_some();
+            let expires_at_ms = parse_expiry_value(&cred["tokens"]["expires_at"])
+                .or_else(|| parse_expiry_value(&cred["expires_at"]))
+                .or_else(|| tok.as_deref().and_then(|t| jwt_exp_ms(t)));
+            Some(CredentialMetadata {
+                storage,
+                has_token,
+                expires_at_ms,
+            })
+        }
+        Provider::Claude => {
+            let oauth = &cred["claudeAiOauth"];
+            let tok = token(&oauth["accessToken"]).ok();
+            let has_token = tok.is_some();
+            let expires_at_ms = parse_expiry_value(&oauth["expiresAt"])
+                .or_else(|| parse_expiry_value(&oauth["expires_at"]))
+                .or_else(|| tok.as_deref().and_then(|t| jwt_exp_ms(t)));
+            Some(CredentialMetadata {
+                storage,
+                has_token,
+                expires_at_ms,
+            })
+        }
+        Provider::Antigravity => {
+            let tok = token(&cred["access_token"])
+                .or_else(|_| token(&cred["token"]["access_token"]))
+                .or_else(|_| token(&cred["oauth_token"]))
+                .ok();
+            let has_token = tok.is_some();
+            let expires_at_ms = parse_expiry_value(&cred["expiry_date"])
+                .or_else(|| parse_expiry_value(&cred["expires_at"]))
+                .or_else(|| parse_expiry_value(&cred["expiry"]))
+                .or_else(|| parse_expiry_value(&cred["token"]["expiry"]))
+                .or_else(|| tok.as_deref().and_then(|t| jwt_exp_ms(t)));
+            Some(CredentialMetadata {
+                storage,
+                has_token,
+                expires_at_ms,
+            })
         }
     }
 }

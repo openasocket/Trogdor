@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod handoff;
 pub mod harvest;
 pub mod model;
+pub mod onboarding;
 pub mod openrouter;
 pub mod profiles;
 pub mod provider;

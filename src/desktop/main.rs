@@ -106,6 +106,7 @@ enum CaptureView {
     Inspector,
     BudgetEditor,
     Discover,
+    SetupAccounts,
     Policy,
     Activity,
     Accounts,
@@ -251,6 +252,10 @@ enum Message {
     Pause,
     Select(String),
     Toggle(String, bool),
+    LaunchLogin(String),
+    LoginLaunched(Result<trogdor::onboarding::LoginLaunchOutcome, String>),
+    VerifyAuth(String),
+    AuthVerified(Result<trogdor::onboarding::AuthVerification, String>),
     Login(String),
     Launch(String),
     Motion(bool),
@@ -879,6 +884,8 @@ impl App {
                     | Message::Pause
                     | Message::Select(_)
                     | Message::Toggle(_, _)
+                    | Message::LaunchLogin(_)
+                    | Message::VerifyAuth(_)
                     | Message::Login(_)
                     | Message::Launch(_)
             )
@@ -1230,7 +1237,7 @@ impl App {
                 if page != Page::Accounts && self.usage_provider == "openrouter" {
                     self.usage_provider = "All providers".into();
                 }
-                if !self.setup.as_ref().is_some_and(|s| s.busy) {
+                if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
                     self.page = page;
                     self.setup = None;
                 }
@@ -1464,7 +1471,10 @@ impl App {
                 }
             }
             Message::ConfigureProviders => {
-                if !self.busy && !self.args.demo && !self.setup.as_ref().is_some_and(|s| s.busy) {
+                if !self.busy
+                    && !self.args.demo
+                    && !self.setup.as_ref().is_some_and(setup::Setup::is_locked)
+                {
                     let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
                     setup.step = 2;
                     self.setup = Some(setup);
@@ -1474,7 +1484,10 @@ impl App {
                 if self.setup.is_some() {
                     return Task::none();
                 }
-                if self.busy || self.args.demo || self.setup.as_ref().is_some_and(|s| s.busy) {
+                if self.busy
+                    || self.args.demo
+                    || self.setup.as_ref().is_some_and(setup::Setup::is_locked)
+                {
                     return Task::none();
                 }
                 let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
@@ -1486,7 +1499,7 @@ impl App {
             }
             Message::Setup(message) => {
                 if matches!(message, setup::Message::Cancel) {
-                    if !self.setup.as_ref().is_some_and(|s| s.busy) {
+                    if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
                         self.setup = None;
                         self.page = Page::Accounts;
                     }
@@ -1503,7 +1516,12 @@ impl App {
                     }
                     return self.load(false);
                 }
-                let changed = matches!(message, setup::Message::Changed(_));
+                let changed = matches!(
+                    message,
+                    setup::Message::Changed(_)
+                        | setup::Message::Verified(_, _)
+                        | setup::Message::AuthRefreshed(_)
+                );
                 if let Some(setup) = &mut self.setup {
                     let task = setup.update(message, &self.store).map(Message::Setup);
                     return if changed {
@@ -1514,7 +1532,7 @@ impl App {
                 }
             }
             Message::OpenChat => {
-                if !self.setup.as_ref().is_some_and(|s| s.busy) {
+                if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
                     self.page = Page::Conversation;
                     self.setup = None;
                     return self.scan_live_sessions();
@@ -1838,7 +1856,24 @@ impl App {
                 } else {
                     Task::none()
                 };
-                return Task::batch([load, routes, inventory, cloud, quotas, usage, availability]);
+                let wait_auth = if self.routing_mode() == RoutingMode::Standalone
+                    && !self.args.demo
+                    && let Some(setup) = &mut self.setup
+                {
+                    setup.poll_waiting(&self.store).map(Message::Setup)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([
+                    load,
+                    routes,
+                    inventory,
+                    cloud,
+                    quotas,
+                    usage,
+                    availability,
+                    wait_auth,
+                ]);
             }
             Message::NextRoutes(epoch, result) => {
                 self.routes_polling = false;
@@ -1982,6 +2017,13 @@ impl App {
                                 CaptureView::Policy => self.page = Page::Routing,
                                 CaptureView::Activity => self.page = Page::Activity,
                                 CaptureView::Discover => return self.update(Message::OpenSetup),
+                                CaptureView::SetupAccounts => {
+                                    let mut setup = setup::Setup::new(
+                                        self.snapshot.as_ref().map(|s| &s.policy),
+                                    );
+                                    setup.step = 1;
+                                    self.setup = Some(setup);
+                                }
                                 CaptureView::Conversation => {
                                     self.page = Page::Conversation;
                                     self.advanced_runner = true;
@@ -2175,6 +2217,86 @@ impl App {
                     Ok("Account availability updated.".into())
                 });
             }
+            Message::LaunchLogin(id) => {
+                if self.busy || self.args.demo {
+                    return Task::none();
+                }
+                self.busy = true;
+                self.error = None;
+                let s = self.store.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            trogdor::onboarding::launch_login_terminal(&s, &id)
+                        })
+                        .await
+                        .map_err(|_| "Could not start sign-in terminal.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::LoginLaunched,
+                );
+            }
+            Message::LoginLaunched(result) => {
+                self.busy = false;
+                match result {
+                    Ok(trogdor::onboarding::LoginLaunchOutcome::TerminalLaunched {
+                        terminal,
+                        account_id,
+                        env_preview,
+                        ..
+                    }) => {
+                        self.error = None;
+                        self.notice = Some(format!(
+                            "Opened {terminal} for {account_id} ({env_preview}). Complete sign-in there, then click Verify sign-in."
+                        ));
+                    }
+                    Ok(trogdor::onboarding::LoginLaunchOutcome::ClipboardOnly {
+                        reason,
+                        fallback_command,
+                        ..
+                    }) => {
+                        self.error = None;
+                        self.notice = Some(reason);
+                        return iced::clipboard::write(fallback_command);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::VerifyAuth(id) => {
+                if self.busy || self.args.demo {
+                    return Task::none();
+                }
+                self.busy = true;
+                self.error = None;
+                let s = self.store.clone();
+                return Task::perform(
+                    async move {
+                        let s_refresh = s.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            trogdor::onboarding::verify_account(&s, &id)
+                        })
+                        .await
+                        .map_err(|_| "Credential verification could not finish.".to_string())?
+                        .map_err(|e| e.to_string())?;
+                        if res.authenticated {
+                            let _ = service::refresh(&s_refresh).await;
+                        }
+                        Ok(res)
+                    },
+                    Message::AuthVerified,
+                );
+            }
+            Message::AuthVerified(result) => {
+                self.busy = false;
+                match result {
+                    Ok(v) => {
+                        self.error = None;
+                        self.notice = Some(format!("{}: {}", v.account_id, v.detail));
+                        return self.load(false);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
             Message::Login(id) => match service::cli_binary() {
                 Ok(binary) => {
                     let command = profiles::cli_command(&binary, &self.store.root, &["login", &id]);
@@ -2214,7 +2336,7 @@ impl App {
                 if self.tray_window == Some(id) {
                     return self.close_tray_panel();
                 }
-                if !self.setup.as_ref().is_some_and(|s| s.busy) {
+                if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
                     self.setup = None;
                     if self.budget_edit.is_some() {
                         self.budget_edit = None;
@@ -2764,6 +2886,8 @@ mod ux_tests {
             Message::Pause,
             Message::Select("one".into()),
             Message::Toggle("one".into(), false),
+            Message::LaunchLogin("one".into()),
+            Message::VerifyAuth("one".into()),
             Message::Login("one".into()),
             Message::Launch("one".into()),
             Message::ChatSend,

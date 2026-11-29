@@ -205,13 +205,21 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_new_mode(path, bytes, 0o600)
+}
+
+pub fn write_private_new_exec(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_new_mode(path, bytes, 0o700)
+}
+
+fn write_private_new_mode(path: &Path, bytes: &[u8], _mode: u32) -> Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(_mode);
     }
     let mut file = options.open(path)?;
     file.write_all(bytes)?;

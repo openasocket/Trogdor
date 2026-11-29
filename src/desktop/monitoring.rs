@@ -1089,9 +1089,15 @@ impl App {
 
             detail = detail.push(pace_card).push(self.composition(m, c)).push(
                 text(format!(
-                    "{} usage events · {} sessions · {}",
+                    "{} usage {} · {} {} · {}",
                     m.turns_5h,
+                    if m.turns_5h == 1 { "event" } else { "events" },
                     m.sessions_5h,
+                    if m.sessions_5h == 1 {
+                        "session"
+                    } else {
+                        "sessions"
+                    },
                     change(m.tokens_5h, m.previous_5h)
                 ))
                 .size(10)

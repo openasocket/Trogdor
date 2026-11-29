@@ -102,12 +102,12 @@ impl DonutChart {
             count: count as u32,
             is_paper: u32::from(self.theme == DesktopTheme::Paper),
             width: if bounds.width.is_finite() {
-                bounds.width.max(1.0)
+                bounds.width.clamp(1.0, 16384.0)
             } else {
                 1.0
             },
             height: if bounds.height.is_finite() {
-                bounds.height.max(1.0)
+                bounds.height.clamp(1.0, 16384.0)
             } else {
                 1.0
             },
@@ -240,20 +240,42 @@ impl shader::Primitive for DonutChart {
     }
 }
 
+/// Theme-calibrated thermal endpoints (cool low-burn, mid-heat, fiery peak) for the burn curve.
+fn thermal_palette(theme: DesktopTheme) -> (Color, Color, Color) {
+    match theme {
+        DesktopTheme::Graphite => (
+            Color::from_rgb8(0x46, 0x8F, 0xAE), // cool slate-teal low burn
+            Color::from_rgb8(0xF2, 0x8D, 0x3B), // warm amber mid burn
+            Color::from_rgb8(0xFF, 0x5A, 0x1F), // fiery orange-ember peak
+        ),
+        DesktopTheme::Midnight => (
+            Color::from_rgb8(0x3E, 0x5B, 0x9C), // cool deep indigo low burn
+            Color::from_rgb8(0x5B, 0xA4, 0xFF), // electric sapphire mid burn
+            Color::from_rgb8(0x9C, 0xEC, 0xFF), // incandescent cyan-plasma peak
+        ),
+        DesktopTheme::Paper => (
+            Color::from_rgb8(0x2A, 0x6B, 0x86), // cool studio steel-teal low burn
+            Color::from_rgb8(0xC8, 0x5C, 0x1E), // rich copper-sienna mid burn
+            Color::from_rgb8(0xC9, 0x2E, 0x0E), // vivid vermilion flame peak
+        ),
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct AreaUniform {
     count: u32,
     peak_idx: u32,
-    is_paper: u32,
+    theme_mode: u32,
     has_data: u32,
     width: f32,
     height: f32,
     _pad0: f32,
     _pad1: f32,
-    accent: [f32; 4],
+    cool_color: [f32; 4],
+    mid_color: [f32; 4],
+    hot_color: [f32; 4],
     line_color: [f32; 4],
-    surface: [f32; 4],
     samples: [[f32; 4]; 15],
 }
 
@@ -286,26 +308,33 @@ impl AreaChart {
                 packed[i / 4][i % 4] = (v as f64 / max_val as f64).clamp(0.0, 1.0) as f32;
             }
         }
+        let (cool, mid, hot) = thermal_palette(self.theme);
+        let theme_mode = match self.theme {
+            DesktopTheme::Graphite => 0,
+            DesktopTheme::Midnight => 1,
+            DesktopTheme::Paper => 2,
+        };
         AreaUniform {
             count: slice.len().max(1) as u32,
             peak_idx: peak_idx as u32,
-            is_paper: u32::from(self.theme == DesktopTheme::Paper),
+            theme_mode,
             has_data: u32::from(max_val > 0),
             width: if bounds.width.is_finite() {
-                bounds.width.max(1.0)
+                bounds.width.clamp(1.0, 16384.0)
             } else {
                 1.0
             },
             height: if bounds.height.is_finite() {
-                bounds.height.max(1.0)
+                bounds.height.clamp(1.0, 16384.0)
             } else {
                 1.0
             },
             _pad0: 0.0,
             _pad1: 0.0,
-            accent: color_vec(self.colors.accent, is_srgb),
+            cool_color: color_vec(cool, is_srgb),
+            mid_color: color_vec(mid, is_srgb),
+            hot_color: color_vec(hot, is_srgb),
             line_color: color_vec(self.colors.line, is_srgb),
-            surface: color_vec(self.colors.surface, is_srgb),
             samples: packed,
         }
     }
@@ -677,7 +706,7 @@ mod tests {
         );
         assert_eq!(au.has_data, 1);
         assert_eq!(au.peak_idx, 2);
-        assert_eq!(au.is_paper, 1);
+        assert_eq!(au.theme_mode, 2);
         assert!((au.samples[0][2] - 1.0).abs() < 1e-5);
     }
 }

@@ -329,11 +329,11 @@ impl App {
                 container(
                     column![
                         text(title).size(13).color(c.ink),
-                        text(detail).size(12).color(c.muted),
+                        text(detail).size(11).color(c.muted),
                     ]
-                    .spacing(3),
+                    .spacing(2),
                 )
-                .padding([9, 12])
+                .padding([7, 11])
                 .width(Fill)
                 .style(move |_| container::Style {
                     background: Some(c.background.into()),
@@ -352,7 +352,7 @@ impl App {
                     "If Trogdor brings a grin to your terminal, please support Homestar Runner \
                      and keep the spirit alive:",
                 )
-                .size(13)
+                .size(12)
                 .color(c.muted),
                 support_item(
                     "Buy some merch",
@@ -366,6 +366,25 @@ impl App {
                     "Play their games",
                     "Fire up Trogdor!, Peasant's Quest, and the arcade classics.",
                 ),
+                container(
+                    text(
+                        "Not affiliated with Homestar Runner in any way — we're just nostalgic fans \
+                         who own a plushie and some merch of theirs (and you should become a fan as well!).",
+                    )
+                    .size(11)
+                    .color(c.muted),
+                )
+                .padding([7, 11])
+                .width(Fill)
+                .style(move |_| container::Style {
+                    background: Some(c.raised.into()),
+                    border: Border {
+                        width: 1.,
+                        color: c.line,
+                        radius: 6.into(),
+                    },
+                    ..Default::default()
+                }),
                 row![
                     container(
                         text("https://homestarrunner.com")
@@ -373,7 +392,7 @@ impl App {
                             .font(Font::MONOSPACE)
                             .color(c.accent),
                     )
-                    .padding([9, 12])
+                    .padding([8, 12])
                     .width(Fill)
                     .style(move |_| container::Style {
                         background: Some(c.raised.into()),
@@ -385,7 +404,7 @@ impl App {
                         ..Default::default()
                     }),
                     button("Copy link")
-                        .padding([9, 14])
+                        .padding([8, 14])
                         .style(primary)
                         .on_press(Message::CopyHomestarUrl),
                 ]
@@ -396,7 +415,7 @@ impl App {
                     .size(11)
                     .color(c.muted),
             ]
-            .spacing(10);
+            .spacing(8);
 
             row![
                 panel(left_col, c).width(Fill).height(Fill),

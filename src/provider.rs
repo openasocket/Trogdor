@@ -334,10 +334,25 @@ pub async fn observe(data: PathBuf, account: Account, now: i64) -> Observation {
     };
     let scan_root = root.clone();
     let provider = account.provider;
-    let usage = tokio::task::spawn_blocking(move || {
+    let check_creds = !account.authenticated;
+    let (usage, cred_present) = tokio::task::spawn_blocking(move || {
         let mut usage = scan_usage(&scan_root, provider, now)?;
         apply_import_usage(&scan_root, &mut usage, now);
-        Ok::<_, anyhow::Error>(usage)
+        let cred_present = if check_creds {
+            let credential = match provider {
+                Provider::Codex => "auth.json",
+                Provider::Claude => ".credentials.json",
+                Provider::Antigravity => ".gemini/antigravity-cli/antigravity-oauth-token",
+            };
+            let config = profiles::config_dir(&scan_root, provider);
+            let file_present = fs::symlink_metadata(scan_root.join(credential)).is_ok_and(|m| {
+                m.is_file() && !profiles::is_link(&m) && m.len() > 0 && m.len() <= 1024 * 1024
+            });
+            file_present || crate::quota::has_readable_credentials(provider, &config, false)
+        } else {
+            true
+        };
+        Ok::<_, anyhow::Error>((usage, cred_present))
     })
     .await
     .ok()
@@ -353,17 +368,8 @@ pub async fn observe(data: PathBuf, account: Account, now: i64) -> Observation {
         quota_complete: false,
         note: None,
     };
-    let credential = match provider {
-        Provider::Codex => "auth.json",
-        Provider::Claude => ".credentials.json",
-        Provider::Antigravity => ".gemini/antigravity-cli/antigravity-oauth-token",
-    };
-    let can_probe = account.authenticated
-        || fs::symlink_metadata(root.join(credential)).is_ok_and(|m| {
-            m.is_file() && !profiles::is_link(&m) && m.len() > 0 && m.len() <= 1024 * 1024
-        });
-    if can_probe {
-        let config = profiles::config_dir(&root, provider);
+    let config = profiles::config_dir(&root, provider);
+    if account.authenticated || cred_present {
         match crate::quota::probe(provider, &config, false).await {
             Ok(probe) => {
                 observation.windows=probe.windows;

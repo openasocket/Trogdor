@@ -18,7 +18,7 @@ impl App {
             .snapshot
             .as_ref()
             .is_some_and(Snapshot::service_running);
-        let locked = self.setup.as_ref().is_some_and(|s| s.busy);
+        let locked = self.setup.as_ref().is_some_and(setup::Setup::is_locked);
         let status = if self.args.demo {
             "Demo accounts"
         } else if running {
@@ -287,16 +287,45 @@ impl App {
         );
         body = body.push(
             row![
+                button(if a.account.authenticated {
+                    "Re-auth terminal"
+                } else {
+                    "Launch sign-in"
+                })
+                .width(Fill)
+                .padding(11)
+                .style(if a.account.authenticated {
+                    secondary
+                } else {
+                    primary
+                })
+                .on_press_maybe(
+                    (!self.busy && !self.args.demo)
+                        .then(|| Message::LaunchLogin(a.account.id.clone()))
+                ),
+                button("Verify sign-in")
+                    .width(Fill)
+                    .padding(11)
+                    .style(secondary)
+                    .on_press_maybe(
+                        (!self.busy && !self.args.demo)
+                            .then(|| Message::VerifyAuth(a.account.id.clone()))
+                    )
+            ]
+            .spacing(8),
+        );
+        body = body.push(
+            row![
                 button("Copy sign-in")
                     .width(Fill)
-                    .padding(12)
+                    .padding(11)
                     .style(secondary)
                     .on_press_maybe(
                         (!self.args.demo).then(|| Message::Login(a.account.id.clone()))
                     ),
                 button(if a.account.enabled { "Pause" } else { "Enable" })
                     .width(Fill)
-                    .padding(12)
+                    .padding(11)
                     .style(secondary)
                     .on_press_maybe(
                         (!self.busy)
@@ -828,16 +857,16 @@ pub fn pager<'a, M: Clone + 'a>(
                 .size(12)
                 .color(c.muted),
             Space::new().width(Fill),
-            button("Previous")
+            button(text("Previous").width(Fill).align_x(Alignment::Center))
                 .padding(10)
                 .height(44)
-                .width(90)
+                .width(92)
                 .style(secondary)
                 .on_press_maybe((page > 0).then(|| on_page(page - 1))),
-            button("Next")
+            button(text("Next").width(Fill).align_x(Alignment::Center))
                 .padding(10)
                 .height(44)
-                .width(70)
+                .width(72)
                 .style(secondary)
                 .on_press_maybe((page + 1 < pages).then(|| on_page(page + 1)))
         ]

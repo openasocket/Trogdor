@@ -553,18 +553,18 @@ pub fn launch_terminal(store: &Store, prepared: &PreparedHandoff) -> Result<Laun
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        let args = [
-            "--data-dir",
-            &store.root.to_string_lossy(),
-            "handoff-exec",
-            &prepared.token,
-        ];
-        if let Ok(wt) = profiles::executable_named("wt")
+        let wt_safe =
+            !binary.to_string_lossy().contains(';') && !store.root.to_string_lossy().contains(';');
+        if wt_safe
+            && let Ok(wt) = profiles::executable_named("wt")
             && let Ok(mut child) = Command::new(wt)
                 .arg("new-tab")
                 .arg("--")
                 .arg(&binary)
-                .args(args)
+                .arg("--data-dir")
+                .arg(&store.root)
+                .arg("handoff-exec")
+                .arg(&prepared.token)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -580,7 +580,10 @@ pub fn launch_terminal(store: &Store, prepared: &PreparedHandoff) -> Result<Laun
         }
         // Direct Win32 CREATE_NEW_CONSOLE spawn — zero cmd.exe shell interpolation!
         if let Ok(mut child) = Command::new(&binary)
-            .args(args)
+            .arg("--data-dir")
+            .arg(&store.root)
+            .arg("handoff-exec")
+            .arg(&prepared.token)
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
         {

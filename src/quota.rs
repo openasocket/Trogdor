@@ -1,6 +1,19 @@
 //! Trogdor-owned, in-process quota readers. Monitoring never starts a provider CLI.
 mod http;
 mod other;
+pub use http::CredentialMetadata;
+
+pub fn inspect_credential_metadata(
+    provider: Provider,
+    config: &Path,
+    native: bool,
+) -> Option<CredentialMetadata> {
+    http::inspect_credential_metadata(provider, config, native)
+}
+
+pub fn has_readable_credentials(provider: Provider, config: &Path, native: bool) -> bool {
+    inspect_credential_metadata(provider, config, native).is_some_and(|m| m.has_token)
+}
 use crate::{
     model::{Provider, QuotaWindow},
     profiles,

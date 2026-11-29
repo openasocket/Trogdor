@@ -2,13 +2,19 @@ use iced::{
     Alignment, Element, Fill, Task,
     widget::{Space, button, checkbox, column, container, pick_list, row, text, text_input},
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 use trogdor::{
     discovery::{self, Discovery},
     model::*,
+    onboarding::{self, AuthVerification, LoginLaunchOutcome},
     profiles, service,
     store::Store,
 };
+
+const WAIT_AUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -24,6 +30,12 @@ pub enum Message {
     Budget(String),
     Provider(Provider),
     Create,
+    LaunchLogin(String),
+    LoginLaunched(Result<LoginLaunchOutcome, String>),
+    Verify(String),
+    VerifyAll,
+    Verified(Result<Vec<AuthVerification>, String>, bool),
+    AuthRefreshed(String),
     Login(String),
     Next,
     Back,
@@ -40,8 +52,11 @@ pub struct Setup {
     account_page: usize,
     creating: bool,
     importing: bool,
+    verifying: bool,
     report: Option<Discovery>,
     selected: BTreeSet<String>,
+    auth_status: BTreeMap<String, AuthVerification>,
+    waiting_auth: Option<(String, Instant)>,
     name: String,
     budget: String,
     provider: Provider,
@@ -51,6 +66,10 @@ pub struct Setup {
     error: Option<String>,
 }
 impl Setup {
+    pub fn is_locked(&self) -> bool {
+        self.busy || self.verifying
+    }
+
     pub fn new(policy: Option<&Policy>) -> Self {
         Self {
             step: 0,
@@ -59,8 +78,11 @@ impl Setup {
             account_page: 0,
             creating: false,
             importing: false,
+            verifying: false,
             report: None,
             selected: BTreeSet::new(),
+            auth_status: BTreeMap::new(),
+            waiting_auth: None,
             name: String::new(),
             budget: String::new(),
             provider: policy
@@ -72,12 +94,38 @@ impl Setup {
             error: None,
         }
     }
+
+    /// Non-blocking background verification poll while waiting for a launched terminal sign-in.
+    pub fn poll_waiting(&mut self, store: &Store) -> Task<Message> {
+        if self.is_locked() {
+            return Task::none();
+        }
+        let Some((id, started)) = self.waiting_auth.clone() else {
+            return Task::none();
+        };
+        if started.elapsed() > WAIT_AUTH_TIMEOUT {
+            self.waiting_auth = None;
+            return Task::none();
+        }
+        self.verifying = true;
+        let s = store.clone();
+        Task::perform(
+            async move {
+                let res = tokio::task::spawn_blocking(move || onboarding::verify_account(&s, &id))
+                    .await
+                    .map_err(|_| "Credential check stopped.".to_string())?
+                    .map_err(|e| e.to_string())?;
+                Ok(vec![res])
+            },
+            |r| Message::Verified(r, true),
+        )
+    }
     fn work(
         &mut self,
         store: Store,
         f: impl FnOnce(Store) -> anyhow::Result<String> + Send + 'static,
     ) -> Task<Message> {
-        if self.busy {
+        if self.is_locked() {
             return Task::none();
         }
         self.busy = true;
@@ -101,7 +149,7 @@ impl Setup {
                 return iced::clipboard::write(self.error.as_ref().unwrap_or(&self.notice).clone());
             }
             Message::Scan => {
-                if self.busy {
+                if self.is_locked() {
                     return Task::none();
                 }
                 self.busy = true;
@@ -140,7 +188,7 @@ impl Setup {
             Message::Fallback(v) => self.fallback = v,
             Message::Threshold(v) => self.threshold = v,
             Message::Import => {
-                if self.busy || self.selected.is_empty() {
+                if self.is_locked() || self.selected.is_empty() {
                     return Task::none();
                 }
                 self.importing = true;
@@ -155,22 +203,185 @@ impl Setup {
                 });
             }
             Message::Create => {
-                if self.busy {
+                if self.is_locked() {
                     return Task::none();
                 }
                 self.creating = true;
                 let (name, provider, budget) =
                     (self.name.clone(), self.provider, self.budget.clone());
-                return self.work(store.clone(),move|s|{
+                return self.work(store.clone(), move |s| {
                     profiles::executable(provider)?;
-                    let budget=if budget.trim().is_empty(){None}else{Some(budget.trim().parse::<u64>().map_err(|_|anyhow::anyhow!("Enter a whole-number daily token budget."))?)};
-
-                    s.add(provider,&name,budget)?; Ok(format!("Created {name}. Copy its sign-in command below, run it in your terminal, then return here. Add another account to rotate within this provider."))
+                    let budget = if budget.trim().is_empty() {
+                        None
+                    } else {
+                        Some(budget.trim().parse::<u64>().map_err(|_| {
+                            anyhow::anyhow!("Enter a whole-number daily token budget.")
+                        })?)
+                    };
+                    s.add(provider, &name, budget)?;
+                    Ok(format!(
+                        "Created {name}. Click Launch sign-in below to authenticate in an isolated terminal — Trogdor verifies credentials automatically."
+                    ))
                 });
+            }
+            Message::LaunchLogin(id) => {
+                if self.is_locked() {
+                    return Task::none();
+                }
+                self.busy = true;
+                self.error = None;
+                let s = store.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            onboarding::launch_login_terminal(&s, &id)
+                        })
+                        .await
+                        .map_err(|_| "Could not start sign-in terminal.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::LoginLaunched,
+                );
+            }
+            Message::LoginLaunched(result) => {
+                self.busy = false;
+                match result {
+                    Ok(LoginLaunchOutcome::TerminalLaunched {
+                        terminal,
+                        account_id,
+                        env_preview,
+                        ..
+                    }) => {
+                        self.waiting_auth = Some((account_id.clone(), Instant::now()));
+                        self.error = None;
+                        self.notice = format!(
+                            "Opened {terminal} for {account_id} ({env_preview}). Complete login there — Trogdor checks automatically."
+                        );
+                    }
+                    Ok(LoginLaunchOutcome::ClipboardOnly {
+                        reason,
+                        account_id,
+                        fallback_command,
+                        ..
+                    }) => {
+                        self.waiting_auth = Some((account_id, Instant::now()));
+                        self.error = None;
+                        self.notice = reason;
+                        return iced::clipboard::write(fallback_command);
+                    }
+                    Err(e) => {
+                        self.error = Some(e);
+                    }
+                }
+            }
+            Message::Verify(id) => {
+                if self.is_locked() {
+                    return Task::none();
+                }
+                self.verifying = true;
+                self.error = None;
+                let s = store.clone();
+                return Task::perform(
+                    async move {
+                        let s_refresh = s.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            onboarding::verify_account(&s, &id)
+                        })
+                        .await
+                        .map_err(|_| "Verification could not finish.".to_string())?
+                        .map_err(|e| e.to_string())?;
+                        if res.authenticated {
+                            let _ = service::refresh(&s_refresh).await;
+                        }
+                        Ok(vec![res])
+                    },
+                    |r| Message::Verified(r, false),
+                );
+            }
+            Message::VerifyAll => {
+                if self.is_locked() {
+                    return Task::none();
+                }
+                self.verifying = true;
+                self.error = None;
+                let s = store.clone();
+                return Task::perform(
+                    async move {
+                        let s_refresh = s.clone();
+                        let results = tokio::task::spawn_blocking(move || {
+                            onboarding::verify_all_accounts(&s)
+                        })
+                        .await
+                        .map_err(|_| "Verification could not finish.".to_string())?
+                        .map_err(|e| e.to_string())?;
+                        if results.iter().any(|r| r.authenticated) {
+                            let _ = service::refresh(&s_refresh).await;
+                        }
+                        Ok(results)
+                    },
+                    |r| Message::Verified(r, false),
+                );
+            }
+            Message::Verified(result, background) => {
+                self.verifying = false;
+                match result {
+                    Ok(results) => {
+                        let mut captured_waited = None;
+                        for r in &results {
+                            if let Some((waiting_id, _)) = &self.waiting_auth
+                                && waiting_id == &r.account_id
+                                && r.authenticated
+                                && !r.expired
+                            {
+                                captured_waited = Some((r.account_id.clone(), r.detail.clone()));
+                            }
+                            self.auth_status.insert(r.account_id.clone(), r.clone());
+                        }
+                        if let Some((id, detail)) = captured_waited {
+                            self.waiting_auth = None;
+                            self.error = None;
+                            if background {
+                                // Hold `verifying` lock and route to dedicated message so
+                                // `busy`/`creating`/`importing` can never be clobbered.
+                                self.verifying = true;
+                                self.notice = format!("{id}: {detail} — checking quota…");
+                                let s = store.clone();
+                                return Task::perform(
+                                    async move {
+                                        let _ = service::refresh(&s).await;
+                                        format!("{id}: {detail}")
+                                    },
+                                    Message::AuthRefreshed,
+                                );
+                            }
+                            self.notice = format!("{id}: {detail}");
+                        } else if !background {
+                            self.error = None;
+                            if results.len() == 1 {
+                                let r = &results[0];
+                                self.notice = format!("{}: {}", r.account_id, r.detail);
+                            } else {
+                                let ok_count = results.iter().filter(|r| r.authenticated).count();
+                                self.notice =
+                                    format!("Verified {} of {} accounts.", ok_count, results.len());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if !background {
+                            self.error = Some(e);
+                        }
+                    }
+                }
+            }
+            Message::AuthRefreshed(notice) => {
+                self.verifying = false;
+                self.error = None;
+                self.notice = notice;
             }
             Message::Login(id) => match service::cli_binary() {
                 Ok(binary) => {
-                    self.notice="Sign-in command copied. Run it in your terminal; Trogdor uses the provider's own login.".into();
+                    self.notice = "Sign-in command copied. Run it in your terminal; Trogdor uses the provider's own login.".into();
                     return iced::clipboard::write(profiles::cli_command(
                         &binary,
                         &store.root,
@@ -180,13 +391,13 @@ impl Setup {
                 Err(e) => self.error = Some(e.to_string()),
             },
             Message::Next => {
-                if !self.busy {
+                if !self.is_locked() {
                     self.step = (self.step + 1).min(2);
                     self.error = None;
                 }
             }
             Message::Back => {
-                if !self.busy {
+                if !self.is_locked() {
                     self.step = self.step.saturating_sub(1);
                     self.error = None;
                 }
@@ -433,53 +644,122 @@ impl Setup {
             }
             1 => {
                 let valid = validate_id(&self.name).is_ok() && valid_budget(&self.budget, false);
+                let items = snapshot.map_or(&[][..], |s| s.accounts.as_slice());
                 let mut accounts = column![
-                    text("Connect accounts").size(18),
-                    text("One profile per account. Add another to rotate within a provider.")
-                        .size(13)
-                        .color(c.muted),
+                    row![
+                        column![
+                            text("Connect accounts").size(18),
+                            text("Isolated 0700 profile per account. Launch sign-in to authenticate in Terminal and capture credentials automatically.")
+                                .size(12)
+                                .color(c.muted),
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        button(if self.verifying {
+                            "Verifying…"
+                        } else {
+                            "Verify all"
+                        })
+                        .padding([8, 12])
+                        .style(secondary)
+                        .on_press_maybe(
+                            (!self.busy && !self.verifying && !items.is_empty())
+                                .then_some(Message::VerifyAll)
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
                     row![
                         pick_list(Provider::ALL, Some(self.provider), Message::Provider)
-                            .padding(12),
+                            .padding(11),
                         text_input("Account name (e.g. work)", &self.name)
                             .on_input(Message::Name)
-                            .padding(12),
+                            .padding(11),
                         text_input("24h token budget (optional)", &self.budget)
                             .on_input(Message::Budget)
-                            .padding(12)
-                            .width(245),
+                            .padding(11)
+                            .width(225),
                         button("Create")
-                            .padding(12)
+                            .padding([11, 14])
                             .style(primary)
                             .on_press_maybe((!self.busy && valid).then_some(Message::Create))
                     ]
                     .spacing(8)
                 ]
-                .spacing(4);
-                let items = snapshot.map_or(&[][..], |s| s.accounts.as_slice());
+                .spacing(6);
                 let range = page_range(self.account_page, items.len(), 3);
                 let page = range.start / 3;
                 for a in &items[range] {
+                    let verified = self.auth_status.get(&a.account.id);
+                    let is_waiting = self
+                        .waiting_auth
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &a.account.id);
+                    let (status_label, status_color, needs_login) = if is_waiting {
+                        ("Waiting for sign-in…".to_string(), c.accent, true)
+                    } else if let Some(v) = verified {
+                        if v.authenticated {
+                            (format!("Signed in · {}", v.storage), c.positive, false)
+                        } else if v.expired {
+                            ("Token expired".to_string(), c.negative, true)
+                        } else {
+                            ("Sign-in needed".to_string(), c.muted, true)
+                        }
+                    } else if a.readiness == Readiness::Ready {
+                        ("Ready".to_string(), c.positive, false)
+                    } else if a.account.authenticated {
+                        (format!("Signed in · {}", a.readiness), c.muted, false)
+                    } else {
+                        ("Sign-in needed".to_string(), c.muted, true)
+                    };
+                    let launch_label = if is_waiting {
+                        "Relaunch"
+                    } else if needs_login {
+                        "Launch sign-in"
+                    } else {
+                        "Re-auth"
+                    };
                     accounts = accounts.push(
                         row![
-                            container(hint(compact(&a.account.id, 32), &a.account.id, c))
+                            container(hint(compact(&a.account.id, 26), &a.account.id, c))
                                 .width(Fill),
                             text(a.account.provider.to_string())
                                 .size(12)
                                 .color(c.muted)
-                                .width(65),
-                            text(a.readiness.to_string())
+                                .width(76),
+                            text(compact(&status_label, 24))
                                 .size(12)
-                                .color(c.muted)
-                                .width(110),
-                            button("Copy sign-in")
-                                .padding(12)
+                                .color(status_color)
+                                .width(165),
+                            button(text(launch_label).width(Fill).align_x(Alignment::Center))
+                                .padding([9, 10])
+                                .width(116)
+                                .style(move |t, s| {
+                                    if needs_login {
+                                        primary(t, s)
+                                    } else {
+                                        secondary(t, s)
+                                    }
+                                })
+                                .on_press_maybe(
+                                    (!self.busy)
+                                        .then(|| Message::LaunchLogin(a.account.id.clone()))
+                                ),
+                            button("Verify")
+                                .padding([9, 10])
+                                .style(secondary)
+                                .on_press_maybe(
+                                    (!self.busy && !self.verifying)
+                                        .then(|| Message::Verify(a.account.id.clone()))
+                                ),
+                            button("Copy cmd")
+                                .padding([9, 10])
                                 .style(secondary)
                                 .on_press_maybe(
                                     (!self.busy).then(|| Message::Login(a.account.id.clone()))
                                 )
                         ]
-                        .spacing(10)
+                        .spacing(8)
                         .align_y(Alignment::Center)
                         .height(44),
                     );
@@ -560,11 +840,12 @@ impl Setup {
                 finish_ready,
             )
         };
+        let locked = self.is_locked();
         let footer = row![
             button("Close setup")
                 .padding(12)
                 .style(secondary)
-                .on_press_maybe((!self.busy).then_some(Message::Cancel)),
+                .on_press_maybe((!locked).then_some(Message::Cancel)),
             text(format!("Step {} of 3", self.step + 1))
                 .size(12)
                 .color(c.muted),
@@ -572,15 +853,11 @@ impl Setup {
             button("Back")
                 .padding(12)
                 .style(secondary)
-                .on_press_maybe((self.step > 0 && !self.busy).then_some(Message::Back)),
-            button(text(if self.busy {
-                "Working…".into()
-            } else {
-                label
-            }))
-            .padding(12)
-            .style(primary)
-            .on_press_maybe((enabled && !self.busy).then_some(message))
+                .on_press_maybe((self.step > 0 && !locked).then_some(Message::Back)),
+            button(text(if locked { "Working…".into() } else { label }))
+                .padding(12)
+                .style(primary)
+                .on_press_maybe((enabled && !locked).then_some(message))
         ]
         .spacing(12)
         .align_y(Alignment::Center)
