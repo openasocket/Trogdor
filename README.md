@@ -43,7 +43,9 @@ Crew detection checks its config/desktop ledgers and registry metadata before st
 
 **OpenRouter** appears first in Accounts with its account credit balance on the tile.
 Click it to open **Balance & models**, which shows account credit, the API key budget
-and a searchable model list together. A verified null key limit is labeled **No key cap**;
+and a searchable dropdown containing the full available-model catalog. Select a model
+to see its ID, context size and input/output pricing; selection only changes the displayed
+details. A verified null key limit is labeled **No key cap**;
 account credits remain a separate, shared balance. Public-catalog fallbacks are marked
 unconfirmed for the configured key. Trogdor reads the existing Crew/environment
 credential for current-key spend, account credit balance, limits and a searchable

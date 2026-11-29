@@ -3,8 +3,8 @@ use appearance::{Colors, compact, hint, page_range, panel, primary, secondary};
 use iced::{
     Alignment, Fill, Length,
     widget::{
-        Space, button, column, container, pick_list, progress_bar, row, scrollable, text,
-        text_input, tooltip,
+        Space, button, column, combo_box, container, pick_list, progress_bar, row, scrollable,
+        text, text_input, tooltip,
     },
 };
 use monitoring::{age, amount, bars, rate, reset};
@@ -16,6 +16,57 @@ pub(super) enum Detail {
     Limits,
     Models,
     Routing,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ModelChoice {
+    id: String,
+    name: String,
+}
+impl std::fmt::Display for ModelChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.name.is_empty() || self.name == self.id {
+            f.write_str(&self.id)
+        } else {
+            write!(f, "{} · {}", self.name, self.id)
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct ModelPicker {
+    options: combo_box::State<ModelChoice>,
+    selected: Option<ModelChoice>,
+}
+impl ModelPicker {
+    pub(super) fn refresh(&mut self, models: &[openrouter::Model]) {
+        let mut choices: Vec<_> = models
+            .iter()
+            .map(|m| ModelChoice {
+                id: m.id.clone(),
+                name: m.name.clone(),
+            })
+            .collect();
+        choices.sort_by(|a, b| a.id.cmp(&b.id));
+        if choices == self.options.options() {
+            // Price/credit refreshes must not reset an in-progress dropdown search.
+            return;
+        }
+        self.selected = self
+            .selected
+            .as_ref()
+            .and_then(|s| choices.iter().find(|m| m.id == s.id))
+            .cloned();
+        // Open the complete catalog, even when a model was previously selected.
+        self.options = combo_box::State::new(choices);
+    }
+    pub(super) fn select(&mut self, choice: ModelChoice) {
+        if let Some(model) = self.options.options().iter().find(|m| m.id == choice.id) {
+            self.selected = Some(model.clone());
+        }
+    }
+    fn model<'a>(&self, overview: &'a openrouter::Overview) -> Option<&'a openrouter::Model> {
+        let selected = self.selected.as_ref()?;
+        overview.models.iter().find(|m| m.id == selected.id)
+    }
 }
 #[derive(Clone, Copy)]
 enum Account<'a> {
@@ -107,6 +158,20 @@ fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a, Message> 
     chart.into()
 }
 impl App {
+    pub(super) fn select_capture_model(&mut self) {
+        if self.args.capture.is_some()
+            && let Some(id) = &self.args.capture_openrouter_model
+            && let Some(choice) = self
+                .openrouter_models
+                .options
+                .options()
+                .iter()
+                .find(|m| &m.id == id)
+                .cloned()
+        {
+            let _ = self.update(Message::OpenRouterModelSelected(choice));
+        }
+    }
     pub(super) fn initial_private_usage(&mut self) -> Task<Message> {
         if self.usage_polling {
             return Task::none();
@@ -624,17 +689,6 @@ impl App {
                 );
             }
             Detail::Models => {
-                let filter = self.model_filter.to_lowercase();
-                let models: Vec<_> = o
-                    .models
-                    .iter()
-                    .filter(|m| {
-                        format!("{} {}", m.id, m.name)
-                            .to_lowercase()
-                            .contains(&filter)
-                    })
-                    .collect();
-                let range = page_range(self.model_page, models.len(), 4);
                 let summary = row![
                     stat(
                         "Account credit balance",
@@ -656,44 +710,6 @@ impl App {
                         ""
                     }
                 );
-                let search = row![
-                    text_input("Search available models…", &self.model_filter)
-                        .on_input(Message::ModelFilter)
-                        .padding(10),
-                    text(model_count(o)).size(12).width(165)
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center);
-                let mut rows = column![].spacing(4);
-                for m in models.iter().skip(range.start).take(range.len()) {
-                    rows = rows.push(
-                        row![
-                            container(hint(
-                                compact(&m.id, 57),
-                                format!("{} · {}", m.name, m.id),
-                                c
-                            ))
-                            .width(Fill),
-                            text(format!("{} ctx", m.context.map_or("—".into(), amount)))
-                                .size(12)
-                                .width(100),
-                            text(format!(
-                                "{} in / {} out",
-                                dollars(m.input_usd_per_million),
-                                dollars(m.output_usd_per_million)
-                            ))
-                            .size(12)
-                            .width(250)
-                        ]
-                        .spacing(12),
-                    );
-                }
-                if models.is_empty() {
-                    rows = rows.push(text(if self.openrouter_polling {"Loading models for the configured API key…"}
-                        else if o.catalog_at == 0 {"Model lookup failed. Open Connection for the reason and refresh to retry."}
-                        else if !filter.is_empty() {"No models match this search."}
-                        else {"OpenRouter reports no available models for this API key."}).size(13));
-                }
                 let scope = match o.catalog_scope {
                     openrouter::CatalogScope::Key => "Available to this API key",
                     openrouter::CatalogScope::Public => {
@@ -714,19 +730,83 @@ impl App {
                 let mut content = column![
                     summary,
                     text(status).size(11).color(c.muted),
-                    search,
+                    row![
+                        text("Available models").size(13),
+                        Space::new().width(Fill),
+                        text(model_count(o)).size(12).color(c.muted)
+                    ],
                     text(caption).size(11).color(c.muted),
-                    scrollable(rows).width(Fill).height(Fill),
-                    super::views::pager_for_monitor(
-                        range.start / 4,
-                        models.len(),
-                        4,
-                        Message::ModelPage,
-                        c
-                    )
                 ]
                 .spacing(6)
                 .height(Fill);
+                if o.models.is_empty() {
+                    content = content.push(text(if self.openrouter_polling {"Loading models for the configured API key…"}
+                        else if o.catalog_at == 0 {"Model lookup failed. Open Connection for the reason and refresh to retry."}
+                        else {"OpenRouter reports no available models for this API key."}).size(13));
+                } else {
+                    content = content.push(
+                        container(
+                            combo_box(
+                                &self.openrouter_models.options,
+                                "Search or choose a model…",
+                                self.openrouter_models.selected.as_ref(),
+                                Message::OpenRouterModelSelected,
+                            )
+                            .icon(text_input::Icon {
+                                font: iced::Font::DEFAULT,
+                                code_point: '▾',
+                                size: Some(16.into()),
+                                spacing: 10.,
+                                side: text_input::Side::Right,
+                            })
+                            .size(13)
+                            .padding(10)
+                            .width(Fill)
+                            .menu_height(180),
+                        )
+                        .id("openrouter-model-picker")
+                        .width(Fill),
+                    );
+                    if let Some(model) = self.openrouter_models.model(o) {
+                        content = content.push(
+                            scrollable(
+                                column![
+                                    text(&model.name).size(17),
+                                    text(&model.id).size(12).color(c.muted),
+                                    row![
+                                        stat(
+                                            "Context · tokens",
+                                            model
+                                                .context
+                                                .map_or("Not reported".into(), |n| n.to_string()),
+                                            c
+                                        ),
+                                        stat(
+                                            "Input · USD / million tokens",
+                                            dollars(model.input_usd_per_million),
+                                            c
+                                        ),
+                                        stat(
+                                            "Output · USD / million tokens",
+                                            dollars(model.output_usd_per_million),
+                                            c
+                                        )
+                                    ]
+                                    .spacing(12),
+                                ]
+                                .spacing(6),
+                            )
+                            .height(Fill)
+                            .width(Fill),
+                        );
+                    } else {
+                        content = content.push(
+                            text("Choose a model to see its context size and pricing.")
+                                .size(13)
+                                .color(c.muted),
+                        );
+                    }
+                }
                 if o.balance().is_none() && !self.openrouter_polling {
                     content = content.push(
                         button("Balance unavailable · view connection details")
@@ -934,6 +1014,105 @@ fn bars_for_cloud_tile<'a>(values: &[f64], c: Colors) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn complete_catalog_selection_tracks_ids_and_fresh_details_without_changing_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("private")).unwrap();
+        let mut args = Args::try_parse_from(["app", "--standalone"]).unwrap();
+        args.capture = Some(dir.path().join("capture.png"));
+        args.capture_home = Some(dir.path().into());
+        let mut app = App::new(store, args).0;
+        let mut overview = openrouter::Overview::default();
+        overview.catalog_at = now_ms();
+        overview.catalog_scope = openrouter::CatalogScope::Key;
+        overview.models = (0..4096)
+            .rev()
+            .map(|i| openrouter::Model {
+                id: format!("vendor/model-{i:04}"),
+                name: format!("Model {i}"),
+                context: Some(128_000),
+                input_usd_per_million: Some(1.),
+                ..Default::default()
+            })
+            .collect();
+        let before = std::fs::read(app.store.root.join("state.sqlite3")).unwrap();
+        let _ = app.update(Message::OpenRouterLoaded(overview.clone()));
+        let choices = app.openrouter_models.options.options();
+        assert_eq!(choices.len(), 4096);
+        assert_eq!(choices.first().unwrap().id, "vendor/model-0000");
+        let chosen = choices.last().unwrap().clone();
+        let _ = app.update(Message::OpenRouterModelSelected(chosen.clone()));
+        assert_eq!(
+            app.openrouter_models.model(&app.openrouter).unwrap().id,
+            "vendor/model-4095"
+        );
+        // Reordered responses and price-only updates keep the same picker options allocation.
+        let options = app.openrouter_models.options.options().as_ptr();
+        overview.models.reverse();
+        overview.models.last_mut().unwrap().input_usd_per_million = Some(2.5);
+        let _ = app.update(Message::OpenRouterLoaded(overview.clone()));
+        assert_eq!(options, app.openrouter_models.options.options().as_ptr());
+        assert_eq!(
+            app.openrouter_models
+                .model(&app.openrouter)
+                .unwrap()
+                .input_usd_per_million,
+            Some(2.5)
+        );
+        overview.models.last_mut().unwrap().name = "Renamed model".into();
+        let _ = app.update(Message::OpenRouterLoaded(overview.clone()));
+        assert_eq!(
+            app.openrouter_models.selected.as_ref().unwrap().name,
+            "Renamed model"
+        );
+        let _ = app.update(Message::OpenRouterModelSelected(ModelChoice {
+            id: "missing/model".into(),
+            name: "Bogus".into(),
+        }));
+        assert_eq!(
+            app.openrouter_models.selected.as_ref().unwrap().id,
+            chosen.id
+        );
+        overview.models.pop();
+        let _ = app.update(Message::OpenRouterLoaded(overview.clone()));
+        assert!(app.openrouter_models.selected.is_none());
+        let _ = app.update(Message::OpenRouterModelSelected(chosen));
+        assert!(app.openrouter_models.selected.is_none());
+        overview.models.clear();
+        let _ = app.update(Message::OpenRouterLoaded(overview));
+        assert!(app.openrouter_models.options.options().is_empty());
+        assert_eq!(app.mode, RoutingMode::Standalone);
+        assert!(app.routing_target.is_none());
+        assert_eq!(
+            before,
+            std::fs::read(app.store.root.join("state.sqlite3")).unwrap()
+        );
+    }
+
+    #[test]
+    fn capture_fixture_populates_the_same_picker_and_selects_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("openrouter.json");
+        std::fs::write(
+            &fixture,
+            r#"{"models":[{"id":"vendor/example","name":"Example","context":200000}]}"#,
+        )
+        .unwrap();
+        let mut args = Args::try_parse_from(["app", "--standalone"]).unwrap();
+        args.capture = Some(dir.path().join("capture.png"));
+        args.capture_home = Some(dir.path().into());
+        args.capture_openrouter = Some(fixture);
+        args.capture_openrouter_model = Some("vendor/example".into());
+        let app = App::new(Store::open(dir.path().join("private")).unwrap(), args).0;
+        assert_eq!(app.openrouter_models.options.options().len(), 1);
+        assert_eq!(
+            app.openrouter_models
+                .model(&app.openrouter)
+                .unwrap()
+                .context,
+            Some(200_000)
+        );
+    }
     #[test]
     fn capture_cloud_access_requires_explicit_opt_in_and_cannot_mix_fixtures() {
         let base = ["app", "--capture", "test.png", "--data-dir", "private"];

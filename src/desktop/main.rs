@@ -35,6 +35,8 @@ struct Args {
     capture_home: Option<PathBuf>,
     #[arg(long, hide = true, requires = "capture")]
     capture_openrouter: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "capture")]
+    capture_openrouter_model: Option<String>,
     /// Explicit read-only cloud access through the real desktop task path during capture.
     #[arg(long, hide = true, requires = "capture", conflicts_with_all = ["capture_openrouter", "capture_home", "demo"])]
     capture_live_openrouter: bool,
@@ -101,6 +103,7 @@ enum Message {
         trogdor::openrouter::Activity,
     ),
     OpenRouterLoaded(trogdor::openrouter::Overview),
+    OpenRouterModelSelected(accounts::ModelChoice),
     AccountTab(accounts::Detail),
     ModelFilter(String),
     ModelPage(usize),
@@ -188,6 +191,7 @@ struct App {
     private_observer: std::sync::Arc<std::sync::Mutex<trogdor::crew::Observer>>,
     inventory_polling: bool,
     openrouter: trogdor::openrouter::Overview,
+    openrouter_models: accounts::ModelPicker,
     openrouter_activity: trogdor::openrouter::Activity,
     openrouter_polling: bool,
     openrouter_polled: Option<Instant>,
@@ -387,6 +391,7 @@ impl App {
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default(),
             openrouter_activity: Default::default(),
+            openrouter_models: Default::default(),
             openrouter_polling: false,
             openrouter_polled: None,
             account_tab: args.capture_account_detail.unwrap_or(
@@ -444,6 +449,8 @@ impl App {
             args,
         };
 
+        app.openrouter_models.refresh(&app.openrouter.models);
+        app.select_capture_model();
         if let Some(player) = &app.player {
             player.update(app.music);
         }
@@ -623,8 +630,11 @@ impl App {
             }
             Message::OpenRouterLoaded(s) => {
                 self.openrouter_polling = false;
+                self.openrouter_models.refresh(&s.models);
                 self.openrouter = s;
+                self.select_capture_model();
             }
+            Message::OpenRouterModelSelected(choice) => self.openrouter_models.select(choice),
             Message::AccountTab(tab) => {
                 self.account_tab = tab;
                 self.model_page = 0;
@@ -1414,6 +1424,12 @@ impl App {
                         );
                         std::process::exit(2);
                     }
+                }
+                if let Some(id) = &self.args.capture_openrouter_model
+                    && !self.openrouter.models.iter().any(|m| &m.id == id)
+                {
+                    eprintln!("Capture model is absent from the observed catalog.");
+                    std::process::exit(2);
                 }
                 return iced::advanced::widget::operate(layout::Audit::default())
                     .map(Message::LayoutChecked);
