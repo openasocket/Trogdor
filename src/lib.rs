@@ -1,6 +1,7 @@
 pub mod analytics;
 pub mod cli;
 pub mod conversation;
+mod credentials;
 pub mod crew;
 pub mod discovery;
 pub mod model;

@@ -177,33 +177,8 @@ fn assignment(line: &str, user: &str) -> Option<Assignment> {
         _ => Some(Assignment::Unsupported),
     }
 }
-#[cfg(target_os = "macos")]
 fn keychain(service: &str, account: &str) -> Result<Option<String>, String> {
-    use security_framework::{os::macos::keychain::SecKeychain, passwords::get_generic_password};
-    // No UI on a timer and no subprocess. Only this module reads Keychain in this process.
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _lock = LOCK.lock().map_err(|_| "Credential reader stopped.")?;
-    let _quiet = SecKeychain::disable_user_interaction().map_err(|_| "Keychain is unavailable.")?;
-    match get_generic_password(service, account) {
-        Ok(bytes) => {
-            let bytes = Zeroizing::new(bytes);
-            std::str::from_utf8(&bytes).map(|v| Some(v.to_string())).map_err(|_| "OpenRouter Keychain value is invalid.".into())
-        }
-        Err(e) if e.code() == -25300 => Ok(None),
-        Err(_) => Err("OpenRouter is configured in Keychain, but access is locked or not granted to Trogdor. Unlock the login keychain and grant Trogdor access in Keychain Access, then refresh.".into()),
-    }
-}
-#[cfg(not(target_os = "macos"))]
-fn keychain(service: &str, account: &str) -> Result<Option<String>, String> {
-    let entry = keyring::v1::Entry::new(service, account)
-        .map_err(|_| "Credential store is unavailable.")?;
-    match entry.get_password() {
-        Ok(key) => Ok(Some(key)),
-        Err(keyring::v1::Error::NoEntry) => Ok(None),
-        Err(_) => {
-            Err("OpenRouter credential store could not be read. Unlock it, then refresh.".into())
-        }
-    }
+    crate::credentials::keychain(service, account).map(|v| v.map(|s| s.to_string()))
 }
 fn resolve(home: &Path) -> Result<Option<Credential>, String> {
     match std::env::var("OPENROUTER_API_KEY") {

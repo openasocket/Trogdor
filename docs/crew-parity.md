@@ -10,7 +10,7 @@ Crew process continues to provide the existing metadata/log fallback.
 |---|---|---|
 | Desktop lifecycle | One desktop executable; monitor and music are threads; singleton per store; Dock updates only when heat changes | Lock/lifecycle tests, native hidden captures; visible Dock interaction is still a manual check |
 | Crew ownership | Detect Crew by default; saved UI switch selects Crew compatibility or private Trogdor routing. Crew mode blocks private routing/import/login mutations | Durable preference, failed-save rollback, stale-read and busy-action regressions; CLI still requires explicit `--standalone` |
-| Account pool | One searchable grid across Crew and private Trogdor accounts; six tiles/page, inline expanded detail; OpenRouter cloud account shown first | Ownership stays distinct even when profile IDs match; routing mode does not hide the other inventory |
+| Account pool | One searchable grid across Crew and private Trogdor accounts; responsive rows/columns with pagination only when needed, inline expanded detail; OpenRouter cloud account shown first | Ownership stays distinct even when profile IDs match; routing mode does not hide the other inventory |
 | Routing state | Read active aliases, health, strategy, live runs and handoffs | No active alias is guessed when evidence is missing |
 | Trogdor ownership with Crew mode off | Existing managed-turn selector applies Trogdor thresholds/strategy; durable checkpoints carry context across accounts and approved Codex/Claude/Antigravity providers | Empty managed pools explicitly need setup. Receipt/checkpoint writes are atomic; no takeover of opaque Crew/native sessions, implicit credential copy or automatic replay |
 | Original usage sources | Codex, Claude, Grok, Antigravity, Gemini; private/native/approved shared paths | Five-schema fixture and real local-source reads |
@@ -18,7 +18,7 @@ Crew process continues to provide the existing metadata/log fallback.
 | Analysis | 1m/1h/5h/24h previous-period comparisons; 7d totals/buckets; 5m tok/s and 15m tok/min active-span averages | Rolling-window, future-clock, cache and duplicate-stream tests |
 | Economics | Input/output/cache/reasoning, cache-hit and savings, observed models (up to 100 per exported account, paged; dashboard shows four), session/turn counts, API-equivalent estimates | Crew pricing-rule snapshot dated 2026-11-28; unpriced models reported, not billed at a fabricated rate |
 | Visualizations | Per-provider/account charts, ranked velocity bars, minute burn, daily burn, expandable tiles, limits, models, source coverage | 20-account/eight-provider native captures in Graphite, Paper and Midnight at 980×640 |
-| Provider quota | Trogdor owns Claude/Codex/Antigravity native protocols, Gemini quota reads, Copilot account RPC and bounded Grok terminal usage | Crew is optional registry metadata. No inference in probes; failed reads retain original age and become unconfirmed |
+| Provider quota | Trogdor reads Claude/Codex/Antigravity/Gemini/Copilot/Grok quota APIs inside its own process | Crew is optional metadata/published observations. No provider/MCP processes, inference, credential refresh or login prompts; failed direct reads retain original age and become unconfirmed |
 | OpenRouter | Read existing Crew/environment credentials in process; key spend, credits, limits, catalog, minute spend differences, optional model history | Real key/credit/catalog GETs succeeded; this key received HTTP 403 for management analytics. No inference, key writes or shell subprocesses |
 | Other providers | All registered account summaries remain visible; Crew’s supported collectors publish their actual capability/status | Unsupported, pending, unavailable and sign-in-required states remain distinct |
 | Music | Both supplied MP3s compiled into the executable; enable, track and volume saved; looping Grove defaults to 20% | Full decode/loop tests plus silent real-device start/switch/stop test |
@@ -67,7 +67,7 @@ local logs with an explicit partial-coverage message. Logs and their published
 counters are never added together. Five-hour composition/model/value analysis and
 minute graphs are explicit DTO fields, independent of provider quota windows.
 
-The native Claude probe now preserves the default macOS Keychain namespace.
+The former native Claude probe preserved the default macOS Keychain namespace.
 Explicitly setting `CLAUDE_CONFIG_DIR` to the default path had selected a different
 namespace and falsely reported sign-in required. Managed profiles retain their
 own concrete paths and credentials. A directory identity change invalidates the
@@ -158,12 +158,26 @@ for diagnosis, without opening a private store or touching Crew configuration.
 
 ## Independent collection and account lifecycle (current)
 
-The earlier Crew-export dependency described above is superseded for the desktop.
-`quota.rs` owns collection, at most four probes concurrently; local incremental
-transcripts own burn/analysis. `crew-status` retains the compatibility diagnostic.
+`quota.rs` owns collection, at most four direct HTTPS reads concurrently; local
+incremental transcripts own burn/analysis. Existing Crew publications remain an
+optional source, retaining their actual observation age if a direct read fails.
 Native config and registered Crew account paths are read without migrating auth or
-modifying Crew routing. Native provider CLIs remain required for their protocols;
-this is one desktop-owned monitor, not a separate Crew or Trogdor daemon.
+modifying Crew routing. Monitoring starts no provider processes, MCP servers or
+browser. The provider CLI is still used for explicit login and managed work.
+
+Claude uses its account-scoped OAuth usage endpoint; Codex uses account-scoped Wham
+usage. Antigravity uses AICode `fetchQuotaStatus`, whose quota summary includes
+Gemini and third-party model groups; the old Cloud Code-only endpoint omits Gemini
+and cannot substitute for that summary. Grok uses its billing allowance API;
+Gemini and Copilot use their read-only quota endpoints. These provider interfaces
+can change and missing/invalid responses never imply available capacity.
+
+Credential files are bounded, symlink-safe reads; OS credential access is quiet and
+in process. Locked or inaccessible credentials are reported without automatically
+refreshing tokens, changing ACLs or starting a sign-in flow. Last-known limits
+remain visible with their original age and source. No copied credentials are stored
+in snapshots. The macOS live validation and provider limitations are recorded in
+`verification.md`.
 
 Accounts now have reversible local removal and restoration. Managed profiles are
 removed from selection transactionally; their credentials, live leases and

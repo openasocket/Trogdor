@@ -14,6 +14,8 @@ pub struct Audit {
     named: usize,
     regions: usize,
     skip_scroll_contents: bool,
+    account_tiles: usize,
+    has_pager: bool,
 }
 impl Audit {
     fn check(&mut self, bounds: Rectangle, label: &str) {
@@ -39,6 +41,12 @@ impl Operation<Result<(), String>> for Audit {
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
         if id == Some(&Id::new("viewport")) {
             self.viewport = Some(bounds);
+        }
+        if id == Some(&Id::new("account-tile")) {
+            self.account_tiles += 1;
+        }
+        if id == Some(&Id::new("collection-pager")) {
+            self.has_pager = true;
         }
         if id == Some(&Id::new("collection-pager")) && bounds.height < 43. {
             self.errors
@@ -78,6 +86,12 @@ impl Operation<Result<(), String>> for Audit {
             self.regions,
             self.errors.len()
         );
+        if self.account_tiles > 0 {
+            println!(
+                "Accounts layout: {} tiles · pager={}",
+                self.account_tiles, self.has_pager
+            );
+        }
         Outcome::Some(if self.errors.is_empty() {
             Ok(())
         } else {

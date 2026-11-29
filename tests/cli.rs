@@ -200,3 +200,74 @@ fn launch_preserves_stdout_arguments_and_exit_without_retry() {
         0
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn monitor_and_refresh_never_start_installed_provider_tools() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let store = trogdor::store::Store::open(d.path()).unwrap();
+    let bin = d.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = d.path().join("provider-was-started");
+    for name in ["codex", "claude", "agy", "grok", "copilot"] {
+        let path = bin.join(name);
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nprintf invoked > \"$TROGDOR_PROBE_TRAP\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for provider in trogdor::model::Provider::ALL {
+        let id = provider.as_str();
+        store.add(provider, id, None).unwrap();
+        let account = store
+            .accounts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == id)
+            .unwrap();
+        let root = trogdor::profiles::profile_dir(d.path(), &account).unwrap();
+        let file = match provider {
+            trogdor::model::Provider::Codex => "auth.json",
+            trogdor::model::Provider::Claude => ".credentials.json",
+            trogdor::model::Provider::Antigravity => {
+                ".gemini/antigravity-cli/antigravity-oauth-token"
+            }
+        };
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "{}").unwrap();
+        store.mark_authenticated(id).unwrap();
+    }
+    for args in [
+        vec!["monitor", "--once"],
+        vec!["refresh"],
+        vec!["monitor", "--once"],
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_trogdor"))
+            .arg("--data-dir")
+            .arg(d.path())
+            .arg("--standalone")
+            .args(args)
+            .env("PATH", &bin)
+            .env("TROGDOR_PROBE_TRAP", &marker)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!marker.exists(), "Monitoring launched a provider process");
+    }
+    assert!(
+        store
+            .snapshot(trogdor::now_ms())
+            .unwrap()
+            .accounts
+            .iter()
+            .all(|a| a.readiness != trogdor::model::Readiness::Ready)
+    );
+}

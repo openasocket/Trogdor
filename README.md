@@ -47,7 +47,7 @@ CLI mutations still require `--standalone` on Crew systems, independent of the U
 
 Crew detection checks its config/desktop ledgers and registry metadata before starting any private monitor. Trogdor reads private snapshots of both ledgers and the original Codex, Claude, Grok, Antigravity and Gemini usage files. Known Crew shared-log links are resolved within approved roots. Accounts for all eight Crew harness types remain visible; OpenCode, Pi and Copilot currently have ledger-only coverage, matching Crew’s collector.
 
-**Usage** provides account/provider filters, a 60-minute burn chart, seven daily buckets, prior-period comparisons, token composition, cache hit/savings, model totals and clearly labeled API-equivalent estimates. **Accounts** puts Crew and private Trogdor accounts on one searchable, paged grid. Tiles show burn and a quota gauge; local accounts expand directly to **Limits & balance**, with large used/remaining gauges and reset timing for each reported window. Missing windows are labeled unavailable, and stale observations use muted gauges. Usage, Models and Details remain on the same page. OpenRouter keeps its balance/model picker first, with separate credit and API-key budget charts under Limits. Both inventories remain visible in either routing mode. **Routing** and **Handoffs** observe Crew’s existing decisions. Shared usage without confirmed ownership stays at provider level, counted once.
+**Usage** provides account/provider filters, a 60-minute burn chart, seven daily buckets, prior-period comparisons, token composition, cache hit/savings, model totals and clearly labeled API-equivalent estimates. **Accounts** puts Crew and private Trogdor accounts on one searchable grid that fits as many tiles as the available window allows, paging only when needed. Tiles show burn and a quota gauge; local accounts expand directly to **Limits & balance**, with large used/remaining gauges and reset timing for each reported window. Missing windows are labeled unavailable, and stale observations use muted gauges. Usage, Models and Details remain on the same page. OpenRouter keeps its balance/model picker first, with separate credit and API-key budget charts under Limits. Both inventories remain visible in either routing mode. **Routing** and **Handoffs** observe Crew’s existing decisions. Shared usage without confirmed ownership stays at provider level, counted once.
 
 **Providers** groups the complete account inventory by provider in either routing mode.
 Select a provider to see burn, velocity, source coverage and account allowance links.
@@ -76,7 +76,7 @@ attempts can supply model history. The UI labels missing permissions, stale data
 credential source and the difference between available models and measured use.
 No inference requests or credential writes are made by this observer.
 
-Local usage reads run every five seconds by default, off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity and cost analysis, and checks native quota protocols directly. Optional Crew export diagnostics remain available with `crew-status`; [parity status](docs/crew-parity.md) describes deployment and provider limits. Trogdor owns native quota collection in both routing modes; Crew is optional registry metadata, never a required telemetry service. Probes are bounded to four concurrent native adapters and refresh every 45 seconds by default. Use `trogdor local-status` to inspect this independent feed.
+Local usage reads run every five seconds by default, off the UI thread. Cold scans index bounded history over successive refreshes; partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity and cost analysis, and reads provider quota APIs inside the same process. Optional Crew export diagnostics remain available with `crew-status`; [parity status](docs/crew-parity.md) describes deployment and provider limits. Trogdor owns quota collection in both routing modes; existing Crew publications remain an optional read-only source with their original timestamps. Monitoring never starts a provider CLI, MCP server, or browser. Reads are bounded to four concurrent adapters and refresh every 45 seconds by default. Use `trogdor local-status` to inspect this independent feed.
 
 **Settings → Refresh rates** lets you select any monitored provider and save its own
 local-usage and quota/API intervals. Local usage accepts 1–3,600 seconds; native
@@ -139,11 +139,11 @@ target/debug/trogdor run claude -- "Review this change"
 
 | Adapter | Provider allowance | Local token monitoring | Automatic routing |
 |---|---|---|---|
-| Codex | Primary and secondary windows from native `app-server` | Session JSONL cumulative input/output deltas | Requires successful sign-in and a fresh quota response; any configured local budget must also be measurable |
-| Claude | Native `get_usage` control request; reported hourly/weekly/model windows | Session JSONL, deduplicated message usage including cache | Fresh native quota; any optional local budget must also be measurable |
-| Antigravity | Native `/usage`; five-hour and weekly model-group limits | Native brain usage records | Fresh native quota across all reported model groups; managed turns use ACP |
+| Codex | Primary and secondary windows from the account usage API | Session JSONL cumulative input/output deltas | Requires successful sign-in and a fresh quota response; any configured local budget must also be measurable |
+| Claude | OAuth usage API; reported five-hour/weekly/model windows | Session JSONL, deduplicated message usage including cache | Fresh native quota; any optional local budget must also be measurable |
+| Antigravity | AICode quota summary; five-hour and weekly model-group limits | Native brain usage records | Fresh native quota across all reported model groups; managed turns use ACP |
 
-Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota probes make no inference requests.
+Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota reads make no inference requests, never refresh or migrate credentials, and do not invoke native CLIs. Locked/inaccessible credentials remain unavailable; prior observations retain their original age. Native provider tools are used only for explicit login or managed work.
 
 ## Explicit standalone import
 
@@ -269,7 +269,7 @@ Monitoring checks native quota about every 45 seconds by default, with at most f
 
 The desktop opens at **1100 × 720** and supports **980 × 640**. Accounts,
 Usage, Conversation, Routing, Handoffs and Settings are separate views in standalone mode, with fixed navigation and
-status controls. Account lists, discovery results, and activity are paginated;
+status controls. The Accounts grid adjusts rows and columns to its actual available space and hides pagination when all tiles fit. Discovery results and activity are paginated;
 there is no whole-window scroll. Only long conversation text scrolls inside its
 reading pane. Select an account row to inspect allowances, copy sign-in, set its
 budget, pause it, or choose it for the next turn. Account search covers names,

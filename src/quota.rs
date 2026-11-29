@@ -1,22 +1,20 @@
-//! Trogdor-owned read-only quota protocols. Native CLIs are adapters; Crew is not a runtime dependency.
-//! Protocol shapes were verified against installed CLIs and Crew's native adapters.
+//! Trogdor-owned, in-process quota readers. Monitoring never starts a provider CLI.
+mod http;
 mod other;
 use crate::{
     model::{Provider, QuotaWindow},
     profiles,
-    provider::parse_codex_limits,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const MAX_BYTES: usize = 256 * 1024;
+pub const SOURCE: &str = "Trogdor · direct quota API";
 #[derive(Clone, Debug, Default)]
 pub struct Probe {
     pub windows: Vec<QuotaWindow>,
@@ -155,148 +153,16 @@ pub fn parse_antigravity(raw: &str) -> Result<Probe> {
         plan: None,
     })
 }
-async fn exchange(
-    input: &mut tokio::process::ChildStdin,
-    output: &mut BufReader<tokio::process::ChildStdout>,
-    request: Value,
-    id: Value,
-    claude: bool,
-    bytes: &mut usize,
-) -> Result<Value> {
-    input.write_all(format!("{request}\n").as_bytes()).await?;
-    input.flush().await?;
-    for _ in 0..64 {
-        let mut line = vec![];
-        (&mut *output)
-            .take((128 * 1024 + 1) as u64)
-            .read_until(b'\n', &mut line)
-            .await?;
-        *bytes += line.len();
-        ensure!(
-            !line.is_empty() && line.len() <= 128 * 1024 && *bytes <= MAX_BYTES,
-            "Quota output exceeded its limit or ended."
-        );
-        let value: Value = serde_json::from_slice(&line)?;
-        if claude {
-            if value["type"] == "control_response" && value["response"]["request_id"] == id {
-                ensure!(
-                    value["response"]["subtype"] == "success",
-                    "Quota request failed."
-                );
-                return Ok(value["response"]["response"].clone());
-            }
-        } else if value["id"] == id {
-            ensure!(value.get("error").is_none(), "Quota request failed.");
-            return value
-                .get("result")
-                .cloned()
-                .context("Missing quota result.");
-        }
-    }
-    anyhow::bail!("Quota response did not arrive.")
-}
-/// `config` is a concrete native config directory, never an account alias chosen at launch time.
+/// Read only the selected concrete account. No subprocess or login/refresh-token mutation.
 pub async fn probe(provider: Provider, config: &Path, native: bool) -> Result<Probe> {
-    let binary = profiles::executable(provider)?;
-    probe_binary(provider, config, native, &binary).await
-}
-async fn probe_binary(
-    provider: Provider,
-    config: &Path,
-    native: bool,
-    binary: &Path,
-) -> Result<Probe> {
     let _permit = PROBES.acquire().await?;
     let concrete = config.canonicalize()?;
-    let mut command = std::process::Command::new(binary);
-    profiles::scrub_environment(&mut command);
-    command
-        .current_dir(&concrete)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    match provider {
-        Provider::Codex => {
-            command.env("CODEX_HOME", &concrete).arg("app-server");
-        }
-        Provider::Claude => {
-            // Native macOS Claude's Keychain service name differs when this variable is present.
-            if !native {
-                command.env("CLAUDE_CONFIG_DIR", &concrete);
-            }
-            command.args([
-                "-p",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--no-session-persistence",
-                "--safe-mode",
-                "--strict-mcp-config",
-                "--mcp-config",
-                "{\"mcpServers\":{}}",
-                "--tools",
-                "",
-            ]);
-        }
-        Provider::Antigravity => {
-            let home = concrete
-                .parent()
-                .and_then(Path::parent)
-                .context("Invalid Antigravity profile.")?;
-            ensure!(
-                concrete.ends_with(".gemini/antigravity-cli"),
-                "Invalid Antigravity profile."
-            );
-            command
-                .env("HOME", home)
-                .env("USERPROFILE", home)
-                .env("AGY_CONFIG_DIR", home.join(".gemini/config"));
-            if !native {
-                command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-            }
-            command.args(["-p", "/usage"]);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = tokio::process::Command::from(command)
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut input = child.stdin.take().context("Quota input unavailable.")?;
-    let mut output = BufReader::new(child.stdout.take().context("Quota output unavailable.")?);
-    let result=tokio::time::timeout(Duration::from_secs(10),async {
-        if provider==Provider::Antigravity {
-            input.shutdown().await?;
-            let mut bytes=vec![];
-            output.take((MAX_BYTES+1) as u64).read_to_end(&mut bytes).await?;
-            ensure!(bytes.len()<=MAX_BYTES && child.wait().await?.success(),"Antigravity quota check failed.");
-            return parse_antigravity(std::str::from_utf8(&bytes)?);
-        }
-        let mut bytes=0;
-        if provider==Provider::Claude {
-            exchange(&mut input,&mut output,json!({"type":"control_request","request_id":"trogdor-init","request":{"subtype":"initialize","hooks":{}}}),json!("trogdor-init"),true,&mut bytes).await?;
-            return parse_claude(&exchange(&mut input,&mut output,json!({"type":"control_request","request_id":"trogdor-usage","request":{"subtype":"get_usage","skip_behaviors":true,"detached":true}}),json!("trogdor-usage"),true,&mut bytes).await?);
-        }
-        exchange(&mut input,&mut output,json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"trogdor","version":env!("CARGO_PKG_VERSION")}}}),json!(1),false,&mut bytes).await?;
-        input.write_all(b"{\"method\":\"initialized\",\"params\":{}}\n").await?;
-        let account=exchange(&mut input,&mut output,json!({"id":2,"method":"account/read","params":{"refreshToken":false}}),json!(2),false,&mut bytes).await?;
-        ensure!(account["account"]["type"]=="chatgpt","Sign in to read subscription quota.");
-        let data=exchange(&mut input,&mut output,json!({"id":3,"method":"account/rateLimits/read","params":{}}),json!(3),false,&mut bytes).await?;
-        Ok(Probe{windows:parse_codex_limits(&data)?,plan:data["rateLimits"]["planType"].as_str().map(label).transpose()?})
-    }).await.context("Quota check timed out.");
-    drop(input);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let result = http::probe(provider, &concrete, native).await;
     ensure!(
         config.canonicalize()? == concrete,
         "Account alias changed during quota read."
     );
-    result?
+    result
 }
 struct Cached {
     root: PathBuf,
@@ -304,10 +170,12 @@ struct Cached {
     limits: Vec<crate::usage::Limit>,
     plan: Option<String>,
     confirmed: bool,
+    error: Option<String>,
 }
 impl Cached {
     fn update(root: PathBuf, prior: Option<Self>, result: Result<Probe>, now: i64) -> Self {
         let prior = prior.filter(|old| old.root == root);
+        let error = result.as_ref().err().map(|e| e.to_string());
         let (limits, plan, confirmed) = match result {
             Ok(probe) => (
                 probe
@@ -340,6 +208,7 @@ impl Cached {
             limits,
             plan,
             confirmed,
+            error,
         }
     }
 }
@@ -432,17 +301,33 @@ impl Collector {
                 .get(&a.key)
                 .filter(|c| a.root.canonicalize().is_ok_and(|root| root == c.root))
             {
+                if let Some(error) = &cached.error {
+                    let note = format!("{} direct quota: {error}", a.harness);
+                    if snapshot.notices.len() < 32 && !snapshot.notices.contains(&note) {
+                        snapshot.notices.push(note);
+                    }
+                }
+                // A failed direct read must not erase separately observed Crew/native limits.
+                // Their original timestamps and source remain authoritative.
+                if !cached.confirmed && a.vendor_source != SOURCE && !a.limits.is_empty() {
+                    continue;
+                }
                 a.limits = cached.limits.clone();
                 a.plan_type = cached.plan.clone();
-                a.vendor_source = "Trogdor · native quota probe".into();
+                a.vendor_source = SOURCE.into();
                 a.quota_status = if cached.confirmed {
-                    "fresh"
-                } else if cached.limits.is_empty() {
-                    "unavailable"
+                    "fresh".into()
                 } else {
-                    "stale"
-                }
-                .into();
+                    format!(
+                        "{} · {}",
+                        if cached.limits.is_empty() {
+                            "unavailable"
+                        } else {
+                            "stale"
+                        },
+                        cached.error.as_deref().unwrap_or("Refresh failed")
+                    )
+                };
             }
         }
     }
@@ -502,6 +387,52 @@ mod tests {
         assert_eq!(snapshot.accounts[0].limits[0].used_pct, 34.);
         assert!(!snapshot.accounts[0].limits[0].fresh(at + 120_001));
     }
+    #[tokio::test]
+    async fn failed_direct_read_retains_independent_observation_without_freshening_it() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let root = home.join(".codex");
+        std::fs::create_dir(&root).unwrap();
+        let at = crate::now_ms() - 130_000;
+        let probe = parse_antigravity("Gemini Models\tWeekly Limit Remaining\t30%").unwrap();
+        let old = Cached::update(root.clone(), None, Ok(probe), at - 30_000);
+        let failed = Cached::update(
+            root.clone(),
+            Some(old),
+            Err(anyhow::anyhow!("Locked credential")),
+            at,
+        );
+        let observed = crate::usage::Limit {
+            label: "Weekly".into(),
+            used_pct: 34.,
+            reset_at: None,
+            observed_at: at,
+            local_budget: false,
+            unconfirmed: false,
+        };
+        let mut snapshot = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "codex:fixture".into(),
+                id: "fixture".into(),
+                harness: "codex".into(),
+                root,
+                limits: vec![observed],
+                vendor_source: "Crew live collector".into(),
+                quota_status: "fresh".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut collector = Collector::default();
+        collector.cache.insert("codex:fixture".into(), failed);
+        collector.refresh(&mut snapshot, &home).await;
+        let account = &snapshot.accounts[0];
+        assert_eq!(account.vendor_source, "Crew live collector");
+        assert_eq!(account.limits[0].used_pct, 34.);
+        assert_eq!(account.limits[0].observed_at, at);
+        assert!(!account.limits[0].fresh(crate::now_ms()));
+        assert!(snapshot.notices[0].contains("Locked credential"));
+    }
     #[test]
     fn quota_parsers_preserve_binding_windows_and_reject_unsafe_capacity() {
         let claude=parse_claude(&json!({"rate_limits_available":true,"rate_limits":{"five_hour":null,"seven_day":{"utilization":36,"resets_at":null},"model_scoped":[{"display_name":"Fable","utilization":0}]}})).unwrap();
@@ -540,8 +471,7 @@ mod tests {
             25.
         );
         let grok =
-            other::parse_grok("\x1b[31mWeekly Limit (Pro)\x1b[0m\n40% used\nResets: tomorrow")
-                .unwrap();
+            other::parse_grok(&json!({"creditUsagePercent":40,"subscription_tier":"Pro"})).unwrap();
         assert_eq!(grok.windows[0].used_pct, 40.);
         assert_eq!(grok.plan.as_deref(), Some("Pro"));
     }
@@ -565,59 +495,5 @@ mod tests {
             3000,
         );
         assert!(switched.limits.is_empty());
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn native_quota_protocols_run_without_crew_and_never_submit_inference() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().canonicalize().unwrap();
-        let bin = root.join("probe");
-        std::fs::write(&bin,r#"#!/usr/bin/python3
-import sys,json,os
-args=sys.argv[1:]
-def send(v): print(json.dumps(v),flush=True)
-if args==['-p','/usage']:
- assert os.environ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE']=='1'
- print('Gemini Models\tWeekly Limit Remaining\t30%\t2026-12-04T00:00:00Z')
- sys.exit(0)
-for line in sys.stdin:
- v=json.loads(line)
- if 'app-server' in args:
-  method=v['method']
-  assert method in ['initialize','initialized','account/read','account/rateLimits/read']
-  if method=='initialized': continue
-  if method=='account/read':
-   assert v['params']['refreshToken']==False
-   result={'account':{'type':'chatgpt'}}
-  elif method=='account/rateLimits/read': result={'rateLimits':{'primary':{'usedPercent':21,'windowDurationMins':300},'secondary':{'usedPercent':65,'windowDurationMins':10080}}}
-  else: result={}
-  send({'id':v['id'],'result':result})
- else:
-  assert '--safe-mode' in args and '--no-session-persistence' in args
-  assert v['type']=='control_request'
-  subtype=v['request']['subtype']; assert subtype in ['initialize','get_usage']
-  result={} if subtype=='initialize' else {'rate_limits_available':True,'rate_limits':{'five_hour':{'utilization':7},'seven_day':{'utilization':38}}}
-  send({'type':'control_response','response':{'request_id':v['request_id'],'subtype':'success','response':result}})
-"#).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for provider in Provider::ALL {
-            let config = profiles::config_dir(&root.join(provider.as_str()), provider);
-            std::fs::create_dir_all(&config).unwrap();
-            let result = probe_binary(provider, &config, false, &bin).await.unwrap();
-            assert!(!result.windows.is_empty());
-        }
-        // A hostile native process cannot make the reader allocate an unbounded response.
-        std::fs::write(
-            &bin,
-            "#!/usr/bin/python3\nprint('x'*(300*1024),flush=True)\n",
-        )
-        .unwrap();
-        assert!(
-            probe_binary(Provider::Codex, &root.join("codex"), false, &bin)
-                .await
-                .is_err()
-        );
-        assert!(!root.join(".config/crew").exists());
     }
 }

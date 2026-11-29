@@ -89,8 +89,10 @@ permission behavior across harnesses.
 ## Desktop layout and appearance
 
 `src/desktop/views.rs` renders one bounded workspace below fixed navigation.
-Account/discovery/activity collections use bounded pagination rather than adding
-widgets to a whole-window scroll. `setup.rs` owns its three-step state and fixed
+The Accounts grid measures its actual Iced content bounds, fits 300-pixel minimum
+width / 158-pixel height tiles with 12-pixel gaps, and only reserves pager space
+when all accounts cannot fit. Resizing recomputes columns and rows. Discovery and
+activity retain bounded pagination; there is no whole-window scroll. `setup.rs` owns its three-step state and fixed
 footer. A busy setup cannot be replaced by navigation, re-opening setup or Escape.
 The conversation composer retains its draft when views change; its history uses
 one turn per page with a bounded reading area.
@@ -138,12 +140,17 @@ usage, vendor windows, original timestamps and analysis into account/provider
 views. Complete provider coverage uses exported account totals; partial coverage
 keeps local-log provider totals. Sources are never added twice. The fixed five-hour
 analysis fields avoid conflating model usage with a provider's quota window.
-The desktop now collects native usage and quota itself, independent of Crew's
-publication. The older export path remains an explicit `crew-status` diagnostic.
-Crew compatibility selects routing ownership only. `quota::Collector` bounds native
-probes to four, pins concrete profile paths, caches for each provider’s configured
+The desktop collects local usage and reads provider quota APIs itself. Existing
+Crew publications also remain visible as optional independent observations; failed
+direct reads do not erase them or renew their timestamps.
+Crew compatibility selects routing ownership only. `quota::Collector` bounds direct
+HTTPS reads to four, pins concrete profile paths, caches for each provider’s configured
 interval (45 seconds by default), and preserves
-original limit ages after failure. See `crew-parity.md` for current behavior.
+original limit ages after failure. Read-only credential access uses bounded profile
+files and quiet in-process OS credential reads. Fixed HTTPS endpoints reject
+redirects/proxies/retries and bound responses to 256 KiB with six-second deadlines.
+Monitoring has no provider-process fallback; login and managed work still use native
+tools explicitly. See `crew-parity.md` for current behavior.
 
 `removed_accounts` stores local tombstones. Removing a managed account atomically
 disables it, clears active selection and excludes it from future selection; profile

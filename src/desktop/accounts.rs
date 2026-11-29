@@ -6,13 +6,26 @@ use appearance::{
 use iced::{
     Alignment, Fill, Length,
     widget::{
-        Space, button, column, combo_box, container, pick_list, progress_bar, row, scrollable,
-        text, text_input, tooltip,
+        Space, button, column, combo_box, container, pick_list, progress_bar, responsive, row,
+        scrollable, text, text_input, tooltip,
     },
 };
 use monitoring::{age, amount, bars, rate, reset};
 use trogdor::{crew, openrouter};
-const PER_PAGE: usize = 6;
+const TILE_HEIGHT: f32 = 158.;
+const TILE_MIN_WIDTH: f32 = 300.;
+const TILE_GAP: f32 = 12.;
+/// Use the actual content bounds (logical pixels), including space saved by hiding the pager.
+fn grid_capacity(size: iced::Size, count: usize) -> (usize, usize, bool) {
+    let columns =
+        (((size.width + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)).floor() as usize).clamp(1, 64);
+    let rows = |height: f32| {
+        (((height + TILE_GAP) / (TILE_HEIGHT + TILE_GAP)).floor() as usize).clamp(1, 64)
+    };
+    let all_fit = count <= columns * rows(size.height);
+    let capacity = columns * rows(size.height - if all_fit { 0. } else { 44. + TILE_GAP });
+    (columns, capacity, !all_fit)
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(super) enum Detail {
     Usage,
@@ -482,8 +495,6 @@ impl App {
         if read_activity {
             self.activity_polled = Some(Instant::now());
         }
-        let live =
-            !self.args.demo && (self.args.capture.is_none() || self.args.capture_live_quotas);
         Task::perform(
             async move {
                 let activity = if let Some(l) = locations.clone().filter(|_| read_activity) {
@@ -497,7 +508,7 @@ impl App {
                 };
                 let result = if read_crew {
                     if let Some(l) = locations {
-                        read_observed(observer, l, settings, force, live).await
+                        read_observed(observer, l, settings, force).await
                     } else {
                         Ok(Default::default())
                     }
@@ -597,8 +608,6 @@ impl App {
                         .contains(&filter)
             })
             .collect();
-        let range = page_range(self.account_page, rows.len(), PER_PAGE);
-        let page = range.start / PER_PAGE;
         let header = row![
             column![
                 text("All accounts").size(22),
@@ -749,28 +758,47 @@ impl App {
                     .height(Fill),
                 );
             }
-            for chunk in rows[range.clone()].chunks(3) {
-                let mut line = row![].spacing(12).height(158);
-                for &a in chunk {
-                    line = line.push(self.account_tile(a, c));
-                }
-                for _ in chunk.len()..3 {
-                    line = line.push(Space::new().width(Length::FillPortion(1)));
-                }
-                body = body.push(line);
+            if !rows.is_empty() {
+                body = body.push(responsive(move |size| self.account_grid(&rows, size, c)));
             }
-            body = body.push(Space::new().height(Fill));
         }
-        if selected.is_none() {
-            body = body.push(super::views::pager_for_monitor(
-                page,
+        body.into()
+    }
+    fn account_grid<'a>(
+        &'a self,
+        rows: &[Account<'a>],
+        size: iced::Size,
+        c: Colors,
+    ) -> Element<'a, Message> {
+        let (columns, capacity, paged) = grid_capacity(size, rows.len());
+        let range = page_range(self.account_page, rows.len(), capacity);
+        let mut grid = column![].spacing(TILE_GAP).height(Fill);
+        for chunk in rows[range.clone()].chunks(columns) {
+            let mut line = row![].spacing(TILE_GAP).height(TILE_HEIGHT);
+            for &a in chunk {
+                line = line.push(
+                    container(self.account_tile(a, c))
+                        .id("account-tile")
+                        .width(Length::FillPortion(1))
+                        .height(TILE_HEIGHT),
+                );
+            }
+            for _ in chunk.len()..columns {
+                line = line.push(Space::new().width(Length::FillPortion(1)));
+            }
+            grid = grid.push(line);
+        }
+        grid = grid.push(Space::new().height(Fill));
+        if paged {
+            grid = grid.push(super::views::pager_for_monitor(
+                range.start / capacity,
                 rows.len(),
-                PER_PAGE,
+                capacity,
                 Message::AccountsPage,
                 c,
             ));
         }
-        body.into()
+        grid.into()
     }
     fn account_tile<'a>(&'a self, a: Account<'a>, c: Colors) -> Element<'a, Message> {
         let c = provider_colors(&a.provider(), c);
@@ -1425,7 +1453,9 @@ impl App {
 fn quota_state(a: &crew::Account) -> &'static str {
     match a.quota_status.as_str() {
         "fresh" => "Provider quota received; each window shows its observation age.",
-        "stale" => "Latest quota refresh failed. Previous windows are retained as stale.",
+        state if state.starts_with("stale") => {
+            "Latest quota refresh failed. Previous windows are retained as stale."
+        }
         "auth_required" => "Sign in to this account using its native CLI.",
         "cli_missing" => "Provider CLI is not installed or could not be found.",
         "pending" => "Native quota refresh is queued.",
@@ -1452,11 +1482,20 @@ pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
 }
 /// A slow quota job may update allowances, never replace newer usage or inventory.
 pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot) {
+    for note in quotas
+        .notices
+        .iter()
+        .filter(|n| n.contains(" direct quota: "))
+    {
+        if current.notices.len() < 32 && !current.notices.contains(note) {
+            current.notices.push(note.clone());
+        }
+    }
     for account in &mut current.accounts {
         if let Some(q) = quotas.accounts.iter().find(|q| {
             q.key == account.key
                 && q.root == account.root
-                && q.vendor_source == "Trogdor · native quota probe"
+                && q.vendor_source == trogdor::quota::SOURCE
         }) {
             account.limits = q.limits.clone();
             account.plan_type = q.plan_type.clone();
@@ -1471,13 +1510,12 @@ pub(super) async fn read_observed(
     locations: crew::Locations,
     settings: refresh::Settings,
     force: bool,
-    live: bool,
 ) -> Result<crew::Snapshot, String> {
     let snapshot = tokio::task::spawn_blocking(move || {
         observer
             .lock()
             .map_err(|_| anyhow::anyhow!("Account reader stopped."))
-            .and_then(|mut o| o.read_scheduled(&locations, now_ms(), !live, &settings, force))
+            .and_then(|mut o| o.read_scheduled(&locations, now_ms(), true, &settings, force))
     })
     .await
     .map_err(|_| "Account reader stopped.".to_string())?
@@ -1490,6 +1528,25 @@ pub(super) async fn read_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_grid_uses_available_space_before_reserving_pagination() {
+        let (cols, capacity, paged) = grid_capacity(iced::Size::new(948., 500.), 9);
+        assert_eq!((cols, capacity, paged), (3, 9, false));
+        assert_eq!(page_range(99, 9, capacity), 0..9);
+        assert_eq!(
+            grid_capacity(iced::Size::new(1888., 800.), 24),
+            (6, 24, false)
+        );
+        let (cols, capacity, paged) = grid_capacity(iced::Size::new(948., 400.), 24);
+        assert_eq!((cols, capacity, paged), (3, 6, true));
+        let shown: Vec<_> = (0..24usize.div_ceil(capacity))
+            .flat_map(|page| page_range(page, 24, capacity))
+            .collect();
+        assert_eq!(shown, (0..24).collect::<Vec<_>>());
+        assert!(!grid_capacity(iced::Size::new(948., 400.), 0).2);
+        assert!(grid_capacity(iced::Size::ZERO, usize::MAX).1 > 0);
+    }
+
     #[test]
     fn delayed_quotas_preserve_newer_usage_and_cannot_populate_a_replaced_profile() {
         let a = crew::Account {
@@ -1509,7 +1566,7 @@ mod tests {
         };
         let mut old = a;
         old.metrics.tokens_24h = 1;
-        old.vendor_source = "Trogdor · native quota probe".into();
+        old.vendor_source = trogdor::quota::SOURCE.into();
         old.limits = vec![trogdor::usage::Limit {
             label: "Weekly".into(),
             used_pct: 20.,

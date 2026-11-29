@@ -640,10 +640,8 @@ impl App {
             };
             let observer = self.crew_observer.clone();
             let settings = self.refresh.clone();
-            let live =
-                !self.args.demo && (self.args.capture.is_none() || self.args.capture_live_quotas);
             return Task::perform(
-                accounts::read_observed(observer, locations, settings, force, live),
+                accounts::read_observed(observer, locations, settings, force),
                 move |result| Message::CrewLoaded(epoch, result),
             );
         }
@@ -1853,14 +1851,32 @@ impl App {
                         s.accounts
                             .iter()
                             .filter(|a| {
-                                a.vendor_source == "Trogdor · native quota probe"
+                                a.vendor_source == trogdor::quota::SOURCE
                                     && a.limits.iter().any(|l| l.fresh(now_ms()))
                             })
                             .count()
                     });
-                    println!("Trogdor live native quota task: accounts={accounts} fresh={fresh}");
+                    if let Some(s) = &self.crew_inventory {
+                        for a in &s.accounts {
+                            println!(
+                                "Quota check: {} · {} · {} windows · {}",
+                                a.harness,
+                                a.quota_status,
+                                a.limits.len(),
+                                a.vendor_source
+                            );
+                        }
+                    }
+                    if let Some(s) = &self.native_quotas {
+                        for note in s.notices.iter().filter(|n| n.contains("direct quota:")) {
+                            println!("{note}");
+                        }
+                    }
+                    println!(
+                        "Trogdor live in-process quota task: accounts={accounts} fresh={fresh}"
+                    );
                     if fresh == 0 {
-                        eprintln!("No native quota observation arrived.");
+                        eprintln!("No direct quota observation arrived.");
                         std::process::exit(2);
                     }
                 }
