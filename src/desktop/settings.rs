@@ -521,7 +521,9 @@ impl App {
             .color(c.muted),
             action_row,
         ]
-        .spacing(8);
+        // 6px keeps Connect Maestro inside 980×640 when Needs PATH also shows
+        // the diagnostic and the demo-mode note. 8px collapsed that button.
+        .spacing(6);
 
         if self.args.demo {
             left = left.push(

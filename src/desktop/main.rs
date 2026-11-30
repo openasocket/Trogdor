@@ -3253,7 +3253,12 @@ impl App {
                             .iter()
                             .find(|(key, _)| !self.route_warning_keys.contains(key))
                         {
-                            self.notice = Some(message.clone());
+                            // A hidden capture must not grow a footer while the
+                            // screenshot is in flight. That race clips Settings
+                            // at 980×640. Menu captures still record the warning.
+                            if self.args.capture.is_none() || self.args.capture_menu {
+                                self.notice = Some(message.clone());
+                            }
                         }
                         self.route_warning_keys =
                             routes.warnings.iter().map(|(key, _)| key.clone()).collect();
@@ -5958,6 +5963,42 @@ mod ux_tests {
         assert_eq!(
             app.maestro_status.as_ref().unwrap().connection,
             MaestroConnection::Disconnected
+        );
+    }
+
+    #[test]
+    fn hidden_capture_does_not_grow_a_route_warning_footer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        assert!(app.args.capture.is_some());
+        assert!(!app.args.capture_menu);
+        let warning = (
+            "claude:research:Needs refresh".to_string(),
+            "claude · research needs attention (Needs refresh).".to_string(),
+        );
+        let routes = menu::NextRoutes {
+            at: now_ms(),
+            rows: vec![],
+            warnings: vec![warning.clone()],
+        };
+        let _ = app.update(Message::NextRoutes(app.mode_epoch, Ok(routes)));
+        assert!(app.notice.is_none());
+        assert_eq!(
+            app.next_routes.as_ref().map(|routes| routes.warnings.len()),
+            Some(1)
+        );
+
+        app.args.capture = None;
+        app.route_warning_keys.clear();
+        let routes = menu::NextRoutes {
+            at: now_ms(),
+            rows: vec![],
+            warnings: vec![warning],
+        };
+        let _ = app.update(Message::NextRoutes(app.mode_epoch, Ok(routes)));
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("claude · research needs attention (Needs refresh).")
         );
     }
 

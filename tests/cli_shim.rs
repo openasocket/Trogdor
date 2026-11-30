@@ -223,3 +223,88 @@ fn cli_shim_end_to_end_forwards_args_isolates_env_and_guards_depth() {
         .unwrap();
     assert!(clear_out.status.success());
 }
+
+/// Maestro's non-interactive agy argv. The shim must exec the real binary with
+/// those arguments unchanged: stdout is only the child's bytes, stderr stays
+/// empty, the exit code is the child's, and a poisoned parent
+/// `ANTIGRAVITY_APP_DATA_DIR` is replaced by the saved profile.
+#[cfg(unix)]
+#[test]
+fn maestro_agy_stream_json_stdout_is_child_bytes_and_app_data_is_overridden() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let real_bin = root.join("real-bin");
+    let agy_iso = data.join("profiles/agy-alt");
+    let agy_iso_cfg = agy_iso.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&agy_iso_cfg).unwrap();
+    fs::create_dir_all(&real_bin).unwrap();
+    make_exec(
+        &real_bin.join("agy"),
+        "#!/bin/sh\nprintf '%s\\n' \"$@\"\nprintf 'APPDATA=%s\\n' \"$ANTIGRAVITY_APP_DATA_DIR\"\nexit 9\n",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_trogdor");
+    let os_home = trogdor::shim::os_home_dir().expect("os home dir");
+    let test_path = format!("{}:/usr/bin:/bin", real_bin.display());
+    let use_agy = Command::new(bin)
+        .env("HOME", &os_home)
+        .env("PATH", &test_path)
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shims",
+            "use",
+            "agy",
+            "private:antigravity:agy-alt",
+            "--env-home",
+            agy_iso.to_str().unwrap(),
+            "--label",
+            "Alt AGY",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        use_agy.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&use_agy.stderr)
+    );
+
+    let poisoned = root.join("poisoned-parent-app-data");
+    let out = Command::new(bin)
+        .env("HOME", &os_home)
+        .env("PATH", &test_path)
+        .env("ANTIGRAVITY_APP_DATA_DIR", &poisoned)
+        .env_remove("AGY_CONFIG_DIR")
+        .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        .env_remove("TROGDOR_BYPASS_SHIM")
+        .env_remove("TROGDOR_SHIM_PINNED_TOOL")
+        .env_remove("TROGDOR_SHIM_DEPTH")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--output-format",
+            "stream-json",
+            "-p",
+            "hi",
+        ])
+        .output()
+        .unwrap();
+
+    let isolated = agy_iso.join(".gemini/antigravity-cli");
+    let expected = format!(
+        "--output-format\nstream-json\n-p\nhi\nAPPDATA={}\n",
+        isolated.display()
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout, expected, "shim added or dropped stdout bytes");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must stay empty, got {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(9));
+}
