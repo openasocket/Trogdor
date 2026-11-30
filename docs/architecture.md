@@ -23,23 +23,6 @@ The reviewed Crew code used a fixed 95% selection threshold and a summary that c
 
 The reviewed Crew implementation includes Unix-specific profile/shell and PTY paths. This version avoids those dependencies in the core. Windows executes native `.exe` files directly rather than attempting to reinterpret npm command scripts.
 
-## Crew participation
-
-The repository requires all five enabled Codex Crew skills. Their direct
-application, follow-up findings, and proof are recorded in
-[Crew workflow](crew-workflow.md). The consultations below are an additional,
-separate source of feedback; their status does not stand in for skill use.
-
-Actual Maestro `ask` consultations, not role-play:
-
-| Reviewer | Applied guidance |
-|---|---|
-| Rainmaker-Antigravity | Small standalone routing core, explicit provider capabilities, isolated sign-in, independently running monitor. Its suggestion to defer fire was declined because fire is an explicit product requirement. |
-| Propellerhead-AntiGravity | Evaluate all quota windows; transact selection/reservation; keep unknown separate from zero; switch at safe launch boundaries; no blind replay. SQLite control state replaces the suggested additional IPC layer. |
-| Hipster-AntiGravity | Separate burn from quota, warm charcoal/copper UI, explicit unknown states, clean CLI stdout. Reviewed the actual GPU capture; fixed its clipped gutter, misleading zero-capacity hero, sticky add form, policy edit loss, and sparse CLI status. |
-| EdgeLord-AntiGravity | Reviewed trust boundaries and failure paths. Fixed lost limits after failed probes, destructive renewal failure, log type/size/link handling, parser overage handling, schema compatibility and executable discovery. Added regression coverage. |
-| NeckBeard-Antigravity | Final read-only core review timed out after 240 seconds. Not counted as completed review. The local NeckBeard skill guided implementation, but no independent approval is claimed. |
-
 ## Invariants and tradeoffs
 
 - Account names are validated path components. Profile environment overrides and inherited provider API credentials are scrubbed before native invocation. Discovery never reads credential contents. Explicit import copies only allowlisted native auth files; no executable configuration is migrated.
@@ -316,10 +299,10 @@ checks never install by themselves.
 
 ## Platform verification status
 
-Local proof for 0.1.0 is macOS. [verification.md](verification.md) records
-hidden Iced/wgpu captures, layout audits with zero regions outside the
-viewport, and the locked Rust checks through the 2026-11-30 updater and Maestro
-shim regressions (281 passed, one ignored real-audio-device test). Those
+Local proof for 0.1.0 is macOS: hidden Iced/wgpu captures, layout audits with
+zero regions outside the viewport, and the locked Rust checks through the
+2026-11-30 updater and Maestro shim regressions (281 passed, one ignored
+real-audio-device test). Those
 updater tests do not execute `codesign` or an in-place `.app` swap. The
 Maestro tests use a stand-in `agy`, not a live Maestro process or a live
 provider.
