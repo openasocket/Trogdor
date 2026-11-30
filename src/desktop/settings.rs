@@ -8,6 +8,13 @@ use iced::{
     },
 };
 
+/// Settings → About. Display names stay aligned with `MusicTrack`.
+const SOUNDTRACK_ATTRIBUTION: &str =
+    "Burnished Grove and Dragon of the Build Forge are original MP3s compiled into this build.";
+
+const HOMESTAR_DISCLAIMER: &str = "Not affiliated with Homestar Runner in any way — we're just nostalgic fans \
+     who own a plushie and some merch of theirs (and you should become a fan as well!).";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsTab {
     Appearance,
@@ -1454,6 +1461,14 @@ impl App {
                     info_tile("Renderer", "Iced + wgpu"),
                 ]
                 .spacing(8),
+                appearance::well_box(
+                    column![
+                        appearance::kicker("Original soundtrack", c),
+                        text(SOUNDTRACK_ATTRIBUTION).size(12).color(c.ink),
+                    ]
+                    .spacing(2),
+                    c,
+                ),
                 Space::new().height(Fill),
                 text("Keep the fire burning — and burninate responsibly.")
                     .size(12)
@@ -1497,15 +1512,7 @@ impl App {
                     "Play their games",
                     "Fire up Trogdor!, Peasant's Quest, and the arcade classics.",
                 ),
-                appearance::sub_card(
-                    text(
-                        "Not affiliated with Homestar Runner in any way — we're just nostalgic fans \
-                         who own a plushie and some merch of theirs (and you should become a fan as well!).",
-                    )
-                    .size(11)
-                    .color(c.muted),
-                    c,
-                ),
+                appearance::sub_card(text(HOMESTAR_DISCLAIMER).size(11).color(c.muted), c,),
                 Space::new().height(Fill),
                 row![
                     button(
@@ -1520,14 +1527,10 @@ impl App {
                     .style(primary)
                     .on_press(Message::OpenHomestarUrl),
                     iced::widget::tooltip(
-                        button(
-                            text("Copy")
-                                .size(12)
-                                .font(appearance::font_semibold())
-                        )
-                        .padding([9, 13])
-                        .style(secondary)
-                        .on_press(Message::CopyHomestarUrl),
+                        button(text("Copy").size(12).font(appearance::font_semibold()))
+                            .padding([9, 13])
+                            .style(secondary)
+                            .on_press(Message::CopyHomestarUrl),
                         text("Copy https://homestarrunner.com").size(11),
                         iced::widget::tooltip::Position::Top,
                     ),
@@ -1593,5 +1596,22 @@ impl App {
         .spacing(12)
         .height(Fill)
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HOMESTAR_DISCLAIMER, SOUNDTRACK_ATTRIBUTION};
+
+    #[test]
+    fn about_attributes_original_tracks_and_homestar_disclaimer() {
+        for track in trogdor::model::MusicTrack::ALL {
+            assert!(
+                SOUNDTRACK_ATTRIBUTION.contains(&track.to_string()),
+                "About must name {track}"
+            );
+        }
+        assert!(SOUNDTRACK_ATTRIBUTION.contains("original MP3"));
+        assert!(HOMESTAR_DISCLAIMER.contains("Not affiliated with Homestar Runner"));
     }
 }

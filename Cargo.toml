@@ -5,6 +5,11 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "A local account monitor and router for AI command-line tools"
+repository = "https://github.com/openasocket/Trogdor"
+homepage = "https://github.com/openasocket/Trogdor#readme"
+readme = "README.md"
+keywords = ["ai", "cli", "monitor", "quota", "desktop"]
+categories = ["command-line-utilities", "development-tools"]
 default-run = "trogdor"
 
 [features]
@@ -61,3 +66,8 @@ path = "src/main.rs"
 name = "trogdor-desktop"
 path = "src/desktop/main.rs"
 required-features = ["desktop"]
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
