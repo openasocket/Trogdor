@@ -983,12 +983,21 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn absolute_profile(name: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!(r"C:\profiles\{name}"))
+        } else {
+            PathBuf::from(format!("/profiles/{name}"))
+        }
+    }
+
     #[test]
     fn antigravity_wrong_service_cache_is_discarded_but_verified_sources_keep_their_age() {
         let at = crate::now_ms() - 5_000;
         let make = |source| {
             Cached::update(
-                PathBuf::from("/profiles/antigravity"),
+                absolute_profile("antigravity"),
                 None,
                 Ok((
                     Probe {
@@ -1030,7 +1039,7 @@ mod tests {
     #[test]
     fn authentication_failures_keep_original_age_and_never_confirm_capacity() {
         let at = crate::now_ms() - 30_000;
-        let root = PathBuf::from("/profiles/codex");
+        let root = absolute_profile("codex");
         for error in [
             http::CredentialAccessError::KeychainLocked("Keychain is locked.".into()),
             http::CredentialAccessError::TokenUnauthorized { status: 401 },
@@ -1061,13 +1070,9 @@ mod tests {
     fn legacy_cli_cache_is_discarded_without_suppressing_direct_checks() {
         let at = crate::now_ms();
         let probe = parse_antigravity("Gemini Models\tWeekly Limit Remaining\t100%").unwrap();
-        let mut legacy = Cached::update(
-            PathBuf::from("/profiles/codex"),
-            None,
-            Ok((probe, SOURCE_CLI)),
-            at,
-        )
-        .to_persisted();
+        let mut legacy =
+            Cached::update(absolute_profile("codex"), None, Ok((probe, SOURCE_CLI)), at)
+                .to_persisted();
         legacy.cli_attempted_at_ms = at;
         let mut collector = Collector::default();
         collector.load_persisted(BTreeMap::from([("codex:fixture".into(), legacy.clone())]));

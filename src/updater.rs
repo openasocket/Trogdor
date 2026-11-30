@@ -32,6 +32,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Fits the 128 MiB archive cap at about 1 Mbit/s. A stalled read still dies
 /// at [`HTTP_TIMEOUT`].
 const HTTP_TOTAL: Duration = Duration::from_secs(20 * 60);
+#[cfg(target_os = "macos")]
 const CODESIGN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TAR_ENTRIES: usize = 4096;
 const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
@@ -1020,6 +1021,7 @@ async fn try_in_place_install(archive: &Path) -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn is_exdev(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
@@ -1281,6 +1283,7 @@ fn managed_cli_target(target: &Path) -> bool {
     })
 }
 
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 struct DirSwap {
     dest: PathBuf,
     stage: PathBuf,
@@ -1288,6 +1291,7 @@ struct DirSwap {
     committed: bool,
 }
 
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 fn begin_swap(stage: &Path, dest: &Path) -> Result<DirSwap> {
     ensure!(
         stage.is_absolute() && dest.is_absolute(),
@@ -1340,6 +1344,7 @@ fn begin_swap(stage: &Path, dest: &Path) -> Result<DirSwap> {
 }
 
 impl DirSwap {
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     fn commit(&mut self) {
         if let Some(backup) = &self.backup {
             let _ = remove_tree(backup);

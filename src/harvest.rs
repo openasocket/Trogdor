@@ -1033,8 +1033,10 @@ fn extract_workspace_hint(text: &str) -> Option<PathBuf> {
             continue;
         }
         if in_active_workspaces {
-            if let Some(rest) = t.strip_prefix("- /") {
-                if let Some(ws) = validate_workspace(&format!("/{rest}")) {
+            if let Some(raw) = t.strip_prefix("- ").map(str::trim)
+                && Path::new(raw).is_absolute()
+            {
+                if let Some(ws) = validate_workspace(raw) {
                     return Some(ws);
                 }
             } else {
@@ -2925,7 +2927,12 @@ mod tests {
             "# Project Rules\nAlways run cargo test.\n",
         )
         .unwrap();
-        let ws_str = ws.to_str().unwrap();
+        // Windows paths contain backslashes. Embed the JSON-escaped form so
+        // the fixture stays valid JSON and subagent session_meta still parses.
+        let ws_str = serde_json::to_string(ws.to_str().unwrap())
+            .unwrap()
+            .trim_matches('"')
+            .to_string();
 
         // 1. Claude main session with ai-title, summary, tool_use, plus sidechain & subagent files to ignore
         let claude_root = dir.path().join(".claude");

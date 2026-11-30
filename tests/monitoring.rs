@@ -204,7 +204,10 @@ fn add(c: &rusqlite::Connection, id: &str, h: &str) {
     c.execute("INSERT INTO account_profiles VALUES(?1,?2,?1,'healthy','fill_then_switch',40,NULL,500,10,1.2,2,?3)",rusqlite::params![id,h,now_ms()]).unwrap();
 }
 fn loc(t: &tempfile::TempDir) -> Locations {
-    Locations::new(t.path().join("home"), t.path().join("crew"))
+    // GitHub's macOS runner reports temp dirs through /var, a symlink to
+    // /private/var. Ledger reads reject any ancestor link.
+    let root = t.path().canonicalize().unwrap();
+    Locations::new(root.join("home"), root.join("crew"))
 }
 #[test]
 fn rolling_windows_decay_and_cache_is_not_double_counted() {
