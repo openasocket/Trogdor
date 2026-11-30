@@ -329,16 +329,8 @@ pub(super) async fn probe(provider: Provider, config: &Path, native: bool) -> Re
         }
         Provider::Antigravity => {
             let access = token(&credential.get("token").unwrap_or(&credential)["access_token"])?;
-            // The current CLI's AICode quota summary includes both Gemini and third-party
-            // groups. The older Cloud Code endpoint omits Gemini and must not authorize routing.
-            let data = response(
-                client
-                    .get("https://aicode.googleapis.com/v1alpha:fetchQuotaStatus")
-                    .bearer_auth(&*access)
-                    .header("User-Agent", "Trogdor/0.1 (Antigravity quota monitor)"),
-            )
-            .await?;
-            parse_antigravity(&data["quotaSummary"])
+            let data = response(antigravity_request(&client, &access)).await?;
+            parse_antigravity(&data)
         }
     }
 }
@@ -465,6 +457,25 @@ pub(super) fn parse_codex_reset_credits(data: &Value, now_ms: i64) -> Result<Res
     ensure!(valid_reset_credits(&rc), "Invalid Codex reset credits.");
     Ok(rc)
 }
+fn antigravity_request(client: &reqwest::Client, access: &str) -> reqwest::RequestBuilder {
+    // Matched against agy 1.5.20 /usage. The AICode endpoint reports a separate,
+    // unused pool; the unversioned client identity omits the Gemini buckets.
+    // This is a protocol compatibility version, not an installed CLI dependency.
+    client
+        .post("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")
+        .bearer_auth(access)
+        .header(
+            "User-Agent",
+            concat!(
+                "antigravity/cli/1.5.20 Trogdor/",
+                env!("CARGO_PKG_VERSION"),
+                " (quota monitor)"
+            ),
+        )
+        .header("Content-Type", "application/json")
+        .body("{}")
+}
+
 pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
     let mut windows = Vec::new();
     let mut buckets = Vec::new();
@@ -491,6 +502,18 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
         {
             buckets.push((String::new(), b));
         }
+    }
+    // A response containing only Claude/GPT must not make Gemini look unused.
+    // Reject partial/duplicate/disabled Gemini windows if the upstream contract changes.
+    for id in ["gemini-weekly", "gemini-5h"] {
+        ensure!(
+            buckets
+                .iter()
+                .filter(|(_, b)| b["bucketId"] == id && b["disabled"] != true)
+                .count()
+                == 1,
+            "Antigravity did not report both Gemini quota windows."
+        );
     }
     for (i, (group, b)) in buckets.into_iter().enumerate() {
         if b["disabled"] == true {
@@ -543,6 +566,104 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
 mod tests {
     use super::*;
     #[test]
+    fn antigravity_request_and_quota_match_native_cli_contract() {
+        let request = antigravity_request(&client().unwrap(), "fixture-token")
+            .build()
+            .unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(
+            request.url().as_str(),
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+        );
+        assert!(
+            request.headers()["user-agent"]
+                .to_str()
+                .unwrap()
+                .starts_with("antigravity/cli/1.5.20 Trogdor/")
+        );
+        assert_eq!(request.body().unwrap().as_bytes().unwrap(), b"{}");
+
+        // Sanitized live response, matched to agy /usage: weekly rounds to 0%,
+        // five-hour rounds to 100%, with the weekly reset on Dec 3 at 02:01 EST.
+        let data = json!({"groups":[
+            {"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-weekly","displayName":"Weekly Limit Remaining","window":"weekly","remainingFraction":0.0014952575,"resetTime":"2026-12-03T07:01:50Z"},
+                {"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","window":"5h","remainingFraction":0.9996917,"resetTime":"2026-11-30T04:05:46Z"}
+            ]},
+            {"displayName":"Claude and GPT models","buckets":[
+                {"bucketId":"3p-weekly","displayName":"Weekly Limit Remaining","remainingFraction":1},
+                {"bucketId":"3p-5h","displayName":"Five Hour Limit Remaining","remainingFraction":1}
+            ]}
+        ]});
+        let p = parse_antigravity(&data).unwrap();
+        let weekly = p
+            .windows
+            .iter()
+            .find(|w| w.label == "Gemini Models · Weekly Limit")
+            .unwrap();
+        assert!((weekly.used_pct - 99.85047425).abs() < 1e-8);
+        assert_eq!(weekly.resets_at_ms, reset(Some("2026-12-03T07:01:50Z")));
+        assert_eq!(p.windows.len(), 4);
+        assert!(p.windows[0].used_pct < 0.1);
+        assert!(
+            p.windows
+                .iter()
+                .filter(|w| w.label.starts_with("Claude"))
+                .all(|w| w.resets_at_ms.is_none())
+        );
+
+        // Missing Gemini, duplicate windows, disabled windows and malformed capacity
+        // must never present the untouched third-party pool as account headroom.
+        let mut missing = data.clone();
+        missing["groups"].as_array_mut().unwrap().remove(0);
+        assert!(parse_antigravity(&missing).is_err());
+        let mut duplicate = data.clone();
+        duplicate["groups"][0]["buckets"]
+            .as_array_mut()
+            .unwrap()
+            .push(data["groups"][0]["buckets"][0].clone());
+        assert!(parse_antigravity(&duplicate).is_err());
+        let mut disabled = data.clone();
+        disabled["groups"][0]["buckets"][0]["disabled"] = json!(true);
+        assert!(parse_antigravity(&disabled).is_err());
+        for bad in [json!(null), json!("0"), json!(-0.1), json!(1.1)] {
+            let mut invalid = data.clone();
+            invalid["groups"][0]["buckets"][0]["remainingFraction"] = bad;
+            assert!(parse_antigravity(&invalid).is_err());
+        }
+        // Proto3 default-zero omission remains exhausted, never 100% remaining.
+        let mut exhausted = data.clone();
+        exhausted["groups"][0]["buckets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("remainingFraction");
+        assert_eq!(
+            parse_antigravity(&exhausted).unwrap().windows[1].used_pct,
+            100.0
+        );
+        // The real routing gate must honor the weekly window despite a full 5h pool.
+        let now = crate::now_ms();
+        let account = crate::model::Account {
+            id: "fixture".into(),
+            provider: Provider::Antigravity,
+            enabled: true,
+            daily_token_limit: None,
+            authenticated: true,
+        };
+        let observation = crate::model::Observation {
+            windows: p.windows,
+            observed_at_ms: now,
+            source: SOURCE_ANTIGRAVITY.into(),
+            quota_complete: true,
+            ..crate::model::Observation::unknown(now, "fixture")
+        };
+        assert_eq!(
+            crate::model::readiness(&account, Some(&observation), &Default::default(), now),
+            crate::model::Readiness::Limited
+        );
+    }
+
+    #[test]
     fn direct_windows_preserve_units_and_reject_invalid_or_missing_capacity() {
         let codex = json!({"plan_type":"plus","rate_limit":{
             "primary_window":{"used_percent":12.5,"limit_window_seconds":18000,"reset_at":1796112000},
@@ -552,8 +673,8 @@ mod tests {
         assert_eq!(p.windows[1].key, "weekly");
         assert_eq!(p.windows[0].resets_at_ms, Some(1796112000000));
         let data = json!({"groups":[{"displayName":"Gemini Models","buckets":[
-            {"window":"Five Hour","remainingFraction":0.75,"resetTime":"2026-12-04T00:00:00Z"},
-            {"window":"Weekly","resetTime":"2026-12-05T00:00:00Z"}]}]});
+            {"bucketId":"gemini-5h","window":"Five Hour","remainingFraction":0.75,"resetTime":"2026-12-04T00:00:00Z"},
+            {"bucketId":"gemini-weekly","window":"Weekly","resetTime":"2026-12-05T00:00:00Z"}]}]});
         let p = parse_antigravity(&data).unwrap();
         assert_eq!(p.windows.len(), 2);
         assert_eq!(p.windows[0].used_pct, 25.);

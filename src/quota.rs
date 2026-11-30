@@ -33,10 +33,11 @@ static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static CLI_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 const MAX_BYTES: usize = 256 * 1024;
 pub const SOURCE: &str = "Trogdor · direct quota API";
+pub const SOURCE_ANTIGRAVITY: &str = "Trogdor · Antigravity quota API";
 pub const SOURCE_CLI: &str = "Trogdor · isolated CLI quota probe";
 
 pub fn is_trogdor_source(source: &str) -> bool {
-    source == SOURCE || source == SOURCE_CLI
+    source == SOURCE || source == SOURCE_CLI || source == SOURCE_ANTIGRAVITY
 }
 
 /// Inactive standby accounts default to a once-per-day check cadence so users can see
@@ -420,7 +421,16 @@ async fn probe_http_checked(
         config.canonicalize()? == concrete,
         "Account alias changed during quota read."
     );
-    res.map(|p| (p, SOURCE))
+    res.map(|p| {
+        (
+            p,
+            if provider == Provider::Antigravity {
+                SOURCE_ANTIGRAVITY
+            } else {
+                SOURCE
+            },
+        )
+    })
 }
 
 async fn probe_cli_checked(
@@ -632,6 +642,7 @@ impl Cached {
         }
         let source = match p.source.as_deref() {
             Some(s) if s == SOURCE_CLI => SOURCE_CLI,
+            Some(s) if s == SOURCE_ANTIGRAVITY => SOURCE_ANTIGRAVITY,
             Some(s) if s == SOURCE => SOURCE,
             None => SOURCE,
             Some(_) => return None,
@@ -782,6 +793,15 @@ impl Collector {
         let max_ts = crate::now_ms().saturating_add(5_000);
         for (key, entry) in entries.into_iter().take(200) {
             if entry.checked_at_ms > max_ts {
+                continue;
+            }
+            // Old direct Antigravity observations came from the wrong quota service.
+            // Discard them once, including standby readings and private-account entries,
+            // so the new reader checks immediately rather than waiting for a daily refresh.
+            let account_key = key.strip_prefix("private:").unwrap_or(&key);
+            if account_key.starts_with("antigravity:")
+                && entry.source.as_deref().is_none_or(|s| s == SOURCE)
+            {
                 continue;
             }
             if let Some(cached) = Cached::from_persisted(entry) {
@@ -1085,6 +1105,49 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn antigravity_wrong_service_cache_is_discarded_but_verified_sources_keep_their_age() {
+        let at = crate::now_ms() - 5_000;
+        let make = |source| {
+            Cached::update(
+                PathBuf::from("/profiles/antigravity"),
+                None,
+                Ok((
+                    Probe {
+                        windows: vec![QuotaWindow {
+                            key: "weekly".into(),
+                            label: "Gemini Models · Weekly Limit".into(),
+                            used_pct: 0.0,
+                            resets_at_ms: Some(at + 86_400_000),
+                        }],
+                        ..Default::default()
+                    },
+                    source,
+                )),
+                at,
+            )
+            .to_persisted()
+        };
+        let mut collector = Collector::default();
+        let mut legacy = make(SOURCE);
+        legacy.source = None;
+        collector.load_persisted(BTreeMap::from([
+            ("antigravity:old".into(), make(SOURCE)),
+            ("private:antigravity:old".into(), make(SOURCE)),
+            ("antigravity:legacy".into(), legacy),
+            ("antigravity:current".into(), make(SOURCE_ANTIGRAVITY)),
+            ("antigravity:cli".into(), make(SOURCE_CLI)),
+            ("codex:unchanged".into(), make(SOURCE)),
+        ]));
+        let saved = collector.export_persisted();
+        assert_eq!(saved.len(), 3);
+        for key in ["antigravity:current", "antigravity:cli", "codex:unchanged"] {
+            assert_eq!(saved[key].checked_at_ms, at);
+            assert_eq!(saved[key].limits[0].observed_at, at);
+        }
+        assert!(is_trogdor_source(SOURCE_ANTIGRAVITY));
+    }
+
     #[tokio::test]
     async fn configured_quota_interval_keeps_cached_age_without_starting_a_probe() {
         let d = tempfile::tempdir().unwrap();
