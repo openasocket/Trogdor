@@ -1499,37 +1499,6 @@ pub fn uninstall_shims(home: &Path, rc_targets: &[PathBuf]) -> Result<UninstallR
     })
 }
 
-const PATH_PROBE_START: &[u8] = b"__TROGDOR_PATH_START__";
-const PATH_PROBE_END: &[u8] = b"__TROGDOR_PATH_END__";
-const MAX_PATH_PROBE_BYTES: usize = 64 * 1024;
-
-/// Extract a delimited `PATH` value from potentially noisy interactive shell stdout.
-pub fn extract_marked_path(raw: &[u8]) -> Option<OsString> {
-    let start_pos = raw
-        .windows(PATH_PROBE_START.len())
-        .rposition(|w| w == PATH_PROBE_START)?;
-    let after_start = &raw[start_pos + PATH_PROBE_START.len()..];
-    let end_pos = after_start
-        .windows(PATH_PROBE_END.len())
-        .position(|w| w == PATH_PROBE_END)?;
-    let slice = &after_start[..end_pos];
-    if slice.is_empty()
-        || slice.len() > 32 * 1024
-        || slice.iter().any(|&b| b == 0 || b == b'\n' || b == b'\r')
-    {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Some(OsStr::from_bytes(slice).to_os_string())
-    }
-    #[cfg(not(unix))]
-    {
-        std::str::from_utf8(slice).ok().map(OsString::from)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellKind {
     Zsh,
@@ -1605,120 +1574,6 @@ fn allowlisted_interactive_shell() -> Option<(PathBuf, ShellKind)> {
         }
     }
     None
-}
-
-/// Probe the user's real interactive shell `PATH` with a hard 2.5s deadline, controlling-TTY
-/// detachment (`setsid`), clean `PATH`/`ZDOTDIR`/`BASH_ENV`, and unconditional process-group reap.
-/// Essential for macOS GUI `.app` launches where LaunchServices omits `~/.zshrc` from `PATH`.
-pub fn probe_interactive_shell_path(home: &Path) -> Option<OsString> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        use std::process::Stdio;
-        use std::sync::mpsc;
-        use std::time::{Duration, Instant};
-
-        let (shell, kind) = allowlisted_interactive_shell()?;
-        let mut cmd = Command::new(&shell);
-        match kind {
-            ShellKind::Zsh => {
-                cmd.arg("-l").arg("-i");
-            }
-            ShellKind::Bash => {
-                if cfg!(target_os = "macos") {
-                    cmd.arg("-l").arg("-i");
-                } else {
-                    cmd.arg("-i");
-                }
-            }
-            ShellKind::Sh => {}
-        }
-        cmd.arg("-c")
-            .arg(r#"printf '__TROGDOR_PATH_START__%s__TROGDOR_PATH_END__' "$PATH""#)
-            .env("HOME", home)
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env_remove("ZDOTDIR")
-            .env_remove("ENV")
-            .env_remove("BASH_ENV")
-            .current_dir(home)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // Detach controlling terminal and start a dedicated session/process group so profile hooks
-        // cannot stall on /dev/tty (SIGTTIN/SIGTTOU) and every grandchild is reaped via -pgid.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-
-        let mut child = cmd.spawn().ok()?;
-        let pgid = i32::try_from(child.id()).ok().filter(|&p| p > 1);
-        let mut stdout = child.stdout.take()?;
-
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        std::thread::spawn(move || {
-            let mut total = 0usize;
-            let mut chunk = [0u8; 4096];
-            while total < MAX_PATH_PROBE_BYTES {
-                let cap = chunk.len().min(MAX_PATH_PROBE_BYTES - total);
-                match stdout.read(&mut chunk[..cap]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        total += n;
-                        if tx.send(chunk[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        let deadline = Instant::now() + Duration::from_millis(2_500);
-        let mut buf = Vec::new();
-        let mut extracted: Option<OsString> = None;
-
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(remaining) {
-                Ok(chunk) => {
-                    buf.extend_from_slice(&chunk);
-                    if let Some(found) = extract_marked_path(&buf) {
-                        extracted = Some(found);
-                        break;
-                    }
-                    if buf.len() >= MAX_PATH_PROBE_BYTES {
-                        break;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    extracted = extract_marked_path(&buf);
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-            }
-        }
-
-        // Unconditionally reap the entire session/process group BEFORE child.wait() so
-        // stdout-inheriting background jobs from .zshrc never hang or linger as orphans.
-        drop(rx);
-        if let Some(pgid) = pgid {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        extracted
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = home;
-        None
-    }
 }
 
 fn diagnose_needs_path(home: &Path, tools: &[ToolShimStatus]) -> Option<String> {
@@ -1810,19 +1665,19 @@ fn diagnose_needs_path(home: &Path, tools: &[ToolShimStatus]) -> Option<String> 
     }
     if let Some((tool, blocker)) = shadowed_example {
         return Some(format!(
-            "{} resolves to {} ahead of ~/.trogdor/shims. Use Fix PATH (or 'trogdor shims fix-path') to move shims to the end of your shell profile.",
+            "{} resolves to {} in this process. Check a new terminal with 'trogdor shims status'; use Fix PATH if shims still do not come first.",
             tool.binary_name(),
             blocker.display()
         ));
     }
     Some(
-        "~/.trogdor/shims is not first on your shell PATH. Use Fix PATH (or 'trogdor shims fix-path') to move it to the end of your shell profile."
+        "Shims are installed but not first on this process PATH. Open a new terminal and run 'trogdor shims status' to check shell routing."
             .to_string(),
     )
 }
 
 /// Inspect live shim installation, PATH resolution, and active defaults across all 5 tools.
-/// For GUI launches (where LaunchServices strips `~/.zshrc`), prefer `inspect_status_live`.
+/// Only inspects files and the supplied PATH; never executes shell profiles.
 pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) -> ShimSystemStatus {
     let dir = shims_dir(home);
     let dir_canon = dir.canonicalize().ok();
@@ -1916,20 +1771,18 @@ pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) ->
     }
 }
 
-/// Inspect shim status using a clean probe of the user's real interactive shell `PATH`, returning
-/// both the `ShimSystemStatus` and the probed `PATH` (for desktop caching across non-PATH edits).
+/// Inspect files and the current process PATH without starting a shell. GUI launches may
+/// inherit a different PATH than terminal tabs; shell profiles are never evaluated here.
 pub fn inspect_status_live_with_path(
     data_dir: &Path,
     home: &Path,
 ) -> (ShimSystemStatus, Option<OsString>) {
-    let probed = probe_interactive_shell_path(home);
-    let fallback = std::env::var_os("PATH");
-    let effective = probed.as_deref().or(fallback.as_deref());
-    let status = inspect_status(data_dir, home, effective);
-    (status, probed)
+    let inherited = std::env::var_os("PATH");
+    let status = inspect_status(data_dir, home, inherited.as_deref());
+    (status, inherited)
 }
 
-/// Inspect shim status using a clean probe of the user's real interactive shell `PATH`.
+/// Inspect shim status in the current process without launching subprocesses.
 pub fn inspect_status_live(data_dir: &Path, home: &Path) -> ShimSystemStatus {
     inspect_status_live_with_path(data_dir, home).0
 }

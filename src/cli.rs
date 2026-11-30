@@ -427,7 +427,7 @@ async fn execute(cli: Cli) -> Result<u8> {
                     );
                 }
                 let live = crate::shim::inspect_status_live(&data_dir, &home);
-                println!("Shell PATH status: {:?}", live.master);
+                println!("Current process PATH status: {:?}", live.master);
                 if let Some(diag) = &live.path_diagnostic {
                     println!("Diagnostic: {diag}");
                 } else {

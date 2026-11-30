@@ -6,10 +6,10 @@ use std::{
 use trogdor::shim::{
     ActiveDefaults, DrainState, DrainStep, MasterShimState, PathResolutionState, PendingDrain,
     ProviderActivity, RC_MARKER_END, RC_MARKER_START, SCHEMA_VERSION, SHIM_MAGIC_HEADER, ShimTool,
-    ToolDefault, build_shim_command_with_env, clear_default, defaults_path, extract_marked_path,
-    inspect_status, inspect_status_live, install_shims, move_rc_block_to_end,
-    probe_interactive_shell_path, read_defaults, repair_shim_path, resolve_real_binary,
-    set_default, shell_reload_snippet, shims_dir, uninstall_shims, validate_tool_default,
+    ToolDefault, build_shim_command_with_env, clear_default, defaults_path, inspect_status,
+    inspect_status_live, inspect_status_live_with_path, install_shims, move_rc_block_to_end,
+    read_defaults, repair_shim_path, resolve_real_binary, set_default, shell_reload_snippet,
+    shims_dir, uninstall_shims, validate_tool_default,
 };
 
 fn make_exec(path: &Path, body: &str) {
@@ -897,40 +897,6 @@ fn repair_shim_path_moves_block_to_end_enforces_front_precedence_and_skips_symli
 }
 
 #[test]
-fn extract_marked_path_handles_noisy_motd_and_rejects_malformed_values() {
-    let noisy = b"\x1b[32mWelcome!\x1b[0m\nstarship warning\n__TROGDOR_PATH_START__/Users/demo/.trogdor/shims:/opt/homebrew/bin:/usr/bin__TROGDOR_PATH_END__\ntrailing noise\n";
-    assert_eq!(
-        extract_marked_path(noisy),
-        Some(OsString::from(
-            "/Users/demo/.trogdor/shims:/opt/homebrew/bin:/usr/bin"
-        ))
-    );
-
-    // Multiple start markers (e.g., echoed command) picks the final valid delimited payload.
-    let dup = b"__TROGDOR_PATH_START__ignored__TROGDOR_PATH_START__/a:/b__TROGDOR_PATH_END__";
-    assert_eq!(extract_marked_path(dup), Some(OsString::from("/a:/b")));
-
-    // Reject empty, NUL, newline, missing end, or oversized payloads.
-    assert_eq!(
-        extract_marked_path(b"__TROGDOR_PATH_START____TROGDOR_PATH_END__"),
-        None
-    );
-    assert_eq!(
-        extract_marked_path(b"__TROGDOR_PATH_START__/a\0/b__TROGDOR_PATH_END__"),
-        None
-    );
-    assert_eq!(
-        extract_marked_path(b"__TROGDOR_PATH_START__/a\n/b__TROGDOR_PATH_END__"),
-        None
-    );
-    assert_eq!(extract_marked_path(b"__TROGDOR_PATH_START__/a:/b"), None);
-    let mut huge = Vec::from(&b"__TROGDOR_PATH_START__"[..]);
-    huge.extend(std::iter::repeat_n(b'a', 40_000));
-    huge.extend_from_slice(b"__TROGDOR_PATH_END__");
-    assert_eq!(extract_marked_path(&huge), None);
-}
-
-#[test]
 fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1036,9 +1002,7 @@ fn repair_shim_path_validates_all_rc_targets_before_mutating_any() {
 
 #[cfg(unix)]
 #[test]
-fn probe_interactive_shell_path_handles_background_grandchildren_and_timeouts_cleanly() {
-    use std::time::Instant;
-
+fn live_shim_inspection_uses_inherited_path_without_executing_profiles() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let home = root.join("home");
@@ -1047,49 +1011,31 @@ fn probe_interactive_shell_path_handles_background_grandchildren_and_timeouts_cl
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&data).unwrap();
     make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
-
-    // 1) Happy path with noisy MOTD + stdout-inheriting background job `(sleep 30) &`.
-    // Must extract PATH and reap the process group quickly without waiting 30s!
-    let block = move_rc_block_to_end("").unwrap();
-    let noisy_bg_rc = format!("echo 'MOTD banner'\n(sleep 30) &\n{block}");
-    for name in [".zshrc", ".bashrc", ".bash_profile"] {
-        fs::write(home.join(name), &noisy_bg_rc).unwrap();
+    let hostile = "printf ran > \"$HOME/shell-started\"\nsleep 30\nexport PATH=/untrusted\n";
+    let profiles = [
+        ".zshenv",
+        ".zshrc",
+        ".zprofile",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+    ];
+    for name in profiles {
+        fs::write(home.join(name), hostile).unwrap();
     }
     install_shims(&home, &fake_trogdor, None, &[]).unwrap();
-
-    let t0 = Instant::now();
-    let probed = probe_interactive_shell_path(&home)
-        .expect("probe should extract PATH despite noisy MOTD and background job");
+    let inherited = std::env::var_os("PATH");
+    let expected = inspect_status(&data, &home, inherited.as_deref());
+    let (live, path) = inspect_status_live_with_path(&data, &home);
+    assert_eq!(path, inherited);
+    assert_eq!(live.master, expected.master);
+    assert_eq!(live.path_diagnostic, expected.path_diagnostic);
+    assert_eq!(inspect_status_live(&data, &home).master, expected.master);
     assert!(
-        t0.elapsed().as_secs_f32() < 2.2,
-        "probe took {:?} — background grandchild likely blocked pipe EOF!",
-        t0.elapsed()
+        !home.join("shell-started").exists(),
+        "Inspection executed a shell profile"
     );
-    let probed_str = probed.to_string_lossy();
-    let expected_prefix = format!("{}:", shims_dir(&home).display());
-    assert!(
-        probed_str.starts_with(&expected_prefix)
-            || probed_str == shims_dir(&home).to_string_lossy(),
-        "expected probed PATH to start with {expected_prefix}, got {probed_str}"
-    );
-    let live = inspect_status_live(&data, &home);
-    assert_eq!(live.master, MasterShimState::Active);
-
-    // 2) Hostile hanging RC (`sleep 30` foreground) must return None within the ~2.5s deadline.
-    let hang_home = root.join("hang-home");
-    fs::create_dir_all(&hang_home).unwrap();
-    for name in [".zshrc", ".bashrc", ".bash_profile"] {
-        fs::write(hang_home.join(name), "sleep 30\n").unwrap();
+    for name in profiles {
+        assert_eq!(fs::read_to_string(home.join(name)).unwrap(), hostile);
     }
-    let t1 = Instant::now();
-    let timed_out = probe_interactive_shell_path(&hang_home);
-    assert!(
-        timed_out.is_none(),
-        "hanging RC should time out to None, got {timed_out:?}"
-    );
-    assert!(
-        t1.elapsed().as_secs_f32() < 4.5,
-        "hanging RC exceeded bounded timeout: {:?}",
-        t1.elapsed()
-    );
 }

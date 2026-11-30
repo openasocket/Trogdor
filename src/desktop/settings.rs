@@ -414,8 +414,8 @@ impl App {
         let status = self.shim_status.as_ref();
         let master = status.map_or(MasterShimState::NotInstalled, |s| s.master.clone());
         let (master_label, master_color) = match master {
-            MasterShimState::Active => ("Active", c.positive),
-            MasterShimState::NeedsPath => ("Needs PATH", c.warning),
+            MasterShimState::Active => ("App PATH active", c.positive),
+            MasterShimState::NeedsPath => ("Check PATH", c.warning),
             MasterShimState::NotInstalled => ("Not installed", c.muted),
         };
         let path_snippet = status

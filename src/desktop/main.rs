@@ -518,7 +518,7 @@ struct App {
     dismissed_limit_alerts: std::collections::BTreeSet<String>,
     advanced_runner: bool,
     shim_status: Option<trogdor::shim::ShimSystemStatus>,
-    shim_probed_path: Option<std::ffi::OsString>,
+    shim_inherited_path: Option<std::ffi::OsString>,
     shim_generation: u64,
     shim_loading: bool,
     shim_busy: bool,
@@ -1128,7 +1128,7 @@ impl App {
             dismissed_limit_alerts: Default::default(),
             advanced_runner: false,
             shim_status: None,
-            shim_probed_path: None,
+            shim_inherited_path: None,
             shim_generation: 0,
             shim_loading: false,
             shim_busy: false,
@@ -2638,7 +2638,7 @@ impl App {
                     let has_defaults = !status.defaults.tools.is_empty();
                     self.shim_status = Some(status);
                     if probed_path.is_some() {
-                        self.shim_probed_path = probed_path;
+                        self.shim_inherited_path = probed_path;
                     }
                     if has_defaults
                         && !had_defaults
@@ -2687,9 +2687,6 @@ impl App {
                             let reload = status.reload_snippet.clone();
                             let msg = if !report.rc_skipped_symlinks.is_empty() {
                                 "Shims installed in ~/.trogdor/shims. Skipped symlinked shell profile — copy the PATH snippet manually."
-                                    .to_string()
-                            } else if status.master == trogdor::shim::MasterShimState::NeedsPath {
-                                "Shims installed, but another PATH entry comes first. Click Fix PATH to move shims to the end of your shell profile."
                                     .to_string()
                             } else if !report.rc_updated.is_empty() {
                                 format!(
@@ -2749,21 +2746,13 @@ impl App {
                             {
                                 "Skipped symlinked shell profile — copy the PATH snippet into your dotfiles manually."
                                     .to_string()
-                            } else if status.master == trogdor::shim::MasterShimState::Active {
-                                if !report.rc_skipped_symlinks.is_empty() {
-                                    format!(
-                                        "Fixed shell PATH on your primary profile (skipped symlinked profile). Run '{reload}' in existing tabs or open a new tab."
-                                    )
-                                } else {
-                                    format!(
-                                        "Fixed shell PATH (~/.trogdor/shims is now first). Run '{reload}' in existing tabs or open a new tab."
-                                    )
-                                }
-                            } else if let Some(diag) = &status.path_diagnostic {
-                                format!("Updated shell profile, but PATH still needs attention: {diag}")
+                            } else if !report.rc_skipped_symlinks.is_empty() {
+                                format!(
+                                    "Updated shell profile; skipped symlinked profile. Run '{reload}', then 'trogdor shims status' in your terminal."
+                                )
                             } else {
                                 format!(
-                                    "Updated shell profile. Run '{reload}' or open a new tab and click Refresh to verify."
+                                    "Updated shell profile. Open a new terminal or run '{reload}', then 'trogdor shims status' to verify."
                                 )
                             };
                             Ok::<_, anyhow::Error>((msg, status, probed))
@@ -2788,7 +2777,7 @@ impl App {
                 self.shim_generation = self.shim_generation.wrapping_add(1);
                 self.shim_error = None;
                 let data_dir = self.store.root.clone();
-                let cached_path = self.shim_probed_path.clone();
+                let cached_path = self.shim_inherited_path.clone();
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
@@ -2914,7 +2903,7 @@ impl App {
                 self.shim_generation = self.shim_generation.wrapping_add(1);
                 self.shim_error = None;
                 let data_dir = self.store.root.clone();
-                let cached_path = self.shim_probed_path.clone();
+                let cached_path = self.shim_inherited_path.clone();
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
@@ -2989,7 +2978,7 @@ impl App {
                         let has_defaults = !status.defaults.tools.is_empty();
                         self.shim_status = Some(status);
                         if probed.is_some() {
-                            self.shim_probed_path = probed;
+                            self.shim_inherited_path = probed;
                         }
                         self.shim_error = None;
                         self.notice = Some(msg);
@@ -3016,7 +3005,7 @@ impl App {
                         let has_defaults = !status.defaults.tools.is_empty();
                         self.shim_status = Some(status);
                         if probed.is_some() {
-                            self.shim_probed_path = probed;
+                            self.shim_inherited_path = probed;
                         }
                         self.shim_error = None;
                         self.notice = Some(msg);
@@ -4429,7 +4418,7 @@ impl App {
         self.shim_generation = self.shim_generation.wrapping_add(1);
         self.shim_error = None;
         let data_dir = self.store.root.clone();
-        let cached_path = self.shim_probed_path.clone();
+        let cached_path = self.shim_inherited_path.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
