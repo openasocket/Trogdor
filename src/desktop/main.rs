@@ -101,12 +101,19 @@ struct Args {
     capture_shim_needs_path: bool,
     #[arg(long, requires = "capture", hide = true)]
     capture_shim_active: bool,
+    #[arg(long, value_enum, requires = "capture", hide = true)]
+    capture_limit_banner: Option<CaptureLimitBanner>,
     #[arg(long, value_enum)]
     theme: Option<DesktopTheme>,
     #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(980..=3840))]
     capture_width: u16,
     #[arg(long, requires = "capture", default_value_t = 720, value_parser = clap::value_parser!(u16).range(640..=2160))]
     capture_height: u16,
+}
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CaptureLimitBanner {
+    NeedsRefresh,
+    NoOther,
 }
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum CaptureCrewStatus {
@@ -2396,9 +2403,22 @@ impl App {
                     return Task::none();
                 }
                 if let Some((status, probed_path)) = payload {
+                    let had_defaults = self
+                        .shim_status
+                        .as_ref()
+                        .is_some_and(|prev| prev.defaults.tools == status.defaults.tools);
+                    let has_defaults = !status.defaults.tools.is_empty();
                     self.shim_status = Some(status);
                     if probed_path.is_some() {
                         self.shim_probed_path = probed_path;
+                    }
+                    if has_defaults
+                        && !had_defaults
+                        && self.routing_target.is_none()
+                        && !self.args.demo
+                        && self.args.capture.is_none()
+                    {
+                        return self.load_quotas(false);
                     }
                 }
             }
@@ -2697,12 +2717,25 @@ impl App {
                 self.shim_busy = false;
                 match result {
                     Ok((msg, status, probed)) => {
+                        let defaults_changed = self
+                            .shim_status
+                            .as_ref()
+                            .is_none_or(|prev| prev.defaults.tools != status.defaults.tools);
+                        let has_defaults = !status.defaults.tools.is_empty();
                         self.shim_status = Some(status);
                         if probed.is_some() {
                             self.shim_probed_path = probed;
                         }
                         self.shim_error = None;
                         self.notice = Some(msg);
+                        if defaults_changed
+                            && has_defaults
+                            && self.routing_target.is_none()
+                            && !self.args.demo
+                            && self.args.capture.is_none()
+                        {
+                            return self.load_quotas(false);
+                        }
                     }
                     Err(e) => {
                         self.shim_error = Some(e.clone());
@@ -2715,12 +2748,20 @@ impl App {
                 self.pending_drains.remove(&tool);
                 match result {
                     Ok((msg, status, probed)) => {
+                        let has_defaults = !status.defaults.tools.is_empty();
                         self.shim_status = Some(status);
                         if probed.is_some() {
                             self.shim_probed_path = probed;
                         }
                         self.shim_error = None;
                         self.notice = Some(msg);
+                        if has_defaults
+                            && self.routing_target.is_none()
+                            && !self.args.demo
+                            && self.args.capture.is_none()
+                        {
+                            return self.load_quotas(false);
+                        }
                     }
                     Err(e) => {
                         self.shim_error = Some(e.clone());
