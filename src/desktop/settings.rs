@@ -313,31 +313,61 @@ impl App {
             .map(|s| s.path_snippet.clone())
             .unwrap_or_else(trogdor::shim::path_export_snippet);
         let can_mutate = !self.shim_busy && !self.args.demo;
+        let can_refresh = !self.shim_busy && !self.shim_loading && !self.args.demo;
+        let refresh_label = if self.shim_loading {
+            "Checking…"
+        } else {
+            "Refresh"
+        };
 
-        let action_row: Element<'_, Message> = if master == MasterShimState::NotInstalled {
-            row![
+        let action_row: Element<'_, Message> = match master {
+            MasterShimState::NotInstalled => row![
                 button(
                     text(if self.shim_busy {
                         "Installing…"
                     } else {
                         "Install shims"
                     })
-                    .size(13)
+                    .size(12)
                     .font(appearance::font_semibold())
                 )
-                .padding([9, 14])
+                .padding([8, 14])
                 .style(primary)
                 .on_press_maybe(can_mutate.then_some(Message::ShimInstall)),
-                button(text("Refresh").size(12))
-                    .padding([9, 12])
+                button(text(refresh_label).size(12))
+                    .padding([8, 12])
                     .style(secondary)
-                    .on_press_maybe((!self.shim_busy).then_some(Message::RefreshShimStatus)),
+                    .on_press_maybe(can_refresh.then_some(Message::RefreshShimStatus)),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
-            .into()
-        } else {
-            row![
+            .into(),
+            MasterShimState::NeedsPath => row![
+                button(
+                    text(if self.shim_busy {
+                        "Fixing PATH…"
+                    } else {
+                        "Fix PATH"
+                    })
+                    .size(12)
+                    .font(appearance::font_semibold())
+                )
+                .padding([8, 14])
+                .style(primary)
+                .on_press_maybe(can_mutate.then_some(Message::ShimFixPath)),
+                button(text("Uninstall").size(12))
+                    .padding([8, 12])
+                    .style(secondary)
+                    .on_press_maybe(can_mutate.then_some(Message::ShimUninstall)),
+                button(text(refresh_label).size(12))
+                    .padding([8, 10])
+                    .style(secondary)
+                    .on_press_maybe(can_refresh.then_some(Message::RefreshShimStatus)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            MasterShimState::Active => row![
                 button(
                     text(if self.shim_busy {
                         "Updating…"
@@ -354,14 +384,14 @@ impl App {
                     .padding([8, 12])
                     .style(secondary)
                     .on_press_maybe(can_mutate.then_some(Message::ShimUninstall)),
-                button(text("Refresh").size(12))
+                button(text(refresh_label).size(12))
                     .padding([8, 10])
                     .style(secondary)
-                    .on_press_maybe((!self.shim_busy).then_some(Message::RefreshShimStatus)),
+                    .on_press_maybe(can_refresh.then_some(Message::RefreshShimStatus)),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
-            .into()
+            .into(),
         };
 
         let mut left = column![
@@ -382,7 +412,56 @@ impl App {
             .color(c.muted),
             action_row,
         ]
-        .spacing(10);
+        .spacing(8);
+
+        if self.args.demo {
+            left = left.push(
+                text("Demo mode — shim installs and PATH edits are disabled.")
+                    .size(11)
+                    .color(c.muted),
+            );
+        }
+
+        if master == MasterShimState::NeedsPath
+            && let Some(diag) = status.and_then(|s| s.path_diagnostic.as_deref())
+        {
+            let warn_bg = appearance::drain_strip_bg(c);
+            let compact_diag = appearance::compact(diag, 170);
+            let callout = container(text(compact_diag).size(11).color(c.ink))
+                .width(Fill)
+                .padding([7, 10])
+                .style(move |_| container::Style {
+                    background: Some(warn_bg.into()),
+                    border: Border {
+                        width: 1.0,
+                        color: c.warning,
+                        radius: 8.into(),
+                    },
+                    ..Default::default()
+                });
+            let diag_el: Element<'_, Message> = if diag.chars().count() > 170 {
+                iced::widget::tooltip(
+                    callout,
+                    container(text(diag).size(11).color(c.ink))
+                        .max_width(420)
+                        .padding([6, 10])
+                        .style(move |_| container::Style {
+                            background: Some(c.surface.into()),
+                            border: Border {
+                                width: 1.0,
+                                color: c.line,
+                                radius: 6.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    iced::widget::tooltip::Position::Bottom,
+                )
+                .into()
+            } else {
+                callout.into()
+            };
+            left = left.push(diag_el);
+        }
 
         if let Some(err) = self
             .shim_error
@@ -397,8 +476,8 @@ impl App {
         }
 
         let path_kicker = match master {
-            MasterShimState::Active => "Shell PATH (active in this environment)",
-            MasterShimState::NeedsPath => "Add to ~/.zshrc and open a new shell",
+            MasterShimState::Active => "Shell PATH (active for new terminals)",
+            MasterShimState::NeedsPath => "PATH line written by Fix PATH",
             MasterShimState::NotInstalled => "PATH line added by Install shims",
         };
         left = left
@@ -434,10 +513,18 @@ impl App {
                     row![
                         appearance::kicker("Bypass for one command", c),
                         Space::new().width(Fill),
-                        button(text("Copy").size(11).font(appearance::font_semibold()))
-                            .padding([3, 8])
-                            .style(secondary)
-                            .on_press(Message::ShimCopyBypassSnippet),
+                        button(
+                            text(if self.shim_bypass_copied {
+                                "Copied ✓"
+                            } else {
+                                "Copy"
+                            })
+                            .size(11)
+                            .font(appearance::font_semibold())
+                        )
+                        .padding([3, 8])
+                        .style(secondary)
+                        .on_press(Message::ShimCopyBypassSnippet),
                     ]
                     .align_y(Alignment::Center),
                     text("TROGDOR_BYPASS_SHIM=1 agy")
@@ -557,6 +644,36 @@ impl App {
                     .into()
             };
 
+            let path_pill: Element<'_, Message> = match tool_status.map(|t| &t.path_state) {
+                Some(PathResolutionState::Shadowed(blocker)) => {
+                    let tip = if status.is_some_and(|s| *blocker == s.shims_dir) {
+                        "~/.trogdor/shims is not on your shell PATH".to_string()
+                    } else {
+                        format!(
+                            "Shadowed by {}",
+                            appearance::compact(&blocker.display().to_string(), 52)
+                        )
+                    };
+                    iced::widget::tooltip(
+                        appearance::status_pill(path_label, path_color, c),
+                        container(text(tip).size(11).color(c.ink))
+                            .padding([4, 8])
+                            .style(move |_| container::Style {
+                                background: Some(c.surface.into()),
+                                border: Border {
+                                    width: 1.0,
+                                    color: c.line,
+                                    radius: 6.into(),
+                                },
+                                ..Default::default()
+                            }),
+                        iced::widget::tooltip::Position::Top,
+                    )
+                    .into()
+                }
+                _ => appearance::status_pill(path_label, path_color, c),
+            };
+
             let tool_row = appearance::sub_card(
                 row![
                     row![
@@ -570,9 +687,7 @@ impl App {
                     .align_y(Alignment::Center)
                     .width(72),
                     default_cell,
-                    container(appearance::status_pill(path_label, path_color, c))
-                        .width(114)
-                        .align_x(Alignment::Center),
+                    container(path_pill).width(114).align_x(Alignment::Center),
                     action_cell,
                 ]
                 .spacing(8)

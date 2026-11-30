@@ -696,7 +696,9 @@ pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             radius: 7.into(),
             width: 1.0,
-            color: if matches!(status, button::Status::Hovered) {
+            color: if disabled {
+                c.border_subtle
+            } else if matches!(status, button::Status::Hovered) {
                 c.accent
             } else {
                 c.line

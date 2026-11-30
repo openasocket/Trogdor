@@ -97,6 +97,8 @@ struct Args {
     capture_handoff_dest: Option<String>,
     #[arg(long, requires = "capture", hide = true)]
     capture_reset_credits: bool,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_shim_needs_path: bool,
     #[arg(long, value_enum)]
     theme: Option<DesktopTheme>,
     #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(980..=3840))]
@@ -289,8 +291,12 @@ enum Message {
     DismissLimitBanner(String),
     ToggleAdvancedRunner(bool),
     RefreshShimStatus,
-    ShimStatusLoaded(Option<trogdor::shim::ShimSystemStatus>),
+    ShimStatusLoaded(
+        u64,
+        Option<(trogdor::shim::ShimSystemStatus, Option<std::ffi::OsString>)>,
+    ),
     ShimInstall,
+    ShimFixPath,
     ShimUninstall,
     ShimCopyPathSnippet,
     ShimCopyBypassSnippet,
@@ -300,10 +306,26 @@ enum Message {
     ShimFlipNow(trogdor::shim::ShimTool),
     ShimCancelDrain(trogdor::shim::ShimTool),
     ShimClearDefault(trogdor::shim::ShimTool),
-    ShimActionDone(Result<(String, trogdor::shim::ShimSystemStatus), String>),
+    ShimActionDone(
+        Result<
+            (
+                String,
+                trogdor::shim::ShimSystemStatus,
+                Option<std::ffi::OsString>,
+            ),
+            String,
+        >,
+    ),
     ShimDrainCommitted(
         trogdor::shim::ShimTool,
-        Result<(String, trogdor::shim::ShimSystemStatus), String>,
+        Result<
+            (
+                String,
+                trogdor::shim::ShimSystemStatus,
+                Option<std::ffi::OsString>,
+            ),
+            String,
+        >,
     ),
     OpenShimSettings,
     ToggleHandoffSetDefault(bool),
@@ -450,9 +472,13 @@ struct App {
     dismissed_limit_alerts: std::collections::BTreeSet<String>,
     advanced_runner: bool,
     shim_status: Option<trogdor::shim::ShimSystemStatus>,
+    shim_probed_path: Option<std::ffi::OsString>,
+    shim_generation: u64,
+    shim_loading: bool,
     shim_busy: bool,
     shim_error: Option<String>,
     shim_path_copied: bool,
+    shim_bypass_copied: bool,
     pending_drains:
         std::collections::BTreeMap<trogdor::shim::ShimTool, trogdor::shim::PendingDrain>,
     shim_confirm_account: Option<String>,
@@ -944,9 +970,13 @@ impl App {
             dismissed_limit_alerts: Default::default(),
             advanced_runner: false,
             shim_status: None,
+            shim_probed_path: None,
+            shim_generation: 0,
+            shim_loading: false,
             shim_busy: false,
             shim_error: None,
             shim_path_copied: false,
+            shim_bypass_copied: false,
             pending_drains: Default::default(),
             shim_confirm_account: None,
             handoff_set_system_default: false,
@@ -1021,7 +1051,9 @@ impl App {
             Task::none()
         };
         let shim_load = if app.args.capture.is_some() {
-            if let Some(home) = app.shim_home() {
+            if app.args.capture_shim_needs_path {
+                app.shim_status = Some(Self::capture_shim_needs_path_fixture());
+            } else if let Some(home) = app.shim_home() {
                 app.shim_status = Some(trogdor::shim::inspect_status(
                     &app.store.root,
                     &home,
@@ -1134,7 +1166,7 @@ impl App {
                     | Message::HandoffPreviewReady(_, _, _, _)
                     | Message::HandoffLaunched(_, _, _)
                     | Message::HandoffCopyReady(_, _)
-                    | Message::ShimStatusLoaded(_)
+                    | Message::ShimStatusLoaded(_, _)
                     | Message::ShimActionDone(_)
                     | Message::ShimDrainCommitted(_, _)
                     | Message::OllamaDiscovered(_)
@@ -2333,13 +2365,22 @@ impl App {
                 self.advanced_runner = show;
             }
             Message::RefreshShimStatus => {
-                if !self.shim_busy {
+                if !self.shim_busy && !self.shim_loading && !self.args.demo {
                     return self.load_shim_status();
                 }
             }
-            Message::ShimStatusLoaded(status) => {
-                if let Some(status) = status {
+            Message::ShimStatusLoaded(epoch, payload) => {
+                if epoch == self.shim_generation {
+                    self.shim_loading = false;
+                }
+                if epoch != self.shim_generation || self.shim_busy {
+                    return Task::none();
+                }
+                if let Some((status, probed_path)) = payload {
                     self.shim_status = Some(status);
+                    if probed_path.is_some() {
+                        self.shim_probed_path = probed_path;
+                    }
                 }
             }
             Message::ShimInstall => {
@@ -2351,6 +2392,8 @@ impl App {
                     return Task::none();
                 };
                 self.shim_busy = true;
+                self.shim_loading = false;
+                self.shim_generation = self.shim_generation.wrapping_add(1);
                 self.shim_error = None;
                 let data_dir = self.store.root.clone();
                 let custom_data_dir = profiles::default_data_dir()
@@ -2372,25 +2415,87 @@ impl App {
                                 custom_data_dir.as_deref(),
                                 &rc_targets,
                             )?;
-                            let status = trogdor::shim::inspect_status(
-                                &data_dir,
-                                &home,
-                                std::env::var_os("PATH").as_deref(),
-                            );
+                            let (status, probed) =
+                                trogdor::shim::inspect_status_live_with_path(&data_dir, &home);
                             let msg = if !report.rc_skipped_symlinks.is_empty() {
                                 "Shims installed in ~/.trogdor/shims. Skipped symlinked shell profile — copy the PATH snippet manually."
+                                    .to_string()
+                            } else if status.master == trogdor::shim::MasterShimState::NeedsPath {
+                                "Shims installed, but another PATH entry comes first. Click Fix PATH to move shims to the end of your shell profile."
                                     .to_string()
                             } else if !report.rc_updated.is_empty() {
                                 "Shims installed and PATH added to your shell profile. Open a new terminal tab to activate."
                                     .to_string()
                             } else {
-                                "Shims installed in ~/.trogdor/shims (shell PATH already configured)."
+                                "Shims installed in ~/.trogdor/shims (shell PATH active for new terminals)."
                                     .to_string()
                             };
-                            Ok::<_, anyhow::Error>((msg, status))
+                            Ok::<_, anyhow::Error>((msg, status, probed))
                         })
                         .await
                         .map_err(|_| "Shim installer stopped.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::ShimActionDone,
+                );
+            }
+            Message::ShimFixPath => {
+                if self.shim_busy || self.args.demo {
+                    return Task::none();
+                }
+                let Some(home) = self.shim_home() else {
+                    self.shim_error = Some("Could not locate your home directory.".into());
+                    return Task::none();
+                };
+                self.shim_busy = true;
+                self.shim_loading = false;
+                self.shim_generation = self.shim_generation.wrapping_add(1);
+                self.shim_error = None;
+                let data_dir = self.store.root.clone();
+                let custom_data_dir = profiles::default_data_dir()
+                    .ok()
+                    .is_none_or(|d| d != data_dir)
+                    .then(|| data_dir.clone());
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let Some(cli_bin) = Self::resolve_trogdor_cli_bin() else {
+                                anyhow::bail!(
+                                    "Could not locate the `trogdor` CLI binary. Install Trogdor.app or put `trogdor` on PATH."
+                                );
+                            };
+                            let rc_targets = trogdor::shim::default_rc_targets(&home);
+                            let report = trogdor::shim::repair_shim_path(
+                                &home,
+                                &cli_bin,
+                                custom_data_dir.as_deref(),
+                                &rc_targets,
+                            )?;
+                            let (status, probed) =
+                                trogdor::shim::inspect_status_live_with_path(&data_dir, &home);
+                            let msg = if !report.rc_skipped_symlinks.is_empty()
+                                && report.rc_updated.is_empty()
+                            {
+                                "Skipped symlinked shell profile — copy the PATH snippet into your dotfiles manually."
+                                    .to_string()
+                            } else if status.master == trogdor::shim::MasterShimState::Active {
+                                if !report.rc_skipped_symlinks.is_empty() {
+                                    "Fixed shell PATH on your primary profile (skipped symlinked profile). Open a new terminal tab to activate."
+                                        .to_string()
+                                } else {
+                                    "Fixed shell PATH (~/.trogdor/shims is now first). Open a new terminal tab to activate."
+                                        .to_string()
+                                }
+                            } else if let Some(diag) = &status.path_diagnostic {
+                                format!("Updated shell profile, but PATH still needs attention: {diag}")
+                            } else {
+                                "Updated shell profile. Open a new terminal tab and click Refresh to verify."
+                                    .to_string()
+                            };
+                            Ok::<_, anyhow::Error>((msg, status, probed))
+                        })
+                        .await
+                        .map_err(|_| "PATH repair stopped.".to_string())?
                         .map_err(|e| e.to_string())
                     },
                     Message::ShimActionDone,
@@ -2405,21 +2510,26 @@ impl App {
                     return Task::none();
                 };
                 self.shim_busy = true;
+                self.shim_loading = false;
+                self.shim_generation = self.shim_generation.wrapping_add(1);
                 self.shim_error = None;
                 let data_dir = self.store.root.clone();
+                let cached_path = self.shim_probed_path.clone();
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
                             let rc_targets = trogdor::shim::default_rc_targets(&home);
                             let _ = trogdor::shim::uninstall_shims(&home, &rc_targets)?;
+                            let fallback = std::env::var_os("PATH");
                             let status = trogdor::shim::inspect_status(
                                 &data_dir,
                                 &home,
-                                std::env::var_os("PATH").as_deref(),
+                                cached_path.as_deref().or(fallback.as_deref()),
                             );
                             Ok::<_, anyhow::Error>((
                                 "Trogdor shims removed. Native CLIs now run directly.".to_string(),
                                 status,
+                                None,
                             ))
                         })
                         .await
@@ -2440,6 +2550,7 @@ impl App {
                 return iced::clipboard::write(snippet);
             }
             Message::ShimCopyBypassSnippet => {
+                self.shim_bypass_copied = true;
                 self.notice = Some("Copied one-command shim bypass to clipboard.".into());
                 return iced::clipboard::write("TROGDOR_BYPASS_SHIM=1 agy".to_string());
             }
@@ -2513,16 +2624,20 @@ impl App {
                 self.pending_drains.remove(&tool);
                 self.shim_confirm_account = None;
                 self.shim_busy = true;
+                self.shim_loading = false;
+                self.shim_generation = self.shim_generation.wrapping_add(1);
                 self.shim_error = None;
                 let data_dir = self.store.root.clone();
+                let cached_path = self.shim_probed_path.clone();
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
                             trogdor::shim::clear_default(&data_dir, Some(tool), now_ms())?;
+                            let fallback = std::env::var_os("PATH");
                             let status = trogdor::shim::inspect_status(
                                 &data_dir,
                                 &home,
-                                std::env::var_os("PATH").as_deref(),
+                                cached_path.as_deref().or(fallback.as_deref()),
                             );
                             Ok::<_, anyhow::Error>((
                                 format!(
@@ -2530,6 +2645,7 @@ impl App {
                                     tool.binary_name()
                                 ),
                                 status,
+                                None,
                             ))
                         })
                         .await
@@ -2542,8 +2658,11 @@ impl App {
             Message::ShimActionDone(result) => {
                 self.shim_busy = false;
                 match result {
-                    Ok((msg, status)) => {
+                    Ok((msg, status, probed)) => {
                         self.shim_status = Some(status);
+                        if probed.is_some() {
+                            self.shim_probed_path = probed;
+                        }
                         self.shim_error = None;
                         self.notice = Some(msg);
                     }
@@ -2557,8 +2676,11 @@ impl App {
                 self.shim_busy = false;
                 self.pending_drains.remove(&tool);
                 match result {
-                    Ok((msg, status)) => {
+                    Ok((msg, status, probed)) => {
                         self.shim_status = Some(status);
+                        if probed.is_some() {
+                            self.shim_probed_path = probed;
+                        }
                         self.shim_error = None;
                         self.notice = Some(msg);
                     }
@@ -3598,24 +3720,113 @@ impl App {
         }
     }
 
-    fn load_shim_status(&self) -> Task<Message> {
+    fn capture_shim_needs_path_fixture() -> trogdor::shim::ShimSystemStatus {
+        use std::collections::BTreeMap;
+        use trogdor::shim::{
+            ActiveDefaults, MasterShimState, PathResolutionState, SCHEMA_VERSION, ShimSystemStatus,
+            ShimTool, ToolDefault, ToolShimStatus,
+        };
+        let mut defaults_map = BTreeMap::new();
+        let agy_def = ToolDefault {
+            account_key: "crew:antigravity:work".into(),
+            label: "Antigravity · work".into(),
+            env_home: PathBuf::from("/Users/demo/.crew-homes/antigravity-work"),
+            config_root: PathBuf::from(
+                "/Users/demo/.crew-homes/antigravity-work/.gemini/antigravity-cli",
+            ),
+            set_at_ms: 1_760_000_000_000,
+        };
+        let codex_def = ToolDefault {
+            account_key: "private:codex:personal".into(),
+            label: "Codex · personal".into(),
+            env_home: PathBuf::from("/Users/demo/.codex-personal"),
+            config_root: PathBuf::from("/Users/demo/.codex-personal"),
+            set_at_ms: 1_760_000_000_000,
+        };
+        defaults_map.insert("antigravity".into(), agy_def.clone());
+        defaults_map.insert("codex".into(), codex_def.clone());
+        let tools = vec![
+            ToolShimStatus {
+                tool: ShimTool::Antigravity,
+                shim_installed: true,
+                path_state: PathResolutionState::Shadowed(PathBuf::from("/opt/homebrew/bin/agy")),
+                real_binary: Some(PathBuf::from("/opt/homebrew/bin/agy")),
+                default: Some(agy_def),
+            },
+            ToolShimStatus {
+                tool: ShimTool::Claude,
+                shim_installed: true,
+                path_state: PathResolutionState::Shadowed(PathBuf::from(
+                    "/opt/homebrew/bin/claude",
+                )),
+                real_binary: Some(PathBuf::from("/opt/homebrew/bin/claude")),
+                default: None,
+            },
+            ToolShimStatus {
+                tool: ShimTool::Codex,
+                shim_installed: true,
+                path_state: PathResolutionState::Shadowed(PathBuf::from("/opt/homebrew/bin/codex")),
+                real_binary: Some(PathBuf::from("/opt/homebrew/bin/codex")),
+                default: Some(codex_def),
+            },
+            ToolShimStatus {
+                tool: ShimTool::Grok,
+                shim_installed: true,
+                path_state: PathResolutionState::Shadowed(PathBuf::from(
+                    "/Users/demo/.trogdor/shims",
+                )),
+                real_binary: None,
+                default: None,
+            },
+            ToolShimStatus {
+                tool: ShimTool::Gemini,
+                shim_installed: true,
+                path_state: PathResolutionState::Shadowed(PathBuf::from(
+                    "/opt/homebrew/bin/gemini",
+                )),
+                real_binary: Some(PathBuf::from("/opt/homebrew/bin/gemini")),
+                default: None,
+            },
+        ];
+        ShimSystemStatus {
+            master: MasterShimState::NeedsPath,
+            shims_dir: PathBuf::from("/Users/demo/.trogdor/shims"),
+            path_snippet: trogdor::shim::path_export_snippet(),
+            defaults: ActiveDefaults {
+                version: SCHEMA_VERSION,
+                updated_at_ms: 1_760_000_000_000,
+                tools: defaults_map,
+            },
+            defaults_error: None,
+            path_diagnostic: Some(
+                "agy resolves to /opt/homebrew/bin/agy ahead of ~/.trogdor/shims. Use Fix PATH (or 'trogdor shims fix-path') to move shims to the end of your shell profile."
+                    .into(),
+            ),
+            tools,
+        }
+    }
+
+    fn load_shim_status(&mut self) -> Task<Message> {
+        if self.args.demo || self.shim_busy || self.shim_loading {
+            return Task::none();
+        }
         let Some(home) = self.shim_home() else {
             return Task::none();
         };
+        self.shim_loading = true;
+        self.shim_generation = self.shim_generation.wrapping_add(1);
+        let epoch = self.shim_generation;
         let data_dir = self.store.root.clone();
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                    trogdor::shim::inspect_status(
-                        &data_dir,
-                        &home,
-                        std::env::var_os("PATH").as_deref(),
-                    )
+                let loaded = tokio::task::spawn_blocking(move || {
+                    trogdor::shim::inspect_status_live_with_path(&data_dir, &home)
                 })
                 .await
-                .ok()
+                .ok();
+                (epoch, loaded)
             },
-            Message::ShimStatusLoaded,
+            |(epoch, loaded)| Message::ShimStatusLoaded(epoch, loaded),
         )
     }
 
@@ -3747,8 +3958,11 @@ impl App {
         let is_drain = expected_tool_set_at_ms.is_some();
         let label = entry.label.clone();
         self.shim_busy = true;
+        self.shim_loading = false;
+        self.shim_generation = self.shim_generation.wrapping_add(1);
         self.shim_error = None;
         let data_dir = self.store.root.clone();
+        let cached_path = self.shim_probed_path.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -3760,15 +3974,26 @@ impl App {
                         expected_tool_set_at_ms,
                         now_ms(),
                     )?;
-                    let status = trogdor::shim::inspect_status(
-                        &data_dir,
-                        &home,
-                        std::env::var_os("PATH").as_deref(),
-                    );
-                    let suffix = if status.master == trogdor::shim::MasterShimState::Active {
-                        ""
+                    let (status, probed) = if let Some(cached) = cached_path {
+                        (
+                            trogdor::shim::inspect_status(
+                                &data_dir,
+                                &home,
+                                Some(cached.as_os_str()),
+                            ),
+                            None,
+                        )
                     } else {
-                        " Install shims in Settings → System shims to activate on PATH."
+                        trogdor::shim::inspect_status_live_with_path(&data_dir, &home)
+                    };
+                    let suffix = match status.master {
+                        trogdor::shim::MasterShimState::Active => "",
+                        trogdor::shim::MasterShimState::NeedsPath => {
+                            " Click Fix PATH in Settings → System shims so new terminals use it."
+                        }
+                        trogdor::shim::MasterShimState::NotInstalled => {
+                            " Install shims in Settings → System shims to activate on PATH."
+                        }
                     };
                     let msg = if is_drain {
                         format!(
@@ -3783,7 +4008,7 @@ impl App {
                             appearance::compact(&label, 32)
                         )
                     };
-                    Ok::<_, anyhow::Error>((msg, status))
+                    Ok::<_, anyhow::Error>((msg, status, probed))
                 })
                 .await
                 .map_err(|_| "System default update stopped.".to_string())?
@@ -4919,6 +5144,33 @@ mod ux_tests {
             app.notice
                 .as_deref()
                 .is_some_and(|n| n.contains("cancelled"))
+        );
+
+        // 4. Stale ShimStatusLoaded from an older generation must NOT clobber newer ShimActionDone state.
+        let mut active_status = App::capture_shim_needs_path_fixture();
+        active_status.master = trogdor::shim::MasterShimState::Active;
+        active_status.path_diagnostic = None;
+        let stale_needs_path = App::capture_shim_needs_path_fixture();
+
+        app.shim_generation = 5;
+        app.shim_busy = true;
+        let _ = app.update(Message::ShimActionDone(Ok((
+            "Fixed shell PATH".into(),
+            active_status,
+            Some(std::ffi::OsString::from(
+                "/Users/demo/.trogdor/shims:/usr/bin",
+            )),
+        ))));
+        assert!(!app.shim_busy);
+        assert_eq!(
+            app.shim_status.as_ref().map(|s| s.master.clone()),
+            Some(trogdor::shim::MasterShimState::Active)
+        );
+        // Earlier generation 4 reply arrives late — must be dropped!
+        let _ = app.update(Message::ShimStatusLoaded(4, Some((stale_needs_path, None))));
+        assert_eq!(
+            app.shim_status.as_ref().map(|s| s.master.clone()),
+            Some(trogdor::shim::MasterShimState::Active)
         );
     }
 }

@@ -208,6 +208,8 @@ pub enum ShimsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Move the Trogdor shims PATH block to the end of your shell profile so shims take precedence.
+    FixPath,
     /// Set the system-wide default profile for a supported CLI tool.
     Use {
         tool: crate::shim::ShimTool,
@@ -340,12 +342,16 @@ async fn execute(cli: Cli) -> Result<u8> {
                             "master": format!("{:?}", status.master),
                             "shims_dir": status.shims_dir,
                             "path_snippet": status.path_snippet,
+                            "path_diagnostic": status.path_diagnostic,
                             "tools": rows,
                         }))?
                     );
                 } else {
                     println!("Shims directory: {}", status.shims_dir.display());
                     println!("Status: {:?}", status.master);
+                    if let Some(diag) = &status.path_diagnostic {
+                        println!("Diagnostic: {diag}");
+                    }
                     for t in &status.tools {
                         let def = t
                             .default
@@ -360,6 +366,34 @@ async fn execute(cli: Cli) -> Result<u8> {
                             t.path_state
                         );
                     }
+                }
+                return Ok(0);
+            }
+            ShimsAction::FixPath => {
+                check_not_demo(&data_dir)?;
+                let bin = service::cli_binary()?;
+                let rcs = crate::shim::default_rc_targets(&home);
+                let report =
+                    crate::shim::repair_shim_path(&home, &bin, cli.data_dir.as_deref(), &rcs)?;
+                for rc in &report.rc_updated {
+                    println!(
+                        "Updated shell profile (shims moved to end): {}",
+                        rc.display()
+                    );
+                }
+                for skipped in &report.rc_skipped_symlinks {
+                    println!(
+                        "Skipped symlinked shell profile {} — add manually:\n  {}",
+                        skipped.display(),
+                        report.path_snippet
+                    );
+                }
+                let live = crate::shim::inspect_status_live(&data_dir, &home);
+                println!("Shell PATH status: {:?}", live.master);
+                if let Some(diag) = &live.path_diagnostic {
+                    println!("Diagnostic: {diag}");
+                } else {
+                    println!("Open a new terminal tab for the updated PATH to take effect.");
                 }
                 return Ok(0);
             }

@@ -6,9 +6,10 @@ use std::{
 use trogdor::shim::{
     ActiveDefaults, DrainState, DrainStep, MasterShimState, PathResolutionState, PendingDrain,
     ProviderActivity, RC_MARKER_END, RC_MARKER_START, SCHEMA_VERSION, SHIM_MAGIC_HEADER, ShimTool,
-    ToolDefault, build_shim_command_with_env, clear_default, defaults_path, inspect_status,
-    install_shims, read_defaults, resolve_real_binary, set_default, shims_dir, uninstall_shims,
-    validate_tool_default,
+    ToolDefault, build_shim_command_with_env, clear_default, defaults_path, extract_marked_path,
+    inspect_status, inspect_status_live, install_shims, move_rc_block_to_end,
+    probe_interactive_shell_path, read_defaults, repair_shim_path, resolve_real_binary,
+    set_default, shims_dir, uninstall_shims, validate_tool_default,
 };
 
 fn make_exec(path: &Path, body: &str) {
@@ -784,4 +785,265 @@ fn shim_install_uninstall_and_rc_blocks_are_idempotent_and_safe() {
 
     // ActiveDefaults::empty helper check
     assert!(ActiveDefaults::empty(0).tools.is_empty());
+}
+
+#[test]
+fn repair_shim_path_moves_block_to_end_enforces_front_precedence_and_skips_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let fake_trogdor = root.join("trogdor");
+    fs::create_dir_all(&home).unwrap();
+    make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
+
+    let zshrc = home.join(".zshrc");
+    let shadowed_rc = format!(
+        "# old install before homebrew\n{RC_MARKER_START}\nexport PATH=\"$HOME/.trogdor/shims:$PATH\"\n{RC_MARKER_END}\n\nexport PATH=\"/opt/homebrew/bin:$PATH\"\n"
+    );
+    fs::write(&zshrc, &shadowed_rc).unwrap();
+
+    // Symlinked .zprofile must be skipped cleanly.
+    let dot_target = root.join("dotfiles-zprofile");
+    fs::write(&dot_target, "# dotfiles\n").unwrap();
+    let sym_zprofile = home.join(".zprofile");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&dot_target, &sym_zprofile).unwrap();
+
+    let targets = vec![zshrc.clone(), sym_zprofile.clone()];
+    let report = repair_shim_path(&home, &fake_trogdor, None, &targets).unwrap();
+    assert_eq!(report.shims_written.len(), 5);
+    assert_eq!(report.rc_updated, vec![zshrc.clone()]);
+    #[cfg(unix)]
+    {
+        assert_eq!(report.rc_skipped_symlinks, vec![sym_zprofile]);
+        assert_eq!(fs::read_to_string(&dot_target).unwrap(), "# dotfiles\n");
+    }
+
+    let repaired = fs::read_to_string(&zshrc).unwrap();
+    let brew_pos = repaired.find("/opt/homebrew/bin").unwrap();
+    let marker_pos = repaired.find(RC_MARKER_START).unwrap();
+    assert!(
+        marker_pos > brew_pos,
+        "repair_shim_path must move Trogdor block after later PATH exports"
+    );
+
+    // Second repair is a no-op on RC content.
+    let report2 =
+        repair_shim_path(&home, &fake_trogdor, None, std::slice::from_ref(&zshrc)).unwrap();
+    assert!(report2.rc_updated.is_empty());
+    assert_eq!(fs::read_to_string(&zshrc).unwrap(), repaired);
+
+    // Verify front-of-PATH precedence in a real POSIX shell even when ~/.trogdor/shims is
+    // already present later in PATH behind /opt/homebrew/bin!
+    #[cfg(unix)]
+    {
+        let block = move_rc_block_to_end("").unwrap();
+        let script = format!(
+            "HOME='{}'\nPATH='/opt/homebrew/bin:'\"$HOME/.trogdor/shims\"':/usr/bin'\n{block}\nprintf '%s' \"$PATH\"\n",
+            home.display()
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let resulting_path = String::from_utf8(out.stdout).unwrap();
+        let expected_prefix = format!("{}:", shims_dir(&home).display());
+        assert!(
+            resulting_path.starts_with(&expected_prefix),
+            "expected PATH to start with {expected_prefix}, got {resulting_path}"
+        );
+    }
+}
+
+#[test]
+fn extract_marked_path_handles_noisy_motd_and_rejects_malformed_values() {
+    let noisy = b"\x1b[32mWelcome!\x1b[0m\nstarship warning\n__TROGDOR_PATH_START__/Users/demo/.trogdor/shims:/opt/homebrew/bin:/usr/bin__TROGDOR_PATH_END__\ntrailing noise\n";
+    assert_eq!(
+        extract_marked_path(noisy),
+        Some(OsString::from(
+            "/Users/demo/.trogdor/shims:/opt/homebrew/bin:/usr/bin"
+        ))
+    );
+
+    // Multiple start markers (e.g., echoed command) picks the final valid delimited payload.
+    let dup = b"__TROGDOR_PATH_START__ignored__TROGDOR_PATH_START__/a:/b__TROGDOR_PATH_END__";
+    assert_eq!(extract_marked_path(dup), Some(OsString::from("/a:/b")));
+
+    // Reject empty, NUL, newline, missing end, or oversized payloads.
+    assert_eq!(
+        extract_marked_path(b"__TROGDOR_PATH_START____TROGDOR_PATH_END__"),
+        None
+    );
+    assert_eq!(
+        extract_marked_path(b"__TROGDOR_PATH_START__/a\0/b__TROGDOR_PATH_END__"),
+        None
+    );
+    assert_eq!(
+        extract_marked_path(b"__TROGDOR_PATH_START__/a\n/b__TROGDOR_PATH_END__"),
+        None
+    );
+    assert_eq!(extract_marked_path(b"__TROGDOR_PATH_START__/a:/b"), None);
+    let mut huge = Vec::from(&b"__TROGDOR_PATH_START__"[..]);
+    huge.extend(std::iter::repeat_n(b'a', 40_000));
+    huge.extend_from_slice(b"__TROGDOR_PATH_END__");
+    assert_eq!(extract_marked_path(&huge), None);
+}
+
+#[test]
+fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let data = root.join("data");
+    let fake_trogdor = root.join("trogdor");
+    let real_bin = root.join("homebrew-bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&real_bin).unwrap();
+    make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
+    for t in ShimTool::ALL {
+        make_exec(&real_bin.join(t.binary_name()), "#!/bin/sh\nexit 0\n");
+    }
+    install_shims(&home, &fake_trogdor, None, &[]).unwrap();
+
+    let shadowed_path = std::env::join_paths([real_bin.clone(), shims_dir(&home)]).unwrap();
+
+    // 1) Missing marker in ~/.zshrc
+    let zshrc = home.join(".zshrc");
+    fs::write(&zshrc, "export FOO=1\n").unwrap();
+    let st_missing = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
+    assert_eq!(st_missing.master, MasterShimState::NeedsPath);
+    assert!(
+        st_missing
+            .path_diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("Fix PATH")),
+        "expected Fix PATH diagnostic, got {:?}",
+        st_missing.path_diagnostic
+    );
+
+    // 2) Marker present, but shadowed by real_bin ahead of shims
+    install_shims(&home, &fake_trogdor, None, std::slice::from_ref(&zshrc)).unwrap();
+    let st_shadow = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
+    assert_eq!(st_shadow.master, MasterShimState::NeedsPath);
+    assert!(
+        st_shadow
+            .path_diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("agy") && d.contains("homebrew-bin")),
+        "expected shadowing blocker diagnostic, got {:?}",
+        st_shadow.path_diagnostic
+    );
+
+    // 3) Unbalanced markers in ~/.zshrc
+    fs::write(&zshrc, format!("export FOO=1\n{RC_MARKER_START}\n")).unwrap();
+    let st_unbal = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
+    assert!(
+        st_unbal
+            .path_diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("unbalanced")),
+        "expected unbalanced diagnostic, got {:?}",
+        st_unbal.path_diagnostic
+    );
+
+    // 4) Symlinked ~/.zshrc
+    #[cfg(unix)]
+    {
+        fs::remove_file(&zshrc).unwrap();
+        let dot = root.join("dotfiles-zshrc");
+        fs::write(&dot, "export FOO=1\n").unwrap();
+        std::os::unix::fs::symlink(&dot, &zshrc).unwrap();
+        let st_sym = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
+        assert!(
+            st_sym
+                .path_diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("symlink")),
+            "expected symlink diagnostic, got {:?}",
+            st_sym.path_diagnostic
+        );
+    }
+}
+
+#[test]
+fn repair_shim_path_validates_all_rc_targets_before_mutating_any() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let fake_trogdor = root.join("trogdor");
+    fs::create_dir_all(&home).unwrap();
+    make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
+
+    let rc_good = home.join(".zshrc");
+    let rc_bad = home.join(".zprofile");
+    let orig_good = "# clean zshrc\nexport FOO=1\n";
+    fs::write(&rc_good, orig_good).unwrap();
+    fs::write(&rc_bad, format!("# broken\n{RC_MARKER_START}\n")).unwrap();
+
+    assert!(repair_shim_path(&home, &fake_trogdor, None, &[rc_good.clone(), rc_bad]).is_err());
+    // First file must remain completely untouched because Phase 1 rejected the second file.
+    assert_eq!(fs::read_to_string(&rc_good).unwrap(), orig_good);
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_interactive_shell_path_handles_background_grandchildren_and_timeouts_cleanly() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let data = root.join("data");
+    let fake_trogdor = root.join("trogdor");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
+
+    // 1) Happy path with noisy MOTD + stdout-inheriting background job `(sleep 30) &`.
+    // Must extract PATH and reap the process group quickly without waiting 30s!
+    let block = move_rc_block_to_end("").unwrap();
+    let noisy_bg_rc = format!("echo 'MOTD banner'\n(sleep 30) &\n{block}");
+    for name in [".zshrc", ".bashrc", ".bash_profile"] {
+        fs::write(home.join(name), &noisy_bg_rc).unwrap();
+    }
+    install_shims(&home, &fake_trogdor, None, &[]).unwrap();
+
+    let t0 = Instant::now();
+    let probed = probe_interactive_shell_path(&home)
+        .expect("probe should extract PATH despite noisy MOTD and background job");
+    assert!(
+        t0.elapsed().as_secs_f32() < 2.2,
+        "probe took {:?} — background grandchild likely blocked pipe EOF!",
+        t0.elapsed()
+    );
+    let probed_str = probed.to_string_lossy();
+    let expected_prefix = format!("{}:", shims_dir(&home).display());
+    assert!(
+        probed_str.starts_with(&expected_prefix)
+            || probed_str == shims_dir(&home).to_string_lossy(),
+        "expected probed PATH to start with {expected_prefix}, got {probed_str}"
+    );
+    let live = inspect_status_live(&data, &home);
+    assert_eq!(live.master, MasterShimState::Active);
+
+    // 2) Hostile hanging RC (`sleep 30` foreground) must return None within the ~2.5s deadline.
+    let hang_home = root.join("hang-home");
+    fs::create_dir_all(&hang_home).unwrap();
+    for name in [".zshrc", ".bashrc", ".bash_profile"] {
+        fs::write(hang_home.join(name), "sleep 30\n").unwrap();
+    }
+    let t1 = Instant::now();
+    let timed_out = probe_interactive_shell_path(&hang_home);
+    assert!(
+        timed_out.is_none(),
+        "hanging RC should time out to None, got {timed_out:?}"
+    );
+    assert!(
+        t1.elapsed().as_secs_f32() < 4.5,
+        "hanging RC exceeded bounded timeout: {:?}",
+        t1.elapsed()
+    );
 }

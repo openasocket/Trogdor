@@ -198,6 +198,7 @@ pub struct ShimSystemStatus {
     pub path_snippet: String,
     pub defaults: ActiveDefaults,
     pub defaults_error: Option<String>,
+    pub path_diagnostic: Option<String>,
     pub tools: Vec<ToolShimStatus>,
 }
 
@@ -279,18 +280,41 @@ pub fn path_export_snippet() -> String {
 }
 
 pub fn default_rc_targets(home: &Path) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    let shell_kind = allowlisted_interactive_shell().map(|(_, k)| k);
+    #[cfg(not(unix))]
+    let shell_kind: Option<ShellKind> = None;
+
+    let has_entry = |p: &Path| fs::symlink_metadata(p).is_ok();
+
     if cfg!(target_os = "macos") {
+        if matches!(shell_kind, Some(ShellKind::Bash)) {
+            let mut out = vec![home.join(".bash_profile")];
+            let bashrc = home.join(".bashrc");
+            if has_entry(&bashrc) {
+                out.push(bashrc);
+            }
+            out
+        } else {
+            let mut out = vec![home.join(".zshrc")];
+            let zprofile = home.join(".zprofile");
+            if has_entry(&zprofile) {
+                out.push(zprofile);
+            }
+            out
+        }
+    } else if matches!(shell_kind, Some(ShellKind::Zsh)) {
         let mut out = vec![home.join(".zshrc")];
         let zprofile = home.join(".zprofile");
-        if zprofile.exists() {
+        if has_entry(&zprofile) {
             out.push(zprofile);
         }
         out
     } else {
         let mut out = Vec::new();
-        for name in [".zshrc", ".bashrc"] {
+        for name in [".bashrc", ".zshrc"] {
             let p = home.join(name);
-            if p.exists() {
+            if has_entry(&p) {
                 out.push(p);
             }
         }
@@ -1045,7 +1069,7 @@ fn render_shim_script(
 
 fn rc_marker_block() -> String {
     format!(
-        "{RC_MARKER_START}\nif [ -d \"$HOME/.trogdor/shims\" ]; then\n  case \":$PATH:\" in\n    *\":$HOME/.trogdor/shims:\"*) ;;\n    *) export PATH=\"$HOME/.trogdor/shims:$PATH\" ;;\n  esac\nfi\n{RC_MARKER_END}\n"
+        "{RC_MARKER_START}\nif [ -d \"$HOME/.trogdor/shims\" ]; then\n  case \"$PATH\" in\n    \"$HOME/.trogdor/shims\"|\"$HOME/.trogdor/shims:\"*) ;;\n    *) export PATH=\"$HOME/.trogdor/shims${{PATH:+:$PATH}}\" ;;\n  esac\nfi\n{RC_MARKER_END}\n"
     )
 }
 
@@ -1112,6 +1136,21 @@ fn strip_rc_block(existing: &str) -> Result<Option<String>> {
     }
 }
 
+/// Remove any existing Trogdor marker block and append a fresh front-precedence block at the very end
+/// of the RC file so `~/.trogdor/shims` beats Homebrew, nvm, cargo, and `~/.local/bin` in new shells.
+pub fn move_rc_block_to_end(existing: &str) -> Result<String> {
+    let stripped = strip_rc_block(existing)?.unwrap_or_else(|| existing.to_string());
+    let mut out = stripped;
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&rc_marker_block());
+    Ok(out)
+}
+
 fn atomic_replace_rc(path: &Path, content: &str, preserve_mode: Option<u32>) -> Result<()> {
     let parent = path.parent().context("RC path has no parent directory.")?;
     let tmp = parent.join(format!(
@@ -1139,13 +1178,34 @@ fn atomic_replace_rc(path: &Path, content: &str, preserve_mode: Option<u32>) -> 
     Ok(())
 }
 
-/// Install executable shims into `~/.trogdor/shims/` and optionally wire PATH into non-symlink shell rc files.
-pub fn install_shims(
-    home: &Path,
-    trogdor_bin: &Path,
-    custom_data_dir: Option<&Path>,
-    rc_targets: &[PathBuf],
-) -> Result<InstallReport> {
+fn acquire_shims_lock(home: &Path) -> Result<fs::File> {
+    let root = home.join(".trogdor");
+    ensure_private_dir(&root, "Trogdor shims root")?;
+    let lock_path = root.join(".shims.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        ensure!(
+            !profiles::is_link(&meta) && meta.is_file(),
+            ".shims.lock must not be a symbolic link."
+        );
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(&lock_path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        ".shims.lock must be a regular file."
+    );
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+fn validate_trogdor_bin(trogdor_bin: &Path) -> Result<()> {
     ensure!(
         trogdor_bin.is_absolute() && is_executable_file(trogdor_bin),
         "Trogdor CLI binary is unavailable at {}.",
@@ -1155,6 +1215,82 @@ pub fn install_shims(
         !file_has_shim_magic(trogdor_bin),
         "Refusing to install shims pointing to another shim script."
     );
+    Ok(())
+}
+
+/// Two-phase validated RC rewriter: validates EVERY target (symlink skip, ancestor symlink check,
+/// bounded UTF-8 read, marker transform) BEFORE replacing ANY file on disk.
+fn rewrite_rc_targets<F>(
+    rc_targets: &[PathBuf],
+    create_missing: bool,
+    transform: F,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)>
+where
+    F: Fn(&str) -> Result<Option<String>>,
+{
+    let mut staged: Vec<(PathBuf, String, Option<u32>)> = Vec::new();
+    let mut rc_skipped_symlinks = Vec::new();
+
+    // Phase 1: Validate every RC target before writing anything.
+    for rc in rc_targets {
+        match fs::symlink_metadata(rc) {
+            Ok(meta) if profiles::is_link(&meta) => {
+                rc_skipped_symlinks.push(rc.clone());
+                continue;
+            }
+            Ok(meta) => {
+                ensure!(meta.is_file(), "RC target {} is not a file.", rc.display());
+                profiles::reject_symlink_ancestors(rc, "Shell rc file")?;
+                let raw = profiles::read_bounded(rc, MAX_RC_BYTES)?;
+                let text = String::from_utf8(raw).context("Shell rc file is not valid UTF-8.")?;
+                if let Some(next) = transform(&text)?
+                    && next != text
+                {
+                    #[cfg(unix)]
+                    let mode = {
+                        use std::os::unix::fs::PermissionsExt;
+                        Some(meta.permissions().mode() & 0o777)
+                    };
+                    #[cfg(not(unix))]
+                    let mode = None;
+                    staged.push((rc.clone(), next, mode));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create_missing {
+                    continue;
+                }
+                profiles::reject_symlink_ancestors(rc, "Shell rc file")?;
+                if let Some(next) = transform("")? {
+                    staged.push((rc.clone(), next, Some(0o644)));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    // Phase 2: Commit staged replacements atomically (re-verifying symlink status right before rename).
+    let mut rc_updated = Vec::new();
+    for (rc, next, mode) in staged {
+        if let Ok(meta) = fs::symlink_metadata(&rc)
+            && profiles::is_link(&meta)
+        {
+            rc_skipped_symlinks.push(rc);
+            continue;
+        }
+        atomic_replace_rc(&rc, &next, mode)?;
+        rc_updated.push(rc);
+    }
+
+    Ok((rc_updated, rc_skipped_symlinks))
+}
+
+fn write_all_shim_scripts(
+    home: &Path,
+    trogdor_bin: &Path,
+    custom_data_dir: Option<&Path>,
+) -> Result<(PathBuf, Vec<PathBuf>)> {
+    validate_trogdor_bin(trogdor_bin)?;
     let root = home.join(".trogdor");
     let dir = shims_dir(home);
     ensure_private_dir(&root, "Trogdor shims root")?;
@@ -1196,41 +1332,45 @@ pub fn install_shims(
         }
         shims_written.push(dst);
     }
+    Ok((dir, shims_written))
+}
 
-    let mut rc_updated = Vec::new();
-    let mut rc_skipped_symlinks = Vec::new();
-    for rc in rc_targets {
-        match fs::symlink_metadata(rc) {
-            Ok(meta) if profiles::is_link(&meta) => {
-                rc_skipped_symlinks.push(rc.clone());
-                continue;
-            }
-            Ok(meta) => {
-                ensure!(meta.is_file(), "RC target {} is not a file.", rc.display());
-                let raw = profiles::read_bounded(rc, MAX_RC_BYTES)?;
-                let text = String::from_utf8(raw).context("Shell rc file is not valid UTF-8.")?;
-                let next = upsert_rc_block(&text)?;
-                if next != text {
-                    #[cfg(unix)]
-                    let mode = {
-                        use std::os::unix::fs::PermissionsExt;
-                        Some(meta.permissions().mode() & 0o777)
-                    };
-                    #[cfg(not(unix))]
-                    let mode = None;
-                    atomic_replace_rc(rc, &next, mode)?;
-                    rc_updated.push(rc.clone());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                profiles::reject_symlink_ancestors(rc, "Shell rc file")?;
-                let next = upsert_rc_block("")?;
-                atomic_replace_rc(rc, &next, Some(0o644))?;
-                rc_updated.push(rc.clone());
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
+/// Install executable shims into `~/.trogdor/shims/` and optionally wire PATH into non-symlink shell rc files.
+pub fn install_shims(
+    home: &Path,
+    trogdor_bin: &Path,
+    custom_data_dir: Option<&Path>,
+    rc_targets: &[PathBuf],
+) -> Result<InstallReport> {
+    validate_trogdor_bin(trogdor_bin)?;
+    let _lock = acquire_shims_lock(home)?;
+    let (rc_updated, rc_skipped_symlinks) =
+        rewrite_rc_targets(rc_targets, true, |text| upsert_rc_block(text).map(Some))?;
+    let (dir, shims_written) = write_all_shim_scripts(home, trogdor_bin, custom_data_dir)?;
+
+    Ok(InstallReport {
+        shims_dir: dir,
+        shims_written,
+        rc_updated,
+        rc_skipped_symlinks,
+        path_snippet: path_export_snippet(),
+    })
+}
+
+/// Ensure all 5 shims are installed and move the Trogdor PATH block to the very end of each
+/// non-symlink shell profile so `~/.trogdor/shims` takes precedence over Homebrew / other bins.
+pub fn repair_shim_path(
+    home: &Path,
+    trogdor_bin: &Path,
+    custom_data_dir: Option<&Path>,
+    rc_targets: &[PathBuf],
+) -> Result<InstallReport> {
+    validate_trogdor_bin(trogdor_bin)?;
+    let _lock = acquire_shims_lock(home)?;
+    let (rc_updated, rc_skipped_symlinks) = rewrite_rc_targets(rc_targets, true, |text| {
+        move_rc_block_to_end(text).map(Some)
+    })?;
+    let (dir, shims_written) = write_all_shim_scripts(home, trogdor_bin, custom_data_dir)?;
 
     Ok(InstallReport {
         shims_dir: dir,
@@ -1243,6 +1383,11 @@ pub fn install_shims(
 
 /// Remove Trogdor-authored shims from `~/.trogdor/shims/` and strip marker blocks from shell rc files.
 pub fn uninstall_shims(home: &Path, rc_targets: &[PathBuf]) -> Result<UninstallReport> {
+    let _lock = if home.join(".trogdor").exists() {
+        Some(acquire_shims_lock(home)?)
+    } else {
+        None
+    };
     let dir = shims_dir(home);
     let mut shims_removed = Vec::new();
     if dir.symlink_metadata().is_ok() {
@@ -1269,32 +1414,7 @@ pub fn uninstall_shims(home: &Path, rc_targets: &[PathBuf]) -> Result<UninstallR
         }
     }
 
-    let mut rc_updated = Vec::new();
-    let mut rc_skipped_symlinks = Vec::new();
-    for rc in rc_targets {
-        match fs::symlink_metadata(rc) {
-            Ok(meta) if profiles::is_link(&meta) => {
-                rc_skipped_symlinks.push(rc.clone());
-                continue;
-            }
-            Ok(meta) if meta.is_file() => {
-                let raw = profiles::read_bounded(rc, MAX_RC_BYTES)?;
-                let text = String::from_utf8(raw).context("Shell rc file is not valid UTF-8.")?;
-                if let Some(next) = strip_rc_block(&text)? {
-                    #[cfg(unix)]
-                    let mode = {
-                        use std::os::unix::fs::PermissionsExt;
-                        Some(meta.permissions().mode() & 0o777)
-                    };
-                    #[cfg(not(unix))]
-                    let mode = None;
-                    atomic_replace_rc(rc, &next, mode)?;
-                    rc_updated.push(rc.clone());
-                }
-            }
-            _ => {}
-        }
-    }
+    let (rc_updated, rc_skipped_symlinks) = rewrite_rc_targets(rc_targets, false, strip_rc_block)?;
 
     Ok(UninstallReport {
         shims_removed,
@@ -1303,7 +1423,330 @@ pub fn uninstall_shims(home: &Path, rc_targets: &[PathBuf]) -> Result<UninstallR
     })
 }
 
+const PATH_PROBE_START: &[u8] = b"__TROGDOR_PATH_START__";
+const PATH_PROBE_END: &[u8] = b"__TROGDOR_PATH_END__";
+const MAX_PATH_PROBE_BYTES: usize = 64 * 1024;
+
+/// Extract a delimited `PATH` value from potentially noisy interactive shell stdout.
+pub fn extract_marked_path(raw: &[u8]) -> Option<OsString> {
+    let start_pos = raw
+        .windows(PATH_PROBE_START.len())
+        .rposition(|w| w == PATH_PROBE_START)?;
+    let after_start = &raw[start_pos + PATH_PROBE_START.len()..];
+    let end_pos = after_start
+        .windows(PATH_PROBE_END.len())
+        .position(|w| w == PATH_PROBE_END)?;
+    let slice = &after_start[..end_pos];
+    if slice.is_empty()
+        || slice.len() > 32 * 1024
+        || slice.iter().any(|&b| b == 0 || b == b'\n' || b == b'\r')
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(OsStr::from_bytes(slice).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(slice).ok().map(OsString::from)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellKind {
+    Zsh,
+    Bash,
+    Sh,
+}
+
+#[cfg(unix)]
+fn is_trusted_shell_path(p: &Path) -> bool {
+    const TRUSTED_DIRS: &[&str] = &[
+        "/bin",
+        "/usr/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/run/current-system/sw/bin",
+    ];
+    const TRUSTED_CANON_PREFIXES: &[&str] = &[
+        "/bin/",
+        "/usr/bin/",
+        "/opt/homebrew/bin/",
+        "/opt/homebrew/Cellar/",
+        "/usr/local/bin/",
+        "/usr/local/Cellar/",
+        "/run/current-system/sw/bin/",
+        "/nix/store/",
+    ];
+    let Some(parent) = p.parent().and_then(Path::to_str) else {
+        return false;
+    };
+    if !TRUSTED_DIRS.contains(&parent) {
+        return false;
+    }
+    let Ok(canon) = p.canonicalize() else {
+        return false;
+    };
+    let Some(canon_str) = canon.to_str() else {
+        return false;
+    };
+    TRUSTED_CANON_PREFIXES
+        .iter()
+        .any(|prefix| canon_str.starts_with(prefix))
+}
+
+#[cfg(unix)]
+fn allowlisted_interactive_shell() -> Option<(PathBuf, ShellKind)> {
+    let check = |p: &Path| -> Option<(PathBuf, ShellKind)> {
+        if !p.is_absolute() || !is_trusted_shell_path(p) || !is_executable_file(p) {
+            return None;
+        }
+        let name = p.file_name().and_then(OsStr::to_str)?;
+        let kind = match name {
+            "zsh" => ShellKind::Zsh,
+            "bash" => ShellKind::Bash,
+            "sh" => ShellKind::Sh,
+            _ => return None,
+        };
+        Some((p.to_path_buf(), kind))
+    };
+    if let Some(env_shell) = std::env::var_os("SHELL").map(PathBuf::from)
+        && let Some(matched) = check(&env_shell)
+    {
+        return Some(matched);
+    }
+    for fallback in [
+        Path::new("/bin/zsh"),
+        Path::new("/usr/bin/zsh"),
+        Path::new("/bin/bash"),
+        Path::new("/usr/bin/bash"),
+        Path::new("/bin/sh"),
+    ] {
+        if let Some(matched) = check(fallback) {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+/// Probe the user's real interactive shell `PATH` with a hard 2.5s deadline, controlling-TTY
+/// detachment (`setsid`), clean `PATH`/`ZDOTDIR`/`BASH_ENV`, and unconditional process-group reap.
+/// Essential for macOS GUI `.app` launches where LaunchServices omits `~/.zshrc` from `PATH`.
+pub fn probe_interactive_shell_path(home: &Path) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (shell, kind) = allowlisted_interactive_shell()?;
+        let mut cmd = Command::new(&shell);
+        match kind {
+            ShellKind::Zsh => {
+                cmd.arg("-l").arg("-i");
+            }
+            ShellKind::Bash => {
+                if cfg!(target_os = "macos") {
+                    cmd.arg("-l").arg("-i");
+                } else {
+                    cmd.arg("-i");
+                }
+            }
+            ShellKind::Sh => {}
+        }
+        cmd.arg("-c")
+            .arg(r#"printf '__TROGDOR_PATH_START__%s__TROGDOR_PATH_END__' "$PATH""#)
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env_remove("ZDOTDIR")
+            .env_remove("ENV")
+            .env_remove("BASH_ENV")
+            .current_dir(home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Detach controlling terminal and start a dedicated session/process group so profile hooks
+        // cannot stall on /dev/tty (SIGTTIN/SIGTTOU) and every grandchild is reaped via -pgid.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().ok()?;
+        let pgid = i32::try_from(child.id()).ok().filter(|&p| p > 1);
+        let mut stdout = child.stdout.take()?;
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut total = 0usize;
+            let mut chunk = [0u8; 4096];
+            while total < MAX_PATH_PROBE_BYTES {
+                let cap = chunk.len().min(MAX_PATH_PROBE_BYTES - total);
+                match stdout.read(&mut chunk[..cap]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total += n;
+                        if tx.send(chunk[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(2_500);
+        let mut buf = Vec::new();
+        let mut extracted: Option<OsString> = None;
+
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(chunk) => {
+                    buf.extend_from_slice(&chunk);
+                    if let Some(found) = extract_marked_path(&buf) {
+                        extracted = Some(found);
+                        break;
+                    }
+                    if buf.len() >= MAX_PATH_PROBE_BYTES {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    extracted = extract_marked_path(&buf);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+
+        // Unconditionally reap the entire session/process group BEFORE child.wait() so
+        // stdout-inheriting background jobs from .zshrc never hang or linger as orphans.
+        drop(rx);
+        if let Some(pgid) = pgid {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        extracted
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        None
+    }
+}
+
+fn diagnose_needs_path(home: &Path, tools: &[ToolShimStatus]) -> Option<String> {
+    let rcs = default_rc_targets(home);
+    let mut saw_symlink: Option<PathBuf> = None;
+    let mut saw_unbalanced: Option<PathBuf> = None;
+    let mut saw_unreadable: Option<PathBuf> = None;
+    let mut saw_regular_rc = false;
+    let mut saw_marker = false;
+
+    for rc in &rcs {
+        match fs::symlink_metadata(rc) {
+            Ok(meta) if profiles::is_link(&meta) => {
+                if saw_symlink.is_none() {
+                    saw_symlink = Some(rc.clone());
+                }
+            }
+            Ok(meta) if meta.is_file() => {
+                saw_regular_rc = true;
+                match profiles::read_bounded(rc, MAX_RC_BYTES)
+                    .ok()
+                    .and_then(|raw| String::from_utf8(raw).ok())
+                {
+                    Some(text) => match find_exact_marker_spans(&text) {
+                        Ok(Some(_)) => saw_marker = true,
+                        Ok(None) => {}
+                        Err(_) => {
+                            if saw_unbalanced.is_none() {
+                                saw_unbalanced = Some(rc.clone());
+                            }
+                        }
+                    },
+                    None => {
+                        if saw_unreadable.is_none() {
+                            saw_unreadable = Some(rc.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(rc) = saw_unbalanced {
+        let name = rc
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("shell profile");
+        return Some(format!(
+            "~/{name} has unbalanced Trogdor shim markers — clean up duplicate lines manually."
+        ));
+    }
+    if let Some(rc) = saw_unreadable {
+        let name = rc
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("shell profile");
+        return Some(format!(
+            "~/{name} is unreadable, oversized, or non-UTF-8 — add the PATH line manually."
+        ));
+    }
+    if let Some(rc) = saw_symlink
+        && !saw_regular_rc
+    {
+        let name = rc
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("shell profile");
+        return Some(format!(
+            "~/{name} is a symlink — paste the PATH line into your dotfiles repo."
+        ));
+    }
+    let missing_shims = tools.iter().any(|t| !t.shim_installed);
+    if missing_shims {
+        return Some(
+            "Some shim scripts are missing in ~/.trogdor/shims. Use Fix PATH (or 'trogdor shims fix-path') to reinstall them."
+                .to_string(),
+        );
+    }
+    let shadowed_example = tools.iter().find_map(|t| match &t.path_state {
+        PathResolutionState::Shadowed(p) if *p != shims_dir(home) => Some((t.tool, p.clone())),
+        _ => None,
+    });
+    if !saw_marker {
+        return Some(
+            "~/.trogdor/shims is not in your shell profile yet. Use Fix PATH (or 'trogdor shims fix-path') to add it."
+                .to_string(),
+        );
+    }
+    if let Some((tool, blocker)) = shadowed_example {
+        return Some(format!(
+            "{} resolves to {} ahead of ~/.trogdor/shims. Use Fix PATH (or 'trogdor shims fix-path') to move shims to the end of your shell profile.",
+            tool.binary_name(),
+            blocker.display()
+        ));
+    }
+    Some(
+        "~/.trogdor/shims is not first on your shell PATH. Use Fix PATH (or 'trogdor shims fix-path') to move it to the end of your shell profile."
+            .to_string(),
+    )
+}
+
 /// Inspect live shim installation, PATH resolution, and active defaults across all 5 tools.
+/// For GUI launches (where LaunchServices strips `~/.zshrc`), prefer `inspect_status_live`.
 pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) -> ShimSystemStatus {
     let dir = shims_dir(home);
     let dir_canon = dir.canonicalize().ok();
@@ -1322,7 +1765,7 @@ pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) ->
     };
 
     let mut any_installed = false;
-    let mut any_shimmed = false;
+    let mut all_installed = true;
     let mut any_shadowed = false;
     let mut tools = Vec::with_capacity(ShimTool::ALL.len());
 
@@ -1336,6 +1779,8 @@ pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) ->
         });
         if shim_installed {
             any_installed = true;
+        } else {
+            all_installed = false;
         }
         let real_binary = resolve_real_binary(tool, home, path_env).ok();
         let path_state = if !shim_installed {
@@ -1350,7 +1795,6 @@ pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) ->
                         self_exe_canon.as_deref(),
                     ) =>
                 {
-                    any_shimmed = true;
                     PathResolutionState::Shimmed
                 }
                 Some(first) => {
@@ -1374,11 +1818,15 @@ pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) ->
 
     let master = if !any_installed {
         MasterShimState::NotInstalled
-    } else if any_shimmed && !any_shadowed {
+    } else if all_installed && !any_shadowed {
         MasterShimState::Active
     } else {
         MasterShimState::NeedsPath
     };
+
+    let path_diagnostic = (master == MasterShimState::NeedsPath)
+        .then(|| diagnose_needs_path(home, &tools))
+        .flatten();
 
     ShimSystemStatus {
         master,
@@ -1386,8 +1834,27 @@ pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) ->
         path_snippet: path_export_snippet(),
         defaults,
         defaults_error,
+        path_diagnostic,
         tools,
     }
+}
+
+/// Inspect shim status using a clean probe of the user's real interactive shell `PATH`, returning
+/// both the `ShimSystemStatus` and the probed `PATH` (for desktop caching across non-PATH edits).
+pub fn inspect_status_live_with_path(
+    data_dir: &Path,
+    home: &Path,
+) -> (ShimSystemStatus, Option<OsString>) {
+    let probed = probe_interactive_shell_path(home);
+    let fallback = std::env::var_os("PATH");
+    let effective = probed.as_deref().or(fallback.as_deref());
+    let status = inspect_status(data_dir, home, effective);
+    (status, probed)
+}
+
+/// Inspect shim status using a clean probe of the user's real interactive shell `PATH`.
+pub fn inspect_status_live(data_dir: &Path, home: &Path) -> ShimSystemStatus {
+    inspect_status_live_with_path(data_dir, home).0
 }
 
 /// Drain-then-Flip state machine (`INV-SHIM` — strictly in-memory, 2 consecutive idle ticks + 10s hysteresis).
