@@ -1,0 +1,705 @@
+//! Hostile regressions for the public update boundary.
+//!
+//! These tests stay on the crate API: semver, release parsing, URL allowlists,
+//! checksum files, tar extraction, and the saved launch-check preference.
+//! They do not contact GitHub.
+
+use std::{fs, io::Write, path::Path};
+
+use trogdor::{
+    model::DesktopPreferences,
+    store::Store,
+    updater::{
+        MAX_BUNDLE_BYTES, MAX_RELEASE_JSON_BYTES, PlatformTarget, SUMS_NAME, SemVer, Sha256Sums,
+        UpdateAsset, UpdateCheckState, UpdateConfig, UpdateInfo, parse_latest_release,
+        platform_asset_name, sanitize_release_notes, validate_asset_url, validate_release_page_url,
+    },
+};
+
+fn config(version: &str, os: &str, arch: &str) -> UpdateConfig {
+    UpdateConfig::builtin()
+        .with_current(SemVer::parse(version).unwrap())
+        .with_target(os, arch)
+        .unwrap()
+}
+
+fn release_json(
+    tag: &str,
+    html_url: &str,
+    body: &str,
+    assets: &[(&str, &str, Option<u64>)],
+) -> Vec<u8> {
+    let assets: Vec<_> = assets
+        .iter()
+        .map(|(name, url, size)| {
+            serde_json::json!({
+                "name": name,
+                "browser_download_url": url,
+                "size": size,
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "tag_name": tag,
+        "html_url": html_url,
+        "body": body,
+        "assets": assets,
+    }))
+    .unwrap()
+}
+
+fn page(tag: &str) -> String {
+    format!("https://github.com/openasocket/Trogdor/releases/tag/{tag}")
+}
+
+fn asset_url(tag: &str, name: &str) -> String {
+    format!("https://github.com/openasocket/Trogdor/releases/download/{tag}/{name}")
+}
+
+fn platform_assets(tag: &str, version: &str) -> Vec<(String, String, Option<u64>)> {
+    let mut assets = Vec::new();
+    for (os, arch) in [
+        ("macos", "arm64"),
+        ("linux", "x86_64"),
+        ("windows", "x86_64"),
+    ] {
+        let name = platform_asset_name(
+            &SemVer::parse(version).unwrap(),
+            &PlatformTarget::new(os, arch).unwrap(),
+        );
+        assets.push((name.clone(), asset_url(tag, &name), Some(4096)));
+    }
+    let sums = SUMS_NAME.to_string();
+    assets.push((sums.clone(), asset_url(tag, &sums), Some(128)));
+    assets
+}
+
+fn borrowed(assets: &[(String, String, Option<u64>)]) -> Vec<(&str, &str, Option<u64>)> {
+    assets
+        .iter()
+        .map(|(name, url, size)| (name.as_str(), url.as_str(), *size))
+        .collect()
+}
+
+#[test]
+fn semver_orders_prereleases_and_rejects_hostile_text() {
+    let rc = SemVer::parse("v0.2.0-rc.1").unwrap();
+    let stable = SemVer::parse("0.2.0").unwrap();
+    assert!(rc < stable, "0.2.0-rc.1 must sort below 0.2.0");
+    assert!(rc.is_prerelease());
+    assert!(!stable.is_prerelease());
+    assert_eq!(
+        SemVer::parse("V1.2.3").unwrap(),
+        SemVer::parse("1.2.3").unwrap()
+    );
+    assert!(SemVer::parse("1.0.0-1").unwrap() < SemVer::parse("1.0.0-alpha").unwrap());
+    assert!(SemVer::parse("1.0.0-alpha").unwrap() < SemVer::parse("1.0.0-alpha.1").unwrap());
+    assert!(SemVer::parse("1.0.0-alpha.1").unwrap() < SemVer::parse("1.0.0-alpha.beta").unwrap());
+    assert!(SemVer::parse("1.0.0-alpha.beta").unwrap() < SemVer::parse("1.0.0-beta").unwrap());
+    assert!(SemVer::parse("1.0.0-beta").unwrap() < SemVer::parse("1.0.0-beta.2").unwrap());
+    assert!(SemVer::parse("1.0.0-beta.2").unwrap() < SemVer::parse("1.0.0-beta.11").unwrap());
+    assert!(SemVer::parse("1.0.0-beta.11").unwrap() < SemVer::parse("1.0.0-rc.1").unwrap());
+    assert!(SemVer::parse("1.0.0-rc.1").unwrap() < SemVer::parse("1.0.0").unwrap());
+    assert_eq!(
+        SemVer::parse("1.2.3+build.7").unwrap(),
+        SemVer::parse("1.2.3").unwrap()
+    );
+    assert!(SemVer::parse("1.2.3+build.7").unwrap() < SemVer::parse("1.2.4").unwrap());
+
+    for bad in [
+        "",
+        "v",
+        "V",
+        "1.2",
+        "1",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.3-",
+        "1.2.3-rc..1",
+        "1.2.3.4",
+        "1.2.3 ",
+        "1.2.3\n",
+        "1.2.3\u{1b}",
+        "1.2.3-01",
+        "1.2.3-rc_1",
+        "1.2.3+..",
+        "1.2.3+",
+        "-1.2.3",
+        "v1.2.3-rc.1\n",
+        "../1.2.3",
+        "1.2.3-🔥",
+    ] {
+        assert!(SemVer::parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(SemVer::parse(&"1".repeat(10_000)).is_err());
+    assert!(SemVer::parse(&format!("1.0.{}", "9".repeat(200))).is_err());
+    assert!(SemVer::parse(&format!("1.0.0-{}", "a".repeat(10_000))).is_err());
+}
+
+#[test]
+fn release_parser_selects_one_platform_asset() {
+    let owned = platform_assets("v0.2.0", "0.2.0");
+    let assets = borrowed(&owned);
+    let bytes = release_json("v0.2.0", &page("v0.2.0"), "Maintenance release.", &assets);
+    for (os, arch, expect) in [
+        ("macos", "arm64", "trogdor-0.2.0-macos-arm64.tar.gz"),
+        ("linux", "x86_64", "trogdor-0.2.0-linux-x86_64.tar.gz"),
+        ("windows", "x86_64", "trogdor-0.2.0-windows-x86_64.tar.gz"),
+        ("linux", "aarch64", "trogdor-0.2.0-linux-arm64.tar.gz"),
+    ] {
+        if expect.ends_with("linux-arm64.tar.gz") {
+            let state = parse_latest_release(&bytes, &config("0.1.0", os, arch)).unwrap_err();
+            assert!(
+                state.to_string().contains("archive"),
+                "missing linux-arm64 must fail closed: {state}"
+            );
+            continue;
+        }
+        let state = parse_latest_release(&bytes, &config("0.1.0", os, arch)).unwrap();
+        let info = state.update().unwrap();
+        assert_eq!(info.asset.name, expect);
+        assert_eq!(info.sums.name, SUMS_NAME);
+        assert!(
+            info.html_url
+                .starts_with("https://github.com/openasocket/Trogdor/")
+        );
+        assert!(!info.html_url.chars().any(|c| c.is_control()));
+    }
+
+    assert!(matches!(
+        parse_latest_release(&bytes, &config("0.2.0", "macos", "arm64")).unwrap(),
+        UpdateCheckState::UpToDate
+    ));
+    assert!(matches!(
+        parse_latest_release(&bytes, &config("9.0.0", "macos", "arm64")).unwrap(),
+        UpdateCheckState::UpToDate
+    ));
+    assert!(PlatformTarget::new("freebsd", "x86_64").is_err());
+    assert!(PlatformTarget::new("macos", "wasm32").is_err());
+}
+
+#[test]
+fn prerelease_tags_do_not_outrank_the_stable_release() {
+    let rc_name = "trogdor-0.2.0-rc.1-macos-arm64.tar.gz";
+    let rc = release_json(
+        "v0.2.0-rc.1",
+        &page("v0.2.0-rc.1"),
+        "candidate",
+        &[
+            (rc_name, &asset_url("v0.2.0-rc.1", rc_name), Some(2048)),
+            (SUMS_NAME, &asset_url("v0.2.0-rc.1", SUMS_NAME), Some(64)),
+        ],
+    );
+    assert!(matches!(
+        parse_latest_release(&rc, &config("0.2.0", "macos", "arm64")).unwrap(),
+        UpdateCheckState::UpToDate
+    ));
+    let offered = parse_latest_release(&rc, &config("0.2.0-rc.1", "macos", "arm64"));
+    assert!(
+        matches!(offered, Ok(UpdateCheckState::UpToDate)),
+        "the same prerelease is not an update: {offered:?}"
+    );
+    let newer = parse_latest_release(&rc, &config("0.1.0", "macos", "arm64")).unwrap();
+    assert_eq!(
+        newer.update().unwrap().version,
+        SemVer::parse("0.2.0-rc.1").unwrap()
+    );
+
+    let stable_name = "trogdor-0.2.0-macos-arm64.tar.gz";
+    let stable = release_json(
+        "v0.2.0",
+        &page("v0.2.0"),
+        "stable",
+        &[
+            (stable_name, &asset_url("v0.2.0", stable_name), Some(2048)),
+            (SUMS_NAME, &asset_url("v0.2.0", SUMS_NAME), Some(64)),
+        ],
+    );
+    let upgrade = parse_latest_release(&stable, &config("0.2.0-rc.1", "macos", "arm64")).unwrap();
+    assert_eq!(
+        upgrade.update().unwrap().version,
+        SemVer::parse("0.2.0").unwrap()
+    );
+}
+
+#[test]
+fn release_parser_rejects_hostile_pages_assets_and_ansi_notes() {
+    let name = "trogdor-0.2.0-macos-arm64.tar.gz";
+    let good_assets = vec![
+        (name.to_string(), asset_url("v0.2.0", name), Some(1024u64)),
+        (
+            SUMS_NAME.to_string(),
+            asset_url("v0.2.0", SUMS_NAME),
+            Some(64u64),
+        ),
+    ];
+    let good = borrowed(&good_assets);
+    let painted = "hello \u{1b}[31mred\u{1b}[0m \u{1b}]0;pwn\u{7}ok \u{202e}next".to_string();
+    let bytes = release_json("v0.2.0", &page("v0.2.0"), &painted, &good);
+    let info = parse_latest_release(&bytes, &config("0.1.0", "macos", "arm64"))
+        .unwrap()
+        .update()
+        .unwrap()
+        .clone();
+    assert_eq!(info.notes, "hello red ok next");
+    assert!(
+        !info
+            .notes
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    );
+    assert_eq!(
+        sanitize_release_notes("notes \u{1b}]0;pwn\u{7}ok\u{202e}!"),
+        "notes ok!"
+    );
+
+    let mut hostile = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+    for url in [
+        "http://github.com/openasocket/Trogdor/releases/tag/v0.2.0",
+        "file:///tmp/release.html",
+        "https://evil.example/releases/tag/v0.2.0",
+        "https://github.com.evil/openasocket/Trogdor/releases/tag/v0.2.0",
+        "https://github.com/attacker/Trogdor/releases/tag/v0.2.0",
+        "https://github.com/openasocket/Trogdor/releases/tag/v0.2.0\n",
+        "https://github.com/openasocket/Trogdor/releases/tag/v0.2.0\u{1b}[31m",
+        "https://user:pass@github.com/openasocket/Trogdor/releases/tag/v0.2.0",
+        "https://github.com/openasocket/Trogdor/releases/../admin",
+        "javascript:alert(1)",
+    ] {
+        hostile["html_url"] = serde_json::json!(url);
+        let err = parse_latest_release(
+            &serde_json::to_vec(&hostile).unwrap(),
+            &config("0.1.0", "macos", "arm64"),
+        );
+        assert!(err.is_err(), "{url}");
+        assert!(validate_release_page_url(url, &UpdateConfig::builtin()).is_err());
+    }
+
+    hostile["html_url"] = serde_json::json!(page("v0.2.0"));
+    hostile["assets"][0]["browser_download_url"] = serde_json::json!(
+        "http://github.com/openasocket/Trogdor/releases/download/v0.2.0/trogdor-0.2.0-macos-arm64.tar.gz"
+    );
+    assert!(
+        parse_latest_release(
+            &serde_json::to_vec(&hostile).unwrap(),
+            &config("0.1.0", "macos", "arm64")
+        )
+        .is_err()
+    );
+    hostile["assets"][0]["browser_download_url"] =
+        serde_json::json!("file:///tmp/trogdor-0.2.0-macos-arm64.tar.gz");
+    assert!(
+        parse_latest_release(
+            &serde_json::to_vec(&hostile).unwrap(),
+            &config("0.1.0", "macos", "arm64")
+        )
+        .is_err()
+    );
+    hostile["assets"][0]["browser_download_url"] =
+        serde_json::json!("https://evil.example/trogdor-0.2.0-macos-arm64.tar.gz");
+    assert!(
+        parse_latest_release(
+            &serde_json::to_vec(&hostile).unwrap(),
+            &config("0.1.0", "macos", "arm64")
+        )
+        .is_err()
+    );
+
+    let cfg = config("0.1.0", "macos", "arm64");
+    let version = SemVer::parse("0.2.0").unwrap();
+    for raw in [
+        "http://github.com/openasocket/Trogdor/releases/download/v0.2.0/trogdor-0.2.0-macos-arm64.tar.gz",
+        "file:///tmp/trogdor-0.2.0-macos-arm64.tar.gz",
+        "https://evil.example/trogdor-0.2.0-macos-arm64.tar.gz",
+        "https://objects.githubusercontent.com.evil/trogdor-0.2.0-macos-arm64.tar.gz",
+        "https://github.com/openasocket/Trogdor/releases/download/v0.2.0/../trogdor-0.2.0-macos-arm64.tar.gz",
+        "https://user:pass@github.com/openasocket/Trogdor/releases/download/v0.2.0/trogdor-0.2.0-macos-arm64.tar.gz",
+        "https://github.com/openasocket/NotTrogdor/releases/download/v0.2.0/trogdor-0.2.0-macos-arm64.tar.gz",
+    ] {
+        assert!(
+            validate_asset_url(raw, &cfg, &version, name).is_err(),
+            "{raw}"
+        );
+    }
+
+    for tag in [
+        "",
+        "v",
+        "not-a-version",
+        "1.2.3\n",
+        "../0.2.0",
+        &"v".repeat(200),
+    ] {
+        let bytes = release_json(tag, &page("v0.2.0"), "x", &good);
+        assert!(parse_latest_release(&bytes, &cfg).is_err(), "{tag}");
+    }
+    let huge = vec![b' '; MAX_RELEASE_JSON_BYTES + 1];
+    assert!(parse_latest_release(&huge, &cfg).is_err());
+    let duplicated = release_json(
+        "v0.2.0",
+        &page("v0.2.0"),
+        "x",
+        &[
+            (name, &asset_url("v0.2.0", name), Some(1024)),
+            (name, &asset_url("v0.2.0", name), Some(1024)),
+            (SUMS_NAME, &asset_url("v0.2.0", SUMS_NAME), Some(64)),
+        ],
+    );
+    assert!(parse_latest_release(&duplicated, &cfg).is_err());
+    let oversized = release_json(
+        "v0.2.0",
+        &page("v0.2.0"),
+        "x",
+        &[
+            (
+                name,
+                &asset_url("v0.2.0", name),
+                Some(MAX_BUNDLE_BYTES as u64 + 1),
+            ),
+            (SUMS_NAME, &asset_url("v0.2.0", SUMS_NAME), Some(64)),
+        ],
+    );
+    assert!(parse_latest_release(&oversized, &cfg).is_err());
+
+    let tagged = "v0.2.0+build.7";
+    let build_url =
+        format!("https://github.com/openasocket/Trogdor/releases/download/{tagged}/{name}");
+    let with_build = release_json(
+        tagged,
+        &page(tagged),
+        "build",
+        &[
+            (name, build_url.as_str(), Some(1024)),
+            (SUMS_NAME, &asset_url(tagged, SUMS_NAME), Some(64)),
+        ],
+    );
+    let offered = parse_latest_release(&with_build, &cfg).unwrap();
+    let info = offered.update().unwrap();
+    assert_eq!(info.version, SemVer::parse("0.2.0").unwrap());
+    assert!(info.asset.url.contains("v0.2.0+build.7"));
+    assert_eq!(info.asset.name, name);
+}
+
+#[test]
+fn sha256sums_accepts_the_matching_file_and_rejects_mismatch_and_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "trogdor-0.2.0-macos-arm64.tar.gz";
+    let path = dir.path().join(name);
+    fs::write(&path, b"archive-bytes").unwrap();
+    let hex = sha256_hex(b"archive-bytes");
+    let sums = Sha256Sums::parse(&format!("{hex}  {name}\n")).unwrap();
+    sums.verify_file(name, &path).unwrap();
+    let upper = Sha256Sums::parse(&format!("{}  {name}\n", hex.to_ascii_uppercase())).unwrap();
+    upper.verify_file(name, &path).unwrap();
+    let binary = Sha256Sums::parse(&format!("{hex} *{name}\n")).unwrap();
+    binary.verify_file(name, &path).unwrap();
+
+    let mut flipped = hex.clone();
+    flipped.replace_range(0..1, if flipped.starts_with('a') { "b" } else { "a" });
+    let bad = Sha256Sums::parse(&format!("{flipped}  {name}\n")).unwrap();
+    let err = bad.verify_file(name, &path).unwrap_err();
+    assert!(err.to_string().contains("checksum"), "{err}");
+
+    assert!(Sha256Sums::parse(&format!("../evil  {hex}\n")).is_err());
+    assert!(Sha256Sums::parse(&format!("{hex}  ../evil\n")).is_err());
+    assert!(Sha256Sums::parse(&format!("{hex}  {name}\n{hex}  {name}\n")).is_err());
+    assert!(Sha256Sums::parse("").is_err());
+    assert!(Sha256Sums::parse(&format!("zzzz{}  {name}\n", "aa")).is_err());
+    assert!(Sha256Sums::parse(&format!("{hex}  {name}\0\n")).is_err());
+    assert!(sums.verify_file("missing.tar.gz", &path).is_err());
+
+    let outside = dir.path().join("outside");
+    fs::write(&outside, b"archive-bytes").unwrap();
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("linked.tar.gz");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(
+            sums.verify_file(name, &link).is_err(),
+            "checksum verification must not follow a symlink"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"archive-bytes");
+    }
+}
+
+#[tokio::test]
+async fn install_refuses_hostile_urls_before_creating_a_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().canonicalize().unwrap();
+    fs::write(data.join("state.sqlite3"), b"db-bytes").unwrap();
+    fs::write(data.join("active-defaults.json"), b"defaults").unwrap();
+    let cfg = config("0.1.0", "macos", "arm64");
+    let version = SemVer::parse("0.2.0").unwrap();
+    let name = platform_asset_name(&version, cfg.target());
+    let mut info = UpdateInfo {
+        version: version.clone(),
+        tag: "v0.2.0".into(),
+        html_url: page("v0.2.0"),
+        notes: "notes".into(),
+        asset: UpdateAsset {
+            name: name.clone(),
+            url: asset_url("v0.2.0", &name),
+            size: 1024,
+        },
+        sums: UpdateAsset {
+            name: SUMS_NAME.into(),
+            url: asset_url("v0.2.0", SUMS_NAME),
+            size: 128,
+        },
+    };
+
+    info.version = SemVer::parse("0.1.0").unwrap();
+    assert!(
+        trogdor::updater::download_and_stage_update(&cfg, &info, &data)
+            .await
+            .is_err()
+    );
+    info.version = version;
+    for url in [
+        "http://github.com/openasocket/Trogdor/releases/download/v0.2.0/trogdor-0.2.0-macos-arm64.tar.gz",
+        "file:///tmp/trogdor-0.2.0-macos-arm64.tar.gz",
+        "https://evil.example/trogdor-0.2.0-macos-arm64.tar.gz",
+    ] {
+        info.asset.url = url.into();
+        assert!(
+            trogdor::updater::download_and_stage_update(&cfg, &info, &data)
+                .await
+                .is_err(),
+            "{url}"
+        );
+    }
+    info.asset.url = asset_url("v0.2.0", &name);
+    info.asset.name = "../evil.tar.gz".into();
+    assert!(
+        trogdor::updater::download_and_stage_update(&cfg, &info, &data)
+            .await
+            .is_err()
+    );
+    assert!(!data.join("updates").exists());
+    assert_eq!(fs::read(data.join("state.sqlite3")).unwrap(), b"db-bytes");
+    assert_eq!(
+        fs::read(data.join("active-defaults.json")).unwrap(),
+        b"defaults"
+    );
+}
+
+#[test]
+fn extract_rejects_traversal_absolute_paths_and_symlink_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("good.tar.gz");
+    fs::write(
+        &archive,
+        gzip_tar(&[
+            (ustar("Trogdor.app", b'5', "", 0), b""),
+            (ustar("Trogdor.app/Contents", b'5', "", 0), b""),
+            (ustar("Trogdor.app/Contents/Info.plist", b'0', "", 2), b"ok"),
+        ]),
+    )
+    .unwrap();
+    let dest = dir.path().join("extract");
+    fs::create_dir(&dest).unwrap();
+    let app = trogdor::updater::extract_release_app(&archive, &dest).unwrap();
+    assert_eq!(fs::read(app.join("Contents/Info.plist")).unwrap(), b"ok");
+
+    for (name, flag, link, body) in [
+        ("../evil", b'0', "", &b"pwn"[..]),
+        ("/tmp/evil", b'0', "", &b"pwn"[..]),
+        ("Trogdor.app/../../evil", b'0', "", &b"pwn"[..]),
+        ("Trogdor.app/../evil", b'0', "", &b"pwn"[..]),
+        ("Trogdor.app/Contents/MacOS/link", b'2', "/tmp/evil", b""),
+        ("Trogdor.app/Contents/MacOS/rel", b'2', "../../evil", b""),
+        ("Trogdor.app", b'2', "/tmp/evil", b""),
+        ("Trogdor.app/Other.app/x", b'0', "", &b"pwn"[..]),
+        ("Trogdor.app/Contents\\evil", b'0', "", &b"pwn"[..]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("evil");
+        let archive = root.path().join("bad.tar.gz");
+        fs::write(
+            &archive,
+            gzip_tar(&[(ustar(name, flag, link, body.len() as u64), body)]),
+        )
+        .unwrap();
+        let dest = root.path().join("extract");
+        fs::create_dir(&dest).unwrap();
+        assert!(
+            trogdor::updater::extract_release_app(&archive, &dest).is_err(),
+            "{name}"
+        );
+        assert!(!outside.exists(), "{name} wrote outside the stage");
+        assert!(!dest.join("evil").exists(), "{name}");
+        assert!(!link_exists(&dest), "{name} left a symlink in the stage");
+    }
+
+    #[cfg(unix)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("marker"), b"keep").unwrap();
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        assert!(trogdor::updater::extract_release_app(&archive, &linked).is_err());
+        assert_eq!(fs::read(real.join("marker")).unwrap(), b"keep");
+        assert!(!real.join("Trogdor.app").exists());
+
+        let parent = root.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let stage = parent.join("stage");
+        fs::create_dir(&stage).unwrap();
+        let parent_link = root.path().join("parent-link");
+        std::os::unix::fs::symlink(&parent, &parent_link).unwrap();
+        let via = parent_link.join("stage");
+        assert!(trogdor::updater::extract_release_app(&archive, &via).is_err());
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+
+        let archive_link = root.path().join("archive-link.tar.gz");
+        std::os::unix::fs::symlink(&archive, &archive_link).unwrap();
+        let clean = root.path().join("clean");
+        fs::create_dir(&clean).unwrap();
+        assert!(trogdor::updater::extract_release_app(&archive_link, &clean).is_err());
+        assert_eq!(fs::read_dir(&clean).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn store_open_accepts_a_real_temp_dir_and_rejects_a_linked_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::open(dir.path()).expect("OS temp aliases are real directories");
+    #[cfg(unix)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(Store::open(&link).is_err());
+        assert!(!link.join("state.sqlite3").exists());
+    }
+}
+
+#[test]
+fn missing_auto_check_key_migrates_true_and_non_booleans_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+        [r#"{"theme":"graphite","motion":true}"#],
+    )
+    .unwrap();
+    let mut prefs = store.desktop_preferences().unwrap();
+    assert!(prefs.auto_check_updates);
+    assert!(prefs.background_update_check(false, false));
+    assert!(!prefs.background_update_check(true, false));
+    assert!(!prefs.background_update_check(false, true));
+    assert!(DesktopPreferences::default().auto_check_updates);
+
+    prefs.auto_check_updates = false;
+    store.save_desktop_preferences(&prefs).unwrap();
+    let saved = Store::open(dir.path())
+        .unwrap()
+        .desktop_preferences()
+        .unwrap();
+    assert!(!saved.auto_check_updates);
+    assert!(!saved.background_update_check(false, false));
+    let raw: String = db
+        .query_row(
+            "SELECT value FROM metadata WHERE name='desktop-preferences'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(raw.contains("\"auto_check_updates\":false"));
+
+    for bad in [
+        r#"{"theme":"graphite","motion":true,"auto_check_updates":"true"}"#,
+        r#"{"theme":"graphite","motion":true,"auto_check_updates":1}"#,
+        r#"{"theme":"graphite","motion":true,"auto_check_updates":null}"#,
+        r#"{"theme":"graphite","motion":true,"auto_check_updates":{"on":true}}"#,
+    ] {
+        db.execute(
+            "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+            [bad],
+        )
+        .unwrap();
+        assert!(store.desktop_preferences().is_err(), "{bad}");
+    }
+    db.execute(
+        "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+        [raw],
+    )
+    .unwrap();
+    assert!(!store.desktop_preferences().unwrap().auto_check_updates);
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn gzip_tar(headers_and_bodies: &[([u8; 512], &[u8])]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for (header, body) in headers_and_bodies {
+        raw.extend_from_slice(header);
+        raw.extend_from_slice(body);
+        let pad = (512 - (body.len() % 512)) % 512;
+        raw.extend(std::iter::repeat_n(0, pad));
+    }
+    raw.extend(std::iter::repeat_n(0u8, 1024));
+    let mut out = Vec::new();
+    let mut enc = flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
+    enc.write_all(&raw).unwrap();
+    enc.finish().unwrap();
+    out
+}
+
+fn ustar(name: &str, typeflag: u8, link: &str, size: u64) -> [u8; 512] {
+    assert!(name.len() < 100, "{name}");
+    assert!(link.len() < 100, "{link}");
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    let mode = format!("{:07o}\0", 0o644);
+    header[100..108].copy_from_slice(mode.as_bytes());
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_field = format!("{size:011o}\0");
+    header[124..136].copy_from_slice(size_field.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].fill(b' ');
+    header[156] = typeflag;
+    header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+    let sum_field = format!("{sum:06o}\0 ");
+    header[148..156].copy_from_slice(sum_field.as_bytes());
+    header
+}
+
+fn link_exists(root: &Path) -> bool {
+    fn walk(path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        if meta.is_dir() {
+            let Ok(entries) = fs::read_dir(path) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                if walk(&entry.path()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    walk(root)
+}

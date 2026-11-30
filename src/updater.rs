@@ -29,6 +29,9 @@ pub const DEFAULT_GITHUB_REPO: &str = "Trogdor";
 pub const SUMS_NAME: &str = "SHA256SUMS";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Fits the 128 MiB archive cap at about 1 Mbit/s. A stalled read still dies
+/// at [`HTTP_TIMEOUT`].
+const HTTP_TOTAL: Duration = Duration::from_secs(20 * 60);
 const CODESIGN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TAR_ENTRIES: usize = 4096;
 const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
@@ -593,16 +596,24 @@ pub fn validate_asset_url(
         url.query().is_none() && url.fragment().is_none(),
         "Release asset URL is not allowed."
     );
-    let with_v = format!(
-        "/{}/{}/releases/download/v{version}/{filename}",
-        config.owner, config.repo
-    );
-    let plain = format!(
-        "/{}/{}/releases/download/{version}/{filename}",
-        config.owner, config.repo
+    let prefix = format!("/{}/{}/releases/download/", config.owner, config.repo);
+    let suffix = format!("/{filename}");
+    let tag = url
+        .path()
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix(&suffix))
+        .context("Release asset URL is not allowed.")?;
+    ensure!(
+        !tag.is_empty()
+            && tag.len() <= 128
+            && !tag.contains('/')
+            && !tag.contains('\\')
+            && !tag.contains("..")
+            && !tag.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Release asset URL is not allowed."
     );
     ensure!(
-        url.path() == with_v || url.path() == plain,
+        SemVer::parse(tag).ok().as_ref() == Some(version),
         "Release asset URL is not allowed."
     );
     Ok(url)
@@ -1582,8 +1593,9 @@ fn http_client(redirects: reqwest::redirect::Policy) -> Result<reqwest::Client, 
         .no_proxy()
         .redirect(redirects)
         .retry(reqwest::retry::never())
-        .timeout(HTTP_TIMEOUT)
+        .timeout(HTTP_TOTAL)
         .connect_timeout(HTTP_TIMEOUT)
+        .read_timeout(HTTP_TIMEOUT)
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .user_agent(USER_AGENT)
         .build()

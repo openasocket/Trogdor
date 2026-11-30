@@ -842,13 +842,19 @@ impl App {
         let (main_window, open_window) = iced::window::open(main_window_settings(&args));
         let (preferences, mut preference_error) = match store.desktop_preferences() {
             Ok(p) => (p, None),
-            Err(_) => (
-                DesktopPreferences::default(),
-                Some(
-                    "Appearance could not be loaded. Choose a theme to save fresh preferences."
-                        .into(),
-                ),
-            ),
+            Err(_) => {
+                // A missing key migrates to on. An unreadable value must not.
+                (
+                    DesktopPreferences {
+                        auto_check_updates: false,
+                        ..DesktopPreferences::default()
+                    },
+                    Some(
+                        "Appearance could not be loaded. Choose a theme to save fresh preferences."
+                            .into(),
+                    ),
+                )
+            }
         };
         let crew_candidate = if !args.demo {
             trogdor::crew::Locations::system().ok().map(|mut l| {
@@ -5707,6 +5713,33 @@ mod ux_tests {
         let _ = app.update(Message::AutoCheckUpdates(false));
         assert!(!app.auto_check_updates);
         assert!(!app.preferences_saving);
+    }
+
+    #[test]
+    fn unreadable_update_preference_does_not_check_on_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = Store::open(&root).unwrap();
+        let db = rusqlite::Connection::open(root.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+            [r#"{"theme":"graphite","motion":true,"auto_check_updates":"false"}"#],
+        )
+        .unwrap();
+        let args = Args::try_parse_from([
+            "trogdor-desktop",
+            "--standalone",
+            "--data-dir",
+            root.to_str().unwrap(),
+        ])
+        .unwrap();
+        let app = App::new(store, args).0;
+        assert!(!app.auto_check_updates);
+        assert!(app.error.is_some());
+        assert!(matches!(
+            app.update_state,
+            trogdor::updater::UpdateCheckState::Idle
+        ));
     }
 
     #[test]

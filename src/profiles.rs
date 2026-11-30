@@ -52,15 +52,9 @@ pub(crate) fn reject_symlink_ancestors(path: &Path, label: &str) -> Result<()> {
 }
 
 pub fn private_dir(path: &Path) -> Result<()> {
-    // Reject existing symlinks/reparse points at every ancestor before writes.
-    for part in path.ancestors() {
-        if let Ok(m) = fs::symlink_metadata(part) {
-            ensure!(
-                !is_link(&m),
-                "Profile storage must not pass through a symbolic link."
-            );
-        }
-    }
+    // Same ancestor rule as the updater: macOS `/tmp`, `/var`, and `/etc` are
+    // the OS aliases into `/private/*`. Any other symlink still fails closed.
+    reject_symlink_ancestors(path, "Profile storage")?;
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
