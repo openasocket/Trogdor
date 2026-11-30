@@ -569,6 +569,7 @@ impl App {
         self.quota_polling = true;
         let settings = self.refresh.clone();
         let standby_quota_secs = self.standby_quota_secs;
+        let active_defaults = self.shim_status.as_ref().map(|s| s.defaults.clone());
         let collector = self.quota_collector.clone();
         let persist_store =
             (!self.args.demo && self.args.capture.is_none()).then(|| self.store.clone());
@@ -590,6 +591,7 @@ impl App {
                                     only_key: None,
                                     filter: trogdor::quota::RefreshFilter::StandbyOrUnconfirmed,
                                     standby_quota_secs,
+                                    active_defaults: active_defaults.as_ref(),
                                 },
                             )
                             .await;
@@ -607,6 +609,7 @@ impl App {
                                     only_key: None,
                                     filter: trogdor::quota::RefreshFilter::StandbyOrUnconfirmed,
                                     standby_quota_secs,
+                                    active_defaults: active_defaults.as_ref(),
                                 },
                             )
                             .await;
@@ -667,6 +670,7 @@ impl App {
         self.quota_polling = true;
         let settings = self.refresh.clone();
         let standby_quota_secs = self.standby_quota_secs;
+        let active_defaults = self.shim_status.as_ref().map(|s| s.defaults.clone());
         let collector = self.quota_collector.clone();
         let persist_store =
             (!self.args.demo && self.args.capture.is_none()).then(|| self.store.clone());
@@ -686,6 +690,7 @@ impl App {
                                 only_key: only_key.as_deref(),
                                 filter,
                                 standby_quota_secs,
+                                active_defaults: active_defaults.as_ref(),
                             },
                         )
                         .await;

@@ -146,6 +146,10 @@ pub struct LimitAlert {
     pub triggering_window: String,
     pub destination: Option<RecommendedDestination>,
     pub unavailability_reason: Option<String>,
+    /// True when no verified-ready destination exists yet, but another enabled, non-exhausted
+    /// account of the same harness exists whose quota is simply stale or unprobed.
+    #[serde(default)]
+    pub same_harness_needs_refresh: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,10 +194,113 @@ pub enum LaunchOutcome {
     },
 }
 
+fn same_profile_root(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn candidate_is_unhealthy(c: &CandidateAccount) -> bool {
+    matches!(
+        c.health.to_ascii_lowercase().as_str(),
+        "quota_exhausted" | "auth_required" | "unhealthy" | "error"
+    )
+}
+
+fn candidate_has_non_depleted_known_limits(c: &CandidateAccount, threshold: f64) -> bool {
+    let non_local: Vec<_> = c.limits.iter().filter(|l| !l.local_budget).collect();
+    non_local.iter().all(|l| {
+        l.used_pct.is_finite() && (0.0..=100.0).contains(&l.used_pct) && l.used_pct < threshold
+    })
+}
+
+/// Fail-closed check: returns true iff the user has ALREADY configured a distinct, enabled,
+/// healthy, non-depleted account of the same provider as the active system default in
+/// `active-defaults.json`. If the system-default target itself is missing, disabled, unhealthy,
+/// depleted, or an alias to `source`'s own profile root, returns false so the alert still fires.
+fn is_covered_by_system_default(
+    source: &CandidateAccount,
+    candidates: &[CandidateAccount],
+    active_defaults: Option<&crate::shim::ActiveDefaults>,
+    threshold: f64,
+) -> bool {
+    let Some(defaults) = active_defaults else {
+        return false;
+    };
+    let Some(tool) = crate::shim::ShimTool::parse(source.harness.as_str()) else {
+        return false;
+    };
+    let Some(entry) = defaults.get(tool) else {
+        return false;
+    };
+    if entry.account_key == source.account_key
+        || same_profile_root(&entry.config_root, &source.config_root)
+    {
+        return false;
+    }
+    let Some(target) = candidates.iter().find(|c| {
+        c.harness == source.harness
+            && (c.account_key == entry.account_key
+                || same_profile_root(&c.config_root, &entry.config_root))
+    }) else {
+        return false;
+    };
+    if !target.enabled || target.removed || candidate_is_unhealthy(target) {
+        return false;
+    }
+    if matches!(
+        target.standalone_readiness,
+        Some(Readiness::Limited | Readiness::Disabled)
+    ) {
+        return false;
+    }
+    candidate_has_non_depleted_known_limits(target, threshold)
+}
+
+fn has_same_harness_needing_refresh(
+    source: &CandidateAccount,
+    candidates: &[CandidateAccount],
+    policy: &Policy,
+    now_ms: i64,
+    threshold: f64,
+) -> bool {
+    candidates.iter().any(|c| {
+        c.harness == source.harness
+            && c.account_key != source.account_key
+            && !same_profile_root(&c.config_root, &source.config_root)
+            && c.enabled
+            && !c.removed
+            && c.cli_installed
+            && !candidate_is_unhealthy(c)
+            && !matches!(
+                c.standalone_readiness,
+                Some(Readiness::Limited | Readiness::Disabled)
+            )
+            && candidate_has_non_depleted_known_limits(c, threshold)
+            && !c.has_fresh_quota(policy, now_ms)
+    })
+}
+
 /// Pure, read-only limit detection. Only fresh, confirmed quota triggers alerts and recommendations.
 pub fn evaluate_alerts(
     candidates: &[CandidateAccount],
     policy: &Policy,
+    now_ms: i64,
+) -> Vec<LimitAlert> {
+    evaluate_alerts_with_defaults(candidates, policy, None, now_ms)
+}
+
+/// Pure, read-only limit detection that also respects active system-wide shim defaults:
+/// when the user has already swung a provider's system default to a distinct, healthy,
+/// non-depleted account, suppresses redundant alerts for the old depleted account.
+pub fn evaluate_alerts_with_defaults(
+    candidates: &[CandidateAccount],
+    policy: &Policy,
+    active_defaults: Option<&crate::shim::ActiveDefaults>,
     now_ms: i64,
 ) -> Vec<LimitAlert> {
     if policy.paused {
@@ -216,6 +323,9 @@ pub fn evaluate_alerts(
         if !limited {
             continue;
         }
+        if is_covered_by_system_default(source, candidates, active_defaults, threshold) {
+            continue;
+        }
         let (window, peak) = source
             .triggering_window()
             .unwrap_or_else(|| ("Allowance".into(), 100.0));
@@ -235,16 +345,22 @@ pub fn evaluate_alerts(
                 triggering_window: window,
                 destination: Some(dest),
                 unavailability_reason: None,
+                same_harness_needs_refresh: false,
             }),
-            Err(reason) => alerts.push(LimitAlert {
-                source_account_key: source.account_key.clone(),
-                source_label: source.label.clone(),
-                source_harness: source.harness,
-                max_used_pct: peak,
-                triggering_window: window,
-                destination: None,
-                unavailability_reason: Some(reason),
-            }),
+            Err(reason) => {
+                let needs_refresh =
+                    has_same_harness_needing_refresh(source, candidates, policy, now_ms, threshold);
+                alerts.push(LimitAlert {
+                    source_account_key: source.account_key.clone(),
+                    source_label: source.label.clone(),
+                    source_harness: source.harness,
+                    max_used_pct: peak,
+                    triggering_window: window,
+                    destination: None,
+                    unavailability_reason: Some(reason),
+                    same_harness_needs_refresh: needs_refresh,
+                });
+            }
         }
     }
     alerts.sort_by(|a, b| b.max_used_pct.total_cmp(&a.max_used_pct));
@@ -1227,5 +1343,168 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn alerts_suppress_depleted_account_when_system_default_swung_to_distinct_healthy_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let native_root = dir.path().join("native/.gemini/antigravity-cli");
+        let alt_home = dir.path().join("alt");
+        let alt_root = alt_home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&native_root).unwrap();
+        fs::create_dir_all(&alt_root).unwrap();
+
+        let now = 10_000_000_i64;
+        let policy = Policy::default();
+        let mk_cand = |key: &str,
+                       id: &str,
+                       label: &str,
+                       active: bool,
+                       enabled: bool,
+                       health: &str,
+                       used_pct: f64,
+                       obs_at: i64,
+                       root: &Path| CandidateAccount {
+            account_key: key.into(),
+            account_id: id.into(),
+            harness: Harness::Antigravity,
+            label: label.into(),
+            active,
+            enabled,
+            removed: false,
+            cli_installed: true,
+            health: health.into(),
+            limits: vec![Limit {
+                label: "Gemini Models · Weekly Limit".into(),
+                used_pct,
+                reset_at: Some(now + 3_600_000),
+                observed_at: obs_at,
+                local_budget: false,
+                unconfirmed: false,
+            }],
+            standalone_readiness: None,
+            env_home: root.parent().unwrap().parent().unwrap().to_path_buf(),
+            config_root: root.to_path_buf(),
+        };
+
+        // Native is active & 100% depleted; Alt has 0% used but stale (74m old) standby cache.
+        let native = mk_cand(
+            "crew:antigravity:local",
+            "local",
+            "AntiGravity-Local",
+            true,
+            true,
+            "ok",
+            100.0,
+            now - 5_000,
+            &native_root,
+        );
+        let alt_stale = mk_cand(
+            "crew:antigravity:drestablet",
+            "drestablet",
+            "AntiGravity-DresTablet",
+            false,
+            true,
+            "ok",
+            0.0,
+            now - 4_400_000,
+            &alt_root,
+        );
+
+        // 1) Without a system default, alert fires AND flags `same_harness_needs_refresh = true`.
+        let alerts_no_default =
+            evaluate_alerts_with_defaults(&[native.clone(), alt_stale.clone()], &policy, None, now);
+        assert_eq!(alerts_no_default.len(), 1);
+        assert!(alerts_no_default[0].destination.is_none());
+        assert!(alerts_no_default[0].same_harness_needs_refresh);
+
+        // 2) With system default swung to distinct healthy alt, redundant alert for native is suppressed!
+        let mut defaults = crate::shim::ActiveDefaults::empty(now);
+        defaults.tools.insert(
+            "antigravity".into(),
+            crate::shim::ToolDefault {
+                account_key: "crew:antigravity:drestablet".into(),
+                label: "AntiGravity-DresTablet".into(),
+                env_home: alt_home.clone(),
+                config_root: alt_root.clone(),
+                set_at_ms: now,
+            },
+        );
+        let alerts_swung = evaluate_alerts_with_defaults(
+            &[native.clone(), alt_stale.clone()],
+            &policy,
+            Some(&defaults),
+            now,
+        );
+        assert!(
+            alerts_swung.is_empty(),
+            "expected suppressed alert once system default points at distinct healthy account, got {alerts_swung:?}"
+        );
+
+        // 3) Fail-closed: if the system-default target ITSELF is depleted, alert MUST fire!
+        let alt_depleted = mk_cand(
+            "crew:antigravity:drestablet",
+            "drestablet",
+            "AntiGravity-DresTablet",
+            true,
+            true,
+            "ok",
+            100.0,
+            now - 5_000,
+            &alt_root,
+        );
+        let alerts_both_depleted = evaluate_alerts_with_defaults(
+            &[native.clone(), alt_depleted],
+            &policy,
+            Some(&defaults),
+            now,
+        );
+        assert!(
+            alerts_both_depleted
+                .iter()
+                .any(|a| a.source_account_key == "crew:antigravity:drestablet")
+        );
+        assert!(
+            alerts_both_depleted
+                .iter()
+                .all(|a| !a.same_harness_needs_refresh)
+        );
+
+        // 4) Fail-closed: if the system default points to an alias sharing `native`'s config_root,
+        // alert MUST still fire!
+        let mut alias_defaults = crate::shim::ActiveDefaults::empty(now);
+        alias_defaults.tools.insert(
+            "antigravity".into(),
+            crate::shim::ToolDefault {
+                account_key: "crew:antigravity:alias-same-root".into(),
+                label: "Alias".into(),
+                env_home: native.env_home.clone(),
+                config_root: native_root.clone(),
+                set_at_ms: now,
+            },
+        );
+        let alerts_alias = evaluate_alerts_with_defaults(
+            &[native.clone(), alt_stale.clone()],
+            &policy,
+            Some(&alias_defaults),
+            now,
+        );
+        assert_eq!(alerts_alias.len(), 1);
+
+        // 5) Fail-closed: if the system-default target is disabled or auth_required, alert MUST fire!
+        let alt_disabled = mk_cand(
+            "crew:antigravity:drestablet",
+            "drestablet",
+            "AntiGravity-DresTablet",
+            false,
+            false,
+            "ok",
+            0.0,
+            now - 5_000,
+            &alt_root,
+        );
+        let alerts_disabled_target =
+            evaluate_alerts_with_defaults(&[native, alt_disabled], &policy, Some(&defaults), now);
+        assert_eq!(alerts_disabled_target.len(), 1);
     }
 }

@@ -15,7 +15,8 @@ use monitoring::age;
 use std::path::Path;
 use trogdor::{
     handoff::{
-        CandidateAccount, LaunchOutcome, LimitAlert, evaluate_alerts, recommend_destination,
+        CandidateAccount, LaunchOutcome, LimitAlert, evaluate_alerts_with_defaults,
+        recommend_destination,
     },
     harvest::{
         CompactedContext, CompactionLevel, Harness, LiveSession, ProfileSource,
@@ -220,15 +221,18 @@ impl App {
                 } else {
                     None
                 };
+                let is_sys_default = trogdor::shim::ShimTool::parse(&a.harness)
+                    .is_some_and(|tool| self.is_account_system_default(tool, &full_key, &a.root));
                 out.push(CandidateAccount {
                     account_key: full_key,
                     account_id: a.id.clone(),
                     harness,
                     label: a.label.clone(),
-                    active: standalone_view.map_or_else(
-                        || trogdor::quota::is_active_account(a, now),
-                        |v| v.active || v.sessions > 0,
-                    ),
+                    active: is_sys_default
+                        || standalone_view.map_or_else(
+                            || trogdor::quota::is_active_account(a, now),
+                            |v| v.active || v.sessions > 0,
+                        ),
                     enabled: standalone_view.is_none_or(|v| v.account.enabled),
                     removed: false,
                     cli_installed: is_installed(harness),
@@ -251,13 +255,44 @@ impl App {
     }
 
     /// Top active non-dismissed limit-reached alert, fail-closed on fresh quota only.
+    /// Respects active system-wide shim defaults so already-swung providers stop alerting
+    /// about the old depleted account.
     pub(super) fn active_limit_alert(&self) -> Option<LimitAlert> {
         if self.setup.is_some() {
             return None;
         }
+        if let Some(kind) = self.args.capture_limit_banner {
+            return Some(match kind {
+                CaptureLimitBanner::NeedsRefresh => LimitAlert {
+                    source_account_key: "crew:antigravity:antigravity-local".into(),
+                    source_label: "AntiGravity-Local".into(),
+                    source_harness: Harness::Antigravity,
+                    max_used_pct: 100.0,
+                    triggering_window: "Gemini Models · Weekly Limit".into(),
+                    destination: None,
+                    unavailability_reason: Some(
+                        "No other account has fresh, verified remaining capacity right now.".into(),
+                    ),
+                    same_harness_needs_refresh: true,
+                },
+                CaptureLimitBanner::NoOther => LimitAlert {
+                    source_account_key: "crew:antigravity:antigravity-local".into(),
+                    source_label: "AntiGravity-Local".into(),
+                    source_harness: Harness::Antigravity,
+                    max_used_pct: 100.0,
+                    triggering_window: "Gemini Models · Weekly Limit".into(),
+                    destination: None,
+                    unavailability_reason: Some(
+                        "No other account has fresh, verified remaining capacity right now.".into(),
+                    ),
+                    same_harness_needs_refresh: false,
+                },
+            });
+        }
         let candidates = self.handoff_candidates();
         let policy = self.effective_policy();
-        let alerts = evaluate_alerts(&candidates, &policy, now_ms());
+        let active_defaults = self.shim_status.as_ref().map(|s| &s.defaults);
+        let alerts = evaluate_alerts_with_defaults(&candidates, &policy, active_defaults, now_ms());
         alerts.into_iter().find(|a| {
             let dismiss_key = format!("{}:{}", a.source_account_key, a.triggering_window);
             !self.dismissed_limit_alerts.contains(&dismiss_key)
@@ -690,25 +725,41 @@ impl App {
 
         let bar_row = if let Some(dest) = &alert.destination {
             let dest_name = format_account_display(dest.harness, &dest.label, 22);
-            let msg = if let Some(sess) = matched_session {
-                format!(
-                    "{} is at {:.0}% — switch \"{}\" to {dest_name}?",
-                    compact(&alert.source_label, 18),
-                    alert.max_used_pct,
-                    compact(&sess.project_name, 16),
+            let (msg, full_tip) = if let Some(sess) = matched_session {
+                (
+                    format!(
+                        "{} at {:.0}% — switch \"{}\" to {dest_name}?",
+                        compact(&alert.source_label, 18),
+                        alert.max_used_pct,
+                        compact(&sess.project_name, 16),
+                    ),
+                    format!(
+                        "{} is at {:.0}% ({}) — switch \"{}\" to {}?",
+                        alert.source_label,
+                        alert.max_used_pct,
+                        alert.triggering_window,
+                        sess.project_name,
+                        dest.label,
+                    ),
                 )
             } else {
-                format!(
-                    "{} is at {:.0}% — continue on {dest_name}?",
-                    compact(&alert.source_label, 18),
-                    alert.max_used_pct,
+                (
+                    format!(
+                        "{} at {:.0}% — continue on {dest_name}?",
+                        compact(&alert.source_label, 18),
+                        alert.max_used_pct,
+                    ),
+                    format!(
+                        "{} is at {:.0}% ({}) — continue on {}?",
+                        alert.source_label, alert.max_used_pct, alert.triggering_window, dest.label,
+                    ),
                 )
             };
             row![
                 dot,
-                container(hint(compact(&msg, 62), msg, c)).width(Fill),
+                container(hint(compact(&msg, 74), full_tip, c)).width(Fill),
                 button("Review & switch")
-                    .padding([7, 12])
+                    .padding([6, 11])
                     .style(primary)
                     .on_press(Message::BannerSwitch(
                         alert.source_account_key.clone(),
@@ -716,11 +767,44 @@ impl App {
                         dest.account_key.clone(),
                     )),
                 button("Choose chat")
-                    .padding([7, 12])
+                    .padding([6, 10])
                     .style(secondary)
                     .on_press(Message::OpenChat),
                 button("Dismiss")
-                    .padding([7, 10])
+                    .padding([6, 8])
+                    .style(button::text)
+                    .on_press(Message::DismissLimitBanner(dismiss_key)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        } else if alert.same_harness_needs_refresh {
+            let harness_name = provider_name(alert.source_harness.as_str());
+            let msg = format!(
+                "{} at {:.0}% — another {harness_name} account needs a quota check.",
+                compact(&alert.source_label, 18),
+                alert.max_used_pct,
+            );
+            let full_tip = format!(
+                "{} hit {:.0}% ({}). Refresh quotas to verify standby {harness_name} capacity, or set it as system default in Accounts.",
+                alert.source_label, alert.max_used_pct, alert.triggering_window,
+            );
+            row![
+                dot,
+                container(hint(compact(&msg, 80), full_tip, c)).width(Fill),
+                button(if self.quota_polling {
+                    "Refreshing…"
+                } else {
+                    "Refresh quotas"
+                })
+                .padding([6, 11])
+                .style(primary)
+                .on_press_maybe((!self.quota_polling).then_some(Message::Refresh)),
+                button("Accounts")
+                    .padding([6, 10])
+                    .style(secondary)
+                    .on_press(Message::Navigate(Page::Accounts)),
+                button("Dismiss")
+                    .padding([6, 8])
                     .style(button::text)
                     .on_press(Message::DismissLimitBanner(dismiss_key)),
             ]
@@ -728,23 +812,27 @@ impl App {
             .align_y(Alignment::Center)
         } else {
             let msg = format!(
-                "{} is at {:.0}% — no other account has confirmed free capacity.",
-                compact(&alert.source_label, 18),
+                "{} at {:.0}% — no other ready accounts.",
+                compact(&alert.source_label, 20),
                 alert.max_used_pct
+            );
+            let full_tip = format!(
+                "{} hit {:.0}% ({}). All other configured accounts are exhausted, disabled, or unconfirmed.",
+                alert.source_label, alert.max_used_pct, alert.triggering_window
             );
             row![
                 dot,
-                container(hint(compact(&msg, 64), msg, c)).width(Fill),
-                button("Inspect accounts")
-                    .padding([7, 12])
+                container(hint(compact(&msg, 80), full_tip, c)).width(Fill),
+                button("Accounts")
+                    .padding([6, 10])
                     .style(secondary)
                     .on_press(Message::Navigate(Page::Accounts)),
-                button("Copy context")
-                    .padding([7, 12])
+                button("Continue")
+                    .padding([6, 10])
                     .style(secondary)
                     .on_press(Message::OpenChat),
                 button("Dismiss")
-                    .padding([7, 10])
+                    .padding([6, 8])
                     .style(button::text)
                     .on_press(Message::DismissLimitBanner(dismiss_key)),
             ]

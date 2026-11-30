@@ -148,6 +148,36 @@ pub fn is_active_account(account: &crate::crew::Account, now: i64) -> bool {
             && account.metrics.velocity > 0.0)
 }
 
+pub fn is_system_default_account(
+    account: &crate::crew::Account,
+    is_private: bool,
+    defaults: Option<&crate::shim::ActiveDefaults>,
+) -> bool {
+    let Some(defaults) = defaults else {
+        return false;
+    };
+    let Some(tool) = crate::shim::ShimTool::parse(&account.harness) else {
+        return false;
+    };
+    let Some(entry) = defaults.get(tool) else {
+        return false;
+    };
+    if entry.config_root == account.root {
+        return true;
+    }
+    let expected_prefix = if is_private { "private:" } else { "crew:" };
+    if entry.account_key.strip_prefix(expected_prefix) == Some(account.key.as_str()) {
+        return true;
+    }
+    match (
+        entry.config_root.canonicalize(),
+        account.root.canonicalize(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub fn interval_secs_with_standby(
     account: &crate::crew::Account,
     settings: &crate::refresh::Settings,
@@ -768,6 +798,7 @@ pub struct RefreshOptions<'a> {
     pub only_key: Option<&'a str>,
     pub filter: RefreshFilter<'a>,
     pub standby_quota_secs: u64,
+    pub active_defaults: Option<&'a crate::shim::ActiveDefaults>,
 }
 
 impl Default for RefreshOptions<'_> {
@@ -779,6 +810,7 @@ impl Default for RefreshOptions<'_> {
             only_key: None,
             filter: RefreshFilter::All,
             standby_quota_secs: INACTIVE_QUOTA_SECS,
+            active_defaults: None,
         }
     }
 }
@@ -885,7 +917,9 @@ impl Collector {
                     }
                 }
                 RefreshFilter::StandbyOrUnconfirmed => {
-                    let needs_check = !is_active_account(account, now)
+                    let active = is_active_account(account, now)
+                        || is_system_default_account(account, is_private, opts.active_defaults);
+                    let needs_check = !active
                         || self.cache.get(&ckey).is_none_or(|c| {
                             !c.confirmed || c.limits.is_empty() || has_elapsed_reset(&c.limits, now)
                         });
@@ -902,8 +936,11 @@ impl Collector {
                 continue;
             }
             let base_interval = settings.get(harness).quota_secs;
-            let interval =
-                interval_secs_with_standby(account, settings, opts.standby_quota_secs, now);
+            let interval = if is_system_default_account(account, is_private, opts.active_defaults) {
+                base_interval
+            } else {
+                interval_secs_with_standby(account, settings, opts.standby_quota_secs, now)
+            };
             if self.cache.get(&ckey).is_some_and(|cached| {
                 if opts.force || cached.root != root {
                     return false;
@@ -2020,5 +2057,99 @@ mod tests {
         let persisted = second.to_persisted();
         assert!(persisted.cli_attempted_at_ms <= persisted.checked_at_ms);
         assert!(Cached::from_persisted(persisted).is_some());
+    }
+
+    #[tokio::test]
+    async fn system_default_account_polls_on_active_cadence_instead_of_standby() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let alt_root = home.join(".codex-alt");
+        std::fs::create_dir_all(&alt_root).unwrap();
+
+        let now = crate::now_ms();
+        let mut collector = Collector::default();
+        // Seed a confirmed cache entry 120s old: newer than 3600s standby, older than 45s base_interval.
+        collector.cache.insert(
+            "codex:alt".into(),
+            Cached {
+                root: alt_root.clone(),
+                checked: None,
+                checked_at_ms: now - 120_000,
+                limits: vec![crate::usage::Limit {
+                    label: "5-hour · All models".into(),
+                    used_pct: 5.0,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now - 120_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                plan: None,
+                confirmed: true,
+                error: None,
+                source: SOURCE,
+                cli_attempted_at_ms: 0,
+                reset_credits: None,
+                extra_usage: None,
+            },
+        );
+        let mk_snap = || crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "codex:alt".into(),
+                id: "alt".into(),
+                harness: "codex".into(),
+                active: false,
+                root: alt_root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default(); // codex base = 45s
+
+        // Without active_defaults, standby 3600s cadence skips re-probing (dirty = false).
+        let mut snap1 = mk_snap();
+        let dirty_standby = collector
+            .refresh_with_options(
+                &mut snap1,
+                &home,
+                &settings,
+                RefreshOptions {
+                    standby_quota_secs: 3_600,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!dirty_standby);
+
+        // Once pinned as system default, active 45s cadence applies and triggers an immediate refresh!
+        let mut defaults = crate::shim::ActiveDefaults::empty(now);
+        defaults.tools.insert(
+            "codex".into(),
+            crate::shim::ToolDefault {
+                account_key: "crew:codex:alt".into(),
+                label: "Codex · alt".into(),
+                env_home: alt_root.clone(),
+                config_root: alt_root.clone(),
+                set_at_ms: now,
+            },
+        );
+        assert!(is_system_default_account(
+            &snap1.accounts[0],
+            false,
+            Some(&defaults)
+        ));
+        let mut snap2 = mk_snap();
+        let dirty_default = collector
+            .refresh_with_options(
+                &mut snap2,
+                &home,
+                &settings,
+                RefreshOptions {
+                    standby_quota_secs: 3_600,
+                    active_defaults: Some(&defaults),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(dirty_default);
     }
 }
