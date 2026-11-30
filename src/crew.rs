@@ -228,6 +228,10 @@ pub struct Account {
     pub quota_summary: Option<String>,
     #[serde(default)]
     pub quota_checked_at: i64,
+    #[serde(default)]
+    pub reset_credits: Option<crate::quota::ResetCredits>,
+    #[serde(default)]
+    pub extra_usage: Option<crate::quota::ExtraUsage>,
     pub metrics: Metrics,
     pub coverage: String,
     #[serde(skip)]

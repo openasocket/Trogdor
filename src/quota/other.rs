@@ -88,6 +88,7 @@ pub(super) fn parse_gemini(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: None,
+        ..Default::default()
     })
 }
 pub(super) fn parse_copilot(data: &Value) -> Result<Probe> {
@@ -109,6 +110,7 @@ pub(super) fn parse_copilot(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: None,
+        ..Default::default()
     })
 }
 async fn copilot(config: &Path) -> Result<Probe> {
@@ -164,6 +166,7 @@ pub(super) fn parse_grok(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: data["subscription_tier"].as_str().map(label).transpose()?,
+        ..Default::default()
     })
 }
 async fn grok(config: &Path) -> Result<Probe> {

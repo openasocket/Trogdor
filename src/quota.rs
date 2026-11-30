@@ -48,9 +48,78 @@ pub const INACTIVE_QUOTA_SECS: u64 = crate::model::DEFAULT_STANDBY_QUOTA_SECS;
 /// prior CLI fallback failed, preventing 45s retry storms on Keychain-locked profiles.
 pub const CLI_RETRY_BACKOFF_SECS: u64 = 900;
 
+/// Single banked quota-reset credit (e.g., Codex `/backend-api/wham/rate-limit-reset-credits`).
+/// Strictly read-only observational metadata; Trogdor never redeems reset credits automatically.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResetCreditItem {
+    pub title: String,
+    pub status: String,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+}
+
+/// Server-reported banked quota reset credits for an account (currently Codex).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResetCredits {
+    pub available_count: u32,
+    #[serde(default)]
+    pub items: Vec<ResetCreditItem>,
+}
+
+/// Server-reported Claude extra-usage overage pool (parsed from `/api/oauth/usage` with zero extra calls).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExtraUsage {
+    pub is_enabled: bool,
+    #[serde(default)]
+    pub used_credits: Option<f64>,
+    #[serde(default)]
+    pub monthly_limit: Option<f64>,
+    #[serde(default)]
+    pub utilization_pct: Option<f64>,
+}
+
+pub(super) fn is_unsafe_quota_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        )
+}
+
+pub(super) fn normalize_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+pub fn valid_reset_credits(rc: &ResetCredits) -> bool {
+    rc.available_count <= 1_000
+        && rc.items.len() <= 16
+        && rc.items.iter().all(|item| {
+            !item.title.is_empty()
+                && item.title.len() <= 80
+                && !item.title.chars().any(is_unsafe_quota_char)
+                && !item.status.is_empty()
+                && item.status.len() <= 32
+                && !item.status.chars().any(is_unsafe_quota_char)
+                && item
+                    .expires_at_ms
+                    .is_none_or(|t| t > 86_400_000 && t <= MAX_REASONABLE_TIMESTAMP_MS)
+        })
+}
+
+pub fn valid_extra_usage(eu: &ExtraUsage) -> bool {
+    eu.used_credits
+        .is_none_or(|v| v.is_finite() && (0.0..=1_000_000_000.0).contains(&v))
+        && eu
+            .monthly_limit
+            .is_none_or(|v| v.is_finite() && (0.0..=1_000_000_000.0).contains(&v))
+        && eu
+            .utilization_pct
+            .is_none_or(|v| v.is_finite() && (0.0..=100.0).contains(&v))
+}
+
 /// Serializable snapshot of a direct quota probe stored in SQLite so standby cadences
 /// survive app restarts without fabricating fresh observation timestamps.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PersistedQuota {
     pub root: PathBuf,
     pub checked_at_ms: i64,
@@ -62,6 +131,10 @@ pub struct PersistedQuota {
     pub source: Option<String>,
     #[serde(default)]
     pub cli_attempted_at_ms: i64,
+    #[serde(default)]
+    pub reset_credits: Option<ResetCredits>,
+    #[serde(default)]
+    pub extra_usage: Option<ExtraUsage>,
 }
 
 /// Active accounts use the configured per-provider cadence; inactive standby accounts
@@ -110,6 +183,8 @@ pub fn has_elapsed_reset(limits: &[crate::usage::Limit], now: i64) -> bool {
 pub struct Probe {
     pub windows: Vec<QuotaWindow>,
     pub plan: Option<String>,
+    pub reset_credits: Option<ResetCredits>,
+    pub extra_usage: Option<ExtraUsage>,
 }
 fn label(s: &str) -> Result<String> {
     ensure!(
@@ -221,6 +296,28 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
         )?;
     }
     ensure!(!probe.windows.is_empty(), "Claude did not report windows.");
+    if let Some(extra) = limits.get("extra_usage").filter(|v| v.is_object())
+        && let Some(is_enabled) = extra["is_enabled"].as_bool()
+    {
+        let used_credits = extra["used_credits"]
+            .as_f64()
+            .filter(|v| v.is_finite() && (0.0..=1_000_000_000.0).contains(v))
+            .map(normalize_zero);
+        let monthly_limit = extra["monthly_limit"]
+            .as_f64()
+            .filter(|v| v.is_finite() && (0.0..=1_000_000_000.0).contains(v))
+            .map(normalize_zero);
+        let utilization_pct = extra["utilization"]
+            .as_f64()
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+            .map(normalize_zero);
+        probe.extra_usage = Some(ExtraUsage {
+            is_enabled,
+            used_credits,
+            monthly_limit,
+            utilization_pct,
+        });
+    }
     Ok(probe)
 }
 pub fn parse_antigravity(raw: &str) -> Result<Probe> {
@@ -269,6 +366,8 @@ pub fn parse_antigravity(raw: &str) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: None,
+        reset_credits: None,
+        extra_usage: None,
     })
 }
 fn sanitize_error(err: &anyhow::Error) -> String {
@@ -417,6 +516,8 @@ struct Cached {
     error: Option<String>,
     source: &'static str,
     cli_attempted_at_ms: i64,
+    reset_credits: Option<ResetCredits>,
+    extra_usage: Option<ExtraUsage>,
 }
 impl Cached {
     #[cfg(test)]
@@ -439,7 +540,7 @@ impl Cached {
         let prior = prior.filter(|old| old.root == root);
         let prior_cli_at = prior.as_ref().map_or(0, |old| old.cli_attempted_at_ms);
         let error = result.as_ref().err().map(sanitize_error);
-        let (limits, plan, confirmed, source) = match result {
+        let (limits, plan, confirmed, source, reset_credits, extra_usage) = match result {
             Ok((probe, src)) => (
                 probe
                     .windows
@@ -456,15 +557,25 @@ impl Cached {
                 probe.plan,
                 true,
                 src,
+                probe.reset_credits,
+                probe.extra_usage,
             ),
             Err(_) => {
-                let (mut limits, plan, src) = prior
-                    .map(|old| (old.limits, old.plan, old.source))
-                    .unwrap_or_else(|| (Vec::new(), None, SOURCE));
+                let (mut limits, plan, src, reset_credits, extra_usage) = prior
+                    .map(|old| {
+                        (
+                            old.limits,
+                            old.plan,
+                            old.source,
+                            old.reset_credits,
+                            old.extra_usage,
+                        )
+                    })
+                    .unwrap_or_else(|| (Vec::new(), None, SOURCE, None, None));
                 for l in &mut limits {
                     l.unconfirmed = true;
                 }
-                (limits, plan, false, src)
+                (limits, plan, false, src, reset_credits, extra_usage)
             }
         };
         let max_observed = limits.iter().map(|l| l.observed_at).max().unwrap_or(0);
@@ -484,6 +595,8 @@ impl Cached {
             error,
             source,
             cli_attempted_at_ms,
+            reset_credits,
+            extra_usage,
         }
     }
 
@@ -507,6 +620,16 @@ impl Cached {
         {
             return None;
         }
+        if let Some(rc) = &p.reset_credits
+            && !valid_reset_credits(rc)
+        {
+            return None;
+        }
+        if let Some(eu) = &p.extra_usage
+            && !valid_extra_usage(eu)
+        {
+            return None;
+        }
         let source = match p.source.as_deref() {
             Some(s) if s == SOURCE_CLI => SOURCE_CLI,
             Some(s) if s == SOURCE => SOURCE,
@@ -520,7 +643,8 @@ impl Cached {
                 && (0.0..=100.0).contains(&l.used_pct)
                 && l.observed_at > 0
                 && l.observed_at <= p.checked_at_ms
-                && l.reset_at.is_none_or(|r| r > 0)
+                && l.reset_at
+                    .is_none_or(|r| r > 0 && r <= MAX_REASONABLE_TIMESTAMP_MS)
                 && !l.label.is_empty()
                 && l.label.len() <= 80
                 && !l.label.chars().any(char::is_control)
@@ -538,6 +662,8 @@ impl Cached {
             error: p.error,
             source,
             cli_attempted_at_ms: p.cli_attempted_at_ms,
+            reset_credits: p.reset_credits,
+            extra_usage: p.extra_usage,
         })
     }
 
@@ -551,6 +677,8 @@ impl Cached {
             error: self.error.clone(),
             source: Some(self.source.into()),
             cli_attempted_at_ms: self.cli_attempted_at_ms,
+            reset_credits: self.reset_credits.clone(),
+            extra_usage: self.extra_usage.clone(),
         }
     }
 
@@ -923,6 +1051,8 @@ impl Collector {
                 a.plan_type = cached.plan.clone();
                 a.vendor_source = cached.source.into();
                 a.quota_checked_at = cached.checked_at_ms;
+                a.reset_credits = cached.reset_credits.clone();
+                a.extra_usage = cached.extra_usage.clone();
                 a.quota_status = if cached.confirmed && !cached.limits.is_empty() {
                     if cached.limits.iter().all(|l| l.fresh(proj_now)) {
                         "fresh".into()
@@ -974,6 +1104,7 @@ mod tests {
                         resets_at_ms: None,
                     }],
                     plan: None,
+                    ..Default::default()
                 },
                 SOURCE,
             )),
@@ -1150,6 +1281,8 @@ mod tests {
                 error: None,
                 source: SOURCE,
                 cli_attempted_at_ms: 0,
+                reset_credits: None,
+                extra_usage: None,
             },
         );
         store.save_quota_cache(&first.export_persisted()).unwrap();
@@ -1217,11 +1350,8 @@ mod tests {
                 root: abs.clone(),
                 checked_at_ms: now - 10_000,
                 limits: vec![bad_pct],
-                plan: None,
                 confirmed: true,
-                error: None,
-                source: None,
-                cli_attempted_at_ms: 0,
+                ..Default::default()
             })
             .is_none()
         );
@@ -1231,11 +1361,8 @@ mod tests {
                 root: abs.clone(),
                 checked_at_ms: now - 10_000,
                 limits: vec![valid_limit(now + 30_000)],
-                plan: None,
                 confirmed: true,
-                error: None,
-                source: None,
-                cli_attempted_at_ms: 0,
+                ..Default::default()
             })
             .is_none()
         );
@@ -1245,11 +1372,8 @@ mod tests {
                 root: abs.clone(),
                 checked_at_ms: now - 10_000,
                 limits: vec![],
-                plan: None,
                 confirmed: true,
-                error: None,
-                source: None,
-                cli_attempted_at_ms: 0,
+                ..Default::default()
             })
             .is_none()
         );
@@ -1261,11 +1385,8 @@ mod tests {
                 root: abs.clone(),
                 checked_at_ms: now - 10_000,
                 limits: vec![local_l],
-                plan: None,
                 confirmed: true,
-                error: None,
-                source: None,
-                cli_attempted_at_ms: 0,
+                ..Default::default()
             })
             .is_none()
         );
@@ -1275,11 +1396,8 @@ mod tests {
                 root: PathBuf::from("relative/path"),
                 checked_at_ms: now - 10_000,
                 limits: vec![valid_limit(now - 10_000)],
-                plan: None,
                 confirmed: true,
-                error: None,
-                source: None,
-                cli_attempted_at_ms: 0,
+                ..Default::default()
             })
             .is_none()
         );
@@ -1292,11 +1410,8 @@ mod tests {
                 root: abs.clone(),
                 checked_at_ms: now + 60_000,
                 limits: vec![valid_limit(now + 60_000)],
-                plan: None,
                 confirmed: true,
-                error: None,
-                source: None,
-                cli_attempted_at_ms: 0,
+                ..Default::default()
             },
         );
         collector.load_persisted(entries);
@@ -1308,11 +1423,10 @@ mod tests {
                 root: abs.clone(),
                 checked_at_ms: now - 10_000,
                 limits: vec![valid_limit(now - 10_000)],
-                plan: None,
                 confirmed: false,
                 error: Some("failed".into()),
                 source: Some(SOURCE.into()),
-                cli_attempted_at_ms: 0,
+                ..Default::default()
             })
             .is_none()
         );
@@ -1323,15 +1437,70 @@ mod tests {
                     root: abs.clone(),
                     checked_at_ms: now - 10_000,
                     limits: vec![valid_limit(now - 10_000)],
-                    plan: None,
                     confirmed: true,
-                    error: None,
                     source: Some(SOURCE.into()),
                     cli_attempted_at_ms: bad_cli_ts,
+                    ..Default::default()
                 })
                 .is_none()
             );
         }
+        // Reject poisoned reset_credits and extra_usage in persisted cache
+        assert!(
+            Cached::from_persisted(PersistedQuota {
+                root: abs.clone(),
+                checked_at_ms: now - 10_000,
+                limits: vec![valid_limit(now - 10_000)],
+                confirmed: true,
+                reset_credits: Some(ResetCredits {
+                    available_count: 9999,
+                    items: vec![],
+                }),
+                ..Default::default()
+            })
+            .is_none()
+        );
+        assert!(
+            Cached::from_persisted(PersistedQuota {
+                root: abs.clone(),
+                checked_at_ms: now - 10_000,
+                limits: vec![valid_limit(now - 10_000)],
+                confirmed: true,
+                extra_usage: Some(ExtraUsage {
+                    is_enabled: true,
+                    used_credits: Some(f64::NAN),
+                    monthly_limit: None,
+                    utilization_pct: None,
+                }),
+                ..Default::default()
+            })
+            .is_none()
+        );
+        // Valid reset_credits + extra_usage round-trip cleanly
+        assert!(
+            Cached::from_persisted(PersistedQuota {
+                root: abs.clone(),
+                checked_at_ms: now - 10_000,
+                limits: vec![valid_limit(now - 10_000)],
+                confirmed: true,
+                reset_credits: Some(ResetCredits {
+                    available_count: 2,
+                    items: vec![ResetCreditItem {
+                        title: "Full reset (Weekly + 5 hr)".into(),
+                        status: "available".into(),
+                        expires_at_ms: Some(now + 86_400_000),
+                    }],
+                }),
+                extra_usage: Some(ExtraUsage {
+                    is_enabled: true,
+                    used_credits: Some(12.5),
+                    monthly_limit: Some(100.0),
+                    utilization_pct: Some(12.5),
+                }),
+                ..Default::default()
+            })
+            .is_some()
+        );
 
         // Cached::update sanitizes multiline/oversized errors so persistence always survives restart.
         let noisy_err = anyhow::anyhow!(format!("line1\n\t{}\x07", "x".repeat(600)));
@@ -1379,6 +1548,8 @@ mod tests {
             error: None,
             source,
             cli_attempted_at_ms: 0,
+            reset_credits: None,
+            extra_usage: None,
         };
 
         let mut collector = Collector::default();
@@ -1594,6 +1765,8 @@ mod tests {
                 error: None,
                 source: SOURCE,
                 cli_attempted_at_ms: 0,
+                reset_credits: None,
+                extra_usage: None,
             },
         );
         // Standby account whose reset_at has already elapsed (past now)
@@ -1616,6 +1789,8 @@ mod tests {
                 error: None,
                 source: SOURCE,
                 cli_attempted_at_ms: 0,
+                reset_credits: None,
+                extra_usage: None,
             },
         );
         assert!(has_elapsed_reset(
@@ -1702,6 +1877,8 @@ mod tests {
                 error: None,
                 source: SOURCE,
                 cli_attempted_at_ms: 0,
+                reset_credits: None,
+                extra_usage: None,
             },
         );
         // Failed CLI fallback within 900s CLI_RETRY_BACKOFF_SECS window, even though checked >45s ago.
@@ -1717,6 +1894,8 @@ mod tests {
                 error: Some("Isolated CLI probe timed out.".into()),
                 source: SOURCE_CLI,
                 cli_attempted_at_ms: now - 120_000,
+                reset_credits: None,
+                extra_usage: None,
             },
         );
 

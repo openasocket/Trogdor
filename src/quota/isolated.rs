@@ -477,7 +477,11 @@ async fn probe_codex_with_bin(
                         .as_str()
                         .map(label)
                         .transpose()?;
-                    return Ok(Probe { windows, plan });
+                    return Ok(Probe {
+                        windows,
+                        plan,
+                        ..Default::default()
+                    });
                 }
                 _ => break,
             }

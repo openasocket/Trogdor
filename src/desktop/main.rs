@@ -95,6 +95,8 @@ struct Args {
     capture_stick: Option<fluid::CaptureStick>,
     #[arg(long, requires = "capture", hide = true)]
     capture_handoff_dest: Option<String>,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_reset_credits: bool,
     #[arg(long, value_enum)]
     theme: Option<DesktopTheme>,
     #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(980..=3840))]
@@ -1213,6 +1215,7 @@ impl App {
                                 accounts::merge_quotas(&mut s, quotas);
                             }
                             self.private_inventory = Some(s);
+                            self.apply_capture_reset_credits_fixture();
                             let burn_task = self.evaluate_burnination();
                             let drain_task = self.evaluate_pending_drains();
                             return Task::batch([burn_task, drain_task]);
@@ -1690,6 +1693,7 @@ impl App {
                         }
                         self.private_inventory = Some(s.clone());
                         self.crew_snapshot = Some(s);
+                        self.apply_capture_reset_credits_fixture();
                         let burn_task = self.evaluate_burnination();
                         let drain_task = self.evaluate_pending_drains();
                         return Task::batch([burn_task, drain_task]);
@@ -3513,6 +3517,85 @@ impl App {
             }
         }
         trogdor::profiles::executable_named("trogdor").ok()
+    }
+
+    fn apply_capture_reset_credits_fixture(&mut self) {
+        if !self.args.capture_reset_credits || self.args.capture.is_none() {
+            return;
+        }
+        let now = now_ms();
+        let mut codex_default: Option<trogdor::shim::ToolDefault> = None;
+        let mut claude_default: Option<trogdor::shim::ToolDefault> = None;
+        if let Some(inv) = &mut self.private_inventory {
+            for a in &mut inv.accounts {
+                if a.harness == "codex" && a.id == "personal" {
+                    a.quota_status = "fresh".into();
+                    a.reset_credits = Some(trogdor::quota::ResetCredits {
+                        available_count: 2,
+                        items: vec![
+                            trogdor::quota::ResetCreditItem {
+                                title: "Full reset (Weekly + 5 hr)".into(),
+                                status: "available".into(),
+                                expires_at_ms: Some(now + 14 * 86_400_000),
+                            },
+                            trogdor::quota::ResetCreditItem {
+                                title: "Full reset (Weekly + 5 hr)".into(),
+                                status: "available".into(),
+                                expires_at_ms: Some(now + 28 * 86_400_000),
+                            },
+                        ],
+                    });
+                    codex_default = Some(trogdor::shim::ToolDefault {
+                        account_key: format!("private:{}", a.key),
+                        label: a.label.clone(),
+                        env_home: a.root.clone(),
+                        config_root: a.root.clone(),
+                        set_at_ms: now,
+                    });
+                } else if a.harness == "claude" && a.id == "research" {
+                    a.quota_status = "fresh".into();
+                    a.limits = vec![
+                        trogdor::usage::Limit {
+                            label: "5-hour · All models".into(),
+                            used_pct: 28.0,
+                            reset_at: Some(now + 3 * 3_600_000 + 20 * 60_000),
+                            observed_at: now,
+                            local_budget: false,
+                            unconfirmed: false,
+                        },
+                        trogdor::usage::Limit {
+                            label: "Weekly · All models".into(),
+                            used_pct: 61.0,
+                            reset_at: Some(now + 5 * 86_400_000),
+                            observed_at: now,
+                            local_budget: false,
+                            unconfirmed: false,
+                        },
+                    ];
+                    a.extra_usage = Some(trogdor::quota::ExtraUsage {
+                        is_enabled: true,
+                        used_credits: Some(36.0),
+                        monthly_limit: Some(200.0),
+                        utilization_pct: Some(18.0),
+                    });
+                    claude_default = Some(trogdor::shim::ToolDefault {
+                        account_key: format!("private:{}", a.key),
+                        label: a.label.clone(),
+                        env_home: a.root.clone(),
+                        config_root: a.root.clone(),
+                        set_at_ms: now,
+                    });
+                }
+            }
+        }
+        if let Some(status) = &mut self.shim_status {
+            if let Some(d) = codex_default {
+                status.defaults.tools.insert("codex".into(), d);
+            }
+            if let Some(d) = claude_default {
+                status.defaults.tools.insert("claude".into(), d);
+            }
+        }
     }
 
     fn load_shim_status(&self) -> Task<Message> {

@@ -287,14 +287,31 @@ pub(super) async fn probe(provider: Provider, config: &Path, native: bool) -> Re
                 .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
                 .context("Codex account identity is unavailable.")?;
-            let data = response(
+            let usage_req = response(
                 client
                     .get("https://chatgpt.com/backend-api/wham/usage")
                     .bearer_auth(&*access)
                     .header("ChatGPT-Account-Id", account),
-            )
-            .await?;
-            parse_codex(&data)
+            );
+            // Companion read-only fetch runs concurrently with a tight 2s timeout so it never
+            // doubles PROBES(4) permit hold time or breaks normal Codex quota probes.
+            let credits_req = response(
+                client
+                    .get("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits")
+                    .bearer_auth(&*access)
+                    .header("ChatGPT-Account-Id", account)
+                    .header("OpenAI-Beta", "codex-1")
+                    .timeout(Duration::from_secs(2)),
+            );
+            let (usage_res, credits_res) = tokio::join!(usage_req, credits_req);
+            let data = usage_res?;
+            let mut probe = parse_codex(&data)?;
+            if let Ok(rc_data) = credits_res
+                && let Ok(credits) = parse_codex_reset_credits(&rc_data, crate::now_ms())
+            {
+                probe.reset_credits = Some(credits);
+            }
+            Ok(probe)
         }
         Provider::Claude => {
             let oauth = &credential["claudeAiOauth"];
@@ -366,7 +383,87 @@ pub(super) fn parse_codex(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: data["plan_type"].as_str().map(label).transpose()?,
+        ..Default::default()
     })
+}
+
+fn clean_credit_text(raw: &str, max_bytes: usize) -> Option<String> {
+    let mut cleaned = String::new();
+    for c in raw.chars() {
+        if super::is_unsafe_quota_char(c) {
+            continue;
+        }
+        if cleaned.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        cleaned.push(c);
+    }
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Strictly read-only parser for Codex `GET /backend-api/wham/rate-limit-reset-credits`.
+pub(super) fn parse_codex_reset_credits(data: &Value, now_ms: i64) -> Result<ResetCredits> {
+    ensure!(data.is_object(), "Invalid Codex reset credits payload.");
+    let mut avail_items = Vec::new();
+    let mut other_items = Vec::new();
+    let mut counted_available: u32 = 0;
+    if let Some(arr) = data["credits"].as_array() {
+        ensure!(arr.len() <= 64, "Too many reset credits reported.");
+        for item in arr {
+            if !item.is_object() {
+                continue;
+            }
+            let status = item["status"]
+                .as_str()
+                .and_then(|s| clean_credit_text(s, 32))
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "unknown".into());
+            let title = item["title"]
+                .as_str()
+                .and_then(|s| clean_credit_text(s, 80))
+                .unwrap_or_else(|| "Quota reset credit".into());
+            let expires_at_ms = item.get("expires_at").and_then(super::parse_timestamp_ms);
+            let is_unexpired_avail =
+                status == "available" && expires_at_ms.is_none_or(|exp| exp > now_ms);
+            let parsed = ResetCreditItem {
+                title,
+                status,
+                expires_at_ms,
+            };
+            if is_unexpired_avail {
+                counted_available = counted_available.saturating_add(1);
+                if avail_items.len() < 16 {
+                    avail_items.push(parsed);
+                }
+            } else if other_items.len() < 16 {
+                other_items.push(parsed);
+            }
+        }
+    }
+    let mut items = avail_items;
+    let remaining_slots = 16usize.saturating_sub(items.len());
+    items.extend(other_items.into_iter().take(remaining_slots));
+
+    let available_count = match data.get("available_count") {
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .context("Invalid Codex reset credits available_count.")?;
+            u32::try_from(n)
+                .ok()
+                .filter(|&c| c <= 1_000)
+                .context("Out-of-range Codex reset credits count.")?
+        }
+        None if data["credits"].is_array() => counted_available,
+        None => anyhow::bail!("Missing Codex reset credits count."),
+    };
+    let rc = ResetCredits {
+        available_count,
+        items,
+    };
+    ensure!(valid_reset_credits(&rc), "Invalid Codex reset credits.");
+    Ok(rc)
 }
 pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
     let mut windows = Vec::new();
@@ -438,6 +535,7 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: None,
+        ..Default::default()
     })
 }
 
@@ -471,6 +569,89 @@ mod tests {
         let mut bad = codex.clone();
         bad["rate_limit"]["primary_window"]["used_percent"] = json!(-1);
         assert!(parse_codex(&bad).is_err());
+
+        // Codex banked quota reset credits parsing (read-only companion endpoint)
+        let test_now = 1_796_000_000_000_i64; // 2026-11-30 UTC
+        let rc = parse_codex_reset_credits(
+            &json!({
+                "available_count": 2,
+                "credits": [
+                    {
+                        "credit_id": "RateLimitResetCredit_1",
+                        "status": "available",
+                        "title": "Full reset (Weekly + 5 hr)\u{0007}\u{202e}",
+                        "expires_at": "2026-12-20T00:00:00Z"
+                    },
+                    {
+                        "credit_id": "RateLimitResetCredit_2",
+                        "status": "redeemed",
+                        "title": "Used reset"
+                    },
+                    null,
+                    42
+                ]
+            }),
+            test_now,
+        )
+        .unwrap();
+        assert_eq!(rc.available_count, 2);
+        assert_eq!(rc.items.len(), 2); // non-objects skipped!
+        assert_eq!(rc.items[0].title, "Full reset (Weekly + 5 hr)");
+        assert!(rc.items[0].expires_at_ms.is_some());
+
+        // Multibyte UTF-8 titles truncate cleanly on UTF-8 byte boundary <= 80 bytes
+        let rc_cjk = parse_codex_reset_credits(
+            &json!({
+                "available_count": 1,
+                "credits": [{"status": "available", "title": "リセット".repeat(15)}]
+            }),
+            test_now,
+        )
+        .unwrap();
+        assert!(rc_cjk.items[0].title.len() <= 80);
+
+        // Fallback count scans past 16 redeemed entries and prioritizes unexpired available items
+        let mut many: Vec<Value> = (0..18)
+            .map(|_| json!({"status": "redeemed", "title": "Old"}))
+            .collect();
+        many.push(json!({"status": "available", "title": "Fresh A", "expires_at": "2026-12-20T00:00:00Z"}));
+        many.push(json!({"status": "available", "title": "Expired B", "expires_at": "2020-01-01T00:00:00Z"}));
+        let rc_fallback = parse_codex_reset_credits(&json!({"credits": many}), test_now).unwrap();
+        assert_eq!(rc_fallback.available_count, 1);
+        assert_eq!(rc_fallback.items[0].title, "Fresh A");
+
+        // Reject hostile/out-of-range reset credits payloads
+        for bad_rc in [
+            json!(null),
+            json!({}),
+            json!({"available_count": -1}),
+            json!({"available_count": 5000}),
+        ] {
+            assert!(parse_codex_reset_credits(&bad_rc, test_now).is_err());
+        }
+
+        // Claude extra_usage parsing (zero extra HTTP calls, normalizes -0.0)
+        let claude_with_extra = super::parse_claude(&json!({
+            "rate_limits_available": true,
+            "subscription_type": "max",
+            "rate_limits": {
+                "five_hour": {"utilization": 22.0, "resets_at": "2026-12-01T08:00:00Z"},
+                "seven_day": {"utilization": 48.0, "resets_at": "2026-12-05T00:00:00Z"},
+                "extra_usage": {
+                    "is_enabled": true,
+                    "monthly_limit": 200.0,
+                    "used_credits": -0.0,
+                    "utilization": 15.0
+                }
+            }
+        }))
+        .unwrap();
+        let eu = claude_with_extra.extra_usage.unwrap();
+        assert!(eu.is_enabled);
+        assert_eq!(eu.utilization_pct, Some(15.0));
+        assert_eq!(eu.used_credits, Some(0.0));
+        assert!(!eu.used_credits.unwrap().is_sign_negative());
+        assert_eq!(eu.monthly_limit, Some(200.0));
         assert!(token(&json!("secret\r\nInjected: yes")).is_err());
         assert!(
             !document(b"a-sensitive-fixture-value")

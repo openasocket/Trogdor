@@ -213,6 +213,61 @@ pub(super) fn earliest_reset_at(limits: &[&trogdor::usage::Limit]) -> Option<i64
     limits.iter().filter_map(|l| l.reset_at).min()
 }
 
+pub(super) fn compact_dual_reset(limits: &[&trogdor::usage::Limit], now: i64) -> Option<String> {
+    let five_h = limits
+        .iter()
+        .filter(|l| hourly(&l.label))
+        .filter_map(|l| l.reset_at)
+        .filter(|&r| r > 0 && r > now)
+        .min()?;
+    let weekly = limits
+        .iter()
+        .filter(|l| !hourly(&l.label) && l.label.to_lowercase().contains("weekly"))
+        .filter_map(|l| l.reset_at)
+        .filter(|&r| r > 0 && r > now)
+        .min()?;
+    Some(format!(
+        "5h {} · Wk {}",
+        monitoring::compact_duration(five_h.saturating_sub(now)),
+        monitoring::compact_duration(weekly.saturating_sub(now))
+    ))
+}
+
+fn effective_reset_credits(
+    rc: &trogdor::quota::ResetCredits,
+    now: i64,
+) -> (u32, Vec<&trogdor::quota::ResetCreditItem>) {
+    let all_avail: Vec<_> = rc
+        .items
+        .iter()
+        .filter(|it| it.status == "available")
+        .collect();
+    let unexpired: Vec<_> = all_avail
+        .iter()
+        .copied()
+        .filter(|it| it.expires_at_ms.is_none_or(|t| t > now))
+        .collect();
+    let count = if !all_avail.is_empty() && unexpired.is_empty() {
+        0
+    } else if !unexpired.is_empty() && rc.available_count > 0 {
+        let expired_n = all_avail.len().saturating_sub(unexpired.len()) as u32;
+        rc.available_count.saturating_sub(expired_n)
+    } else {
+        rc.available_count
+    };
+    (count, unexpired)
+}
+
+fn sanitize_pct(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite() && (0.0..=100.0).contains(x))
+        .map(|x| if x == 0.0 { 0.0 } else { x })
+}
+
+fn sanitize_nonneg(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite() && *x >= 0.0)
+        .map(|x| if x == 0.0 { 0.0 } else { x })
+}
+
 fn newest_observed_at(limits: &[&trogdor::usage::Limit]) -> i64 {
     limits.iter().map(|l| l.observed_at).max().unwrap_or(0)
 }
@@ -380,7 +435,12 @@ pub(super) fn quota_windows(a: &crew::Account) -> Vec<(&str, Option<&trogdor::us
     }
     windows
 }
-fn quota_cards<'a>(a: &crew::Account, standby_quota_secs: u64, c: Colors) -> Element<'a, Message> {
+fn quota_cards<'a>(
+    a: &crew::Account,
+    standby_quota_secs: u64,
+    mut extra_cards: Vec<Element<'a, Message>>,
+    c: Colors,
+) -> Element<'a, Message> {
     let now = now_ms();
     let windows = quota_windows(a);
     let next_due = if a.quota_status == "standby_daily" {
@@ -389,6 +449,7 @@ fn quota_cards<'a>(a: &crew::Account, standby_quota_secs: u64, c: Colors) -> Ele
         None
     };
     let mut cards = column![].spacing(12);
+    let mut extra_iter = extra_cards.drain(..);
     for chunk in windows.chunks(2) {
         let mut line = row![].spacing(12);
         for (label, limit) in chunk {
@@ -458,9 +519,16 @@ fn quota_cards<'a>(a: &crew::Account, standby_quota_secs: u64, c: Colors) -> Ele
             ));
         }
         if chunk.len() == 1 {
-            line = line.push(Space::new().width(Fill));
+            if let Some(extra) = extra_iter.next() {
+                line = line.push(extra);
+            } else {
+                line = line.push(Space::new().width(Fill));
+            }
         }
         cards = cards.push(line);
+    }
+    for extra in extra_iter {
+        cards = cards.push(extra);
     }
     cards.into()
 }
@@ -1285,16 +1353,20 @@ impl App {
     fn account_tile<'a>(&'a self, a: Account<'a>, c: Colors) -> Element<'a, Message> {
         let now = now_ms();
         let pc = provider_colors(&a.provider(), c);
-        let (badge_label, badge_color) = match a {
-            Account::Local(_, acc) => match classify_quota(acc, now) {
-                QuotaDisplayState::Fresh(p) if p >= 90.0 => (format!("{p:.0}% limit"), c.negative),
-                QuotaDisplayState::Fresh(p) if p >= 70.0 => (format!("{p:.0}% used"), c.warning),
-                QuotaDisplayState::Fresh(p) => (format!("{p:.0}%"), c.positive),
-                QuotaDisplayState::Standby(p) => (format!("Standby · {p:.0}%"), c.muted),
-                QuotaDisplayState::Stale(_) => ("Stale".into(), c.warning),
-                QuotaDisplayState::Unconfirmed => ("Unconfirmed".into(), c.muted),
-            },
-            Account::Cloud => {
+        let local_quota_state = match a {
+            Account::Local(_, acc) => Some(classify_quota(acc, now)),
+            Account::Cloud => None,
+        };
+        let (badge_label, badge_color) = match local_quota_state {
+            Some(QuotaDisplayState::Fresh(p)) if p >= 90.0 => {
+                (format!("{p:.0}% limit"), c.negative)
+            }
+            Some(QuotaDisplayState::Fresh(p)) if p >= 70.0 => (format!("{p:.0}% used"), c.warning),
+            Some(QuotaDisplayState::Fresh(p)) => (format!("{p:.0}%"), c.positive),
+            Some(QuotaDisplayState::Standby(p)) => (format!("Standby · {p:.0}%"), c.muted),
+            Some(QuotaDisplayState::Stale(_)) => ("Stale".into(), c.warning),
+            Some(QuotaDisplayState::Unconfirmed) => ("Unconfirmed".into(), c.muted),
+            None => {
                 if self.openrouter.fresh(now) {
                     ("Connected".into(), c.positive)
                 } else if self.openrouter.configured {
@@ -1324,20 +1396,120 @@ impl App {
             Account::Cloud => None,
         };
         let mut row2 = row![
-            text(format!("{} · {}", provider_name(&a.provider()), a.owner()))
-                .size(11)
-                .font(appearance::font_semibold())
-                .color(pc.accent)
-                .width(Fill),
+            container(
+                text(format!("{} · {}", provider_name(&a.provider()), a.owner()))
+                    .size(11)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .font(appearance::font_semibold())
+                    .color(pc.accent)
+            )
+            .width(Fill)
+            .clip(true),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
+        if let Account::Local(_, acc) = a {
+            let is_fresh_quota = matches!(local_quota_state, Some(QuotaDisplayState::Fresh(_)));
+            if let Some(rc) = &acc.reset_credits {
+                let (n, unexpired) = effective_reset_credits(rc, now);
+                let dot_col = if n > 0 && is_fresh_quota {
+                    c.positive
+                } else {
+                    pc.muted
+                };
+                let lbl = format!("{n} {}", if n == 1 { "reset" } else { "resets" });
+                let mut tip = format!(
+                    "{n} banked quota {} left ({})",
+                    if n == 1 { "reset" } else { "resets" },
+                    if is_fresh_quota {
+                        "read-only"
+                    } else {
+                        "last known · read-only"
+                    }
+                );
+                if let Some(first) = unexpired.first() {
+                    tip.push_str(" · ");
+                    tip.push_str(&compact(&first.title, 48));
+                    if let Some(exp) = first.expires_at_ms.filter(|&t| t > now) {
+                        tip.push_str(&format!(
+                            " · expires in {}",
+                            monitoring::compact_duration(exp.saturating_sub(now))
+                        ));
+                    }
+                }
+                row2 = row2.push(tooltip(
+                    row![
+                        appearance::status_dot(dot_col, 6.0),
+                        text(lbl)
+                            .size(10)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .font(appearance::font_mono_bold())
+                            .color(dot_col),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                    container(text(tip).size(11).color(c.ink))
+                        .padding([6, 8])
+                        .style(move |_| container::Style {
+                            background: Some(c.raised.into()),
+                            border: iced::Border {
+                                width: 1.0,
+                                color: c.line,
+                                radius: 6.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    tooltip::Position::Top,
+                ));
+            } else if let Some(eu) = acc.extra_usage.as_ref().filter(|e| e.is_enabled) {
+                let dot_col = if is_fresh_quota { pc.accent } else { pc.muted };
+                let util = sanitize_pct(eu.utilization_pct);
+                let lbl = match util {
+                    Some(u) => format!("Extra {u:.0}%"),
+                    None => "Extra on".into(),
+                };
+                let tip = match (
+                    sanitize_nonneg(eu.used_credits),
+                    sanitize_nonneg(eu.monthly_limit),
+                ) {
+                    (Some(used), Some(lim)) => {
+                        format!("Claude extra usage enabled · {used:.2} / {lim:.2} credits")
+                    }
+                    _ => "Claude extra usage overage is enabled on this account.".into(),
+                };
+                row2 = row2.push(tooltip(
+                    row![
+                        appearance::status_dot(dot_col, 6.0),
+                        text(lbl)
+                            .size(10)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .font(appearance::font_semibold())
+                            .color(dot_col),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                    container(text(tip).size(11).color(c.ink))
+                        .padding([6, 8])
+                        .style(move |_| container::Style {
+                            background: Some(c.raised.into()),
+                            border: iced::Border {
+                                width: 1.0,
+                                color: c.line,
+                                radius: 6.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    tooltip::Position::Top,
+                ));
+            }
+        }
         if let Some((lbl, dot_col)) = tile_default_badge {
             row2 = row2.push(
                 row![
                     appearance::status_dot(dot_col, 6.0),
                     text(lbl)
                         .size(10)
+                        .wrapping(iced::widget::text::Wrapping::None)
                         .font(appearance::font_semibold())
                         .color(dot_col),
                 ]
@@ -1391,13 +1563,17 @@ impl App {
                     .push(bars(&a.metrics.daily_burn, 15., pc, "days"));
                 let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
                 let earliest_reset = earliest_reset_at(&limits);
+                let dual_reset = compact_dual_reset(&limits, now);
                 let newest_obs = newest_observed_at(&limits);
-                let (gauge_label, val_text, ratio, bar_col, val_col) = match classify_quota(a, now)
+                let (gauge_label, val_text, ratio, bar_col, val_col) = match local_quota_state
+                    .unwrap_or(QuotaDisplayState::Unconfirmed)
                 {
                     QuotaDisplayState::Fresh(p) => {
                         let col = appearance::semantic_quota_color(p as f32, pc.accent, pc);
-                        let lbl = earliest_reset
-                            .map_or_else(|| "Quota · current".into(), |r| reset(Some(r), now));
+                        let lbl = dual_reset.unwrap_or_else(|| {
+                            earliest_reset
+                                .map_or_else(|| "Quota · current".into(), |r| reset(Some(r), now))
+                        });
                         (
                             lbl,
                             format!("{p:.0}% peak"),
@@ -1409,11 +1585,15 @@ impl App {
                     QuotaDisplayState::Standby(p) => {
                         let semantic = appearance::semantic_quota_color(p as f32, pc.accent, pc);
                         let soft = appearance::mix(semantic, pc.muted, 0.35);
-                        let lbl = match earliest_reset {
-                            Some(r) => {
-                                format!("{} · {}", reset(Some(r), now), age(newest_obs, now))
+                        let lbl = if let Some(dual) = dual_reset {
+                            dual
+                        } else {
+                            match earliest_reset {
+                                Some(r) => {
+                                    format!("{} · {}", reset(Some(r), now), age(newest_obs, now))
+                                }
+                                None => format!("Standby · {}", age(newest_obs, now)),
                             }
-                            None => format!("Standby · {}", age(newest_obs, now)),
                         };
                         (
                             lbl,
@@ -2290,7 +2470,129 @@ impl App {
                     .quota_secs
                     .max(self.standby_quota_secs);
                 let now = now_ms();
-                body = column![quota_cards(a, effective_standby_secs, c)].spacing(12);
+                let quota_class = classify_quota(a, now);
+                let is_fresh_quota = matches!(quota_class, QuotaDisplayState::Fresh(_));
+                let is_standby_quota = matches!(quota_class, QuotaDisplayState::Standby(_));
+                let mut extra_cards: Vec<Element<'_, Message>> = Vec::new();
+                if let Some(rc) = &a.reset_credits {
+                    let (eff_count, unexpired) = effective_reset_credits(rc, now);
+                    let badge_col = if eff_count > 0 && is_fresh_quota {
+                        c.positive
+                    } else {
+                        c.muted
+                    };
+                    let pill_label = if is_fresh_quota {
+                        format!("{eff_count} available")
+                    } else if is_standby_quota {
+                        format!("{eff_count} standby")
+                    } else {
+                        format!("{eff_count} last known")
+                    };
+                    let mut rc_col = column![
+                        row![
+                            text("Banked quota resets")
+                                .size(14)
+                                .font(appearance::font_semibold())
+                                .width(Fill),
+                            appearance::status_pill(pill_label, badge_col, c),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(6);
+                    let avail_items: Vec<_> = unexpired.into_iter().take(3).collect();
+                    if avail_items.is_empty() {
+                        rc_col = rc_col.push(
+                            text(if eff_count == 0 {
+                                "No unused quota reset credits remaining on this account."
+                            } else {
+                                "Reset credits available; check Codex to redeem manually."
+                            })
+                            .size(12)
+                            .color(c.muted),
+                        );
+                    } else {
+                        for item in avail_items {
+                            let item_dot = if is_fresh_quota { c.positive } else { c.muted };
+                            let exp = match item.expires_at_ms {
+                                Some(t) if t > now => format!(
+                                    "Expires in {}",
+                                    monitoring::compact_duration(t.saturating_sub(now))
+                                ),
+                                Some(_) => "Expired".into(),
+                                None => "No expiry reported".into(),
+                            };
+                            rc_col = rc_col.push(
+                                row![
+                                    appearance::status_dot(item_dot, 6.0),
+                                    text(compact(&item.title, 34))
+                                        .size(12)
+                                        .color(c.ink)
+                                        .width(Fill),
+                                    text(exp).size(11).font(Font::MONOSPACE).color(c.muted),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            );
+                        }
+                    }
+                    rc_col = rc_col.push(
+                        text("Read-only · never redeemed automatically")
+                            .size(11)
+                            .color(c.muted),
+                    );
+                    extra_cards.push(
+                        container(rc_col)
+                            .padding(14)
+                            .width(Fill)
+                            .style(move |_| container::Style {
+                                background: Some(c.raised.into()),
+                                border: iced::Border {
+                                    color: c.line,
+                                    width: 1.,
+                                    radius: 8.into(),
+                                },
+                                ..Default::default()
+                            })
+                            .into(),
+                    );
+                }
+                if let Some(eu) = a.extra_usage.as_ref().filter(|e| e.is_enabled) {
+                    let util = sanitize_pct(eu.utilization_pct);
+                    let val = match util {
+                        Some(u) if is_fresh_quota || is_standby_quota => {
+                            format!("{:.1}% remaining", (100.0 - u).clamp(0.0, 100.0))
+                        }
+                        Some(_) => "Refresh needed".into(),
+                        None => "Enabled".into(),
+                    };
+                    let badge = if is_fresh_quota {
+                        Some("Extra usage")
+                    } else if is_standby_quota {
+                        Some("Standby")
+                    } else {
+                        Some("Last known")
+                    };
+                    let legend = match (
+                        sanitize_nonneg(eu.used_credits),
+                        sanitize_nonneg(eu.monthly_limit),
+                    ) {
+                        (Some(used), Some(lim)) => format!("{used:.2} / {lim:.2} credits used"),
+                        (Some(used), None) => format!("{used:.2} credits used"),
+                        _ => "Extra usage overage enabled".into(),
+                    };
+                    extra_cards.push(capacity_card_with_badge(
+                        "Extra usage overage",
+                        util,
+                        val,
+                        badge,
+                        legend,
+                        "Read-only · reported by Claude usage endpoint".into(),
+                        is_fresh_quota,
+                        c,
+                    ));
+                }
+                body = column![quota_cards(a, effective_standby_secs, extra_cards, c)].spacing(12);
                 let mut plan_row = row![
                     text(format!(
                         "Plan: {} · {}",
@@ -3758,6 +4060,8 @@ pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot
             account.vendor_source = q.vendor_source.clone();
             account.quota_status = q.quota_status.clone();
             account.quota_checked_at = q.quota_checked_at;
+            account.reset_credits = q.reset_credits.clone();
+            account.extra_usage = q.extra_usage.clone();
         }
     }
 }
@@ -4162,5 +4466,106 @@ mod tests {
         app.routing_target = Some(RoutingMode::Standalone);
         let _ = app.update(Message::StandbyQuotasLoaded(Box::new((None, None))));
         assert!(!app.quota_polling);
+    }
+
+    #[test]
+    fn dual_reset_and_merge_quotas_preserve_reset_credits_and_extra_usage() {
+        let now = 1_796_000_000_000_i64;
+        let l5h = trogdor::usage::Limit {
+            label: "5-hour allowance".into(),
+            used_pct: 18.0,
+            reset_at: Some(now + 2 * 3_600_000 + 14 * 60_000),
+            observed_at: now,
+            local_budget: false,
+            unconfirmed: false,
+        };
+        let lwk = trogdor::usage::Limit {
+            label: "Weekly allowance".into(),
+            used_pct: 44.0,
+            reset_at: Some(now + 4 * 86_400_000 + 3 * 3_600_000),
+            observed_at: now,
+            local_budget: false,
+            unconfirmed: false,
+        };
+        assert_eq!(
+            compact_dual_reset(&[&l5h, &lwk], now).as_deref(),
+            Some("5h 2h 14m · Wk 4d 3h")
+        );
+        // Single window returns None even if label mentions both "weekly" and "5h".
+        assert_eq!(compact_dual_reset(&[&l5h], now), None);
+        let hybrid = trogdor::usage::Limit {
+            label: "Weekly · Claude 5h".into(),
+            used_pct: 10.0,
+            reset_at: Some(now + 4 * 86_400_000),
+            observed_at: now,
+            local_budget: false,
+            unconfirmed: false,
+        };
+        assert_eq!(compact_dual_reset(&[&hybrid], now), None);
+
+        // Expired reset credits never count as active available.
+        let expired_rc = trogdor::quota::ResetCredits {
+            available_count: 1,
+            items: vec![trogdor::quota::ResetCreditItem {
+                title: "Expired reset".into(),
+                status: "available".into(),
+                expires_at_ms: Some(now - 60_000),
+            }],
+        };
+        let (eff_n, eff_items) = effective_reset_credits(&expired_rc, now);
+        assert_eq!(eff_n, 0);
+        assert!(eff_items.is_empty());
+
+        let root = std::path::PathBuf::from("/tmp/codex-test");
+        let mut current = crew::Snapshot {
+            accounts: vec![crew::Account {
+                key: "codex:work".into(),
+                id: "work".into(),
+                harness: "codex".into(),
+                root: root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let quotas = crew::Snapshot {
+            accounts: vec![crew::Account {
+                key: "codex:work".into(),
+                id: "work".into(),
+                harness: "codex".into(),
+                root,
+                vendor_source: trogdor::quota::SOURCE.into(),
+                limits: vec![l5h, lwk],
+                reset_credits: Some(trogdor::quota::ResetCredits {
+                    available_count: 2,
+                    items: vec![trogdor::quota::ResetCreditItem {
+                        title: "Full reset (Weekly + 5 hr)".into(),
+                        status: "available".into(),
+                        expires_at_ms: Some(now + 10 * 86_400_000),
+                    }],
+                }),
+                extra_usage: Some(trogdor::quota::ExtraUsage {
+                    is_enabled: true,
+                    used_credits: Some(10.0),
+                    monthly_limit: Some(100.0),
+                    utilization_pct: Some(10.0),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        merge_quotas(&mut current, &quotas);
+        assert_eq!(
+            current.accounts[0]
+                .reset_credits
+                .as_ref()
+                .map(|r| r.available_count),
+            Some(2)
+        );
+        assert!(
+            current.accounts[0]
+                .extra_usage
+                .as_ref()
+                .is_some_and(|e| e.is_enabled && e.utilization_pct == Some(10.0))
+        );
     }
 }

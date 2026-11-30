@@ -43,6 +43,30 @@ pub(super) fn age(at: i64, now: i64) -> String {
         }
     }
 }
+pub(super) fn compact_duration(delta_ms: i64) -> String {
+    let mins = delta_ms.max(0) / 60_000;
+    if mins >= 24 * 60 {
+        let days = mins / (24 * 60);
+        let hours = (mins % (24 * 60)) / 60;
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if mins >= 60 {
+        let hours = mins / 60;
+        let rem = mins % 60;
+        if rem > 0 {
+            format!("{hours}h {rem}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        "<1m".into()
+    }
+}
 pub(super) fn reset(at: Option<i64>, now: i64) -> String {
     match at {
         None => "Reset not reported".into(),
