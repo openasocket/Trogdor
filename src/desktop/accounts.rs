@@ -15,16 +15,40 @@ use trogdor::{crew, openrouter};
 const TILE_HEIGHT: f32 = 158.;
 const TILE_MIN_WIDTH: f32 = 300.;
 const TILE_GAP: f32 = 12.;
-/// Use the actual content bounds (logical pixels), including space saved by hiding the pager.
+/// Matches `views::pager` (`height(44)`). The layout audit rejects anything under 43px.
+const PAGER_HEIGHT: f32 = 44.;
+/// Columns and page size for the responsive grid slot.
+///
+/// `size` is that slot in logical pixels. A visible limit banner (48px, plus the
+/// shell's 10px gap) sits above `#workspace`, so this height is already the
+/// reduced one — do not subtract the banner again. Hiding the pager gives the
+/// tiles its 44px back. When paging, the stack is tile rows, one gap, then the
+/// pager. The leftover filler stays inside the tile column; a filler sibling
+/// would insert a second gap and collapse the pager (37.2px at 980×640).
 fn grid_capacity(size: iced::Size, count: usize) -> (usize, usize, bool) {
     let columns =
         (((size.width + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)).floor() as usize).clamp(1, 64);
     let rows = |height: f32| {
         (((height + TILE_GAP) / (TILE_HEIGHT + TILE_GAP)).floor() as usize).clamp(1, 64)
     };
-    let all_fit = count <= columns * rows(size.height);
-    let capacity = columns * rows(size.height - if all_fit { 0. } else { 44. + TILE_GAP });
-    (columns, capacity, !all_fit)
+    let open_rows = rows(size.height);
+    let all_fit = count <= columns * open_rows;
+    if all_fit {
+        return (columns, columns * open_rows, false);
+    }
+    // `rows(h)` counts gaps between rows only. Subtract the pager and the single
+    // gap that separates it from the tile stack, then let `rows` add that gap back.
+    let paged_rows = rows(size.height - (PAGER_HEIGHT + TILE_GAP));
+    debug_assert!(
+        paged_rows == 1 || paged_stack_height(paged_rows) <= size.height,
+        "paged account grid {}px exceeds the {}px slot",
+        paged_stack_height(paged_rows),
+        size.height
+    );
+    (columns, columns * paged_rows, true)
+}
+fn paged_stack_height(rows: usize) -> f32 {
+    rows as f32 * (TILE_HEIGHT + TILE_GAP) + PAGER_HEIGHT
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(super) enum Detail {
@@ -1294,7 +1318,9 @@ impl App {
     ) -> Element<'a, Message> {
         let (columns, capacity, paged) = grid_capacity(size, rows.len());
         let range = page_range(self.account_page, rows.len(), capacity);
-        let mut grid = column![].spacing(TILE_GAP).height(Fill);
+        // Filler stays in this column. A spacer sibling between the tiles and the
+        // pager would add a second `TILE_GAP` that `grid_capacity` does not reserve.
+        let mut tiles = column![].spacing(TILE_GAP).height(Fill);
         for chunk in rows[range.clone()].chunks(columns) {
             let mut line = row![].spacing(TILE_GAP).height(TILE_HEIGHT);
             for &a in chunk {
@@ -1308,7 +1334,7 @@ impl App {
             for _ in chunk.len()..columns {
                 line = line.push(Space::new().width(Length::FillPortion(1)));
             }
-            grid = grid.push(line);
+            tiles = tiles.push(line);
         }
         if !paged
             && rows.len() <= 2
@@ -1341,19 +1367,25 @@ impl App {
                 .align_y(Alignment::Center),
                 c,
             );
-            grid = grid.push(connect_strip);
+            tiles = tiles.push(connect_strip);
         }
-        grid = grid.push(Space::new().height(Fill));
         if paged {
-            grid = grid.push(super::views::pager_for_monitor(
-                range.start / capacity,
-                rows.len(),
-                capacity,
-                Message::AccountsPage,
-                c,
-            ));
+            column![
+                tiles,
+                super::views::pager_for_monitor(
+                    range.start / capacity,
+                    rows.len(),
+                    capacity,
+                    Message::AccountsPage,
+                    c,
+                )
+            ]
+            .spacing(TILE_GAP)
+            .height(Fill)
+            .into()
+        } else {
+            tiles.into()
         }
-        grid.into()
     }
     fn account_tile<'a>(&'a self, a: Account<'a>, c: Colors) -> Element<'a, Message> {
         let now = now_ms();
@@ -4111,6 +4143,27 @@ mod tests {
         assert_eq!(shown, (0..24).collect::<Vec<_>>());
         assert!(!grid_capacity(iced::Size::new(948., 400.), 0).2);
         assert!(grid_capacity(iced::Size::ZERO, usize::MAX).1 > 0);
+    }
+
+    #[test]
+    fn account_grid_keeps_two_rows_when_the_limit_banner_shrinks_980x640() {
+        // Responsive slot once the 48px banner and shell chrome sit outside the
+        // grid: 640 − 32 padding − 30 shell gaps − 46 header − 36.9 nav − 48
+        // banner − 45.9 accounts header − 12 body gap = 389.2. Two rows plus the
+        // 44px pager (384px) fit. The old spacer sibling needed 396px and
+        // collapsed the pager to 37.2px. Without the banner the slot is 447.2.
+        let with_banner = iced::Size::new(948., 389.2);
+        let (cols, capacity, paged) = grid_capacity(with_banner, 24);
+        assert_eq!((cols, capacity, paged), (3, 6, true));
+        assert!(paged_stack_height(capacity / cols) <= with_banner.height);
+        let (cols, capacity, paged) = grid_capacity(iced::Size::new(948., 447.2), 24);
+        assert_eq!((cols, capacity, paged), (3, 6, true));
+        assert!(paged_stack_height(capacity / cols) <= 447.2);
+        // Just under two paged rows, drop a row instead of squeezing the pager.
+        let tight = iced::Size::new(948., 383.9);
+        let (cols, capacity, paged) = grid_capacity(tight, 24);
+        assert_eq!((cols, capacity, paged), (3, 3, true));
+        assert!(paged_stack_height(capacity / cols) <= tight.height);
     }
 
     #[test]
