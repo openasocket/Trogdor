@@ -505,13 +505,33 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
     }
     // A response containing only Claude/GPT must not make Gemini look unused.
     // Reject partial/duplicate/disabled Gemini windows if the upstream contract changes.
-    for id in ["gemini-weekly", "gemini-5h"] {
+    // Exception: when gemini-weekly is exhausted (<1% remaining / omitted zero), Google marks
+    // gemini-5h as `disabled: true`; preserve the exhausted weekly window instead of failing.
+    let weekly_enabled: Vec<_> = buckets
+        .iter()
+        .filter(|(_, b)| b["bucketId"] == "gemini-weekly" && b["disabled"] != true)
+        .collect();
+    ensure!(
+        weekly_enabled.len() == 1,
+        "Antigravity did not report both Gemini quota windows."
+    );
+    let five_h_all: Vec<_> = buckets
+        .iter()
+        .filter(|(_, b)| b["bucketId"] == "gemini-5h")
+        .collect();
+    ensure!(
+        five_h_all.len() == 1,
+        "Antigravity did not report both Gemini quota windows."
+    );
+    if five_h_all[0].1["disabled"] == true {
+        let weekly_b = weekly_enabled[0].1;
+        let weekly_rem = match weekly_b.get("remainingFraction") {
+            Some(v) => v.as_f64().unwrap_or(1.0),
+            None if reset(weekly_b["resetTime"].as_str()).is_some() => 0.0,
+            None => 1.0,
+        };
         ensure!(
-            buckets
-                .iter()
-                .filter(|(_, b)| b["bucketId"] == id && b["disabled"] != true)
-                .count()
-                == 1,
+            (0.0..=0.01).contains(&weekly_rem),
             "Antigravity did not report both Gemini quota windows."
         );
     }
@@ -641,6 +661,20 @@ mod tests {
             parse_antigravity(&exhausted).unwrap().windows[1].used_pct,
             100.0
         );
+        // Live Antigravity disables gemini-5h when gemini-weekly is exhausted (0% remaining).
+        let mut exhausted_disabled_5h = exhausted.clone();
+        exhausted_disabled_5h["groups"][0]["buckets"][1]["disabled"] = json!(true);
+        let parsed_disabled_5h = parse_antigravity(&exhausted_disabled_5h).unwrap();
+        assert_eq!(
+            parsed_disabled_5h.windows[0].label,
+            "Gemini Models · Weekly Limit"
+        );
+        assert_eq!(parsed_disabled_5h.windows[0].used_pct, 100.0);
+        // Disabling gemini-5h when weekly is NOT exhausted must still fail closed!
+        let mut healthy_disabled_5h = data.clone();
+        healthy_disabled_5h["groups"][0]["buckets"][0]["remainingFraction"] = json!(0.5);
+        healthy_disabled_5h["groups"][0]["buckets"][1]["disabled"] = json!(true);
+        assert!(parse_antigravity(&healthy_disabled_5h).is_err());
         // The real routing gate must honor the weekly window despite a full 5h pool.
         let now = crate::now_ms();
         let account = crate::model::Account {

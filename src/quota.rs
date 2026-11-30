@@ -353,6 +353,7 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
 }
 pub fn parse_antigravity(raw: &str) -> Result<Probe> {
     let mut windows = vec![];
+    let mut saw_disabled_gemini_5h = false;
     for line in raw.lines() {
         let parts: Vec<_> = line.trim().split('\t').collect();
         if parts.len() < 3 {
@@ -368,12 +369,23 @@ pub fn parse_antigravity(raw: &str) -> Result<Probe> {
             .strip_suffix(" Remaining")
             .or_else(|| parts[1].strip_suffix(" Used"))
             .unwrap_or(parts[1]);
+        let val_str = parts[2].trim();
+        if val_str.eq_ignore_ascii_case("disabled") {
+            let g_low = group.to_ascii_lowercase();
+            let n_low = name.to_ascii_lowercase();
+            ensure!(
+                g_low.contains("gemini") && n_low.contains("five hour"),
+                "Antigravity reported a disabled quota window."
+            );
+            saw_disabled_gemini_5h = true;
+            continue;
+        }
         let key: String = format!("{group}-{name}")
             .to_ascii_lowercase()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let percent: f64 = parts[2].trim().trim_end_matches('%').parse()?;
+        let percent: f64 = val_str.trim_end_matches('%').parse()?;
         let used = if period.contains("used") {
             percent
         } else {
@@ -388,6 +400,16 @@ pub fn parse_antigravity(raw: &str) -> Result<Probe> {
         )?;
     }
     ensure!(!windows.is_empty(), "Antigravity did not report quota.");
+    if saw_disabled_gemini_5h {
+        let weekly_exhausted = windows.iter().any(|w| {
+            let low = w.label.to_ascii_lowercase();
+            low.contains("gemini") && low.contains("weekly") && w.used_pct >= 99.0
+        });
+        ensure!(
+            weekly_exhausted,
+            "Antigravity disabled the 5-hour window without an exhausted weekly window."
+        );
+    }
     windows.sort_by_key(|w| {
         (
             !w.label.to_lowercase().contains("gemini"),
@@ -2151,5 +2173,29 @@ mod tests {
             )
             .await;
         assert!(dirty_default);
+    }
+
+    #[test]
+    fn parse_antigravity_cli_handles_disabled_5h_only_when_weekly_exhausted() {
+        let exhausted_raw = "\
+Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-04T08:15:14Z\n\
+Gemini Models\tFive Hour Limit Remaining\tdisabled\t\n\
+Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n\
+Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n";
+        let parsed = parse_antigravity(exhausted_raw).unwrap();
+        assert_eq!(parsed.windows[0].label, "Gemini Models · Weekly Limit");
+        assert_eq!(parsed.windows[0].used_pct, 100.0);
+
+        // Disabled 5h while weekly is NOT exhausted must fail closed.
+        let healthy_disabled_5h = "\
+Gemini Models\tWeekly Limit Remaining\t50%\t2026-12-04T08:15:14Z\n\
+Gemini Models\tFive Hour Limit Remaining\tdisabled\t\n";
+        assert!(parse_antigravity(healthy_disabled_5h).is_err());
+
+        // Disabled weekly must always fail closed.
+        let disabled_weekly = "\
+Gemini Models\tWeekly Limit Remaining\tdisabled\t\n\
+Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
+        assert!(parse_antigravity(disabled_weekly).is_err());
     }
 }
