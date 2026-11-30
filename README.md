@@ -110,6 +110,15 @@ python3 scripts/bundle-macos.py --binary target/release/trogdor-desktop --cli ta
 
 `--sign -` is the local ad-hoc signature and install. A public Developer ID (any `--sign` value other than `-`) adds Hardened Runtime, a secure timestamp, and `scripts/entitlements-macos.plist`. Release outputs are `--archive` (`trogdor-<version>-macos-<arm64|x86_64>.tar.gz` containing only `Trogdor.app`), `--dmg`, and `--checksums SHA256SUMS` (64 hex digits, two spaces, then the asset filename the in-app updater checks). `--notarize` runs `notarytool submit --wait` and `stapler staple`. It reads `APPLE_NOTARY_KEY`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER`, or `APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_PASSWORD`, and `APPLE_NOTARY_TEAM_ID`. The app-specific password is passed as `@env:APPLE_NOTARY_PASSWORD` and is not placed on the command line.
 
+Linux and Windows use that same `SHA256SUMS` line. `scripts/bundle-linux.py` installs into `--prefix` (default `~/.local`): `bin/trogdor-desktop`, optional `bin/trogdor`, `share/applications/dev.trogdor.Trogdor.desktop`, and hicolor icons. `--archive` writes only those paths into `trogdor-<version>-linux-<arm64|x86_64>.tar.gz`. `scripts/bundle-windows.py` fills `--output` with `trogdor-desktop.exe`, optional `trogdor.exe`, and `Trogdor.ico`, then zips those files to `trogdor-<version>-windows-<arm64|x86_64>.zip`. The `<version>` in each filename is the `version` in `Cargo.toml` (currently `0.1.0`). Pass `--exec-path trogdor-desktop` when the Linux desktop entry should stay relocatable.
+
+The in-app updater looks up `trogdor-<version>-<os>-<arch>.tar.gz` on every platform, including Windows (`platform_asset_name` in `src/updater.rs`). `bundle-windows.py --archive` accepts that tar.gz name as well as the `.zip`. The updater does not select the `.zip`.
+
+```sh
+python3 scripts/bundle-linux.py --binary target/release/trogdor-desktop --cli target/release/trogdor --prefix .local/linux-stage --exec-path trogdor-desktop --archive .local/trogdor-0.1.0-linux-x86_64.tar.gz --checksums .local/SHA256SUMS
+python3 scripts/bundle-windows.py --binary target/release/trogdor-desktop.exe --cli target/release/trogdor.exe --output .local/windows-stage --archive .local/trogdor-0.1.0-windows-x86_64.zip --checksums .local/SHA256SUMS
+```
+
 ## Connect and route
 
 The sections below describe explicit standalone routing. Build `trogdor` with `cargo build`, or substitute `trogdor-desktop` for the CLI. On Crew systems, include `--standalone` before these mutating commands. In PowerShell, executable paths can also be written with `/`; append `.exe` if needed.

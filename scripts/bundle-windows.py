@@ -1,10 +1,31 @@
 #!/usr/bin/env python3
-"""Package Trogdor for Windows with a multi-resolution Burninator Ink .ico file."""
+"""Package Trogdor for Windows with a multi-resolution Burninator Ink .ico file.
+
+  python3 scripts/bundle-windows.py \\
+      --binary target/release/trogdor-desktop.exe --cli target/release/trogdor.exe \\
+      --output .local/windows-stage \\
+      --archive .local/trogdor-<version>-windows-x86_64.zip \\
+      --checksums .local/SHA256SUMS
+
+``--archive`` writes that ``.zip`` (``trogdor-desktop.exe``, optional ``trogdor.exe``,
+``Trogdor.ico``). The same flag also accepts ``trogdor-<version>-windows-<arch>.tar.gz``,
+which is the filename ``platform_asset_name`` in ``src/updater.rs`` looks up.
+The in-app updater does not select the ``.zip``.
+"""
+from __future__ import annotations
+
 import argparse
 import pathlib
 import shutil
 import struct
+import sys
 import zlib
+
+_SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import release_common  # noqa: E402
 
 
 def decode_png_rgba(data: bytes) -> tuple[int, int, bytes]:
@@ -127,23 +148,163 @@ def build_ico(rgba_1024: bytes, sizes: tuple[int, ...] = (16, 32, 64, 128, 256))
     return header + bytes(entries) + bytes(body)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", type=pathlib.Path, required=True)
-    parser.add_argument("--output", type=pathlib.Path, required=True)
-    args = parser.parse_args()
+DESKTOP_NAME = "trogdor-desktop.exe"
+CLI_NAME = "trogdor.exe"
+ICON_NAME = "Trogdor.ico"
 
-    root = pathlib.Path(__file__).resolve().parent.parent
-    icon_src = root / "assets/brand/options/02-burninator-ink/icon-1024.png"
-    w, h, rgba = decode_png_rgba(icon_src.read_bytes())
-    if (w, h) != (1024, 1024):
-        raise ValueError(f"Expected 1024x1024 source icon, got {w}x{h}")
 
-    args.output.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(args.binary, args.output / "trogdor-desktop.exe")
-    (args.output / "Trogdor.ico").write_bytes(build_ico(rgba))
-    print(args.output.resolve())
+def _repo_root() -> pathlib.Path:
+    return pathlib.Path(__file__).resolve().parent.parent
+
+
+def _ensure_real_dir(path: pathlib.Path) -> None:
+    release_common.reject_symlink_chain(path)
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise RuntimeError(f"Expected real directory at {path}")
+
+
+def _place_executable(src: pathlib.Path, dest: pathlib.Path) -> None:
+    if src.is_symlink() or not src.is_file():
+        if src.is_symlink():
+            raise RuntimeError(f"Refusing to follow symbolic link at {src}")
+        raise RuntimeError(f"Binary must be a regular file: {src}")
+    if dest.is_symlink():
+        raise RuntimeError(f"Refusing to follow symbolic link at {dest}")
+    if dest.exists() and not dest.is_file():
+        raise RuntimeError(f"Refusing to overwrite non-file at {dest}")
+    shutil.copy2(src, dest)
+    dest.chmod(0o755)
+
+
+def packaged_names(*, include_cli: bool) -> list[str]:
+    names = [DESKTOP_NAME]
+    if include_cli:
+        names.append(CLI_NAME)
+    names.append(ICON_NAME)
+    return names
+
+
+def write_release_archive(
+    output: pathlib.Path,
+    dest: pathlib.Path,
+    version: str,
+    *,
+    include_cli: bool,
+) -> None:
+    """Write the Windows zip, or the updater tar.gz when ``dest`` uses that name."""
+    allowed = release_common.platform_archive_names(version, "windows", (".zip", ".tar.gz"))
+    release_common.require_archive_basename(dest.name, allowed)
+    if output.is_symlink() or not output.is_dir():
+        raise RuntimeError(f"Output directory must be a real directory: {output}")
+    release_common.reject_path_inside(dest, output, "archive", "output directory")
+    names = packaged_names(include_cli=include_cli)
+    files = [(name, output / name) for name in names]
+    if dest.name.endswith(".tar.gz"):
+        with release_common.ustar_gzip(dest) as writer:
+            for _name, path in files:
+                writer.add_file(path.name, path)
+        return
+    if not dest.name.endswith(".zip"):
+        raise RuntimeError(f"Archive path must end in .zip or .tar.gz: {dest.name}")
+    with release_common.zip_archive(dest) as writer:
+        for _name, path in files:
+            writer.add_file(path.name, path)
+
+
+def install_bundle(
+    repo_root: pathlib.Path,
+    binary: pathlib.Path,
+    output: pathlib.Path,
+    cli: pathlib.Path | None,
+) -> None:
+    icon_src = repo_root / "assets/brand/options/02-burninator-ink/icon-1024.png"
+    if icon_src.is_symlink() or not icon_src.is_file():
+        raise RuntimeError(f"Icon source must be a regular file: {icon_src}")
+    width, height, rgba = decode_png_rgba(icon_src.read_bytes())
+    if (width, height) != (1024, 1024):
+        raise RuntimeError(f"Expected 1024x1024 source icon, got {width}x{height}")
+
+    _ensure_real_dir(output)
+    _place_executable(binary, output / DESKTOP_NAME)
+    cli_dst = output / CLI_NAME
+    if cli is None:
+        if cli_dst.is_symlink():
+            raise RuntimeError(f"Refusing to follow symbolic link at {cli_dst}")
+        if cli_dst.is_file():
+            cli_dst.unlink()
+        elif cli_dst.exists():
+            raise RuntimeError(f"Refusing to overwrite non-file at {cli_dst}")
+    else:
+        _place_executable(cli, cli_dst)
+    ico_path = output / ICON_NAME
+    if ico_path.is_symlink():
+        raise RuntimeError(f"Refusing to follow symbolic link at {ico_path}")
+    if ico_path.exists() and not ico_path.is_file():
+        raise RuntimeError(f"Refusing to overwrite non-file at {ico_path}")
+    ico_path.write_bytes(build_ico(rgba))
+    ico_path.chmod(0o644)
+
+
+def _prepare_release_args(args: argparse.Namespace, version: str) -> None:
+    if args.checksums and not args.archive:
+        raise RuntimeError("--checksums requires --archive.")
+    if args.archive is not None:
+        allowed = release_common.platform_archive_names(version, "windows", (".zip", ".tar.gz"))
+        release_common.require_archive_basename(args.archive.name, allowed)
+    if args.checksums is not None and args.checksums.name != release_common.SUMS_NAME:
+        raise RuntimeError(
+            "Checksum path must be named SHA256SUMS (src/updater.rs SUMS_NAME)."
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Package Trogdor for Windows.")
+    parser.add_argument("--binary", type=pathlib.Path, required=True, help="Path to trogdor-desktop")
+    parser.add_argument(
+        "--cli",
+        type=pathlib.Path,
+        default=None,
+        help="Optional trogdor CLI binary, packaged as trogdor.exe",
+    )
+    parser.add_argument("--output", type=pathlib.Path, required=True, help="Staging directory")
+    parser.add_argument(
+        "--archive",
+        type=pathlib.Path,
+        default=None,
+        help="trogdor-<version>-windows-<arm64|x86_64>.zip, or the updater .tar.gz of that stem",
+    )
+    parser.add_argument(
+        "--checksums",
+        type=pathlib.Path,
+        default=None,
+        help="Write SHA256SUMS (64 hex digits, two spaces, asset filename)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        repo_root = _repo_root()
+        version = release_common.cargo_version(repo_root)
+        _prepare_release_args(args, version)
+        if args.archive is not None:
+            release_common.reject_path_inside(args.archive, args.output, "archive", "output directory")
+        if args.checksums is not None:
+            release_common.reject_path_inside(args.checksums, args.output, "checksums", "output directory")
+        install_bundle(repo_root, args.binary, args.output, args.cli)
+        if args.archive is not None:
+            write_release_archive(args.output, args.archive, version, include_cli=args.cli is not None)
+        if args.checksums is not None:
+            release_common.write_checksums([args.archive], args.checksums)
+        print(args.output.resolve())
+        if args.archive is not None:
+            print(f"Archive: {args.archive.resolve()}")
+        if args.checksums is not None:
+            print(f"Checksums: {args.checksums.resolve()}")
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -1,15 +1,37 @@
 #!/usr/bin/env python3
 """Package or install Trogdor for Ubuntu/freedesktop Linux desktops (Wayland & X11).
 
-Installs the desktop executable, hicolor PNG icons (64/128/256/512/1024px),
-and dev.trogdor.Trogdor.desktop with matching StartupWMClass so Ubuntu's GNOME
-Dock and application launcher bind the Burninator Ink dragon icon natively.
+Installs the desktop executable, optional ``trogdor`` CLI, hicolor PNG icons
+(64/128/256/512/1024px), and dev.trogdor.Trogdor.desktop with matching
+StartupWMClass so Ubuntu's GNOME Dock and application launcher bind the
+Burninator Ink dragon icon natively.
+
+Release archive (src/updater.rs platform_asset_name):
+
+  python3 scripts/bundle-linux.py \\
+      --binary target/release/trogdor-desktop --cli target/release/trogdor \\
+      --prefix .local/linux-stage --exec-path trogdor-desktop \\
+      --archive .local/trogdor-<version>-linux-x86_64.tar.gz \\
+      --checksums .local/SHA256SUMS
+
+The archive contains only the Trogdor-owned prefix paths (``bin/``, the desktop
+entry, and hicolor icons), not the rest of ``--prefix``.
 """
+from __future__ import annotations
+
 import argparse
+import os
 import pathlib
 import shutil
 import struct
+import sys
 import zlib
+
+_SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import release_common  # noqa: E402
 
 
 def decode_png_rgba(data: bytes) -> tuple[int, int, bytes]:
@@ -115,46 +137,129 @@ def downscale_pow2(src_size: int, rgba: bytes, dst_size: int) -> bytes:
     return bytes(out)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", type=pathlib.Path, required=True)
-    parser.add_argument(
-        "--prefix",
-        type=pathlib.Path,
-        default=pathlib.Path.home() / ".local",
-        help="Install prefix (default: ~/.local, or a staging directory for packaging)",
-    )
-    parser.add_argument(
-        "--exec-path",
-        type=str,
-        default=None,
-        help="Override Exec= path in the .desktop file (defaults to <prefix>/bin/trogdor-desktop)",
-    )
-    args = parser.parse_args()
+ICON_SIZES = (64, 128, 256, 512, 1024)
+DESKTOP_NAME = "dev.trogdor.Trogdor.desktop"
+ICON_NAME = "dev.trogdor.Trogdor.png"
 
-    root = pathlib.Path(__file__).resolve().parent.parent
-    icon_src = root / "assets/brand/options/02-burninator-ink/icon-1024.png"
-    w, h, rgba = decode_png_rgba(icon_src.read_bytes())
-    if (w, h) != (1024, 1024):
-        raise ValueError(f"Expected 1024x1024 source icon, got {w}x{h}")
 
-    bin_dir = args.prefix / "bin"
-    apps_dir = args.prefix / "share/applications"
-    icons_root = args.prefix / "share/icons/hicolor"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    apps_dir.mkdir(parents=True, exist_ok=True)
+def _repo_root() -> pathlib.Path:
+    return pathlib.Path(__file__).resolve().parent.parent
+
+
+def _ensure_real_dir(path: pathlib.Path) -> None:
+    release_common.reject_symlink_chain(path)
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise RuntimeError(f"Expected real directory at {path}")
+
+
+def _place_executable(src: pathlib.Path, dest: pathlib.Path) -> None:
+    if src.is_symlink() or not src.is_file():
+        if src.is_symlink():
+            raise RuntimeError(f"Refusing to follow symbolic link at {src}")
+        raise RuntimeError(f"Binary must be a regular file: {src}")
+    if dest.is_symlink():
+        raise RuntimeError(f"Refusing to follow symbolic link at {dest}")
+    if dest.exists() and not dest.is_file():
+        raise RuntimeError(f"Refusing to overwrite non-file at {dest}")
+    shutil.copy2(src, dest)
+    os.chmod(dest, 0o755)
+
+
+def _write_regular_file(path: pathlib.Path, data: bytes, mode: int = 0o644) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing to follow symbolic link at {path}")
+    if path.exists() and not path.is_file():
+        raise RuntimeError(f"Refusing to overwrite non-file at {path}")
+    path.write_bytes(data)
+    os.chmod(path, mode)
+
+
+def linux_archive_entries(prefix: pathlib.Path, *, include_cli: bool) -> list[tuple[str, pathlib.Path, bool]]:
+    """Trogdor-owned paths only, directories before the files inside them."""
+    rel_files = [
+        "bin/trogdor-desktop",
+        "share/applications/" + DESKTOP_NAME,
+    ]
+    if include_cli:
+        rel_files.insert(1, "bin/trogdor")
+    for size in ICON_SIZES:
+        rel_files.append(f"share/icons/hicolor/{size}x{size}/apps/{ICON_NAME}")
+
+    dir_names: list[str] = []
+    seen: set[str] = set()
+    for rel in rel_files:
+        parent = str(pathlib.PurePosixPath(rel).parent)
+        parts: list[str] = []
+        for part in pathlib.PurePosixPath(parent).parts:
+            parts.append(part)
+            arc = "/".join(parts)
+            if arc not in seen:
+                seen.add(arc)
+                dir_names.append(arc)
+
+    entries = [(arc, prefix.joinpath(*arc.split("/")), True) for arc in dir_names]
+    entries.extend((rel, prefix.joinpath(*rel.split("/")), False) for rel in rel_files)
+    return entries
+
+
+def write_release_archive(
+    prefix: pathlib.Path,
+    dest: pathlib.Path,
+    version: str,
+    *,
+    include_cli: bool,
+) -> None:
+    """Write a symlink-free USTAR gzip of the Trogdor prefix paths."""
+    allowed = release_common.platform_archive_names(version, "linux", (".tar.gz",))
+    release_common.require_archive_basename(dest.name, allowed)
+    if not dest.name.endswith(".tar.gz"):
+        raise RuntimeError("Archive path must end in .tar.gz")
+    if prefix.is_symlink() or not prefix.is_dir():
+        raise RuntimeError(f"Install prefix must be a real directory: {prefix}")
+    release_common.reject_path_inside(dest, prefix, "archive", "install prefix")
+    entries = linux_archive_entries(prefix, include_cli=include_cli)
+    with release_common.ustar_gzip(dest) as writer:
+        for arcname, path, is_dir in entries:
+            if is_dir:
+                writer.add_dir(arcname, path)
+            else:
+                writer.add_file(arcname, path)
+
+
+def install_bundle(
+    repo_root: pathlib.Path,
+    binary: pathlib.Path,
+    prefix: pathlib.Path,
+    cli: pathlib.Path | None,
+    exec_path: str | None,
+) -> pathlib.Path:
+    icon_src = repo_root / "assets/brand/options/02-burninator-ink/icon-1024.png"
+    if icon_src.is_symlink() or not icon_src.is_file():
+        raise RuntimeError(f"Icon source must be a regular file: {icon_src}")
+    width, height, rgba = decode_png_rgba(icon_src.read_bytes())
+    if (width, height) != (1024, 1024):
+        raise RuntimeError(f"Expected 1024x1024 source icon, got {width}x{height}")
+
+    _ensure_real_dir(prefix)
+    bin_dir = prefix / "bin"
+    apps_dir = prefix / "share/applications"
+    icons_root = prefix / "share/icons/hicolor"
+    _ensure_real_dir(bin_dir)
+    _ensure_real_dir(apps_dir)
 
     dst_bin = bin_dir / "trogdor-desktop"
-    shutil.copy2(args.binary, dst_bin)
-    dst_bin.chmod(0o755)
+    _place_executable(binary, dst_bin)
+    if cli is not None:
+        _place_executable(cli, bin_dir / "trogdor")
 
-    for size in (64, 128, 256, 512, 1024):
+    for size in ICON_SIZES:
         icon_dir = icons_root / f"{size}x{size}/apps"
-        icon_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_real_dir(icon_dir)
         scaled = downscale_pow2(1024, rgba, size)
-        (icon_dir / "dev.trogdor.Trogdor.png").write_bytes(encode_png_rgba(size, size, scaled))
+        _write_regular_file(icon_dir / ICON_NAME, encode_png_rgba(size, size, scaled))
 
-    exec_cmd = args.exec_path or str(dst_bin.resolve())
+    exec_cmd = exec_path or str(dst_bin.resolve())
     desktop_entry = "\n".join(
         [
             "[Desktop Entry]",
@@ -172,10 +277,82 @@ def main() -> None:
             "",
         ]
     )
-    desktop_path = apps_dir / "dev.trogdor.Trogdor.desktop"
-    desktop_path.write_text(desktop_entry, encoding="utf-8")
-    print(f"Installed Linux bundle at {args.prefix.resolve()} ({desktop_path.name})")
+    desktop_path = apps_dir / DESKTOP_NAME
+    _write_regular_file(desktop_path, desktop_entry.encode("utf-8"))
+    return desktop_path
+
+
+def _prepare_release_args(args: argparse.Namespace, version: str) -> None:
+    if args.checksums and not args.archive:
+        raise RuntimeError("--checksums requires --archive.")
+    if args.archive is not None:
+        allowed = release_common.platform_archive_names(version, "linux", (".tar.gz",))
+        release_common.require_archive_basename(args.archive.name, allowed)
+    if args.checksums is not None and args.checksums.name != release_common.SUMS_NAME:
+        raise RuntimeError(
+            "Checksum path must be named SHA256SUMS (src/updater.rs SUMS_NAME)."
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Package or install Trogdor for Linux desktops.")
+    parser.add_argument("--binary", type=pathlib.Path, required=True, help="Path to trogdor-desktop")
+    parser.add_argument(
+        "--cli",
+        type=pathlib.Path,
+        default=None,
+        help="Optional trogdor CLI binary, installed as bin/trogdor and included in --archive",
+    )
+    parser.add_argument(
+        "--prefix",
+        type=pathlib.Path,
+        default=pathlib.Path.home() / ".local",
+        help="Install prefix (default: ~/.local, or a staging directory for packaging)",
+    )
+    parser.add_argument(
+        "--exec-path",
+        type=str,
+        default=None,
+        help="Override Exec= in the .desktop file (default: absolute path of the installed binary). "
+        "Pass a command name such as trogdor-desktop for a relocatable archive.",
+    )
+    parser.add_argument(
+        "--archive",
+        type=pathlib.Path,
+        default=None,
+        help="Updater tar.gz. Basename must be trogdor-<version>-linux-<arm64|x86_64>.tar.gz",
+    )
+    parser.add_argument(
+        "--checksums",
+        type=pathlib.Path,
+        default=None,
+        help="Write SHA256SUMS (64 hex digits, two spaces, asset filename)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        repo_root = _repo_root()
+        version = release_common.cargo_version(repo_root)
+        _prepare_release_args(args, version)
+        if args.archive is not None:
+            release_common.reject_path_inside(args.archive, args.prefix, "archive", "install prefix")
+        if args.checksums is not None:
+            release_common.reject_path_inside(args.checksums, args.prefix, "checksums", "install prefix")
+        desktop_path = install_bundle(repo_root, args.binary, args.prefix, args.cli, args.exec_path)
+        if args.archive is not None:
+            write_release_archive(args.prefix, args.archive, version, include_cli=args.cli is not None)
+        if args.checksums is not None:
+            release_common.write_checksums([args.archive], args.checksums)
+        print(f"Installed Linux bundle at {args.prefix.resolve()} ({desktop_path.name})")
+        if args.archive is not None:
+            print(f"Archive: {args.archive.resolve()}")
+        if args.checksums is not None:
+            print(f"Checksums: {args.checksums.resolve()}")
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
