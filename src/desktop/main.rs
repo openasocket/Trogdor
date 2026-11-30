@@ -2,6 +2,7 @@
 mod accounts;
 mod appearance;
 mod burnination;
+mod capacity;
 mod charts;
 mod flame;
 mod fluid;

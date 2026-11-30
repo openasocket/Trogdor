@@ -5,12 +5,24 @@ use appearance::{
 };
 use iced::{
     Alignment, Fill, Length,
-    widget::{Space, button, column, row, scrollable, text},
+    widget::{Space, button, column, responsive, row, scrollable, text},
 };
 use monitoring::{age, amount, bars, rate};
 use trogdor::crew;
 
-const PER_PAGE: usize = 6;
+const CARD_HEIGHT: f32 = 166.;
+fn page_capacity(size: iced::Size, count: usize) -> usize {
+    let rows = ((size.height + 12.) / (CARD_HEIGHT + 12.))
+        .floor()
+        .clamp(1., 64.) as usize;
+    if count <= rows * 3 {
+        return rows * 3;
+    }
+    (((size.height - 44.) / (CARD_HEIGHT + 12.))
+        .floor()
+        .clamp(1., 64.) as usize)
+        * 3
+}
 impl App {
     pub(super) fn provider_ids(&self) -> Vec<String> {
         // Inventories are independent of the selected routing owner.
@@ -45,9 +57,7 @@ impl App {
         {
             return self.provider_detail(id, c);
         }
-        let range = page_range(self.provider_page, ids.len(), PER_PAGE);
-        let all = self.all_accounts();
-        let mut body = column![
+        let body = column![
             row![
                 column![
                     text("Providers")
@@ -76,6 +86,26 @@ impl App {
         ]
         .spacing(12)
         .height(Fill);
+        column![
+            body.height(Length::Shrink),
+            self.capacity_overview(c),
+            responsive(move |size| self.provider_grid(&ids, size, c))
+        ]
+        .spacing(12)
+        .height(Fill)
+        .into()
+    }
+    fn provider_grid<'a>(
+        &'a self,
+        ids: &[String],
+        size: iced::Size,
+        c: Colors,
+    ) -> Element<'a, Message> {
+        let per_page = page_capacity(size, ids.len());
+        let range = page_range(self.provider_page, ids.len(), per_page);
+        let all = self.all_accounts();
+        let capacity = capacity::project(&all, now_ms());
+        let mut body = column![].spacing(12).height(Fill);
         for chunk in ids[range.clone()].chunks(3) {
             let mut line = row![].spacing(12).height(166);
             for id in chunk {
@@ -173,16 +203,6 @@ impl App {
                     }
                     card = card.push(text(coverage(&accounts, now_ms())).size(10).color(pc.muted));
                 }
-                let limits: Vec<_> = accounts
-                    .iter()
-                    .filter_map(|a| match a {
-                        Account::Local(_, a) => Some(a),
-                        _ => None,
-                    })
-                    .flat_map(|a| a.limits.iter().filter(|l| !l.local_budget))
-                    .collect();
-                let peak = accounts::peak_used_pct(&limits);
-                let fresh = !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms()));
                 if id == "openrouter" {
                     let pct = accounts::capacity_percent(
                         self.openrouter.total_usage,
@@ -206,19 +226,16 @@ impl App {
                         pc,
                     ));
                 } else {
-                    let fill_col = peak.map_or(pc.muted, |p| {
-                        if fresh {
-                            appearance::semantic_quota_color(p as f32, pc.accent, pc)
-                        } else {
-                            pc.muted
-                        }
-                    });
+                    let pool = capacity.providers.iter().find(|p| p.provider == *id);
+                    let remaining = pool
+                        .filter(|p| p.reported > 0)
+                        .map(|p| p.remaining / p.accounts as f64);
                     card = card.push(appearance::quota_gauge(
-                        "Peak window",
-                        peak.map_or("Unavailable".into(), |p| format!("{p:.0}% used")),
-                        peak.map(|p| (p / 100.0) as f32),
-                        if fresh { fill_col } else { pc.muted },
-                        fill_col,
+                        "Pool remaining",
+                        pool.map_or("Not reported".into(), |p| p.value()),
+                        remaining.map(|p| p as f32),
+                        pc.accent,
+                        pc.accent,
                         pc,
                     ));
                 }
@@ -251,7 +268,11 @@ impl App {
             }
             body = body.push(line);
         }
-        if ids.len() <= 2 && !self.args.demo && self.routing_mode() == RoutingMode::Standalone {
+        if size.height >= CARD_HEIGHT + 130.
+            && ids.len() <= 2
+            && !self.args.demo
+            && self.routing_mode() == RoutingMode::Standalone
+        {
             let mut chips = row![].spacing(8);
             for pid in [
                 "claude",
@@ -296,15 +317,20 @@ impl App {
                 c,
             ));
         }
-        body = body.push(Space::new().height(Fill));
-        if ids.len() > PER_PAGE {
-            body = body.push(super::views::pager_for_monitor(
-                range.start / PER_PAGE,
-                ids.len(),
-                PER_PAGE,
-                Message::ProvidersPage,
-                c,
-            ));
+        if ids.len() > per_page {
+            return column![
+                body,
+                super::views::pager_for_monitor(
+                    range.start / per_page,
+                    ids.len(),
+                    per_page,
+                    Message::ProvidersPage,
+                    c,
+                )
+            ]
+            .spacing(12)
+            .height(Fill)
+            .into();
         }
         body.into()
     }
@@ -528,6 +554,17 @@ fn coverage(accounts: &[Account<'_>], now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_pagination_reserves_a_full_pager_below_the_pool() {
+        assert_eq!(page_capacity(iced::Size::new(948., 222.), 9), 3);
+        assert_eq!(page_capacity(iced::Size::new(948., 344.), 6), 6);
+        assert_eq!(page_capacity(iced::Size::new(948., 344.), 9), 3);
+        assert_eq!(page_capacity(iced::Size::new(948., 400.), 9), 6);
+        let capacity = page_capacity(iced::Size::new(948., 222.), 9);
+        let shown: Vec<_> = (0..3).flat_map(|p| page_range(p, 9, capacity)).collect();
+        assert_eq!(shown, (0..9).collect::<Vec<_>>());
+        assert_eq!(page_range(99, 9, capacity), 6..9);
+    }
     #[test]
     fn provider_drilldown_keeps_both_owners_and_never_changes_routing() {
         let dir = tempfile::tempdir().unwrap();

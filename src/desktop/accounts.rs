@@ -1291,6 +1291,7 @@ impl App {
                 .height(Fill),
             );
         } else {
+            body = body.push(self.capacity_by_provider(c));
             if rows.is_empty() {
                 body = body.push(
                     panel(
