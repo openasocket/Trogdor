@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Hardened Runtime is turned on with codesign options runtime, not by a key in this file.
+  Trogdor is intentionally not sandboxed: it reads other apps' login-keychain generic
+  passwords (Security.framework) and spawns provider CLIs. App Sandbox would block both.
+  com.apple.security.network.client is the outbound HTTPS grant (GitHub releases and
+  provider quota APIs). Without the sandbox it does not confine the process.
+  Left out on purpose, because they are not required by Iced/wgpu Metal:
+  - com.apple.security.cs.disable-library-validation (Metal.framework is Apple-signed;
+    Rust dependencies are statically linked)
+  - com.apple.security.cs.allow-unsigned-executable-memory
+  - com.apple.security.cs.allow-jit (shaders are MSL compiled by Metal, not JIT)
+  - keychain-access-groups (an access group would hide generic passwords other apps stored)
+-->
+<dict>
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>

@@ -2,18 +2,58 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import pathlib
 import plistlib
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "bundle-macos.py"
+ENTITLEMENTS = REPO_ROOT / "scripts" / "entitlements-macos.plist"
+FORBIDDEN_ENTITLEMENTS = {
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.app-sandbox",
+    "keychain-access-groups",
+}
+
+
+def _load_bundler():
+    spec = importlib.util.spec_from_file_location("bundle_macos_under_test", SCRIPT)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {SCRIPT}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Env:
+    def __init__(self, updates: dict[str, str | None]) -> None:
+        self.updates = updates
+        self.previous: dict[str, str | None] = {}
+
+    def __enter__(self) -> None:
+        for key, value in self.updates.items():
+            self.previous[key] = os.environ.get(key)
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def __exit__(self, *_) -> None:
+        for key, value in self.previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _make_fake_binary(path: pathlib.Path, label: str) -> None:
@@ -282,6 +322,292 @@ class BundleMacosTests(unittest.TestCase):
             )
             self.assertNotEqual(proc3.returncode, 0)
             self.assertIn("symbolic link", proc3.stderr)
+
+    def test_entitlements_plist_is_network_client_only(self) -> None:
+        info = plistlib.loads(ENTITLEMENTS.read_bytes())
+        self.assertEqual(info, {"com.apple.security.network.client": True})
+        self.assertTrue(FORBIDDEN_ENTITLEMENTS.isdisjoint(info))
+
+    def test_developer_id_codesign_uses_runtime_and_adhoc_does_not(self) -> None:
+        module = _load_bundler()
+        with tempfile.TemporaryDirectory() as td:
+            bundle = pathlib.Path(td) / "Trogdor.app"
+            macos = bundle / "Contents" / "MacOS"
+            macos.mkdir(parents=True)
+            desktop = macos / "trogdor-desktop"
+            cli = macos / "trogdor"
+            desktop.write_text("desktop", encoding="utf-8")
+            cli.write_text("cli", encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, check=False, **_kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            original_run = module.subprocess.run
+            module.subprocess.run = fake_run
+            try:
+                module.sign_bundle(bundle, "-")
+                self.assertEqual(len(calls), 4)
+                for cmd in calls[:3]:
+                    self.assertEqual(cmd[:3], ["codesign", "--force", "--sign"])
+                    self.assertEqual(cmd[3], "-")
+                    self.assertNotIn("--options", cmd)
+                    self.assertNotIn("--timestamp", cmd)
+                    self.assertNotIn("--entitlements", cmd)
+                self.assertEqual(calls[3][:4], ["codesign", "--verify", "--deep", "--strict"])
+
+                calls.clear()
+                identity = "Developer ID Application: Trogdor (TEAMID1234)"
+                module.sign_bundle(bundle, identity)
+                signed = [cmd for cmd in calls if "--sign" in cmd]
+                self.assertEqual(len(signed), 3)
+                for cmd in signed:
+                    self.assertEqual(cmd[3], identity)
+                    self.assertEqual(cmd[cmd.index("--options") + 1], "runtime")
+                    self.assertIn("--timestamp", cmd)
+                    entitlement = cmd[cmd.index("--entitlements") + 1]
+                    self.assertTrue(entitlement.endswith("entitlements-macos.plist"))
+                    self.assertTrue(pathlib.Path(entitlement).is_file())
+                self.assertEqual(calls[-1][:4], ["codesign", "--verify", "--deep", "--strict"])
+                self.assertNotIn("--options", calls[-1])
+
+                link = macos / "trogdor"
+                link.unlink()
+                os.symlink(desktop, link)
+                with self.assertRaises(RuntimeError) as raised:
+                    module.sign_bundle(bundle, "-")
+                self.assertIn("symbolic link", str(raised.exception))
+            finally:
+                module.subprocess.run = original_run
+
+    def test_notary_auth_prefers_api_key_and_keeps_password_off_argv(self) -> None:
+        module = _load_bundler()
+        secret = "super-secret-password-value"
+        with tempfile.TemporaryDirectory() as td:
+            key = pathlib.Path(td) / "AuthKey.p8"
+            key.write_text("not-a-real-key", encoding="utf-8")
+            link = pathlib.Path(td) / "linked.p8"
+            os.symlink(key, link)
+            cleared = {name: None for name in (*module.NOTARY_API_ENV, *module.NOTARY_APPLE_ENV)}
+            with _Env(cleared):
+                with self.assertRaises(RuntimeError) as missing:
+                    module.notary_auth_args()
+                self.assertIn("APPLE_NOTARY_KEY", str(missing.exception))
+                self.assertNotIn(secret, str(missing.exception))
+
+                with _Env(
+                    {
+                        "APPLE_NOTARY_APPLE_ID": "dev@example.com",
+                        "APPLE_NOTARY_PASSWORD": secret,
+                        "APPLE_NOTARY_TEAM_ID": "TEAMID1234",
+                    }
+                ):
+                    args = module.notary_auth_args()
+                    self.assertIn("@env:APPLE_NOTARY_PASSWORD", args)
+                    self.assertNotIn(secret, args)
+                    self.assertNotIn(secret, " ".join(args))
+
+                with _Env(
+                    {
+                        "APPLE_NOTARY_KEY": str(link),
+                        "APPLE_NOTARY_KEY_ID": "KEYID",
+                        "APPLE_NOTARY_ISSUER": "issuer-uuid",
+                        "APPLE_NOTARY_APPLE_ID": "dev@example.com",
+                        "APPLE_NOTARY_PASSWORD": secret,
+                        "APPLE_NOTARY_TEAM_ID": "TEAMID1234",
+                    }
+                ):
+                    with self.assertRaises(RuntimeError) as linked:
+                        module.notary_auth_args()
+                    self.assertIn("symbolic link", str(linked.exception).lower() + "APPLE_NOTARY_KEY")
+                    self.assertNotIn(secret, str(linked.exception))
+
+                with _Env(
+                    {
+                        "APPLE_NOTARY_KEY": str(key),
+                        "APPLE_NOTARY_KEY_ID": "KEYID",
+                        "APPLE_NOTARY_ISSUER": "issuer-uuid",
+                        "APPLE_NOTARY_PASSWORD": secret,
+                    }
+                ):
+                    args = module.notary_auth_args()
+                    self.assertEqual(args[0], "--key")
+                    self.assertEqual(args[1], str(key))
+                    self.assertNotIn(secret, args)
+                    self.assertNotIn("@env:APPLE_NOTARY_PASSWORD", args)
+
+    def test_notarize_and_render_fail_before_packaging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            binary = root / "missing-desktop"
+            output = root / "Trogdor.app"
+            base = [
+                sys.executable,
+                str(SCRIPT),
+                "--binary",
+                str(binary),
+                "--output",
+                str(output),
+            ]
+            env = os.environ.copy()
+            for key in list(env):
+                if key.startswith("APPLE_NOTARY_") or key.startswith("APPLE_"):
+                    env.pop(key)
+            env["APPLE_NOTARY_PASSWORD"] = "super-secret-password-value"
+
+            missing = subprocess.run(
+                [*base, "--sign", "Developer ID Application: Test (TEAMID1234)", "--notarize"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("APPLE_NOTARY_KEY", missing.stderr)
+            self.assertIn("APPLE_NOTARY_APPLE_ID", missing.stderr)
+            self.assertNotIn("super-secret-password-value", missing.stderr)
+            self.assertNotIn("super-secret-password-value", missing.stdout)
+            self.assertFalse(output.exists())
+
+            ad_hoc = subprocess.run(
+                [*base, "--sign", "-", "--notarize"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertNotEqual(ad_hoc.returncode, 0)
+            self.assertIn("Developer ID", ad_hoc.stderr)
+            self.assertNotIn("super-secret-password-value", ad_hoc.stderr)
+
+            render = subprocess.run(
+                [*base, "--render", "--archive", str(root / "trogdor-0.1.0-macos-arm64.tar.gz")],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertNotEqual(render.returncode, 0)
+            self.assertIn("--render cannot be combined", render.stderr)
+            self.assertFalse(output.exists())
+
+    def test_archive_checksums_and_dmg_match_updater_contract(self) -> None:
+        module = _load_bundler()
+        version = module.cargo_version(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            desktop = root / "trogdor-desktop"
+            cli = root / "trogdor"
+            _make_fake_binary(desktop, "desktop")
+            _make_fake_binary(cli, "cli")
+            app = root / "Trogdor.app"
+            archive = root / f"trogdor-{version}-macos-arm64.tar.gz"
+            dmg = root / f"Trogdor-{version}-macos-arm64.dmg"
+            sums = root / "SHA256SUMS"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--binary",
+                    str(desktop),
+                    "--cli",
+                    str(cli),
+                    "--output",
+                    str(app),
+                    "--archive",
+                    str(archive),
+                    "--dmg",
+                    str(dmg),
+                    "--checksums",
+                    str(sums),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(archive.is_file())
+            self.assertTrue(dmg.is_file())
+            text = sums.read_text(encoding="ascii")
+            lines = [line for line in text.split("\n") if line]
+            self.assertEqual(
+                [line[66:] for line in lines],
+                [archive.name, dmg.name],
+            )
+            self.assertEqual(len(lines), 2)
+            for line, name in zip(lines, (archive.name, dmg.name)):
+                self.assertEqual(len(line[:64]), 64)
+                self.assertTrue(all(c in "0123456789abcdef" for c in line[:64]))
+                self.assertEqual(line[64:66], "  ")
+                self.assertEqual(line[66:], name)
+                self.assertNotIn("..", name)
+            checked = subprocess.run(
+                ["shasum", "-a", "256", "-c", "SHA256SUMS"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+            with tarfile.open(archive, "r:gz") as tar:
+                members = tar.getmembers()
+                names = [member.name for member in members]
+                self.assertIn("Trogdor.app", names)
+                self.assertIn("Trogdor.app/Contents/Info.plist", names)
+                self.assertIn("Trogdor.app/Contents/MacOS/trogdor-desktop", names)
+                self.assertIn("Trogdor.app/Contents/MacOS/trogdor", names)
+                for member in members:
+                    self.assertFalse(member.issym() or member.islnk())
+                    self.assertTrue(member.isdir() or member.isfile())
+                    self.assertTrue(member.name == "Trogdor.app" or member.name.startswith("Trogdor.app/"))
+                    self.assertNotIn("..", member.name)
+                plist_member = tar.extractfile("Trogdor.app/Contents/Info.plist")
+                self.assertIsNotNone(plist_member)
+                assert plist_member is not None
+                plist = plistlib.loads(plist_member.read())
+                self.assertEqual(plist["CFBundleIdentifier"], "dev.trogdor.desktop")
+
+            mount = root / "mnt"
+            mount.mkdir()
+            attached = subprocess.run(
+                ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(dmg)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            try:
+                self.assertEqual(attached.returncode, 0, attached.stderr)
+                self.assertTrue((mount / "Trogdor.app" / "Contents" / "Info.plist").is_file())
+                self.assertFalse((mount / "Contents").exists())
+            finally:
+                subprocess.run(["hdiutil", "detach", str(mount)], capture_output=True, check=False)
+
+            rejected = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--binary",
+                    str(desktop),
+                    "--output",
+                    str(app),
+                    "--archive",
+                    str(root / "trogdor-..-macos-arm64.tar.gz"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("trogdor-", rejected.stderr)
+            self.assertFalse((root / "trogdor-..-macos-arm64.tar.gz").exists())
+
+            planted = app / "Contents" / "MacOS" / "linked"
+            os.symlink(app / "Contents" / "MacOS" / "trogdor-desktop", planted)
+            with self.assertRaises(RuntimeError) as raised:
+                module.write_release_archive(app, archive, version)
+            self.assertIn("symbolic link", str(raised.exception))
 
 
 if __name__ == "__main__":

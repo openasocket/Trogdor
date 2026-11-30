@@ -104,11 +104,11 @@ target/debug/trogdor-desktop --standalone
 **Settings → Music** controls playback, track and volume. Burnished Grove loops by default at 20% volume; Dragon of the Build Forge is the alternate theme. Both original MP3s are compiled into the executable and need no download, network connection or external player. Music, theme, motion, fire stages and menu-bar preferences persist locally. Preview captures are silent.
 
 ```sh
-cargo build --locked --release --features desktop --bin trogdor-desktop
-python3 scripts/bundle-macos.py --binary target/release/trogdor-desktop --output .local/Trogdor.app
+cargo build --locked --release --features desktop --bins
+python3 scripts/bundle-macos.py --binary target/release/trogdor-desktop --cli target/release/trogdor --output .local/Trogdor.app --sign - --install
 ```
 
-The macOS bundle contains a single executable and its icon. Signed/notarized public distribution remains separate from this local build.
+`--sign -` is the local ad-hoc signature and install. A public Developer ID (any `--sign` value other than `-`) adds Hardened Runtime, a secure timestamp, and `scripts/entitlements-macos.plist`. Release outputs are `--archive` (`trogdor-<version>-macos-<arm64|x86_64>.tar.gz` containing only `Trogdor.app`), `--dmg`, and `--checksums SHA256SUMS` (64 hex digits, two spaces, then the asset filename the in-app updater checks). `--notarize` runs `notarytool submit --wait` and `stapler staple`. It reads `APPLE_NOTARY_KEY`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER`, or `APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_PASSWORD`, and `APPLE_NOTARY_TEAM_ID`. The app-specific password is passed as `@env:APPLE_NOTARY_PASSWORD` and is not placed on the command line.
 
 ## Connect and route
 
