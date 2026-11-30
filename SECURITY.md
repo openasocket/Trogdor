@@ -1,0 +1,172 @@
+# Security policy
+
+Trogdor is a local monitor and router. It reads provider quotas and local
+usage so you can pick an account. It is not a sandbox against another process
+running as the same OS user.
+
+## Supported versions
+
+| Version | Supported |
+| --- | --- |
+| 0.1.x | Yes |
+
+Security fixes for 0.1.x ship as a later 0.1 patch or as 0.2.0. There is no
+separate LTS branch.
+
+## Reporting a vulnerability
+
+Use a private GitHub Security Advisory:
+
+[https://github.com/openasocket/Trogdor/security/advisories/new](https://github.com/openasocket/Trogdor/security/advisories/new)
+
+Do not open a public issue, pull request, or discussion for an unfixed
+vulnerability. Do not include live tokens, API keys, session cookies,
+credential-file contents, or private transcripts. A profile path and the
+provider name are enough to describe a file-handling bug. If you need to show
+a payload, replace secrets with a fixed placeholder such as `REDACTED`.
+
+What to include:
+
+- The Trogdor version (`trogdor --version`) and the OS.
+- The command or screen that reaches the bug.
+- Whether the issue is a quota mis-read, a routing decision, a file write, an
+  update, or a shim.
+- The smallest fixture that reproduces it, with secrets removed.
+
+We acknowledge private reports on the advisory. Please allow a few days before
+asking for a status. A fix lands in a release before the details are made
+public, unless you and the maintainer agree to a different timeline.
+
+## Read-only quota model
+
+Monitoring reads quotas with in-process HTTPS. Requests use fixed provider
+hosts, refuse redirects, proxies, and transport retries, and bound the response
+size. The reader does not refresh OAuth tokens, change keychain ACLs, start a
+browser, start an MCP server, or send an inference request.
+
+Codex reset credits are displayed and never redeemed. OpenRouter calls are
+metadata GETs (current key, credits, models, and optional activity). They do
+not create keys or spend credits on a completion.
+
+The collector default is HTTPS only. `trogdor local-status` uses that default,
+and `--capture` forces the fallback off, so a failed HTTPS read stays a failed
+read. A live desktop poll or Refresh may run one extra probe only after a
+typed failure: the OS keychain is locked, or the provider returns HTTP 401 or
+403. That probe is an ephemeral, zero-inference CLI process in a mode `0700`
+working directory that is deleted on drop, with a 15-minute backoff and at
+most two such processes at a time. It does not log in and does not write
+provider credentials.
+
+A failed read keeps the previous observation and its original age. Unknown,
+stale, or partial quota is not treated as remaining capacity.
+
+## Logs and snapshots
+
+Quota errors are summarized. They do not include raw protocol bodies, access
+tokens, or credential-file contents. Credential bytes used for a probe sit in
+process memory and are zeroized when that parse finishes. Snapshots, routing
+receipts, and the Crew telemetry cache are a zero-secret account contract:
+usage counters, window labels, and timestamps, not secrets.
+
+`monitor.log` is the detached monitor's stderr, capped at 1 MiB, and is
+refused when the path is a symlink. Continue / handoff previews redact common
+secret shapes before they are shown or copied. Conversation checkpoints are
+different: they store the conversation text and reported tool activity you
+asked Trogdor to keep. Export those only when you mean to.
+
+Do not file a bug report that pastes `monitor.log` until you have checked it
+for anything you typed into a provider CLI.
+
+## Private files
+
+On Unix, new secret-bearing files are created mode `0600` and private
+directories mode `0700`. That covers profile storage, `active-defaults.json`
+and its lock, Maestro config backups, and updater download staging. Shim
+scripts under `~/.trogdor/shims` are mode `0755` so the shell can execute them.
+They live inside the mode `0700` `~/.trogdor` directory, which others cannot
+traverse. Shell rc edits keep the file's existing mode, or `0644` when the
+file is new, because those are your shell profiles rather than a secret store.
+
+Windows has no Unix mode bits. Private storage relies on the per-user
+directory ACL. A shared or world-writable data directory is outside the model.
+
+## Symlink and path escapes
+
+Storage, profile, shim, Maestro config, and updater paths call
+`reject_symlink_ancestors`. A symlink or Windows reparse point anywhere on the
+path is rejected, except the macOS system aliases `/tmp`, `/var`, and `/etc`.
+The final path must itself be a real file or directory of the expected type.
+Locks that guard defaults and Maestro backups open with `O_NOFOLLOW` on Unix.
+
+The updater refuses an archive entry that escapes the extract directory,
+replaces a symlink, or is not a regular file. Checksum inputs must be regular
+files. A shell profile that is itself a symlink is skipped; `shims install`
+prints the line to add by hand instead of writing through the link.
+
+This stops Trogdor from following a link out of the directory you named. It
+does not stop a hostile program running as the same user from swapping a
+directory after the check.
+
+## Fail-closed routing and alerts
+
+Automatic routing requires a fresh, complete quota observation inside the
+policy freshness window. Unknown, stale, malformed, or incomplete windows
+cannot authorize a launch. A later complete response replaces that retained
+state. Out-of-order observations cannot overwrite a newer one. Dry-run
+decisions roll back.
+
+Antigravity's quota summary must include both Gemini windows. A disabled
+`gemini-5h` bucket is kept only when `gemini-weekly` has at most 1% remaining.
+Any other missing, duplicate, or disabled Gemini pair rejects the whole
+summary. A rejected summary does not become "quota available".
+
+Limit alerts use the same freshness rule. A depleted account does not alert
+when `active-defaults.json` already points that provider at a different
+account that is enabled, healthy, and under the routing threshold. The alert
+still fires when that default is missing, disabled, unhealthy, depleted, or
+the same profile. Unknown quota never counts as healthy for this suppression.
+
+`trogdor run PROVIDER --account NAME` can target an account that has not been
+verified yet. It still rejects a known exceeded limit and a disabled account.
+Global provider exclusions apply to explicit launches. Managed turns recheck
+the exact account inside the reservation transaction. A failed turn stays
+pending for review and is not replayed.
+
+## Verified updates
+
+`trogdor update check` only reads the GitHub Releases API over HTTPS. Asset
+URLs must be `https` on `github.com`, `objects.githubusercontent.com`, or
+`release-assets.githubusercontent.com`, with no userinfo and no unexpected
+path.
+
+`trogdor update install` downloads `SHA256SUMS` and the platform archive
+`trogdor-<version>-<os>-<arch>.tar.gz`. The checksum line is 64 hex digits,
+two spaces (or space-asterisk), then the basename. The digest compare does not
+stop at the first differing byte. A symlink is not a valid archive or checksum
+file. The download is capped at 128 MiB. Extraction rejects path escapes and
+oversize entries.
+
+On macOS, an in-place install runs only when the running app is `Trogdor.app`
+in `/Applications` or `~/Applications`, the parent directory is writable, and
+the path is not a symlink. Before the swap, `/usr/bin/codesign --verify --deep
+--strict` must succeed and the signature identifier must be
+`dev.trogdor.desktop`. Any other identifier, a missing identifier, or a failed
+`codesign` aborts the install. Linux and Windows verify the archive and leave
+it in the data directory. They do not replace the running binary in place.
+
+Demonstration and capture stores cannot check or install. The updater does not
+open `state.sqlite3`, `active-defaults.json`, or account credentials.
+
+`tests/updater.rs` covers checksum match and mismatch, hostile URLs, and tar
+traversal. It does not execute `codesign` or an in-place `.app` swap. Those
+branches stay fail-closed in `src/updater.rs` and are not claimed as tested on
+a signed build.
+
+## What this policy does not cover
+
+Provider CLIs, Crew, Maestro, and the operating system have their own update
+and credential stores. Trogdor does not audit them. A shim only changes where
+a *new* process starts. It does not move a process that is already running.
+Same-user malware that can write your home directory can write these files
+too. The permissions above are for other local accounts and for accidental
+world-readable copies, not for a hostile program with your uid.

@@ -105,7 +105,7 @@ trogdor shims maestro disable
 
 ## Quota and usage intelligence
 
-Quota reads are in-process HTTPS. They do not start a provider CLI, MCP server, or browser, and they do not send inference requests or refresh credentials. At most four probes run at once.
+Quota reads are in-process HTTPS. They do not send inference requests or refresh credentials, and they do not start an MCP server or a browser. At most four HTTPS probes run at once. `trogdor local-status` stays on HTTPS. A live desktop poll or Refresh may run one extra zero-inference CLI probe only when the keychain is locked or the provider returns HTTP 401 or 403. `--capture` never does. That path is described in [Security](SECURITY.md).
 
 | Provider | Read |
 | --- | --- |
@@ -176,7 +176,7 @@ With Crew mode off, **Handoffs** shows Trogdor's own context transfers and accou
 
 **OpenRouter** appears first in Accounts with its account credit balance on the tile. Click it to open **Balance & models**, which shows account credit, the API key budget, and a searchable dropdown containing the full available-model catalog. Select a model to see its ID, context size, and input/output pricing. Selection only changes the displayed details. A verified null key limit is labeled **No key cap**. Account credits remain a separate, shared balance. Public-catalog fallbacks are marked unconfirmed for the configured key. Trogdor reads the existing Crew/environment credential for current-key spend, account credit balance, limits, and a searchable model catalog with prices and context lengths. Metadata refreshes every minute by default. Live spend intervals appear after two successful observations. Historical model analytics requires OpenRouter management access. Otherwise only published Crew attempts can supply model history. The UI labels missing permissions, stale data, credential source, and the difference between available models and measured use. No inference requests or credential writes are made by this observer.
 
-Local usage reads run every five seconds by default, off the UI thread. Cold scans index bounded history over successive refreshes. Partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity, and cost analysis, and reads provider quota APIs inside the same process. Trogdor owns quota collection in both routing modes. Existing Crew publications remain an optional read-only source with their original timestamps. Monitoring never starts a provider CLI, MCP server, or browser.
+Local usage reads run every five seconds by default, off the UI thread. Cold scans index bounded history over successive refreshes. Partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity, and cost analysis, and reads provider quota APIs inside the same process. Trogdor owns quota collection in both routing modes. Existing Crew publications remain an optional read-only source with their original timestamps. HTTPS monitoring does not start an MCP server or a browser. The only provider process on that path is the live-desktop poll or Refresh fallback in [Security](SECURITY.md). `trogdor local-status` and capture launches skip it.
 
 ```sh
 trogdor-desktop crew-status
@@ -220,11 +220,11 @@ trogdor run claude -- "Review this change"
 | --- | --- | --- | --- |
 | Codex | Primary and secondary windows from the account usage API, plus banked reset credits | Session JSONL cumulative input/output deltas | Requires successful sign-in and a fresh quota response. Any configured local budget must also be measurable |
 | Claude | OAuth usage API, including extra usage. Reported five-hour, weekly, and model windows | Session JSONL, deduplicated message usage including cache | Fresh native quota. Any optional local budget must also be measurable |
-| Antigravity | Cloud Code daily quota summary. Five-hour and weekly model-group limits. A disabled five-hour bucket counts only when weekly is exhausted | Native brain usage records | Fresh native quota across reported model groups. Managed turns use ACP |
+| Antigravity | Cloud Code daily quota summary. Five-hour and weekly model-group limits. A disabled five-hour bucket counts only when weekly remaining is at most 1% | Native brain usage records | Fresh native quota across reported model groups. Managed turns use ACP |
 
 `add` accepts `codex`, `claude`, or `antigravity`. Grok, Gemini, and Copilot are monitored. They are not managed routing providers.
 
-Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota reads make no inference requests, never refresh or migrate credentials, and do not invoke native CLIs. Locked or inaccessible credentials remain unavailable. Prior observations retain their original age. Native provider tools are used only for explicit login or managed work.
+Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota reads make no inference requests and never refresh or migrate credentials. Locked or inaccessible credentials remain unavailable. Prior observations retain their original age. Native provider tools are used for explicit login, managed work, and the live-desktop quota fallback above. `--capture` does not invoke them.
 
 ## Explicit standalone import
 
@@ -324,7 +324,9 @@ cargo test --locked --all-targets --features desktop
 cargo clippy --locked --all-targets --features desktop -- -D warnings
 ```
 
-Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retention, no-op previews, lease recovery, hostile paths, log parsers, detached monitor lifecycle, and fake CLI argument/exit behavior. See [architecture and Crew decisions](docs/architecture.md) and [verification evidence](docs/verification.md).
+Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retention, no-op previews, lease recovery, hostile paths, log parsers, detached monitor lifecycle, and fake CLI argument/exit behavior. See [architecture and Crew decisions](docs/architecture.md), [verification evidence](docs/verification.md), and [parity status](docs/crew-parity.md).
+
+[Changelog](CHANGELOG.md) is the draft GitHub Release body for `v0.1.0`. [Security](SECURITY.md) describes the read-only quota model, private files, and how to report a vulnerability in private.
 
 Local validation is on macOS. The Linux/macOS/Windows CI matrix is configured but has not yet run remotely. Remaining-provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and Windows/Linux tray runtime checks remain follow-up work. Native tray/status views and reviewed managed-turn handoffs are implemented. Live provider continuity still needs validation.
 

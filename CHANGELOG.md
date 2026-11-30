@@ -1,15 +1,76 @@
 # Changelog
 
-## 0.1.0
+All notable changes to this project are documented in this file.
 
-Developer preview of Trogdor, a local desktop monitor and router for AI
-command-line accounts.
-
-Release files are `trogdor-0.1.0-<os>-<arch>.tar.gz` (the name the in-app
-updater checks), `Trogdor-0.1.0-macos-<arch>.dmg`, and
-`trogdor-0.1.0-windows-x86_64.zip`. `SHA256SUMS` lists each file as 64 hex
-digits, two spaces, then the basename.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The release workflow attaches this whole file as the draft GitHub Release
-notes. Replace this section with the notes for the tag before publishing
-the draft.
+body (`body_path: CHANGELOG.md` in `.github/workflows/release.yml`). The
+`[0.1.0]` section below is the notes for tag `v0.1.0`.
+
+## [0.1.0] - 2026-11-30
+
+First public release of Trogdor, a local desktop monitor and router for AI
+command-line accounts. One Rust process draws the window, watches usage, and
+plays the bundled soundtrack. Native CLI sessions stay separate processes.
+
+Release files, for each version, OS, and architecture the workflow builds:
+
+- `trogdor-<version>-<os>-<arch>.tar.gz` is the archive the in-app updater
+  selects, including on Windows.
+- `Trogdor-<version>-macos-<arch>.dmg` is the macOS disk image.
+- `trogdor-<version>-windows-x86_64.zip` is the Windows download. The updater
+  does not select the zip.
+- `SHA256SUMS` lists each file as 64 hex digits, two spaces, then the basename.
+
+### Added
+
+- Desktop app (`trogdor-desktop`) and CLI (`trogdor`) sharing one library.
+  macOS ships both inside `Trogdor.app`. Linux and Windows build from source
+  or from the release archives. Five themes ship with their own flame palettes:
+  Graphite, Paper, Midnight, Dre-Synth, and Pedurple.
+- Crew compatibility on first launch when Crew is detected, with a saved
+  Crew / standalone switch. Standalone mode owns private account setup, import,
+  and routing for new launches and managed conversation turns. Existing
+  processes stay pinned to the profile they started with.
+- System-wide CLI shims (`trogdor shims install|status|fix-path|use|clear|uninstall`)
+  for `agy`, `claude`, `codex`, `grok`, and `gemini`. Drain-then-Flip applies a
+  new default only after the tool has been idle. `TROGDOR_BYPASS_SHIM=1` skips
+  the saved default for one command. Already-open terminals need a shell reload
+  (`source ~/.zshrc` on macOS zsh).
+- Maestro shim integration (`trogdor shims maestro status|enable|disable`).
+  Enable writes each provider `customPath` at `~/.trogdor/shims/<tool>`.
+  Already-running Maestro agents stay pinned. Gemini's tool type is `gemini-cli`.
+- In-process quota reads for Codex (including banked reset credits, displayed
+  and never redeemed), Claude (including extra usage), Antigravity
+  (`POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`),
+  Grok, OpenRouter, Gemini, and Copilot. At most four HTTPS probes run at once.
+  Standby accounts use a slower cadence. The account named in
+  `active-defaults.json` stays on the active cadence. A depleted-account alert
+  is suppressed when that provider's system default is already a different
+  enabled, healthy account under the routing threshold.
+- One-click Continue and handoff: harvested context preview, compaction for
+  OpenRouter and Ollama destinations, Ollama local handoffs, and isolated
+  profile launches. Managed multi-turn routing stays on Conversation and
+  `trogdor chat`.
+- In-app updates. `trogdor update check` reads the GitHub release and does not
+  download. `trogdor update install` verifies `SHA256SUMS` and, on a writable
+  signed macOS `.app`, verifies the code signature before replacing it.
+  Settings → About can check on launch and never installs by itself.
+- Accounts grid, usage burn charts, provider pages, OpenRouter balance and
+  model catalog, reversible local account removal, and two bundled music tracks.
+
+### Security
+
+- Quota monitoring does not send inference, refresh credentials, or copy
+  secrets into logs or snapshots. See [SECURITY.md](SECURITY.md).
+- Unknown or stale quota cannot authorize automatic routing. A disabled
+  Antigravity `gemini-5h` bucket counts only when the weekly Gemini window has
+  at most 1% remaining.
+- Private Unix files are created mode `0600` and private directories mode
+  `0700`. Storage paths reject symlinks and Windows reparse points. The updater
+  rejects checksum mismatches, archive path escapes, and a macOS bundle whose
+  identifier is not `dev.trogdor.desktop`.
+
+[0.1.0]: https://github.com/openasocket/Trogdor/releases/tag/v0.1.0

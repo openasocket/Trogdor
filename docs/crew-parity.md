@@ -17,8 +17,8 @@ Crew process continues to provide the existing metadata/log fallback.
 | Attribution | Each physical log counted once; shared Claude uses private history/session assignments; ambiguous ownership remains provider-level | Shared-source rotation and ambiguous-owner regression |
 | Analysis | 1m/1h/5h/24h previous-period comparisons; 7d totals/buckets; 5m tok/s and 15m tok/min active-span averages | Rolling-window, future-clock, cache and duplicate-stream tests |
 | Economics | Input/output/cache/reasoning, cache-hit and savings, observed models (up to 100 per exported account, paged; dashboard shows four), session/turn counts, API-equivalent estimates | Crew pricing-rule snapshot dated 2026-11-28; unpriced models reported, not billed at a fabricated rate |
-| Visualizations | Per-provider/account charts, ranked velocity bars, minute burn, daily burn, expandable tiles, limits, models, source coverage | 20-account/eight-provider native captures in Graphite, Paper and Midnight at 980×640 |
-| Provider quota | Trogdor reads Claude/Codex/Antigravity/Gemini/Copilot/Grok quota APIs inside its own process | Crew is optional metadata/published observations. No provider/MCP processes, inference, credential refresh or login prompts; failed direct reads retain original age and become unconfirmed |
+| Visualizations | Per-provider/account charts, ranked velocity bars, minute burn, daily burn, expandable tiles, limits, models, source coverage. v0.1.0 themes are Graphite, Paper, Midnight, Dre-Synth, and Pedurple, each with its own flame palette | 20-account/eight-provider native captures in Graphite, Paper and Midnight at 980×640. Later hidden captures cover updater and shim screens in Graphite and Dre-Synth |
+| Provider quota | Trogdor reads Claude, Codex, Antigravity, Gemini, Copilot, and Grok quota APIs inside its own process. Antigravity posts to `daily-cloudcode-pa.googleapis.com` `retrieveUserQuotaSummary` | Crew is optional metadata. HTTPS does not refresh credentials, send inference, or start MCP. `local-status` stays HTTPS-only. A live desktop poll or Refresh may run one zero-inference CLI probe only after keychain lock or HTTP 401/403, never during `--capture`. Failed reads keep their original age |
 | OpenRouter | Read existing Crew/environment credentials in process; key spend, credits, limits, catalog, minute spend differences, optional model history | Real key/credit/catalog GETs succeeded; this key received HTTP 403 for management analytics. No inference, key writes or shell subprocesses |
 | Other providers | All registered account summaries remain visible; Crew’s supported collectors publish their actual capability/status | Unsupported, pending, unavailable and sign-in-required states remain distinct |
 | Music | Both supplied MP3s compiled into the executable; enable, track and volume saved; looping Grove defaults to 20% | Full decode/loop tests plus silent real-device start/switch/stop test |
@@ -92,7 +92,9 @@ read 10 accounts, five providers and 428 files, with changing totals across eigh
 polls and no child processes. Release warm reads were 62–97 ms between inventory
 rescans; a measured inventory rescan took 1,022 ms. Work runs off the UI thread.
 No live sign-in, credential import or paid model inference was performed.
-Linux/Windows runtime and notarized distribution remain unverified.
+Linux/Windows runtime and notarized distribution remain unverified. The
+v0.1.0 status below is the current boundary. It does not replace the measured
+macOS timings in this section.
 
 ## Unified accounts and OpenRouter
 
@@ -162,15 +164,25 @@ for diagnosis, without opening a private store or touching Crew configuration.
 incremental transcripts own burn/analysis. Existing Crew publications remain an
 optional source, retaining their actual observation age if a direct read fails.
 Native config and registered Crew account paths are read without migrating auth or
-modifying Crew routing. Monitoring starts no provider processes, MCP servers or
-browser. The provider CLI is still used for explicit login and managed work.
+modifying Crew routing. The fast path does not start MCP servers or a browser
+and does not refresh tokens. `trogdor local-status` and `--capture` never start
+a provider process. A live desktop poll or Refresh may start one ephemeral
+zero-inference CLI probe only for a typed keychain-locked or HTTP 401/403
+failure, inside a private `0700` working directory, at most two at a time, with
+a 15-minute backoff. Explicit login and managed work still use the provider CLI.
 
 Claude uses its account-scoped OAuth usage endpoint; Codex uses account-scoped Wham
-usage. Antigravity uses AICode `fetchQuotaStatus`, whose quota summary includes
-Gemini and third-party model groups; the old Cloud Code-only endpoint omits Gemini
-and cannot substitute for that summary. Grok uses its billing allowance API;
-Gemini and Copilot use their read-only quota endpoints. These provider interfaces
-can change and missing/invalid responses never imply available capacity.
+usage plus a read-only reset-credits companion that is never redeemed. Antigravity
+posts `{}` to `https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
+with user agent `antigravity/cli/1.5.20 Trogdor/<version> (quota monitor)`.
+That versioned identity is what includes the Gemini buckets. The older
+unversioned Cloud Code client omits them, and the AICode `fetchQuotaStatus`
+pool does not match `agy /usage`, so neither can substitute. A disabled
+`gemini-5h` bucket is kept only when `gemini-weekly` has at most 1% remaining.
+Any other missing, duplicate, or disabled Gemini pair rejects the summary.
+Grok uses its billing allowance API; Gemini and Copilot use their read-only
+quota endpoints. These provider interfaces can change and missing/invalid
+responses never imply available capacity.
 
 Credential files are bounded, symlink-safe reads; OS credential access is quiet and
 in process. Locked or inaccessible credentials are reported without automatically
@@ -200,3 +212,40 @@ user-initiated managed transfers require exported/pasted context and exact route
 review. Maestro can use the same contract through `--client maestro`. The macOS menu
 shows all monitored types while labeling Trogdor/Crew ownership and provisional
 per-client next routes. Crew's running sessions and configuration are not changed.
+
+## v0.1.0 shims, updates, and platform status
+
+`src/shim.rs` is the system-wide default switch. `trogdor shims install` writes
+executables under `~/.trogdor/shims` (directory mode `0700`, scripts mode
+`0755`) and can append an idempotent `PATH` block. The hot path reads
+`active-defaults.json` and does not open SQLite, Crew files, or the OS
+keychain. Drain-then-Flip is in memory: two idle ticks, then 10 seconds.
+`TROGDOR_BYPASS_SHIM=1` skips the saved default. Symlinked shell profiles are
+not rewritten.
+
+`src/maestro.rs` pins Maestro provider binaries to those shims by writing
+`configs[<toolType>].customPath` in `maestro-agent-configs.json`. Gemini's
+tool type is `gemini-cli`. Each edit saves a mode `0600` backup, then replaces
+the file with `fsync` and `rename` under an exclusive lock. Unrelated keys are
+copied. Maestro is not restarted, and `maestro-sessions.json` is not opened,
+so running agents and their transcripts stay put. `trogdor shims maestro`
+and Settings → System shims call the same functions.
+
+`src/updater.rs` checks GitHub Releases and installs only after `SHA256SUMS`
+matches the platform `trogdor-<version>-<os>-<arch>.tar.gz`. macOS in-place
+install also requires `codesign --verify --deep --strict` and bundle id
+`dev.trogdor.desktop`, and only for a writable `Trogdor.app` in
+`/Applications` or `~/Applications`. Linux and Windows keep the verified
+archive. Demonstration stores cannot update. Details and the private-report
+path are in [SECURITY.md](../SECURITY.md).
+
+Platform proof for this release is local macOS, recorded in
+[verification.md](verification.md): hidden Iced/wgpu captures, zero regions
+outside the viewport on the audited frames, and the locked Rust checks through
+the 2026-11-30 updater and Maestro shim regressions (281 passed, one ignored
+audio-device test). `tests/updater.rs` does not run `codesign` or swap an
+`.app`. Maestro tests use a stand-in binary, not a live Maestro or provider
+process. CI in `.github/workflows/ci.yml` is configured for Ubuntu, macOS, and
+Windows and had not been recorded as a completed remote run from this checkout.
+Windows runtime presence stays unconfirmed by design. Notarized distribution,
+launch-at-login, and live provider continuity remain unverified.

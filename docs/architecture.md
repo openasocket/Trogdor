@@ -97,7 +97,7 @@ footer. A busy setup cannot be replaced by navigation, re-opening setup or Escap
 The conversation composer retains its draft when views change; its history uses
 one turn per page with a bounded reading area.
 
-`appearance.rs` supplies semantic colors for Graphite, Paper and Midnight.
+`appearance.rs` supplies semantic colors for Graphite, Paper, Midnight, Dre-Synth, and Pedurple. Each theme carries its own flame palette.
 `DesktopPreferences` is separate from routing policy and persists atomically in
 the existing metadata table. Unknown/oversized serialized preferences fail
 validation; the desktop reports the failure and uses Graphite until the user
@@ -155,7 +155,9 @@ interval (45 seconds by default), and preserves
 original limit ages after failure. Read-only credential access uses bounded profile
 files and quiet in-process OS credential reads. Fixed HTTPS endpoints reject
 redirects/proxies/retries and bound responses to 256 KiB with six-second deadlines.
-Monitoring has no provider-process fallback; login and managed work still use native
+`trogdor local-status` and `--capture` have no provider-process fallback. A live
+desktop poll or Refresh may run one zero-inference CLI probe only after a typed
+keychain-locked or HTTP 401/403 failure. Login and managed work still use native
 tools explicitly. See `crew-parity.md` for current behavior.
 
 `removed_accounts` stores local tombstones. Removing a managed account atomically
@@ -228,3 +230,107 @@ Saving an interval changes the next due check, without resetting other providers
 Manual refresh bypasses due timers but respects in-flight guards. These cadences
 never change the source timestamp or the routing freshness deadline, and never
 write Crew settings. Unsupported native quota adapters remain explicit in Settings.
+
+## Direct quota endpoints (`src/quota/`)
+
+Monitoring probes are in-process HTTPS to fixed hosts. Redirects, proxies, and
+transport retries are off. Responses are bounded. The reader does not refresh
+tokens or send inference. The collector default, including `trogdor local-status`,
+keeps `allow_cli_fallback` false, and `--capture` forces it off. A live desktop
+poll or Refresh may run one ephemeral zero-inference CLI probe only after the
+keychain is locked or the provider returns HTTP 401 or 403. That probe uses a
+mode `0700` working directory, a 15-minute backoff, and the two-permit
+`CLI_PROBES` pool. Failed reads keep the previous observation age.
+
+| Provider | Request |
+| --- | --- |
+| Codex | `GET https://chatgpt.com/backend-api/wham/usage`, plus a read-only `GET` of rate-limit reset credits. Banked credits are displayed and never redeemed. |
+| Claude | `GET https://api.anthropic.com/api/oauth/usage`, including extra usage on that response. |
+| Antigravity | `POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` with body `{}` and user agent `antigravity/cli/1.5.20 Trogdor/<version> (quota monitor)`. The versioned identity is what includes the Gemini buckets. The older unversioned Cloud Code client and the AICode `fetchQuotaStatus` pool do not match `agy /usage`. |
+| Grok | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`. |
+| OpenRouter | Current-key metadata, credits, and the model catalog. No completion call. |
+| Gemini, Copilot | Observation-only. They are not managed routing providers. |
+
+`parse_antigravity` requires exactly one enabled `gemini-weekly` bucket and
+exactly one `gemini-5h` bucket. A disabled five-hour bucket is kept only when
+weekly remaining is in `0.0..=0.01` (or the weekly reset is present and the
+remaining fraction was omitted as zero). Any other missing, duplicate, or
+disabled Gemini pair rejects the summary. A rejected summary does not become
+available capacity. Routing still refuses unknown or stale quota.
+
+## System-wide shims (`src/shim.rs`)
+
+`trogdor shims` installs executables in `~/.trogdor/shims` and can append an
+idempotent `PATH` block to the shell profile. The hot path `trogdor shim <tool>`
+reads `active-defaults.json` only. It does not open SQLite, Crew files, or the
+OS keychain. New launches of `agy`, `claude`, `codex`, `grok`, and `gemini`
+receive the saved profile. Processes that are already running keep the profile
+they started with.
+
+Drain-then-Flip stays in memory: two consecutive idle ticks, then 10 seconds
+of hysteresis, then the saved default flips. `TROGDOR_BYPASS_SHIM=1`, or an
+explicit provider home variable, skips the saved default for that invocation.
+`INV-SHIM-01` rejects symlink ancestors on the destination profile.
+`INV-SHIM-02` keeps that profile inside an allowed root. A symlinked shell
+profile is skipped and printed for a manual edit. `~/.trogdor` is mode `0700`.
+`active-defaults.json` and its lock are mode `0600`. The lock is opened with
+`O_NOFOLLOW` on Unix. Shim scripts are mode `0755` inside that private directory.
+
+## Maestro shim integration (`src/maestro.rs`)
+
+This module is the only writer of Maestro provider `customPath` values, in
+`maestro-agent-configs.json`. Gemini's tool type is `gemini-cli`. There is no
+`gemini` key. `trogdor shims maestro status|enable|disable` and Settings →
+System shims call `enable_maestro_shims` / `disable_maestro_shims`. Enable
+points each provider at `~/.trogdor/shims/<tool>`. Disable removes those
+overrides.
+
+Each mutation stores a mode `0600` pre-edit backup under the Trogdor data
+directory's `maestro-backups/`, then replaces the config through a temp file,
+`fsync`, and `rename` while holding an exclusive lock. Unknown top-level keys
+and every other key inside the provider object are copied verbatim. The module
+does not restart Maestro, signal a PID, or open `maestro-sessions.json` or
+`maestro-settings.json`. Session `customPath` values and transcripts stay
+where Maestro wrote them. Symlinked or corrupt config fails closed.
+
+## Verified updates (`src/updater.rs`)
+
+`check_for_updates` only reads the GitHub Releases API. `download_and_stage_update`
+verifies `SHA256SUMS` (64 hex digits, two spaces, basename) against the platform
+archive `trogdor-<version>-<os>-<arch>.tar.gz`, then stages it under the data
+directory. The digest compare does not return early on the first mismatch.
+Symlinks are rejected as the archive, the checksum file, and extract members.
+Path escapes and oversize entries are rejected. The client allows only HTTPS
+on `github.com`, `objects.githubusercontent.com`, and
+`release-assets.githubusercontent.com`.
+
+An in-place swap exists on macOS only, and only for `Trogdor.app` in
+`/Applications` or `~/Applications` when the parent is writable and the path
+is not a symlink. `/usr/bin/codesign --verify --deep --strict` must succeed,
+and the signature identifier must be `dev.trogdor.desktop`. Linux and Windows
+keep the verified archive and do not replace the running binary.
+`Store::require_live` refuses a demonstration store before any download.
+The updater does not open `state.sqlite3`, `active-defaults.json`, or account
+credentials. `--yes` is required when install has no terminal. Automatic launch
+checks never install by themselves.
+
+## Platform verification status
+
+Local proof for 0.1.0 is macOS. [verification.md](verification.md) records
+hidden Iced/wgpu captures, layout audits with zero regions outside the
+viewport, and the locked Rust checks through the 2026-11-30 updater and Maestro
+shim regressions (281 passed, one ignored real-audio-device test). Those
+updater tests do not execute `codesign` or an in-place `.app` swap. The
+Maestro tests use a stand-in `agy`, not a live Maestro process or a live
+provider.
+
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs `cargo fmt`,
+`cargo test`, `cargo clippy -D warnings`, and a desktop build on
+`ubuntu-latest`, `macos-latest`, and `windows-latest`. That matrix is
+configured. This checkout had not recorded a completed remote run of it at the
+time the shim proof was written. Linux and Windows packaging scripts and
+tray/window-icon code exist. Windows runtime presence stays unconfirmed by
+design: process inspection does not launch a helper. Notarized distribution,
+launch-at-login, OS mouse/keyboard/accessibility, and live provider continuity
+remain outside the proof. [SECURITY.md](../SECURITY.md) states the same limits
+for the update and file boundaries.
