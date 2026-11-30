@@ -194,6 +194,7 @@ pub fn status_pill<'a, M: 'a>(
             status_dot(dot_color, 7.0),
             text(label.into())
                 .size(11)
+                .wrapping(iced::widget::text::Wrapping::None)
                 .font(font_semibold())
                 .color(c.ink),
         ]
@@ -458,6 +459,11 @@ pub fn rail_card<'a, M: 'a>(
         },
         ..Default::default()
     })
+}
+
+/// Subtle warning-tinted surface for inline Drain-then-Flip strips, guaranteed >= 4.5:1 contrast.
+pub fn drain_strip_bg(c: Colors) -> Color {
+    mix(c.surface, c.warning, 0.07)
 }
 
 /// Recessed segmented control track (`well` pill) for navigation and sub-tab switches.
@@ -850,6 +856,15 @@ mod tests {
             assert!(
                 contrast(c.muted, banner_bg) >= 4.5,
                 "{theme}: muted on ember banner"
+            );
+            let drain_bg = drain_strip_bg(c);
+            assert!(
+                contrast(c.ink, drain_bg) >= 4.5,
+                "{theme}: ink on drain strip"
+            );
+            assert!(
+                contrast(c.muted, drain_bg) >= 4.5,
+                "{theme}: muted on drain strip"
             );
             for id in ["claude", "codex", "antigravity", "grok"] {
                 let pc = provider_colors(id, c);

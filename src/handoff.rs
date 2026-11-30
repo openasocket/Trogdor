@@ -349,27 +349,8 @@ fn prune_handoffs(dir: &Path, now_ms: i64) {
     }
 }
 
-/// Reject symlinks in `path` or any non-system-alias ancestor component.
-/// On macOS, `/var`, `/tmp`, and `/etc` are OS-managed symlinks into `/private/*`; allow those exact top-level aliases.
 fn reject_symlink_ancestors(path: &Path, label: &str) -> Result<()> {
-    let mut acc = PathBuf::new();
-    for comp in path.components() {
-        acc.push(comp);
-        if acc.as_os_str() == "/" {
-            continue;
-        }
-        #[cfg(target_os = "macos")]
-        if matches!(acc.to_str(), Some("/tmp" | "/var" | "/etc")) {
-            continue;
-        }
-        if let Ok(meta) = fs::symlink_metadata(&acc) {
-            ensure!(
-                !profiles::is_link(&meta),
-                "{label} must not traverse a symlinked directory."
-            );
-        }
-    }
-    Ok(())
+    profiles::reject_symlink_ancestors(path, label)
 }
 
 fn validate_launch_workspace(store: &Store, workspace: &Path) -> Result<PathBuf> {
@@ -726,7 +707,10 @@ pub fn launch_terminal(store: &Store, prepared: &PreparedHandoff) -> Result<Laun
     }
 }
 
-fn antigravity_uses_file_token_storage(env_home_canon: &Path, native_home: Option<&Path>) -> bool {
+pub(crate) fn antigravity_uses_file_token_storage(
+    env_home_canon: &Path,
+    native_home: Option<&Path>,
+) -> bool {
     if native_home != Some(env_home_canon) {
         return true;
     }
@@ -755,7 +739,13 @@ fn build_destination_command(
     profiles::scrub_environment(&mut cmd);
     match harness {
         Harness::Claude => {
-            cmd.env("CLAUDE_CONFIG_DIR", env_home_canon);
+            let native_claude =
+                crate::shim::os_home_dir().and_then(|h| h.join(".claude").canonicalize().ok());
+            if native_claude.as_deref() == Some(env_home_canon) {
+                cmd.env_remove("CLAUDE_CONFIG_DIR");
+            } else {
+                cmd.env("CLAUDE_CONFIG_DIR", env_home_canon);
+            }
             cmd.arg(bootstrap);
         }
         Harness::Codex => {

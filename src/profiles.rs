@@ -28,6 +28,29 @@ pub fn cli_command(binary: &Path, root: &Path, args: &[&str]) -> String {
         args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
     )
 }
+/// Reject symlinks in `path` or any non-system-alias ancestor component.
+/// On macOS, `/var`, `/tmp`, and `/etc` are OS-managed symlinks into `/private/*`; allow those exact top-level aliases.
+pub(crate) fn reject_symlink_ancestors(path: &Path, label: &str) -> Result<()> {
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        acc.push(comp);
+        if acc.as_os_str() == "/" {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(acc.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&acc) {
+            ensure!(
+                !is_link(&meta),
+                "{label} must not traverse a symlinked directory."
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn private_dir(path: &Path) -> Result<()> {
     // Reject existing symlinks/reparse points at every ancestor before writes.
     for part in path.ancestors() {
@@ -145,6 +168,11 @@ pub fn executable_named(name: &str) -> Result<PathBuf> {
     ]);
     #[cfg(target_os = "linux")]
     dirs.push(PathBuf::from("/snap/bin"));
+    let shims_lex = directories_next::BaseDirs::new().map(|b| crate::shim::shims_dir(b.home_dir()));
+    let shims_canon = shims_lex.as_deref().and_then(|p| p.canonicalize().ok());
+    let self_exe_canon = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
     for dir in dirs {
         if !dir.is_absolute() {
             continue;
@@ -155,9 +183,20 @@ pub fn executable_named(name: &str) -> Result<PathBuf> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    if fs::metadata(&candidate)?.permissions().mode() & 0o111 == 0 {
+                    let Ok(meta) = fs::metadata(&candidate) else {
+                        continue;
+                    };
+                    if meta.permissions().mode() & 0o111 == 0 {
                         continue;
                     }
+                }
+                if crate::shim::is_shim_candidate(
+                    &candidate,
+                    shims_lex.as_deref(),
+                    shims_canon.as_deref(),
+                    self_exe_canon.as_deref(),
+                ) {
+                    continue;
                 }
                 return Ok(candidate);
             }

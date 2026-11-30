@@ -114,6 +114,7 @@ enum CaptureView {
     Providers,
     Settings,
     SettingsMusic,
+    SettingsShims,
     SettingsAbout,
     Usage,
     UsageModels,
@@ -274,13 +275,36 @@ enum Message {
         Result<trogdor::harvest::HarvestedContext, String>,
     ),
     LaunchHandoff,
-    HandoffLaunched(u64, Result<trogdor::handoff::LaunchOutcome, String>),
+    HandoffLaunched(
+        u64,
+        Result<trogdor::handoff::LaunchOutcome, String>,
+        Option<(trogdor::shim::ShimTool, Result<(), String>)>,
+    ),
     CopyHandoff,
     HandoffCopyReady(u64, Result<String, String>),
     ClearHandoffStatus,
     BannerSwitch(String, trogdor::harvest::Harness, String),
     DismissLimitBanner(String),
     ToggleAdvancedRunner(bool),
+    RefreshShimStatus,
+    ShimStatusLoaded(Option<trogdor::shim::ShimSystemStatus>),
+    ShimInstall,
+    ShimUninstall,
+    ShimCopyPathSnippet,
+    ShimCopyBypassSnippet,
+    ShimSetDefaultNow(trogdor::shim::ShimTool, trogdor::shim::ToolDefault),
+    ShimQueueDrain(trogdor::shim::ShimTool, trogdor::shim::ToolDefault),
+    ShimPromptSwitch(Option<String>),
+    ShimFlipNow(trogdor::shim::ShimTool),
+    ShimCancelDrain(trogdor::shim::ShimTool),
+    ShimClearDefault(trogdor::shim::ShimTool),
+    ShimActionDone(Result<(String, trogdor::shim::ShimSystemStatus), String>),
+    ShimDrainCommitted(
+        trogdor::shim::ShimTool,
+        Result<(String, trogdor::shim::ShimSystemStatus), String>,
+    ),
+    OpenShimSettings,
+    ToggleHandoffSetDefault(bool),
     Poll,
     Frame,
     Icon,
@@ -423,6 +447,14 @@ struct App {
     handoff_status: Option<(bool, String)>,
     dismissed_limit_alerts: std::collections::BTreeSet<String>,
     advanced_runner: bool,
+    shim_status: Option<trogdor::shim::ShimSystemStatus>,
+    shim_busy: bool,
+    shim_error: Option<String>,
+    shim_path_copied: bool,
+    pending_drains:
+        std::collections::BTreeMap<trogdor::shim::ShimTool, trogdor::shim::PendingDrain>,
+    shim_confirm_account: Option<String>,
+    handoff_set_system_default: bool,
     store: Store,
     snapshot: Option<Snapshot>,
     error: Option<String>,
@@ -582,16 +614,12 @@ fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
     if let Some(command) = args.command.take() {
         let rt = tokio::runtime::Runtime::new()?;
-        let code = rt.block_on(trogdor::cli::run(trogdor::cli::Cli {
+        let code = rt.block_on(trogdor::cli::run_exit_code(trogdor::cli::Cli {
             data_dir: args.data_dir,
             standalone: args.standalone,
             command,
         }));
-        std::process::exit(if code == std::process::ExitCode::SUCCESS {
-            0
-        } else {
-            1
-        });
+        std::process::exit(i32::from(code));
     }
     let root = args
         .data_dir
@@ -745,6 +773,8 @@ impl App {
             fire_preview_stage: args.capture_fire_stage.filter(|&i| i < 4),
             settings_tab: if args.capture_refresh_provider.is_some() {
                 settings::SettingsTab::Refresh
+            } else if matches!(args.capture_view, Some(CaptureView::SettingsShims)) {
+                settings::SettingsTab::Shims
             } else if matches!(args.capture_view, Some(CaptureView::SettingsAbout)) {
                 settings::SettingsTab::About
             } else if matches!(args.capture_view, Some(CaptureView::SettingsMusic)) {
@@ -911,6 +941,13 @@ impl App {
             handoff_status: None,
             dismissed_limit_alerts: Default::default(),
             advanced_runner: false,
+            shim_status: None,
+            shim_busy: false,
+            shim_error: None,
+            shim_path_copied: false,
+            pending_drains: Default::default(),
+            shim_confirm_account: None,
+            handoff_set_system_default: false,
             store,
             snapshot: None,
             error: preference_error,
@@ -981,6 +1018,18 @@ impl App {
         } else {
             Task::none()
         };
+        let shim_load = if app.args.capture.is_some() {
+            if let Some(home) = app.shim_home() {
+                app.shim_status = Some(trogdor::shim::inspect_status(
+                    &app.store.root,
+                    &home,
+                    std::env::var_os("PATH").as_deref(),
+                ));
+            }
+            Task::none()
+        } else {
+            app.load_shim_status()
+        };
         let switch = app
             .args
             .capture_routing_switch
@@ -1001,6 +1050,7 @@ impl App {
                 private_usage,
                 routes,
                 cli_probe,
+                shim_load,
             ]),
         )
     }
@@ -1080,8 +1130,11 @@ impl App {
                     | Message::SessionsScanned(_, _)
                     | Message::CliInstalledChecked(_, _)
                     | Message::HandoffPreviewReady(_, _, _, _)
-                    | Message::HandoffLaunched(_, _)
+                    | Message::HandoffLaunched(_, _, _)
                     | Message::HandoffCopyReady(_, _)
+                    | Message::ShimStatusLoaded(_)
+                    | Message::ShimActionDone(_)
+                    | Message::ShimDrainCommitted(_, _)
                     | Message::OllamaDiscovered(_)
                     | Message::OllamaContextLoaded(_, _)
                     | Message::HomestarOpened(_)
@@ -1143,6 +1196,7 @@ impl App {
                             }
                             self.crew_inventory = Some(s);
                             let burn_task = self.evaluate_burnination();
+                            let drain_task = self.evaluate_pending_drains();
                             let quotas = self.load_quotas(false);
                             let sessions = if !self.sessions_scanned_once
                                 && self.args.capture.is_none()
@@ -1152,14 +1206,16 @@ impl App {
                             } else {
                                 Task::none()
                             };
-                            return Task::batch([burn_task, quotas, sessions]);
+                            return Task::batch([burn_task, drain_task, quotas, sessions]);
                         } else {
                             let mut s = s;
                             if let Some(quotas) = &self.private_quotas {
                                 accounts::merge_quotas(&mut s, quotas);
                             }
                             self.private_inventory = Some(s);
-                            return self.evaluate_burnination();
+                            let burn_task = self.evaluate_burnination();
+                            let drain_task = self.evaluate_pending_drains();
+                            return Task::batch([burn_task, drain_task]);
                         }
                     }
                     Err(e) => {
@@ -1316,6 +1372,9 @@ impl App {
                     self.music_status = player.status();
                 }
                 self.settings_tab = tab;
+                if tab == settings::SettingsTab::Shims && !self.shim_busy {
+                    return self.load_shim_status();
+                }
             }
             Message::OpenHomestarUrl => {
                 if self.args.capture.is_some() {
@@ -1631,7 +1690,9 @@ impl App {
                         }
                         self.private_inventory = Some(s.clone());
                         self.crew_snapshot = Some(s);
-                        return self.evaluate_burnination();
+                        let burn_task = self.evaluate_burnination();
+                        let drain_task = self.evaluate_pending_drains();
+                        return Task::batch([burn_task, drain_task]);
                     }
                     Err(e) => {
                         self.error = Some(e);
@@ -1662,6 +1723,10 @@ impl App {
                                 CaptureView::Settings => Page::Settings,
                                 CaptureView::SettingsMusic => {
                                     self.settings_tab = settings::SettingsTab::Music;
+                                    Page::Settings
+                                }
+                                CaptureView::SettingsShims => {
+                                    self.settings_tab = settings::SettingsTab::Shims;
                                     Page::Settings
                                 }
                                 CaptureView::SettingsAbout => {
@@ -1720,6 +1785,7 @@ impl App {
                     }
                 }
                 let burn_task = self.evaluate_burnination();
+                let drain_task = self.evaluate_pending_drains();
                 let quotas = self.load_quotas(false);
                 let sessions = if !self.sessions_scanned_once
                     && self.args.capture.is_none()
@@ -1729,7 +1795,7 @@ impl App {
                 } else {
                     Task::none()
                 };
-                return Task::batch([burn_task, quotas, sessions]);
+                return Task::batch([burn_task, drain_task, quotas, sessions]);
             }
             Message::Navigate(page) => {
                 if page != Page::Accounts && self.usage_provider == "openrouter" {
@@ -1769,17 +1835,20 @@ impl App {
                 self.account_page = page;
                 self.inspected = None;
                 self.budget_edit = None;
+                self.shim_confirm_account = None;
             }
             Message::EventsPage(page) => self.event_page = page,
             Message::Filter(value) => {
                 self.account_filter = value;
                 self.inspected = None;
                 self.budget_edit = None;
+                self.shim_confirm_account = None;
                 self.account_page = 0;
             }
             Message::CloseInspector => {
                 self.inspected = None;
                 self.budget_edit = None;
+                self.shim_confirm_account = None;
             }
             Message::CancelBudget => self.budget_edit = None,
             Message::ResetRouting => {
@@ -1811,6 +1880,7 @@ impl App {
                     Some(id)
                 };
                 self.budget_edit = None;
+                self.shim_confirm_account = None;
             }
             Message::Dismiss => {
                 self.error = None;
@@ -2142,10 +2212,30 @@ impl App {
             Message::LaunchHandoff => {
                 return self.launch_selected_handoff();
             }
-            Message::HandoffLaunched(epoch, result) => {
+            Message::HandoffLaunched(epoch, result, shim_result) => {
                 self.handoff_busy = false;
+                let mut tasks = Vec::new();
+                let mut shim_note: Option<String> = None;
+                if let Some((tool, sres)) = shim_result {
+                    self.pending_drains.remove(&tool);
+                    tasks.push(self.load_shim_status());
+                    match sres {
+                        Ok(()) => {
+                            shim_note = Some(format!(
+                                " System default for {} updated.",
+                                tool.binary_name()
+                            ));
+                        }
+                        Err(err) => {
+                            shim_note = Some(format!(
+                                " Could not update {} system default ({err}).",
+                                tool.binary_name()
+                            ));
+                        }
+                    }
+                }
                 if epoch != self.mode_epoch {
-                    return Task::none();
+                    return Task::batch(tasks);
                 }
                 match result {
                     Ok(trogdor::handoff::LaunchOutcome::TerminalLaunched { terminal, handoff }) => {
@@ -2161,22 +2251,26 @@ impl App {
                             )
                         };
                         let msg = format!(
-                            "Opened in {terminal} with {dest_display} · {kb} loaded & copied."
+                            "Opened in {terminal} with {dest_display} · {kb} loaded & copied.{}",
+                            shim_note.as_deref().unwrap_or("")
                         );
                         self.handoff_status = Some((true, msg.clone()));
                         self.notice = Some(msg);
-                        return iced::clipboard::write(handoff.clipboard_text);
+                        tasks.push(iced::clipboard::write(handoff.clipboard_text));
+                        return Task::batch(tasks);
                     }
                     Ok(trogdor::handoff::LaunchOutcome::ClipboardOnly { reason, handoff }) => {
                         self.handoff_status = Some((true, reason.clone()));
                         self.notice = Some(reason);
-                        return iced::clipboard::write(handoff.clipboard_text);
+                        tasks.push(iced::clipboard::write(handoff.clipboard_text));
+                        return Task::batch(tasks);
                     }
                     Err(e) => {
                         self.handoff_status = Some((
                             false,
                             format!("Launch failed ({e}) — context is still ready to copy."),
                         ));
+                        return Task::batch(tasks);
                     }
                 }
             }
@@ -2233,6 +2327,255 @@ impl App {
             }
             Message::ToggleAdvancedRunner(show) => {
                 self.advanced_runner = show;
+            }
+            Message::RefreshShimStatus => {
+                if !self.shim_busy {
+                    return self.load_shim_status();
+                }
+            }
+            Message::ShimStatusLoaded(status) => {
+                if let Some(status) = status {
+                    self.shim_status = Some(status);
+                }
+            }
+            Message::ShimInstall => {
+                if self.shim_busy || self.args.demo {
+                    return Task::none();
+                }
+                let Some(home) = self.shim_home() else {
+                    self.shim_error = Some("Could not locate your home directory.".into());
+                    return Task::none();
+                };
+                self.shim_busy = true;
+                self.shim_error = None;
+                let data_dir = self.store.root.clone();
+                let custom_data_dir = profiles::default_data_dir()
+                    .ok()
+                    .is_none_or(|d| d != data_dir)
+                    .then(|| data_dir.clone());
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let Some(cli_bin) = Self::resolve_trogdor_cli_bin() else {
+                                anyhow::bail!(
+                                    "Could not locate the `trogdor` CLI binary. Install Trogdor.app or put `trogdor` on PATH."
+                                );
+                            };
+                            let rc_targets = trogdor::shim::default_rc_targets(&home);
+                            let report = trogdor::shim::install_shims(
+                                &home,
+                                &cli_bin,
+                                custom_data_dir.as_deref(),
+                                &rc_targets,
+                            )?;
+                            let status = trogdor::shim::inspect_status(
+                                &data_dir,
+                                &home,
+                                std::env::var_os("PATH").as_deref(),
+                            );
+                            let msg = if !report.rc_skipped_symlinks.is_empty() {
+                                "Shims installed in ~/.trogdor/shims. Skipped symlinked shell profile — copy the PATH snippet manually."
+                                    .to_string()
+                            } else if !report.rc_updated.is_empty() {
+                                "Shims installed and PATH added to your shell profile. Open a new terminal tab to activate."
+                                    .to_string()
+                            } else {
+                                "Shims installed in ~/.trogdor/shims (shell PATH already configured)."
+                                    .to_string()
+                            };
+                            Ok::<_, anyhow::Error>((msg, status))
+                        })
+                        .await
+                        .map_err(|_| "Shim installer stopped.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::ShimActionDone,
+                );
+            }
+            Message::ShimUninstall => {
+                if self.shim_busy || self.args.demo {
+                    return Task::none();
+                }
+                let Some(home) = self.shim_home() else {
+                    self.shim_error = Some("Could not locate your home directory.".into());
+                    return Task::none();
+                };
+                self.shim_busy = true;
+                self.shim_error = None;
+                let data_dir = self.store.root.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let rc_targets = trogdor::shim::default_rc_targets(&home);
+                            let _ = trogdor::shim::uninstall_shims(&home, &rc_targets)?;
+                            let status = trogdor::shim::inspect_status(
+                                &data_dir,
+                                &home,
+                                std::env::var_os("PATH").as_deref(),
+                            );
+                            Ok::<_, anyhow::Error>((
+                                "Trogdor shims removed. Native CLIs now run directly.".to_string(),
+                                status,
+                            ))
+                        })
+                        .await
+                        .map_err(|_| "Shim uninstaller stopped.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::ShimActionDone,
+                );
+            }
+            Message::ShimCopyPathSnippet => {
+                let snippet = self
+                    .shim_status
+                    .as_ref()
+                    .map(|s| s.path_snippet.clone())
+                    .unwrap_or_else(trogdor::shim::path_export_snippet);
+                self.shim_path_copied = true;
+                self.notice = Some("Copied PATH export snippet to clipboard.".into());
+                return iced::clipboard::write(snippet);
+            }
+            Message::ShimCopyBypassSnippet => {
+                self.notice = Some("Copied one-command shim bypass to clipboard.".into());
+                return iced::clipboard::write("TROGDOR_BYPASS_SHIM=1 agy".to_string());
+            }
+            Message::ShimPromptSwitch(account_key) => {
+                self.shim_confirm_account = account_key;
+            }
+            Message::ShimSetDefaultNow(tool, entry) => {
+                if self.shim_busy || self.args.demo {
+                    return Task::none();
+                }
+                self.shim_confirm_account = None;
+                self.pending_drains.remove(&tool);
+                return self.commit_shim_default(tool, entry, None);
+            }
+            Message::ShimQueueDrain(tool, entry) => {
+                if self.shim_busy || self.args.demo {
+                    return Task::none();
+                }
+                let Some(status) = &self.shim_status else {
+                    self.notice = Some(
+                        "Loading current system shim defaults — try again in a moment.".into(),
+                    );
+                    return self.load_shim_status();
+                };
+                self.shim_confirm_account = None;
+                let baseline_tool_set_at = status.defaults.get(tool).map(|d| d.set_at_ms);
+                let (active_sessions, burning) = self.provider_active_work(tool);
+                let label = entry.label.clone();
+                self.pending_drains.insert(
+                    tool,
+                    trogdor::shim::PendingDrain::new(
+                        tool,
+                        entry,
+                        baseline_tool_set_at,
+                        now_ms(),
+                        active_sessions,
+                        burning,
+                    ),
+                );
+                self.notice = Some(format!(
+                    "Queued {} system default → {}. Will flip automatically once active work settles.",
+                    tool.binary_name(),
+                    appearance::compact(&label, 32)
+                ));
+            }
+            Message::ShimFlipNow(tool) => {
+                if self.shim_busy || self.args.demo {
+                    return Task::none();
+                }
+                if let Some(drain) = self.pending_drains.remove(&tool) {
+                    return self.commit_shim_default(tool, drain.target, None);
+                }
+            }
+            Message::ShimCancelDrain(tool) => {
+                if let Some(drain) = self.pending_drains.remove(&tool) {
+                    self.notice = Some(format!(
+                        "Cancelled queued {} default switch to {}.",
+                        tool.binary_name(),
+                        appearance::compact(&drain.target.label, 32)
+                    ));
+                }
+            }
+            Message::ShimClearDefault(tool) => {
+                if self.shim_busy || self.args.demo {
+                    return Task::none();
+                }
+                let Some(home) = self.shim_home() else {
+                    self.shim_error = Some("Could not locate your home directory.".into());
+                    return Task::none();
+                };
+                self.pending_drains.remove(&tool);
+                self.shim_confirm_account = None;
+                self.shim_busy = true;
+                self.shim_error = None;
+                let data_dir = self.store.root.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            trogdor::shim::clear_default(&data_dir, Some(tool), now_ms())?;
+                            let status = trogdor::shim::inspect_status(
+                                &data_dir,
+                                &home,
+                                std::env::var_os("PATH").as_deref(),
+                            );
+                            Ok::<_, anyhow::Error>((
+                                format!(
+                                    "Cleared {} system default. New launches use the native CLI profile.",
+                                    tool.binary_name()
+                                ),
+                                status,
+                            ))
+                        })
+                        .await
+                        .map_err(|_| "Shim reset stopped.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::ShimActionDone,
+                );
+            }
+            Message::ShimActionDone(result) => {
+                self.shim_busy = false;
+                match result {
+                    Ok((msg, status)) => {
+                        self.shim_status = Some(status);
+                        self.shim_error = None;
+                        self.notice = Some(msg);
+                    }
+                    Err(e) => {
+                        self.shim_error = Some(e.clone());
+                        self.error = Some(e);
+                    }
+                }
+            }
+            Message::ShimDrainCommitted(tool, result) => {
+                self.shim_busy = false;
+                self.pending_drains.remove(&tool);
+                match result {
+                    Ok((msg, status)) => {
+                        self.shim_status = Some(status);
+                        self.shim_error = None;
+                        self.notice = Some(msg);
+                    }
+                    Err(e) => {
+                        self.shim_error = Some(e.clone());
+                        self.notice = Some(e);
+                    }
+                }
+            }
+            Message::OpenShimSettings => {
+                if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+                    self.page = Page::Settings;
+                    self.settings_tab = settings::SettingsTab::Shims;
+                    self.setup = None;
+                    if !self.shim_busy {
+                        return self.load_shim_status();
+                    }
+                }
+            }
+            Message::ToggleHandoffSetDefault(v) => {
+                self.handoff_set_system_default = v;
             }
             Message::RoutingDecisions(show) => {
                 self.routing_decisions = show;
@@ -2565,6 +2908,10 @@ impl App {
                                     self.page = Page::Settings;
                                     self.settings_tab = settings::SettingsTab::Music;
                                 }
+                                CaptureView::SettingsShims => {
+                                    self.page = Page::Settings;
+                                    self.settings_tab = settings::SettingsTab::Shims;
+                                }
                                 CaptureView::SettingsAbout => {
                                     self.page = Page::Settings;
                                     self.settings_tab = settings::SettingsTab::About;
@@ -2629,7 +2976,9 @@ impl App {
                         } else if first_empty {
                             self.page = Page::Accounts;
                         }
-                        return self.evaluate_burnination();
+                        let burn_task = self.evaluate_burnination();
+                        let drain_task = self.evaluate_pending_drains();
+                        return Task::batch([burn_task, drain_task]);
                     }
                     Err(e) => {
                         self.error = Some(e);
@@ -3119,6 +3468,303 @@ impl App {
         }
         Subscription::batch(subscriptions)
     }
+    fn shim_home(&self) -> Option<PathBuf> {
+        self.crew_candidate
+            .as_ref()
+            .map(|l| l.home.clone())
+            .or_else(|| directories_next::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+    }
+
+    fn resolve_trogdor_cli_bin() -> Option<PathBuf> {
+        let is_exec = |p: &std::path::Path| -> bool {
+            let Ok(meta) = std::fs::metadata(p) else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+        let exe_name = if cfg!(windows) {
+            "trogdor.exe"
+        } else {
+            "trogdor"
+        };
+        if let Ok(curr) = std::env::current_exe()
+            && let Some(parent) = curr.parent()
+        {
+            let sibling = parent.join(exe_name);
+            if is_exec(&sibling) {
+                return Some(sibling);
+            }
+        }
+        if let Some(home) = trogdor::shim::os_home_dir() {
+            let local_bin = home.join(".local/bin").join(exe_name);
+            if is_exec(&local_bin) {
+                return Some(local_bin);
+            }
+        }
+        trogdor::profiles::executable_named("trogdor").ok()
+    }
+
+    fn load_shim_status(&self) -> Task<Message> {
+        let Some(home) = self.shim_home() else {
+            return Task::none();
+        };
+        let data_dir = self.store.root.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    trogdor::shim::inspect_status(
+                        &data_dir,
+                        &home,
+                        std::env::var_os("PATH").as_deref(),
+                    )
+                })
+                .await
+                .ok()
+            },
+            Message::ShimStatusLoaded,
+        )
+    }
+
+    fn is_account_system_default(
+        &self,
+        tool: trogdor::shim::ShimTool,
+        full_key: &str,
+        config_root: &std::path::Path,
+    ) -> bool {
+        self.shim_status
+            .as_ref()
+            .and_then(|s| s.defaults.get(tool))
+            .is_some_and(|d| d.account_key == full_key || d.config_root == config_root)
+    }
+
+    fn provider_active_work(&self, tool: trogdor::shim::ShimTool) -> (usize, bool) {
+        let activity = self.provider_activity_for_drain(tool, "", now_ms());
+        let burning = !activity.burn_velocity.is_finite() || activity.burn_velocity > 0.0;
+        (activity.active_sessions, burning)
+    }
+
+    fn provider_activity_for_drain(
+        &self,
+        tool: trogdor::shim::ShimTool,
+        target_account_key: &str,
+        now: i64,
+    ) -> trogdor::shim::ProviderActivity {
+        let key = tool.provider_key();
+        let is_fresh_ts = |ts: i64| -> bool {
+            ts > 0 && ts <= now.saturating_add(5_000) && now.saturating_sub(ts) <= 120_000
+        };
+        let mut observed_at_ms = 0_i64;
+        let mut saw_provider_account = false;
+        let mut all_provider_accounts_fresh = true;
+        let mut active_sessions = 0_usize;
+        let mut burn_velocity = 0.0_f64;
+        let mut target_present = target_account_key.is_empty();
+
+        for (prefix, snap) in [
+            ("crew", self.crew_inventory.as_ref()),
+            ("private", self.private_inventory.as_ref()),
+        ] {
+            let Some(snap) = snap else { continue };
+            let snap_fresh = is_fresh_ts(snap.observed_at);
+            for a in &snap.accounts {
+                let full_key = format!("{prefix}:{}", a.key);
+                if self.removed_accounts.contains(&full_key) {
+                    continue;
+                }
+                if full_key == target_account_key {
+                    target_present = true;
+                }
+                if a.harness != key {
+                    continue;
+                }
+                saw_provider_account = true;
+                let acct_ts = a.metrics.observed_at.max(snap.observed_at);
+                if acct_ts > observed_at_ms {
+                    observed_at_ms = acct_ts;
+                }
+                if !snap_fresh || !is_fresh_ts(a.metrics.observed_at) {
+                    all_provider_accounts_fresh = false;
+                    continue;
+                }
+                if !a.metrics.velocity.is_finite() {
+                    burn_velocity = f64::NAN;
+                } else if burn_velocity.is_finite() && a.metrics.velocity > 0.0 {
+                    burn_velocity += a.metrics.velocity;
+                }
+                if a.metrics.last_activity.is_some_and(|la| {
+                    la <= now.saturating_add(5_000) && now.saturating_sub(la) <= 60_000
+                }) {
+                    active_sessions = active_sessions.saturating_add(1);
+                }
+            }
+        }
+
+        let mut standalone_fresh = false;
+        if let Some(snap) = &self.snapshot {
+            let snap_fresh = is_fresh_ts(snap.now_ms);
+            for v in &snap.accounts {
+                if v.account.provider.as_str() == key {
+                    active_sessions = active_sessions.saturating_add(v.sessions);
+                    if !saw_provider_account {
+                        if snap.now_ms > observed_at_ms {
+                            observed_at_ms = snap.now_ms;
+                        }
+                        if snap_fresh {
+                            standalone_fresh = true;
+                        }
+                    }
+                }
+                let priv_key = format!("private:{}:{}", v.account.provider.as_str(), v.account.id);
+                if priv_key == target_account_key && !v.account.enabled {
+                    target_present = false;
+                }
+            }
+        }
+
+        if !target_account_key.is_empty() && self.removed_accounts.contains(target_account_key) {
+            target_present = false;
+        }
+
+        let snapshot_fresh = if saw_provider_account {
+            all_provider_accounts_fresh && is_fresh_ts(observed_at_ms)
+        } else {
+            standalone_fresh && is_fresh_ts(observed_at_ms)
+        };
+
+        trogdor::shim::ProviderActivity {
+            observed_at_ms,
+            snapshot_fresh,
+            active_sessions,
+            burn_velocity,
+            target_still_present_and_enabled: target_present,
+        }
+    }
+
+    fn commit_shim_default(
+        &mut self,
+        tool: trogdor::shim::ShimTool,
+        entry: trogdor::shim::ToolDefault,
+        expected_tool_set_at_ms: Option<Option<i64>>,
+    ) -> Task<Message> {
+        let Some(home) = self.shim_home() else {
+            self.shim_error = Some("Could not locate your home directory.".into());
+            return Task::none();
+        };
+        let is_drain = expected_tool_set_at_ms.is_some();
+        let label = entry.label.clone();
+        self.shim_busy = true;
+        self.shim_error = None;
+        let data_dir = self.store.root.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    trogdor::shim::set_default(
+                        &data_dir,
+                        &home,
+                        tool,
+                        entry,
+                        expected_tool_set_at_ms,
+                        now_ms(),
+                    )?;
+                    let status = trogdor::shim::inspect_status(
+                        &data_dir,
+                        &home,
+                        std::env::var_os("PATH").as_deref(),
+                    );
+                    let suffix = if status.master == trogdor::shim::MasterShimState::Active {
+                        ""
+                    } else {
+                        " Install shims in Settings → System shims to activate on PATH."
+                    };
+                    let msg = if is_drain {
+                        format!(
+                            "Flipped {} system default → {} after active work settled.{suffix}",
+                            tool.binary_name(),
+                            appearance::compact(&label, 32)
+                        )
+                    } else {
+                        format!(
+                            "Set {} system default → {}. Running sessions stay pinned.{suffix}",
+                            tool.binary_name(),
+                            appearance::compact(&label, 32)
+                        )
+                    };
+                    Ok::<_, anyhow::Error>((msg, status))
+                })
+                .await
+                .map_err(|_| "System default update stopped.".to_string())?
+                .map_err(|e| e.to_string())
+            },
+            move |res| {
+                if is_drain {
+                    Message::ShimDrainCommitted(tool, res)
+                } else {
+                    Message::ShimActionDone(res)
+                }
+            },
+        )
+    }
+
+    fn evaluate_pending_drains(&mut self) -> Task<Message> {
+        if self.pending_drains.is_empty() || self.shim_busy || self.args.demo {
+            return Task::none();
+        }
+        let now = now_ms();
+        let tools: Vec<trogdor::shim::ShimTool> = self.pending_drains.keys().copied().collect();
+        let mut cancel_list = Vec::new();
+        let mut ready: Option<(
+            trogdor::shim::ShimTool,
+            trogdor::shim::ToolDefault,
+            Option<i64>,
+        )> = None;
+
+        for tool in tools {
+            let target_key = self
+                .pending_drains
+                .get(&tool)
+                .map(|d| d.target.account_key.clone())
+                .unwrap_or_default();
+            let activity = self.provider_activity_for_drain(tool, &target_key, now);
+            if let Some(drain) = self.pending_drains.get_mut(&tool) {
+                match drain.evaluate(activity, now) {
+                    trogdor::shim::DrainStep::Pending => {}
+                    trogdor::shim::DrainStep::Cancel { reason } => {
+                        cancel_list.push((tool, reason));
+                    }
+                    trogdor::shim::DrainStep::ReadyToFlip => {
+                        if ready.is_none() {
+                            ready =
+                                Some((tool, drain.target.clone(), drain.baseline_tool_set_at_ms));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (tool, reason) in cancel_list {
+            self.pending_drains.remove(&tool);
+            self.notice = Some(reason);
+        }
+
+        if let Some((tool, target, baseline)) = ready {
+            self.pending_drains.remove(&tool);
+            return self.commit_shim_default(tool, target, Some(baseline));
+        }
+
+        Task::none()
+    }
+
     fn discover_ollama(&mut self) -> Task<Message> {
         if self.args.capture.is_some() || self.args.demo || self.ollama_polling {
             return Task::none();
@@ -4097,6 +4743,99 @@ mod ux_tests {
         assert_eq!(
             app.charts.account_models,
             trogdor::model::ModelMixViz::Donut
+        );
+    }
+
+    #[test]
+    fn shim_async_completions_unwedge_during_routing_switch_and_drain_cancels_on_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        let now = now_ms();
+        let cfg = dir.path().join(".claude-work");
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        // 1. ShimActionDone & ShimDrainCommitted must clear shim_busy even when routing_target is Some.
+        app.routing_target = Some(RoutingMode::Crew);
+        app.shim_busy = true;
+        let _ = app.update(Message::ShimActionDone(Err("simulated error".into())));
+        assert!(!app.shim_busy);
+
+        app.shim_busy = true;
+        app.pending_drains.insert(
+            trogdor::shim::ShimTool::Claude,
+            trogdor::shim::PendingDrain::new(
+                trogdor::shim::ShimTool::Claude,
+                trogdor::shim::ToolDefault {
+                    account_key: "crew:claude:work".into(),
+                    label: "Work".into(),
+                    env_home: cfg.clone(),
+                    config_root: cfg.clone(),
+                    set_at_ms: now,
+                },
+                None,
+                now,
+                1,
+                true,
+            ),
+        );
+        let _ = app.update(Message::ShimDrainCommitted(
+            trogdor::shim::ShimTool::Claude,
+            Err("CAS mismatch".into()),
+        ));
+        assert!(!app.shim_busy);
+        assert!(app.pending_drains.is_empty());
+        app.routing_target = None;
+
+        // 2. Stale provider metrics must NOT count as fresh idle even if another snapshot is fresh.
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![trogdor::crew::Account {
+                key: "claude:work".into(),
+                id: "work".into(),
+                harness: "claude".into(),
+                label: "Work".into(),
+                root: cfg.clone(),
+                metrics: trogdor::analytics::Metrics {
+                    observed_at: now - 300_000, // stale!
+                    velocity: 0.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let stale_act = app.provider_activity_for_drain(
+            trogdor::shim::ShimTool::Claude,
+            "crew:claude:work",
+            now,
+        );
+        assert!(!stale_act.snapshot_fresh);
+
+        // 3. Removing the target account cancels a queued drain cleanly on next evaluation.
+        app.pending_drains.insert(
+            trogdor::shim::ShimTool::Claude,
+            trogdor::shim::PendingDrain::new(
+                trogdor::shim::ShimTool::Claude,
+                trogdor::shim::ToolDefault {
+                    account_key: "crew:claude:work".into(),
+                    label: "Work".into(),
+                    env_home: cfg.clone(),
+                    config_root: cfg,
+                    set_at_ms: now,
+                },
+                None,
+                now,
+                0,
+                false,
+            ),
+        );
+        app.removed_accounts.insert("crew:claude:work".into());
+        let _ = app.evaluate_pending_drains();
+        assert!(app.pending_drains.is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("cancelled"))
         );
     }
 }

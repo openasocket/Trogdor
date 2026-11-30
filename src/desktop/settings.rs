@@ -3,8 +3,8 @@ use appearance::{panel, primary, secondary};
 use iced::{
     Alignment, Border, Fill, Font, Length,
     widget::{
-        Space, button, checkbox, column, container, image, pick_list, row, shader, slider, stack,
-        text, text_input,
+        Space, button, checkbox, column, container, image, pick_list, row, scrollable, shader,
+        slider, stack, text, text_input,
     },
 };
 
@@ -13,6 +13,7 @@ pub(super) enum SettingsTab {
     Appearance,
     Music,
     Refresh,
+    Shims,
     About,
 }
 
@@ -291,6 +292,384 @@ impl App {
                 .width(Length::FillPortion(10))
                 .height(Fill),
             panel(matrix, c).width(Length::FillPortion(11)).height(Fill)
+        ]
+        .spacing(14)
+        .height(Fill)
+        .into()
+    }
+
+    fn shims_view(&self) -> Element<'_, Message> {
+        use trogdor::shim::{MasterShimState, PathResolutionState, ShimTool};
+
+        let c = appearance::colors(self.theme);
+        let status = self.shim_status.as_ref();
+        let master = status.map_or(MasterShimState::NotInstalled, |s| s.master.clone());
+        let (master_label, master_color) = match master {
+            MasterShimState::Active => ("Active", c.positive),
+            MasterShimState::NeedsPath => ("Needs PATH", c.warning),
+            MasterShimState::NotInstalled => ("Not installed", c.muted),
+        };
+        let path_snippet = status
+            .map(|s| s.path_snippet.clone())
+            .unwrap_or_else(trogdor::shim::path_export_snippet);
+        let can_mutate = !self.shim_busy && !self.args.demo;
+
+        let action_row: Element<'_, Message> = if master == MasterShimState::NotInstalled {
+            row![
+                button(
+                    text(if self.shim_busy {
+                        "Installing…"
+                    } else {
+                        "Install shims"
+                    })
+                    .size(13)
+                    .font(appearance::font_semibold())
+                )
+                .padding([9, 14])
+                .style(primary)
+                .on_press_maybe(can_mutate.then_some(Message::ShimInstall)),
+                button(text("Refresh").size(12))
+                    .padding([9, 12])
+                    .style(secondary)
+                    .on_press_maybe((!self.shim_busy).then_some(Message::RefreshShimStatus)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            row![
+                button(
+                    text(if self.shim_busy {
+                        "Updating…"
+                    } else {
+                        "Reinstall shims"
+                    })
+                    .size(12)
+                    .font(appearance::font_semibold())
+                )
+                .padding([8, 12])
+                .style(secondary)
+                .on_press_maybe(can_mutate.then_some(Message::ShimInstall)),
+                button(text("Uninstall").size(12))
+                    .padding([8, 12])
+                    .style(secondary)
+                    .on_press_maybe(can_mutate.then_some(Message::ShimUninstall)),
+                button(text("Refresh").size(12))
+                    .padding([8, 10])
+                    .style(secondary)
+                    .on_press_maybe((!self.shim_busy).then_some(Message::RefreshShimStatus)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let mut left = column![
+            row![
+                text("System-wide CLI shims")
+                    .size(19)
+                    .font(appearance::font_semibold())
+                    .width(Fill),
+                appearance::status_pill(master_label, master_color, c),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(
+                "Routes new agy, claude, codex, grok, and gemini launches to your chosen default \
+                 account. Already-running CLI sessions stay pinned."
+            )
+            .size(12)
+            .color(c.muted),
+            action_row,
+        ]
+        .spacing(10);
+
+        if let Some(err) = self
+            .shim_error
+            .as_deref()
+            .or_else(|| status.and_then(|s| s.defaults_error.as_deref()))
+        {
+            left = left.push(
+                text(appearance::compact(err, 140))
+                    .size(11)
+                    .color(c.negative),
+            );
+        }
+
+        let path_kicker = match master {
+            MasterShimState::Active => "Shell PATH (active in this environment)",
+            MasterShimState::NeedsPath => "Add to ~/.zshrc and open a new shell",
+            MasterShimState::NotInstalled => "PATH line added by Install shims",
+        };
+        left = left
+            .push(appearance::well_box(
+                column![
+                    row![
+                        appearance::kicker(path_kicker, c),
+                        Space::new().width(Fill),
+                        button(
+                            text(if self.shim_path_copied {
+                                "Copied ✓"
+                            } else {
+                                "Copy"
+                            })
+                            .size(11)
+                            .font(appearance::font_semibold())
+                        )
+                        .padding([3, 8])
+                        .style(secondary)
+                        .on_press(Message::ShimCopyPathSnippet),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(path_snippet)
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(c.ink),
+                ]
+                .spacing(5),
+                c,
+            ))
+            .push(appearance::well_box(
+                column![
+                    row![
+                        appearance::kicker("Bypass for one command", c),
+                        Space::new().width(Fill),
+                        button(text("Copy").size(11).font(appearance::font_semibold()))
+                            .padding([3, 8])
+                            .style(secondary)
+                            .on_press(Message::ShimCopyBypassSnippet),
+                    ]
+                    .align_y(Alignment::Center),
+                    text("TROGDOR_BYPASS_SHIM=1 agy")
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(c.ink),
+                ]
+                .spacing(5),
+                c,
+            ))
+            .push(Space::new().height(Fill))
+            .push(
+                text(
+                    "Explicit env overrides (CLAUDE_CONFIG_DIR, CODEX_HOME, AGY_CONFIG_DIR, \
+                     custom HOME) always win. Zero SQLite or Keychain writes on launch.",
+                )
+                .size(11)
+                .color(c.muted),
+            );
+
+        let configured_count = status
+            .map(|s| s.tools.iter().filter(|t| t.default.is_some()).count())
+            .unwrap_or(0);
+
+        let mut rows_col = column![].spacing(6);
+        for tool in ShimTool::ALL {
+            let tool_status = status.and_then(|s| s.tools.iter().find(|t| t.tool == tool));
+            let pc = appearance::provider_colors(tool.provider_key(), c);
+            let default_entry = tool_status.and_then(|t| t.default.as_ref());
+            let pending = self.pending_drains.get(&tool);
+
+            let (path_label, path_color) = match tool_status.map(|t| &t.path_state) {
+                Some(PathResolutionState::Shimmed) => ("Shimmed", c.positive),
+                Some(PathResolutionState::Shadowed(_)) => ("Needs PATH", c.warning),
+                Some(PathResolutionState::NotInstalled) | None => ("Not installed", c.muted),
+            };
+
+            let default_cell: Element<'_, Message> = if let Some(drain) = pending {
+                let state_note = match drain.state {
+                    trogdor::shim::DrainState::WaitingForWork {
+                        active_sessions, ..
+                    } if active_sessions > 0 => {
+                        format!(
+                            "Waiting ({active_sessions} active) → {}",
+                            appearance::compact(&drain.target.label, 18)
+                        )
+                    }
+                    trogdor::shim::DrainState::WaitingForWork { .. } => {
+                        format!(
+                            "Waiting for idle → {}",
+                            appearance::compact(&drain.target.label, 18)
+                        )
+                    }
+                    trogdor::shim::DrainState::CoolingDown { .. } => {
+                        format!(
+                            "Cooling down → {}",
+                            appearance::compact(&drain.target.label, 18)
+                        )
+                    }
+                };
+                column![
+                    text(
+                        default_entry
+                            .map(|d| appearance::compact(&d.label, 24))
+                            .unwrap_or_else(|| "Native CLI default".into())
+                    )
+                    .size(12)
+                    .font(appearance::font_semibold())
+                    .color(c.ink),
+                    text(state_note).size(11).color(c.warning),
+                ]
+                .spacing(2)
+                .width(Fill)
+                .into()
+            } else if let Some(entry) = default_entry {
+                column![
+                    text(appearance::compact(&entry.label, 24))
+                        .size(12)
+                        .font(appearance::font_semibold())
+                        .color(c.ink),
+                    text(appearance::compact(&entry.account_key, 28))
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(c.muted),
+                ]
+                .spacing(1)
+                .width(Fill)
+                .into()
+            } else {
+                let sub = tool_status
+                    .and_then(|t| t.real_binary.as_ref())
+                    .map(|p| appearance::compact(&p.display().to_string(), 28))
+                    .unwrap_or_else(|| "CLI not found on PATH".into());
+                column![
+                    text("Native CLI default").size(12).color(c.muted),
+                    text(sub).size(10).font(Font::MONOSPACE).color(c.muted),
+                ]
+                .spacing(1)
+                .width(Fill)
+                .into()
+            };
+
+            let action_cell: Element<'_, Message> = if default_entry.is_some() {
+                container(
+                    button(text("Reset").size(11))
+                        .padding([4, 8])
+                        .style(secondary)
+                        .on_press_maybe(can_mutate.then_some(Message::ShimClearDefault(tool))),
+                )
+                .width(58)
+                .align_x(Alignment::End)
+                .into()
+            } else {
+                container(text("—").size(12).color(c.muted))
+                    .width(58)
+                    .align_x(Alignment::End)
+                    .into()
+            };
+
+            let tool_row = appearance::sub_card(
+                row![
+                    row![
+                        appearance::status_dot(pc.accent, 7.0),
+                        text(tool.binary_name())
+                            .size(12)
+                            .font(appearance::font_mono_bold())
+                            .color(c.ink),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(72),
+                    default_cell,
+                    container(appearance::status_pill(path_label, path_color, c))
+                        .width(114)
+                        .align_x(Alignment::Center),
+                    action_cell,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                c,
+            )
+            .padding([7, 10]);
+
+            rows_col = rows_col.push(tool_row);
+        }
+
+        let mut right = column![
+            row![
+                text("Active system defaults")
+                    .size(18)
+                    .font(appearance::font_semibold())
+                    .width(Fill),
+                text(format!("{configured_count} of 5 set"))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(c.muted),
+            ]
+            .align_y(Alignment::Center),
+            container(
+                row![
+                    container(appearance::kicker("Tool", c)).width(72),
+                    container(appearance::kicker("System default", c)).width(Fill),
+                    container(appearance::kicker("PATH", c))
+                        .width(114)
+                        .align_x(Alignment::Center),
+                    container(appearance::kicker("Action", c))
+                        .width(58)
+                        .align_x(Alignment::End),
+                ]
+                .spacing(8),
+            )
+            .padding(iced::Padding {
+                top: 2.0,
+                right: 18.0,
+                bottom: 2.0,
+                left: 10.0,
+            }),
+            scrollable(container(rows_col).padding(iced::padding::right(8))).height(Fill),
+        ]
+        .spacing(8);
+
+        if let Some((&tool, drain)) = self.pending_drains.iter().next() {
+            let drain_bg = appearance::drain_strip_bg(c);
+            let msg = format!(
+                "Queued {} → {} · flips after idle cooldown",
+                tool.binary_name(),
+                appearance::compact(&drain.target.label, 22)
+            );
+            right = right.push(
+                container(
+                    row![
+                        appearance::status_dot(c.warning, 7.0),
+                        text(msg).size(11).color(c.ink).width(Fill),
+                        button(text("Flip now").size(11).font(appearance::font_semibold()))
+                            .padding([4, 9])
+                            .style(secondary)
+                            .on_press_maybe(can_mutate.then_some(Message::ShimFlipNow(tool))),
+                        button(text("Cancel").size(11))
+                            .padding([4, 7])
+                            .style(button::text)
+                            .on_press(Message::ShimCancelDrain(tool)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .width(Fill)
+                .style(move |_| container::Style {
+                    background: Some(drain_bg.into()),
+                    border: Border {
+                        width: 1.0,
+                        color: c.warning,
+                        radius: 8.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        right = right.push(appearance::well_box(
+            text(
+                "Pick any account in Accounts → Set as system default, or check the system-default \
+                 option when launching a handoff in Continue.",
+            )
+            .size(11)
+            .color(c.muted),
+            c,
+        ));
+
+        row![
+            panel(left, c).width(Length::FillPortion(9)).height(Fill),
+            panel(right, c).width(Length::FillPortion(12)).height(Fill),
         ]
         .spacing(14)
         .height(Fill)
@@ -1019,6 +1398,7 @@ impl App {
 
         let content: Element<'_, Message> = match self.settings_tab {
             SettingsTab::Refresh => self.refresh_view(),
+            SettingsTab::Shims => self.shims_view(),
             SettingsTab::About => about_view(),
             SettingsTab::Music => row![
                 panel(sound, c).width(Fill).height(Fill),
@@ -1052,6 +1432,7 @@ impl App {
                     tab_button("Appearance & fire", SettingsTab::Appearance),
                     tab_button("Music", SettingsTab::Music),
                     tab_button("Refresh rates", SettingsTab::Refresh),
+                    tab_button("System shims", SettingsTab::Shims),
                     tab_button("About", SettingsTab::About),
                 ]
                 .spacing(3),

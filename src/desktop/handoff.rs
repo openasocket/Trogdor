@@ -7,7 +7,8 @@ use appearance::{
 use iced::{
     Alignment, Border, Fill, Font, Length,
     widget::{
-        Space, button, column, combo_box, container, pick_list, row, scrollable, text, text_input,
+        Space, button, checkbox, column, combo_box, container, pick_list, row, scrollable, text,
+        text_input,
     },
 };
 use monitoring::age;
@@ -498,7 +499,7 @@ impl App {
                         .map_err(|e| e.to_string());
                     (epoch, res)
                 },
-                |(epoch, res)| Message::HandoffLaunched(epoch, res),
+                |(epoch, res)| Message::HandoffLaunched(epoch, res, None),
             );
         }
         let candidates = self.handoff_candidates();
@@ -537,24 +538,67 @@ impl App {
         self.handoff_status = None;
         let store = self.store.clone();
         let epoch = self.mode_epoch;
+        let also_set_default = self
+            .handoff_set_system_default
+            .then(|| {
+                let tool = trogdor::shim::ShimTool::parse(dest.harness.as_str())?;
+                let home = self.shim_home()?;
+                Some((
+                    store.root.clone(),
+                    home,
+                    tool,
+                    trogdor::shim::ToolDefault {
+                        account_key: dest.account_key.clone(),
+                        label: dest.label.clone(),
+                        env_home: dest.env_home.clone(),
+                        config_root: dest.config_root.clone(),
+                        set_at_ms: now,
+                    },
+                ))
+            })
+            .flatten();
         Task::perform(
             async move {
-                let res = tokio::task::spawn_blocking(move || -> anyhow::Result<LaunchOutcome> {
-                    let prepared = trogdor::handoff::prepare_handoff(
-                        &store,
-                        &reviewed_context,
-                        &dest,
-                        &workspace,
-                        now_ms(),
-                    )?;
-                    trogdor::handoff::launch_terminal(&store, &prepared)
-                })
+                type ShimSwitchResult = Option<(trogdor::shim::ShimTool, Result<(), String>)>;
+                let (res, shim_res) = tokio::task::spawn_blocking(
+                    move || -> (Result<LaunchOutcome, String>, ShimSwitchResult) {
+                        let outcome = (|| -> anyhow::Result<LaunchOutcome> {
+                            let prepared = trogdor::handoff::prepare_handoff(
+                                &store,
+                                &reviewed_context,
+                                &dest,
+                                &workspace,
+                                now_ms(),
+                            )?;
+                            trogdor::handoff::launch_terminal(&store, &prepared)
+                        })()
+                        .map_err(|e| e.to_string());
+                        let shim_res =
+                            if matches!(outcome, Ok(LaunchOutcome::TerminalLaunched { .. })) {
+                                also_set_default.map(|(data_dir, home, tool, entry)| {
+                                    let r = trogdor::shim::set_default(
+                                        &data_dir,
+                                        &home,
+                                        tool,
+                                        entry,
+                                        None,
+                                        now_ms(),
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string());
+                                    (tool, r)
+                                })
+                            } else {
+                                None
+                            };
+                        (outcome, shim_res)
+                    },
+                )
                 .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Handoff launcher stopped.")))
-                .map_err(|e| e.to_string());
-                (epoch, res)
+                .unwrap_or_else(|_| (Err("Handoff launcher stopped.".into()), None));
+                (epoch, res, shim_res)
             },
-            |(epoch, res)| Message::HandoffLaunched(epoch, res),
+            |(epoch, res, shim_res)| Message::HandoffLaunched(epoch, res, shim_res),
         )
     }
 
@@ -943,6 +987,7 @@ impl App {
         .height(Fill);
 
         // --- RIGHT COLUMN: One-Click Handoff (Fill) ---
+        let has_drain_strip = !self.pending_drains.is_empty();
         let mode_badge = if self.routing_mode() == RoutingMode::Crew {
             "Read-only · Crew keeps routing"
         } else {
@@ -956,7 +1001,7 @@ impl App {
             ]
             .align_y(Alignment::Center),
         ]
-        .spacing(10);
+        .spacing(if has_drain_strip { 8 } else { 10 });
 
         if let Some(sess) = self.selected_session() {
             let src_cand = candidates.iter().find(|cand| {
@@ -1058,7 +1103,13 @@ impl App {
                 })
             };
 
-            let box_height = if is_model_dest { 70 } else { 76 };
+            let box_height = if has_drain_strip {
+                68
+            } else if is_model_dest {
+                70
+            } else {
+                76
+            };
 
             let from_box = container(
                 column![
@@ -1557,7 +1608,10 @@ impl App {
                     )
                     .height(Fill),
                 );
-            } else if !is_model_dest {
+            } else if !is_model_dest
+                && !(has_drain_strip
+                    && (self.handoff_status.is_some() || self.active_limit_alert().is_some()))
+            {
                 // Ground the collapsed card with a recessed well showing the latest user goal.
                 ctx_card_col = ctx_card_col.push(appearance::well_box(
                     column![
@@ -1649,6 +1703,37 @@ impl App {
             };
 
             if can_launch {
+                if !is_model_dest
+                    && let Some(dest) = dest_opt
+                    && let Some(tool) = trogdor::shim::ShimTool::parse(dest.harness.as_str())
+                {
+                    if self.is_account_system_default(tool, &dest.account_key, &dest.config_root) {
+                        right_col = right_col.push(
+                            row![
+                                appearance::status_dot(c.positive, 6.0),
+                                text(format!(
+                                    "Already system-wide default for new {} launches",
+                                    tool.binary_name()
+                                ))
+                                .size(11)
+                                .color(c.muted),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        );
+                    } else {
+                        right_col = right_col.push(
+                            checkbox(self.handoff_set_system_default)
+                                .label(format!(
+                                    "Also set as system-wide default for new {} launches",
+                                    tool.binary_name()
+                                ))
+                                .on_toggle(Message::ToggleHandoffSetDefault)
+                                .size(15)
+                                .text_size(12),
+                        );
+                    }
+                }
                 let launch_label = if self.handoff_busy {
                     "Launching Terminal…".to_string()
                 } else if is_ollama_dest {
@@ -1680,7 +1765,11 @@ impl App {
                     );
             } else {
                 // Explain cleanly why Terminal launch isn't available and promote Copy to Primary.
-                let reason = if is_openrouter_dest {
+                let reason = if self.args.demo {
+                    "Demo mode — terminal launch is disabled; copy context to try it."
+                } else if self.handoff_busy {
+                    "Launching Terminal…"
+                } else if is_openrouter_dest {
                     "OpenRouter stays strictly read-only — copy the context above to continue with your chosen model."
                 } else if is_ollama_dest && self.selected_ollama_model().is_none() {
                     "Start local Ollama (`ollama serve`) and click Rescan, or copy context to paste manually."
@@ -1770,9 +1859,75 @@ impl App {
             }
         }
 
-        row![left_panel, panel(right_col, c).width(Fill).height(Fill)]
+        let main_row = row![left_panel, panel(right_col, c).width(Fill).height(Fill)]
             .spacing(14)
-            .height(Fill)
-            .into()
+            .height(Fill);
+
+        if let Some((&tool, drain)) = self.pending_drains.iter().next() {
+            let drain_bg = appearance::drain_strip_bg(c);
+            let can_mutate = !self.shim_busy && !self.args.demo;
+            let state_label = match drain.state {
+                trogdor::shim::DrainState::WaitingForWork {
+                    active_sessions, ..
+                } if active_sessions > 0 => {
+                    format!(
+                        "Waiting for {} active {} {} before flipping default to {}",
+                        active_sessions,
+                        tool.binary_name(),
+                        if active_sessions == 1 {
+                            "session"
+                        } else {
+                            "sessions"
+                        },
+                        compact(&drain.target.label, 24)
+                    )
+                }
+                trogdor::shim::DrainState::WaitingForWork { .. } => format!(
+                    "Waiting for {} activity to finish before flipping default to {}",
+                    tool.binary_name(),
+                    compact(&drain.target.label, 24)
+                ),
+                trogdor::shim::DrainState::CoolingDown { .. } => format!(
+                    "{} idle — cooling down before flipping default to {}",
+                    tool.display_name(),
+                    compact(&drain.target.label, 24)
+                ),
+            };
+            let drain_strip = container(
+                row![
+                    appearance::status_dot(c.warning, 7.0),
+                    text(state_label).size(12).color(c.ink).width(Fill),
+                    button(text("Flip now").size(11).font(appearance::font_semibold()))
+                        .padding([4, 10])
+                        .style(secondary)
+                        .on_press_maybe(can_mutate.then_some(Message::ShimFlipNow(tool))),
+                    button(text("Cancel").size(11))
+                        .padding([4, 8])
+                        .style(button::text)
+                        .on_press(Message::ShimCancelDrain(tool)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 12])
+            .height(34)
+            .width(Fill)
+            .center_y(34)
+            .style(move |_| container::Style {
+                background: Some(drain_bg.into()),
+                border: Border {
+                    width: 1.0,
+                    color: c.warning,
+                    radius: 8.into(),
+                },
+                ..Default::default()
+            });
+            column![drain_strip, main_row]
+                .spacing(8)
+                .height(Fill)
+                .into()
+        } else {
+            main_row.into()
+        }
     }
 }

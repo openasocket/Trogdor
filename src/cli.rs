@@ -172,17 +172,243 @@ pub enum Commands {
     /// Internal single-use trampoline invoked inside a freshly launched terminal for account login.
     #[command(hide = true)]
     LoginExec { token: String },
+    /// Fast-path PATH shim dispatcher (`trogdor shim <tool> -- [args...]`); never opens SQLite.
+    #[command(hide = true)]
+    Shim {
+        tool: String,
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Manage system-wide CLI shims and default accounts (agy, claude, codex, grok, gemini).
+    Shims {
+        #[command(subcommand)]
+        action: ShimsAction,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+pub enum ShimsAction {
+    /// Install executable PATH shims into ~/.trogdor/shims.
+    Install {
+        /// Also append an idempotent PATH block to ~/.zshrc (and ~/.zprofile if present).
+        #[arg(long)]
+        shell_rc: bool,
+    },
+    /// Remove Trogdor-authored shims from ~/.trogdor/shims.
+    Uninstall {
+        /// Also remove the Trogdor PATH block from shell rc files.
+        #[arg(long)]
+        shell_rc: bool,
+        /// Also clear saved active-defaults.json entries.
+        #[arg(long)]
+        purge_defaults: bool,
+    },
+    /// Inspect live PATH shim status and active system defaults for all 5 tools.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set the system-wide default profile for a supported CLI tool.
+    Use {
+        tool: crate::shim::ShimTool,
+        account_key: String,
+        #[arg(long)]
+        env_home: PathBuf,
+        #[arg(long)]
+        config_root: Option<PathBuf>,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Clear the system-wide default for one tool (or all tools if omitted).
+    Clear { tool: Option<crate::shim::ShimTool> },
 }
 pub async fn run(cli: Cli) -> std::process::ExitCode {
+    std::process::ExitCode::from(run_exit_code(cli).await)
+}
+pub async fn run_exit_code(cli: Cli) -> u8 {
     match execute(cli).await {
-        Ok(code) => std::process::ExitCode::from(code),
+        Ok(code) => code,
         Err(error) => {
             eprintln!("Trogdor: {error}");
-            std::process::ExitCode::from(1)
+            1
         }
     }
 }
 async fn execute(cli: Cli) -> Result<u8> {
+    if let Commands::Shim { tool, args } = &cli.command {
+        let data_dir = cli
+            .data_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(crate::shim::default_data_dir_from_os_home)?;
+        return Ok(crate::shim::exec_shim(&data_dir, tool, args));
+    }
+    if let Commands::Shims { action } = &cli.command {
+        let data_dir = cli
+            .data_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(profiles::default_data_dir)?;
+        let home = directories_next::BaseDirs::new()
+            .map(|d| d.home_dir().to_path_buf())
+            .context("Could not locate user home directory.")?;
+        let check_not_demo = |dir: &std::path::Path| -> Result<()> {
+            if dir.join("state.sqlite3").exists() {
+                Store::open(dir)?.require_live()?;
+            }
+            Ok(())
+        };
+        match action {
+            ShimsAction::Install { shell_rc } => {
+                check_not_demo(&data_dir)?;
+                let bin = service::cli_binary()?;
+                let rcs = if *shell_rc {
+                    crate::shim::default_rc_targets(&home)
+                } else {
+                    Vec::new()
+                };
+                let report =
+                    crate::shim::install_shims(&home, &bin, cli.data_dir.as_deref(), &rcs)?;
+                println!(
+                    "Installed {} shims in {}",
+                    report.shims_written.len(),
+                    report.shims_dir.display()
+                );
+                for rc in &report.rc_updated {
+                    println!("Updated shell profile: {}", rc.display());
+                }
+                for skipped in &report.rc_skipped_symlinks {
+                    println!(
+                        "Skipped symlinked shell profile {} — add manually:\n  {}",
+                        skipped.display(),
+                        report.path_snippet
+                    );
+                }
+                if !shell_rc {
+                    println!("Add to your shell profile:\n  {}", report.path_snippet);
+                }
+                return Ok(0);
+            }
+            ShimsAction::Uninstall {
+                shell_rc,
+                purge_defaults,
+            } => {
+                check_not_demo(&data_dir)?;
+                let rcs = if *shell_rc {
+                    crate::shim::default_rc_targets(&home)
+                } else {
+                    Vec::new()
+                };
+                let report = crate::shim::uninstall_shims(&home, &rcs)?;
+                if *purge_defaults {
+                    let _ = crate::shim::clear_default(&data_dir, None, now_ms())?;
+                }
+                println!("Removed {} shims.", report.shims_removed.len());
+                for rc in &report.rc_updated {
+                    println!("Cleaned shell profile: {}", rc.display());
+                }
+                return Ok(0);
+            }
+            ShimsAction::Status { json } => {
+                let status = crate::shim::inspect_status(
+                    &data_dir,
+                    &home,
+                    std::env::var_os("PATH").as_deref(),
+                );
+                if *json {
+                    let rows: Vec<_> = status
+                        .tools
+                        .iter()
+                        .map(|t| {
+                            serde_json::json!({
+                                "tool": t.tool.binary_name(),
+                                "provider": t.tool.provider_key(),
+                                "shim_installed": t.shim_installed,
+                                "path_state": match &t.path_state {
+                                    crate::shim::PathResolutionState::Shimmed => "shimmed".to_string(),
+                                    crate::shim::PathResolutionState::Shadowed(p) => format!("shadowed:{}", p.display()),
+                                    crate::shim::PathResolutionState::NotInstalled => "not_installed".to_string(),
+                                },
+                                "real_binary": t.real_binary,
+                                "default": t.default,
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "master": format!("{:?}", status.master),
+                            "shims_dir": status.shims_dir,
+                            "path_snippet": status.path_snippet,
+                            "tools": rows,
+                        }))?
+                    );
+                } else {
+                    println!("Shims directory: {}", status.shims_dir.display());
+                    println!("Status: {:?}", status.master);
+                    for t in &status.tools {
+                        let def = t
+                            .default
+                            .as_ref()
+                            .map_or("Native default".to_string(), |d| {
+                                format!("{} ({})", d.label, d.account_key)
+                            });
+                        println!(
+                            "  {:<8}  {:<28}  {:?}",
+                            t.tool.binary_name(),
+                            def,
+                            t.path_state
+                        );
+                    }
+                }
+                return Ok(0);
+            }
+            ShimsAction::Use {
+                tool,
+                account_key,
+                env_home,
+                config_root,
+                label,
+            } => {
+                check_not_demo(&data_dir)?;
+                let cfg = config_root.clone().unwrap_or_else(|| match tool {
+                    crate::shim::ShimTool::Claude | crate::shim::ShimTool::Codex => {
+                        env_home.clone()
+                    }
+                    _ => env_home.join(tool.native_rel()),
+                });
+                let entry = crate::shim::ToolDefault {
+                    account_key: account_key.clone(),
+                    label: label.clone().unwrap_or_else(|| account_key.clone()),
+                    env_home: env_home.clone(),
+                    config_root: cfg,
+                    set_at_ms: now_ms(),
+                };
+                let saved =
+                    crate::shim::set_default(&data_dir, &home, *tool, entry, None, now_ms())?;
+                let shown_label = saved
+                    .get(*tool)
+                    .map(|d| d.label.as_str())
+                    .unwrap_or(account_key.as_str());
+                println!(
+                    "System default for {} set to {} ({}).",
+                    tool.binary_name(),
+                    shown_label,
+                    account_key
+                );
+                return Ok(0);
+            }
+            ShimsAction::Clear { tool } => {
+                check_not_demo(&data_dir)?;
+                crate::shim::clear_default(&data_dir, *tool, now_ms())?;
+                match tool {
+                    Some(t) => println!("Cleared system default for {}.", t.binary_name()),
+                    None => println!("Cleared all system defaults."),
+                }
+                return Ok(0);
+            }
+        }
+    }
     if let Commands::HandoffExec { token } = &cli.command {
         let root = cli
             .data_dir
@@ -642,6 +868,7 @@ async fn execute(cli: Cli) -> Result<u8> {
             }
             return result;
         }
+        Commands::Shim { .. } | Commands::Shims { .. } => {}
     }
     Ok(0)
 }

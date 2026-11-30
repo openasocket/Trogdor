@@ -1022,12 +1022,177 @@ impl App {
                 .spacing(12)
                 .into();
             }
+            let mut inspector_header = column![title].spacing(10);
+            let mut tabs_row = row![tabs, Space::new().width(Fill)]
+                .spacing(10)
+                .align_y(Alignment::Center);
+            let mut inline_choice_strip: Option<Element<'_, Message>> = None;
+
+            if let Account::Local(_, acc) = a
+                && let Some(tool) = trogdor::shim::ShimTool::parse(&acc.harness)
+            {
+                let full_key = a.key();
+                let is_default = self.is_account_system_default(tool, &full_key, &acc.root);
+                let pending_for_tool = self.pending_drains.get(&tool);
+                let is_queued = pending_for_tool.is_some_and(|d| d.target.account_key == full_key);
+                let can_mutate = !self.shim_busy && !self.args.demo;
+                let shims_active = self
+                    .shim_status
+                    .as_ref()
+                    .is_some_and(|s| s.master == trogdor::shim::MasterShimState::Active);
+                let entry = trogdor::shim::ToolDefault {
+                    account_key: full_key.clone(),
+                    label: acc.label.clone(),
+                    env_home: tool.env_home_from_config_root(&acc.root),
+                    config_root: acc.root.clone(),
+                    set_at_ms: now_ms(),
+                };
+
+                if is_default {
+                    tabs_row =
+                        tabs_row.push(appearance::status_pill("System default", c.positive, c));
+                    if !shims_active {
+                        tabs_row = tabs_row.push(
+                            button(text("System shims →").size(11).color(c.warning))
+                                .padding([5, 8])
+                                .style(button::text)
+                                .on_press(Message::OpenShimSettings),
+                        );
+                    }
+                    tabs_row = tabs_row.push(
+                        button(text("Reset").size(11))
+                            .padding([6, 10])
+                            .style(secondary)
+                            .on_press_maybe(can_mutate.then_some(Message::ShimClearDefault(tool))),
+                    );
+                } else if is_queued {
+                    tabs_row = tabs_row
+                        .push(appearance::status_pill("Queued next", c.warning, c))
+                        .push(
+                            button(text("Flip now").size(11).font(appearance::font_semibold()))
+                                .padding([6, 10])
+                                .style(secondary)
+                                .on_press_maybe(can_mutate.then_some(Message::ShimFlipNow(tool))),
+                        )
+                        .push(
+                            button(text("Cancel").size(11))
+                                .padding([6, 8])
+                                .style(button::text)
+                                .on_press(Message::ShimCancelDrain(tool)),
+                        );
+                } else {
+                    let (active_sessions, burning) = self.provider_active_work(tool);
+                    let has_active_work = active_sessions > 0 || burning;
+                    let confirming =
+                        self.shim_confirm_account.as_deref() == Some(full_key.as_str());
+                    let on_click = if !can_mutate {
+                        None
+                    } else if has_active_work {
+                        Some(Message::ShimPromptSwitch(if confirming {
+                            None
+                        } else {
+                            Some(full_key.clone())
+                        }))
+                    } else {
+                        Some(Message::ShimSetDefaultNow(tool, entry.clone()))
+                    };
+                    tabs_row = tabs_row.push(
+                        button(
+                            text(if self.shim_busy {
+                                "Switching…"
+                            } else {
+                                "Set as system default"
+                            })
+                            .size(12)
+                            .font(appearance::font_semibold()),
+                        )
+                        .padding([6, 11])
+                        .style(secondary)
+                        .on_press_maybe(on_click),
+                    );
+                    if confirming {
+                        let drain_bg = appearance::drain_strip_bg(c);
+                        let summary = if active_sessions > 0 {
+                            format!(
+                                "{} active {} {} detected — flip after idle or now?",
+                                active_sessions,
+                                tool.binary_name(),
+                                if active_sessions == 1 {
+                                    "session"
+                                } else {
+                                    "sessions"
+                                }
+                            )
+                        } else {
+                            format!(
+                                "Live {} activity detected — flip after idle or now?",
+                                tool.binary_name()
+                            )
+                        };
+                        inline_choice_strip = Some(
+                            container(
+                                row![
+                                    appearance::status_dot(c.warning, 7.0),
+                                    text(summary).size(12).color(c.ink).width(Fill),
+                                    button(
+                                        text("Wait, then flip")
+                                            .size(11)
+                                            .font(appearance::font_semibold())
+                                    )
+                                    .padding([5, 10])
+                                    .style(primary)
+                                    .on_press_maybe(
+                                        can_mutate.then_some(Message::ShimQueueDrain(
+                                            tool,
+                                            entry.clone()
+                                        ))
+                                    ),
+                                    button(text("Switch now (new launches)").size(11))
+                                        .padding([5, 10])
+                                        .style(secondary)
+                                        .on_press_maybe(
+                                            can_mutate
+                                                .then_some(Message::ShimSetDefaultNow(tool, entry))
+                                        ),
+                                    button(text("Cancel").size(11))
+                                        .padding([5, 8])
+                                        .style(button::text)
+                                        .on_press(Message::ShimPromptSwitch(None)),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([6, 10])
+                            .width(Fill)
+                            .style(move |_| container::Style {
+                                background: Some(drain_bg.into()),
+                                border: iced::Border {
+                                    width: 1.0,
+                                    color: c.warning,
+                                    radius: 8.into(),
+                                },
+                                ..Default::default()
+                            })
+                            .into(),
+                        );
+                    }
+                }
+            }
+            inspector_header = inspector_header.push(tabs_row);
+            if let Some(strip) = inline_choice_strip {
+                inspector_header = inspector_header.push(strip);
+            }
             let detail = match a {
                 Account::Cloud => self.cloud_detail(c),
                 Account::Local(owner, a) => self.local_detail(owner, a, c),
             };
-            body = body
-                .push(panel(column![title, tabs, detail].spacing(12).height(Fill), c).height(Fill));
+            body = body.push(
+                panel(
+                    column![inspector_header, detail].spacing(12).height(Fill),
+                    c,
+                )
+                .height(Fill),
+            );
         } else {
             if rows.is_empty() {
                 body = body.push(
@@ -1139,6 +1304,47 @@ impl App {
                 }
             }
         };
+        let tile_default_badge: Option<(&'static str, Color)> = match a {
+            Account::Local(_, acc) => {
+                trogdor::shim::ShimTool::parse(&acc.harness).and_then(|tool| {
+                    let full_key = a.key();
+                    if self.is_account_system_default(tool, &full_key, &acc.root) {
+                        Some(("System default", c.positive))
+                    } else if self
+                        .pending_drains
+                        .get(&tool)
+                        .is_some_and(|d| d.target.account_key == full_key)
+                    {
+                        Some(("Next default", c.warning))
+                    } else {
+                        None
+                    }
+                })
+            }
+            Account::Cloud => None,
+        };
+        let mut row2 = row![
+            text(format!("{} · {}", provider_name(&a.provider()), a.owner()))
+                .size(11)
+                .font(appearance::font_semibold())
+                .color(pc.accent)
+                .width(Fill),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if let Some((lbl, dot_col)) = tile_default_badge {
+            row2 = row2.push(
+                row![
+                    appearance::status_dot(dot_col, 6.0),
+                    text(lbl)
+                        .size(10)
+                        .font(appearance::font_semibold())
+                        .color(dot_col),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            );
+        }
         let mut content = column![
             row![
                 text(compact(&a.label(), 24))
@@ -1149,10 +1355,7 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text(format!("{} · {}", provider_name(&a.provider()), a.owner()))
-                .size(11)
-                .font(appearance::font_semibold())
-                .color(pc.accent)
+            row2,
         ]
         .spacing(4);
         match a {
