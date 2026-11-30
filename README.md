@@ -1,6 +1,12 @@
+<p align="center">
+  <img alt="Trogdor the Burninator, a green dragon breathing fire" src="assets/brand/options/02-burninator-ink/hero.png">
+</p>
+
 # Trogdor
 
-Trogdor 0.1.0 is a local account monitor and router for AI command-line tools. The desktop is one Rust/Iced process for the window, monitoring, and bundled music. Closing it stops that monitor and soundtrack. Native CLI sessions stay separate processes.
+**The Token Burninator.** Trogdor 0.1.0 is a local account monitor and router for AI command-line tools. The desktop is one Rust/Iced process for the window, monitoring, and bundled music. Closing it stops that monitor and soundtrack. Native CLI sessions stay separate processes.
+
+Trogdor is not the Homestar Runner game, and it is not Apache Kafka's Trogdor test framework.
 
 On first launch, detected Crew is the default routing owner. **Crew mode ON/OFF** in the header, Routing, or Settings switches between Crew compatibility and Trogdor standalone and saves the choice. Standalone mode enables private account setup, imports, and routing for new CLI launches or managed conversation turns. Managed conversations preserve context across accounts and approved providers. Existing processes stay pinned. Ambiguous failed work is never automatically replayed.
 
@@ -338,7 +344,7 @@ Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retenti
 
 [Changelog](CHANGELOG.md) is the draft GitHub Release body for `v0.1.0`. [Security](SECURITY.md) describes the read-only quota model, private files, and how to report a vulnerability in private.
 
-Local validation is on macOS. The Linux/macOS/Windows CI matrix is configured but has not yet run remotely. Remaining-provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and Windows/Linux tray runtime checks remain follow-up work. Native tray/status views and reviewed managed-turn handoffs are implemented. Live provider continuity still needs validation.
+Local validation is on macOS. Linux, macOS, and Windows checks are [`.github/workflows/ci.yml`](.github/workflows/ci.yml). A green remote run is still outstanding. Remaining-provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and Windows/Linux tray runtime checks remain follow-up work. Native tray/status views and reviewed managed-turn handoffs are implemented. Live provider continuity still needs validation.
 
 ## Removing accounts and Antigravity handoffs
 
