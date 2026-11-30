@@ -788,7 +788,10 @@ mod tests {
     #[test]
     fn ledger_usage_deduplicates_attempts_preserves_unknowns_and_never_writes_source() {
         let dir = tempfile::tempdir().unwrap();
-        let l = crew::Locations::new(dir.path().into(), dir.path().join("config"));
+        // macOS tempfile paths go through /var, a symlink to /private/var.
+        // Ledger reads reject any ancestor link, so use the physical path.
+        let root = dir.path().canonicalize().unwrap();
+        let l = crew::Locations::new(root.clone(), root.join("config"));
         std::fs::create_dir_all(&l.config).unwrap();
         let c = rusqlite::Connection::open(&l.ledgers[0]).unwrap();
         c.execute_batch("CREATE TABLE usage_attempts(payload TEXT,created_at_ms INTEGER)")

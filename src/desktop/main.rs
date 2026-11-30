@@ -612,7 +612,8 @@ fn tray_panel_settings() -> iced::window::Settings {
         #[cfg(target_os = "windows")]
         platform_specific: iced::window::settings::PlatformSpecific {
             skip_taskbar: true,
-            corner_preference: iced::window::settings::CornerPreference::Round,
+            // CornerPreference lives in the Windows platform module; settings does not re-export it.
+            corner_preference: iced::window::settings::platform::CornerPreference::Round,
             ..Default::default()
         },
         #[cfg(target_os = "linux")]

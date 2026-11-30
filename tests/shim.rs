@@ -6,10 +6,10 @@ use std::{
 use trogdor::shim::{
     ActiveDefaults, DrainState, DrainStep, MasterShimState, PathResolutionState, PendingDrain,
     ProviderActivity, RC_MARKER_END, RC_MARKER_START, SCHEMA_VERSION, SHIM_MAGIC_HEADER, ShimTool,
-    ToolDefault, build_shim_command_with_env, clear_default, defaults_path, inspect_status,
-    inspect_status_live, inspect_status_live_with_path, install_shims, move_rc_block_to_end,
-    read_defaults, repair_shim_path, resolve_real_binary, set_default, shell_reload_snippet,
-    shims_dir, uninstall_shims, validate_tool_default,
+    ToolDefault, build_shim_command_with_env, clear_default, default_rc_targets, defaults_path,
+    inspect_status, inspect_status_live, inspect_status_live_with_path, install_shims,
+    move_rc_block_to_end, read_defaults, repair_shim_path, resolve_real_binary, set_default,
+    shell_reload_snippet, shims_dir, uninstall_shims, validate_tool_default,
 };
 
 fn make_exec(path: &Path, body: &str) {
@@ -971,12 +971,29 @@ fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc()
             st_sym.path_diagnostic
         );
 
-        // When primary ~/.zshrc is a symlink and ~/.zprofile is a regular file, reload_snippet
-        // points at ~/.zprofile rather than the skipped symlink.
+        // A symlinked primary rc is skipped. The snippet names the first regular file
+        // this shell actually updates. macOS zsh includes ~/.zprofile; a bash Linux
+        // runner does not, and then the symlinked ~/.zshrc stays the named target.
         let zprofile = home.join(".zprofile");
         fs::write(&zprofile, "export PATH=\"$HOME/.trogdor/shims:$PATH\"\n").unwrap();
         let st_sym_zprof = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
-        assert_eq!(st_sym_zprof.reload_snippet, "source ~/.zprofile");
+        let targets = default_rc_targets(&home);
+        let chosen = targets
+            .iter()
+            .find(|p| {
+                fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            })
+            .or_else(|| targets.first());
+        let expected = chosen
+            .and_then(|p| p.file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| name.starts_with('.'))
+            .map(|name| format!("source ~/{name}"))
+            .unwrap_or_else(shell_reload_snippet);
+        assert_eq!(st_sym_zprof.reload_snippet, expected);
+        if targets.iter().any(|p| p.ends_with(".zprofile")) {
+            assert_eq!(st_sym_zprof.reload_snippet, "source ~/.zprofile");
+        }
     }
 }
 
