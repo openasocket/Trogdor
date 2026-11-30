@@ -196,6 +196,7 @@ pub struct ShimSystemStatus {
     pub master: MasterShimState,
     pub shims_dir: PathBuf,
     pub path_snippet: String,
+    pub reload_snippet: String,
     pub defaults: ActiveDefaults,
     pub defaults_error: Option<String>,
     pub path_diagnostic: Option<String>,
@@ -277,6 +278,42 @@ pub fn shims_dir(home: &Path) -> PathBuf {
 
 pub fn path_export_snippet() -> String {
     r#"export PATH="$HOME/.trogdor/shims:$PATH""#.to_string()
+}
+
+pub fn shell_reload_snippet() -> String {
+    #[cfg(unix)]
+    let shell_kind = allowlisted_interactive_shell().map(|(_, k)| k);
+    #[cfg(not(unix))]
+    let shell_kind: Option<ShellKind> = None;
+
+    if cfg!(target_os = "macos") {
+        if matches!(shell_kind, Some(ShellKind::Bash)) {
+            "source ~/.bash_profile".to_string()
+        } else {
+            "source ~/.zshrc".to_string()
+        }
+    } else if matches!(shell_kind, Some(ShellKind::Zsh)) {
+        "source ~/.zshrc".to_string()
+    } else {
+        "source ~/.bashrc".to_string()
+    }
+}
+
+/// Compute the shell reload command matching the first actual non-symlink RC file targeted under `home`
+/// (falling back to the primary target or `shell_reload_snippet()`), so symlinked primary dotfiles
+/// and Linux `~/.zshrc`-only setups always point to the real updated profile.
+pub fn shell_reload_snippet_for_home(home: &Path) -> String {
+    let targets = default_rc_targets(home);
+    let chosen = targets
+        .iter()
+        .find(|p| fs::symlink_metadata(p).is_ok_and(|m| !profiles::is_link(&m) && m.is_file()))
+        .or_else(|| targets.first());
+    chosen
+        .and_then(|p| p.file_name())
+        .and_then(OsStr::to_str)
+        .filter(|name| name.starts_with('.'))
+        .map(|name| format!("source ~/{name}"))
+        .unwrap_or_else(shell_reload_snippet)
 }
 
 pub fn default_rc_targets(home: &Path) -> Vec<PathBuf> {
@@ -939,6 +976,10 @@ where
                 maybe_inherit_gitconfig(&mut cmd, &real_home_canon, &get_env);
             }
             cmd.env("AGY_CONFIG_DIR", env_canon.join(".gemini/config"));
+            cmd.env(
+                "ANTIGRAVITY_APP_DATA_DIR",
+                env_canon.join(".gemini/antigravity-cli"),
+            );
             if antigravity_uses_file_token_storage(&env_canon, Some(&real_home_canon)) {
                 cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
             } else {
@@ -1832,6 +1873,7 @@ pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) ->
         master,
         shims_dir: dir,
         path_snippet: path_export_snippet(),
+        reload_snippet: shell_reload_snippet_for_home(home),
         defaults,
         defaults_error,
         path_diagnostic,

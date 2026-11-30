@@ -9,7 +9,7 @@ use trogdor::shim::{
     ToolDefault, build_shim_command_with_env, clear_default, defaults_path, extract_marked_path,
     inspect_status, inspect_status_live, install_shims, move_rc_block_to_end,
     probe_interactive_shell_path, read_defaults, repair_shim_path, resolve_real_binary,
-    set_default, shims_dir, uninstall_shims, validate_tool_default,
+    set_default, shell_reload_snippet, shims_dir, uninstall_shims, validate_tool_default,
 };
 
 fn make_exec(path: &Path, body: &str) {
@@ -353,6 +353,9 @@ fn env_isolation_keychain_rule_bypass_and_corrupt_passthrough_work() {
     )
     .unwrap();
 
+    // Even when a parent agy/Maestro subshell exports ANTIGRAVITY_APP_DATA_DIR pointing at the
+    // native profile, the shim must override it to the selected target profile instead of leaking
+    // native app data or treating it as a caller override.
     let (cmd, warn) = build_shim_command_with_env(
         ShimTool::Antigravity,
         &data,
@@ -360,7 +363,11 @@ fn env_isolation_keychain_rule_bypass_and_corrupt_passthrough_work() {
         fake_bin,
         &args,
         0,
-        |k| (k == "HOME").then(|| home.as_os_str().to_os_string()),
+        |k| match k {
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "ANTIGRAVITY_APP_DATA_DIR" => Some(agy_native_cfg.as_os_str().to_os_string()),
+            _ => None,
+        },
     );
     assert!(warn.is_none());
     let envs: Vec<(String, Option<String>)> = cmd
@@ -376,6 +383,8 @@ fn env_isolation_keychain_rule_bypass_and_corrupt_passthrough_work() {
         envs.iter()
             .any(|(k, v)| k == "HOME" && v.as_deref() == Some(agy_iso_home.to_str().unwrap()))
     );
+    assert!(envs.iter().any(|(k, v)| k == "ANTIGRAVITY_APP_DATA_DIR"
+        && v.as_deref() == Some(agy_iso_cfg.to_str().unwrap())));
     assert!(
         envs.iter()
             .any(|(k, v)| k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && v.as_deref() == Some("1"))
@@ -384,6 +393,7 @@ fn env_isolation_keychain_rule_bypass_and_corrupt_passthrough_work() {
         envs.iter()
             .any(|(k, v)| k == "GIT_CONFIG_GLOBAL" && v.is_some())
     );
+    assert!(shell_reload_snippet().starts_with("source ~/"));
 
     // Bypass env skips injection completely.
     let (bypass_cmd, bypass_warn) = build_shim_command_with_env(
@@ -449,11 +459,40 @@ fn env_isolation_keychain_rule_bypass_and_corrupt_passthrough_work() {
         fake_bin,
         &args,
         0,
-        |k| (k == "HOME").then(|| home.as_os_str().to_os_string()),
+        |k| match k {
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "ANTIGRAVITY_APP_DATA_DIR" => Some(agy_iso_cfg.as_os_str().to_os_string()),
+            _ => None,
+        },
     );
     assert!(native_warn.is_none());
     assert!(native_cmd.get_envs().any(|(k, v)| {
         k == std::ffi::OsStr::new("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") && v.is_none()
+    }));
+    assert!(native_cmd.get_envs().any(|(k, v)| {
+        k == std::ffi::OsStr::new("ANTIGRAVITY_APP_DATA_DIR")
+            && v == Some(agy_native_cfg.as_os_str())
+    }));
+
+    // profiles::configure pins ANTIGRAVITY_APP_DATA_DIR for Antigravity accounts.
+    let agy_profile_dir = data.join("profiles/agy-prof");
+    fs::create_dir_all(agy_profile_dir.join(".gemini/antigravity-cli")).unwrap();
+    let agy_acct = trogdor::model::Account {
+        id: "agy-prof".into(),
+        provider: trogdor::model::Provider::Antigravity,
+        enabled: true,
+        daily_token_limit: None,
+        authenticated: true,
+    };
+    let mut prof_cmd = std::process::Command::new("/usr/bin/env");
+    trogdor::profiles::configure(&mut prof_cmd, &data, &agy_acct).unwrap();
+    let expected_prof_app_data = agy_profile_dir
+        .canonicalize()
+        .unwrap()
+        .join(".gemini/antigravity-cli");
+    assert!(prof_cmd.get_envs().any(|(k, v)| {
+        k == std::ffi::OsStr::new("ANTIGRAVITY_APP_DATA_DIR")
+            && v == Some(expected_prof_app_data.as_os_str())
     }));
 
     // Native ~/.claude MUST remove CLAUDE_CONFIG_DIR (preserves macOS Keychain default namespace),
@@ -965,6 +1004,13 @@ fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc()
             "expected symlink diagnostic, got {:?}",
             st_sym.path_diagnostic
         );
+
+        // When primary ~/.zshrc is a symlink and ~/.zprofile is a regular file, reload_snippet
+        // points at ~/.zprofile rather than the skipped symlink.
+        let zprofile = home.join(".zprofile");
+        fs::write(&zprofile, "export PATH=\"$HOME/.trogdor/shims:$PATH\"\n").unwrap();
+        let st_sym_zprof = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
+        assert_eq!(st_sym_zprof.reload_snippet, "source ~/.zprofile");
     }
 }
 

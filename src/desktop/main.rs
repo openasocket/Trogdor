@@ -99,6 +99,8 @@ struct Args {
     capture_reset_credits: bool,
     #[arg(long, requires = "capture", hide = true)]
     capture_shim_needs_path: bool,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_shim_active: bool,
     #[arg(long, value_enum)]
     theme: Option<DesktopTheme>,
     #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(980..=3840))]
@@ -299,6 +301,7 @@ enum Message {
     ShimFixPath,
     ShimUninstall,
     ShimCopyPathSnippet,
+    ShimCopyReloadSnippet,
     ShimCopyBypassSnippet,
     ShimSetDefaultNow(trogdor::shim::ShimTool, trogdor::shim::ToolDefault),
     ShimQueueDrain(trogdor::shim::ShimTool, trogdor::shim::ToolDefault),
@@ -478,6 +481,7 @@ struct App {
     shim_busy: bool,
     shim_error: Option<String>,
     shim_path_copied: bool,
+    shim_reload_copied: bool,
     shim_bypass_copied: bool,
     pending_drains:
         std::collections::BTreeMap<trogdor::shim::ShimTool, trogdor::shim::PendingDrain>,
@@ -976,6 +980,7 @@ impl App {
             shim_busy: false,
             shim_error: None,
             shim_path_copied: false,
+            shim_reload_copied: false,
             shim_bypass_copied: false,
             pending_drains: Default::default(),
             shim_confirm_account: None,
@@ -1053,6 +1058,20 @@ impl App {
         let shim_load = if app.args.capture.is_some() {
             if app.args.capture_shim_needs_path {
                 app.shim_status = Some(Self::capture_shim_needs_path_fixture());
+            } else if app.args.capture_shim_active {
+                let mut active = Self::capture_shim_needs_path_fixture();
+                active.master = trogdor::shim::MasterShimState::Active;
+                active.path_diagnostic = None;
+                for t in &mut active.tools {
+                    t.path_state = trogdor::shim::PathResolutionState::Shimmed;
+                    if t.real_binary.is_none() {
+                        t.real_binary = Some(PathBuf::from(format!(
+                            "/opt/homebrew/bin/{}",
+                            t.tool.binary_name()
+                        )));
+                    }
+                }
+                app.shim_status = Some(active);
             } else if let Some(home) = app.shim_home() {
                 app.shim_status = Some(trogdor::shim::inspect_status(
                     &app.store.root,
@@ -2417,6 +2436,7 @@ impl App {
                             )?;
                             let (status, probed) =
                                 trogdor::shim::inspect_status_live_with_path(&data_dir, &home);
+                            let reload = status.reload_snippet.clone();
                             let msg = if !report.rc_skipped_symlinks.is_empty() {
                                 "Shims installed in ~/.trogdor/shims. Skipped symlinked shell profile — copy the PATH snippet manually."
                                     .to_string()
@@ -2424,11 +2444,13 @@ impl App {
                                 "Shims installed, but another PATH entry comes first. Click Fix PATH to move shims to the end of your shell profile."
                                     .to_string()
                             } else if !report.rc_updated.is_empty() {
-                                "Shims installed and PATH added to your shell profile. Open a new terminal tab to activate."
-                                    .to_string()
+                                format!(
+                                    "Shims installed and PATH added. Run '{reload}' in existing tabs or open a new tab."
+                                )
                             } else {
-                                "Shims installed in ~/.trogdor/shims (shell PATH active for new terminals)."
-                                    .to_string()
+                                format!(
+                                    "Shims installed in ~/.trogdor/shims. Run '{reload}' in older tabs or open a new tab."
+                                )
                             };
                             Ok::<_, anyhow::Error>((msg, status, probed))
                         })
@@ -2473,6 +2495,7 @@ impl App {
                             )?;
                             let (status, probed) =
                                 trogdor::shim::inspect_status_live_with_path(&data_dir, &home);
+                            let reload = status.reload_snippet.clone();
                             let msg = if !report.rc_skipped_symlinks.is_empty()
                                 && report.rc_updated.is_empty()
                             {
@@ -2480,17 +2503,20 @@ impl App {
                                     .to_string()
                             } else if status.master == trogdor::shim::MasterShimState::Active {
                                 if !report.rc_skipped_symlinks.is_empty() {
-                                    "Fixed shell PATH on your primary profile (skipped symlinked profile). Open a new terminal tab to activate."
-                                        .to_string()
+                                    format!(
+                                        "Fixed shell PATH on your primary profile (skipped symlinked profile). Run '{reload}' in existing tabs or open a new tab."
+                                    )
                                 } else {
-                                    "Fixed shell PATH (~/.trogdor/shims is now first). Open a new terminal tab to activate."
-                                        .to_string()
+                                    format!(
+                                        "Fixed shell PATH (~/.trogdor/shims is now first). Run '{reload}' in existing tabs or open a new tab."
+                                    )
                                 }
                             } else if let Some(diag) = &status.path_diagnostic {
                                 format!("Updated shell profile, but PATH still needs attention: {diag}")
                             } else {
-                                "Updated shell profile. Open a new terminal tab and click Refresh to verify."
-                                    .to_string()
+                                format!(
+                                    "Updated shell profile. Run '{reload}' or open a new tab and click Refresh to verify."
+                                )
                             };
                             Ok::<_, anyhow::Error>((msg, status, probed))
                         })
@@ -2548,6 +2574,18 @@ impl App {
                 self.shim_path_copied = true;
                 self.notice = Some("Copied PATH export snippet to clipboard.".into());
                 return iced::clipboard::write(snippet);
+            }
+            Message::ShimCopyReloadSnippet => {
+                let reload = self
+                    .shim_status
+                    .as_ref()
+                    .map(|s| s.reload_snippet.clone())
+                    .unwrap_or_else(trogdor::shim::shell_reload_snippet);
+                self.shim_reload_copied = true;
+                self.notice = Some(format!(
+                    "Copied '{reload}' — paste it into any already-open terminal tab."
+                ));
+                return iced::clipboard::write(reload);
             }
             Message::ShimCopyBypassSnippet => {
                 self.shim_bypass_copied = true;
@@ -3792,6 +3830,7 @@ impl App {
             master: MasterShimState::NeedsPath,
             shims_dir: PathBuf::from("/Users/demo/.trogdor/shims"),
             path_snippet: trogdor::shim::path_export_snippet(),
+            reload_snippet: "source ~/.zshrc".into(),
             defaults: ActiveDefaults {
                 version: SCHEMA_VERSION,
                 updated_at_ms: 1_760_000_000_000,
@@ -3986,13 +4025,18 @@ impl App {
                     } else {
                         trogdor::shim::inspect_status_live_with_path(&data_dir, &home)
                     };
+                    let reload = status.reload_snippet.clone();
                     let suffix = match status.master {
-                        trogdor::shim::MasterShimState::Active => "",
+                        trogdor::shim::MasterShimState::Active => {
+                            format!(" Older tabs opened before shim install need '{reload}' once.")
+                        }
                         trogdor::shim::MasterShimState::NeedsPath => {
                             " Click Fix PATH in Settings → System shims so new terminals use it."
+                                .to_string()
                         }
                         trogdor::shim::MasterShimState::NotInstalled => {
                             " Install shims in Settings → System shims to activate on PATH."
+                                .to_string()
                         }
                     };
                     let msg = if is_drain {

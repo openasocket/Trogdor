@@ -31,10 +31,10 @@ fn cli_shim_end_to_end_forwards_args_isolates_env_and_guards_depth() {
         &real_bin.join("claude"),
         "#!/bin/sh\nprintf 'CFG=%s\\n' \"$CLAUDE_CONFIG_DIR\"\nfor a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\nexit 42\n",
     );
-    // Fake `agy` printing HOME + AGY_CLI_FORCE_FILE_TOKEN_STORAGE + AGY_CONFIG_DIR
+    // Fake `agy` printing HOME + AGY_CLI_FORCE_FILE_TOKEN_STORAGE + AGY_CONFIG_DIR + ANTIGRAVITY_APP_DATA_DIR
     make_exec(
         &real_bin.join("agy"),
-        "#!/bin/sh\nprintf 'HOME=%s\\nFORCE=%s\\nAGYCFG=%s\\n' \"$HOME\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"$AGY_CONFIG_DIR\"\n",
+        "#!/bin/sh\nprintf 'HOME=%s\\nFORCE=%s\\nAGYCFG=%s\\nAPPDATA=%s\\n' \"$HOME\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" \"$AGY_CONFIG_DIR\" \"$ANTIGRAVITY_APP_DATA_DIR\"\n",
     );
 
     let bin = env!("CARGO_BIN_EXE_trogdor");
@@ -122,10 +122,15 @@ fn cli_shim_end_to_end_forwards_args_isolates_env_and_guards_depth() {
     assert!(stdout.contains("ARG=--\n"), "{stdout}");
     assert!(stdout.contains("ARG=-v\n"), "{stdout}");
 
-    // 3. Execute `trogdor shim agy --` under normal OS HOME and verify isolated HOME + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+    // 3. Execute `trogdor shim agy --` under normal OS HOME with a poisoned parent
+    // ANTIGRAVITY_APP_DATA_DIR and verify isolated HOME + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 + overridden APPDATA
     let out_agy = Command::new(bin)
         .env("HOME", &os_home)
         .env("PATH", &test_path)
+        .env(
+            "ANTIGRAVITY_APP_DATA_DIR",
+            os_home.join(".gemini/antigravity-cli"),
+        )
         .env_remove("AGY_CONFIG_DIR")
         .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
         .env_remove("TROGDOR_BYPASS_SHIM")
@@ -143,6 +148,13 @@ fn cli_shim_end_to_end_forwards_args_isolates_env_and_guards_depth() {
     assert!(agy_out.contains("FORCE=1\n"), "{agy_out}");
     assert!(
         agy_out.contains(&format!("AGYCFG={}/.gemini/config\n", agy_iso.display())),
+        "{agy_out}"
+    );
+    assert!(
+        agy_out.contains(&format!(
+            "APPDATA={}/.gemini/antigravity-cli\n",
+            agy_iso.display()
+        )),
         "{agy_out}"
     );
 

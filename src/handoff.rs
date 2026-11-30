@@ -757,7 +757,11 @@ fn build_destination_command(
                 directories_next::BaseDirs::new().and_then(|d| d.home_dir().canonicalize().ok());
             cmd.env("HOME", env_home_canon)
                 .env("USERPROFILE", env_home_canon)
-                .env("AGY_CONFIG_DIR", env_home_canon.join(".gemini/config"));
+                .env("AGY_CONFIG_DIR", env_home_canon.join(".gemini/config"))
+                .env(
+                    "ANTIGRAVITY_APP_DATA_DIR",
+                    env_home_canon.join(".gemini/antigravity-cli"),
+                );
             if antigravity_uses_file_token_storage(env_home_canon, native_home.as_deref()) {
                 cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
             } else {
@@ -1123,6 +1127,25 @@ mod tests {
             &fake_native,
             Some(&fake_native)
         ));
+
+        let agy_cmd = build_destination_command(
+            Harness::Antigravity,
+            &fake_iso,
+            &manifest.workspace,
+            &manifest.context_path,
+            Path::new("/usr/bin/env"),
+        )
+        .unwrap();
+        let agy_envs: Vec<_> = agy_cmd.get_envs().collect();
+        let expected_app_data = fake_iso.join(".gemini/antigravity-cli");
+        assert!(agy_envs.iter().any(|(k, v)| {
+            *k == std::ffi::OsStr::new("ANTIGRAVITY_APP_DATA_DIR")
+                && *v == Some(expected_app_data.as_os_str())
+        }));
+        assert!(agy_envs.iter().any(|(k, v)| {
+            *k == std::ffi::OsStr::new("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                && *v == Some(std::ffi::OsStr::new("1"))
+        }));
 
         // Ancestor workspace containing store.root gives actionable guidance.
         let err = prepare_handoff(&store, &ctx, &dest, dir.path(), crate::now_ms())

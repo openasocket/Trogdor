@@ -475,13 +475,45 @@ impl App {
             );
         }
 
-        let path_kicker = match master {
-            MasterShimState::Active => "Shell PATH (active for new terminals)",
-            MasterShimState::NeedsPath => "PATH line written by Fix PATH",
-            MasterShimState::NotInstalled => "PATH line added by Install shims",
-        };
-        left = left
-            .push(appearance::well_box(
+        let reload_snippet = status
+            .map(|s| s.reload_snippet.clone())
+            .unwrap_or_else(trogdor::shim::shell_reload_snippet);
+        let primary_well = if master == MasterShimState::Active {
+            appearance::well_box(
+                column![
+                    row![
+                        appearance::kicker("Reload already-open terminal tabs", c),
+                        Space::new().width(Fill),
+                        button(
+                            text(if self.shim_reload_copied {
+                                "Copied ✓"
+                            } else {
+                                "Copy"
+                            })
+                            .size(11)
+                            .font(appearance::font_semibold())
+                        )
+                        .padding([3, 8])
+                        .style(secondary)
+                        .on_press(Message::ShimCopyReloadSnippet),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(reload_snippet)
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(c.ink),
+                ]
+                .spacing(5),
+                c,
+            )
+        } else {
+            let path_kicker = match master {
+                MasterShimState::NeedsPath => "PATH line written by Fix PATH",
+                MasterShimState::NotInstalled | MasterShimState::Active => {
+                    "PATH line added by Install shims"
+                }
+            };
+            appearance::well_box(
                 column![
                     row![
                         appearance::kicker(path_kicker, c),
@@ -507,7 +539,10 @@ impl App {
                 ]
                 .spacing(5),
                 c,
-            ))
+            )
+        };
+        left = left
+            .push(primary_well)
             .push(appearance::well_box(
                 column![
                     row![
@@ -538,8 +573,8 @@ impl App {
             .push(Space::new().height(Fill))
             .push(
                 text(
-                    "Explicit env overrides (CLAUDE_CONFIG_DIR, CODEX_HOME, AGY_CONFIG_DIR, \
-                     custom HOME) always win. Zero SQLite or Keychain writes on launch.",
+                    "Older open tabs need one shell reload after install. Apps invoking absolute \
+                     paths (e.g. /opt/homebrew/bin/agy) or explicit env overrides bypass PATH shims.",
                 )
                 .size(11)
                 .color(c.muted),

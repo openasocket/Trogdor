@@ -130,7 +130,11 @@ pub fn configure(cmd: &mut Command, data: &Path, account: &Account) -> Result<()
     if account.provider == Provider::Antigravity {
         cmd.env("USERPROFILE", &root)
             .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
-            .env("AGY_CONFIG_DIR", root.join(".gemini/config"));
+            .env("AGY_CONFIG_DIR", root.join(".gemini/config"))
+            .env(
+                "ANTIGRAVITY_APP_DATA_DIR",
+                root.join(".gemini/antigravity-cli"),
+            );
     }
     Ok(())
 }
@@ -280,6 +284,7 @@ pub fn scrub_environment(command: &mut Command) {
                 "CODEX_",
                 "GEMINI_",
                 "AGY_",
+                "ANTIGRAVITY_",
                 "GOOGLE_",
                 "GROK_",
                 "XAI_",

@@ -350,7 +350,11 @@ async fn probe_antigravity_with_bin(
             .env("USERPROFILE", &vhome)
             .env("XDG_CONFIG_HOME", vhome.join(".config"))
             .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
-            .env("AGY_CONFIG_DIR", vhome.join(".gemini/config"));
+            .env("AGY_CONFIG_DIR", vhome.join(".gemini/config"))
+            .env(
+                "ANTIGRAVITY_APP_DATA_DIR",
+                vhome.join(".gemini/antigravity-cli"),
+            );
     }
 
     let mut child = cmd.spawn().context("Could not start Antigravity CLI.")?;
@@ -571,12 +575,13 @@ done
         let cfg = vhome.join(".gemini/antigravity-cli");
         std::fs::create_dir_all(&cfg).unwrap();
         let expected_home = vhome.to_string_lossy().into_owned();
+        let expected_app_data = cfg.to_string_lossy().into_owned();
         let script = write_script(
             dir.path(),
             "fake-agy",
             &format!(
                 r#"#!/bin/sh
-if [ "$HOME" != "{expected_home}" ] || [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" != "1" ]; then
+if [ "$HOME" != "{expected_home}" ] || [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" != "1" ] || [ "$ANTIGRAVITY_APP_DATA_DIR" != "{expected_app_data}" ]; then
   exit 2
 fi
 printf 'Gemini Models\tWeekly Limit Remaining\t0%%\t2026-12-03T07:01:50Z\n'
