@@ -453,3 +453,58 @@ fn standby_quota_interval_migrates_persists_and_enforces_bounds() {
         DesktopTheme::DreSynth
     );
 }
+
+#[test]
+fn auto_check_updates_migrates_true_persists_false_and_stays_off_for_demo_or_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+        [r#"{"theme":"graphite","motion":true}"#],
+    )
+    .unwrap();
+    let mut prefs = store.desktop_preferences().unwrap();
+    assert!(prefs.auto_check_updates);
+    assert!(prefs.background_update_check(false, false));
+    assert!(!prefs.background_update_check(true, false));
+    assert!(!prefs.background_update_check(false, true));
+    assert!(!prefs.background_update_check(true, true));
+
+    prefs.auto_check_updates = false;
+    store.save_desktop_preferences(&prefs).unwrap();
+    let saved = Store::open(dir.path())
+        .unwrap()
+        .desktop_preferences()
+        .unwrap();
+    assert!(!saved.auto_check_updates);
+    assert!(!saved.background_update_check(false, false));
+    let raw: String = db
+        .query_row(
+            "SELECT value FROM metadata WHERE name='desktop-preferences'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(raw.contains("\"auto_check_updates\":false"));
+
+    for bad in [
+        r#"{"theme":"graphite","motion":true,"auto_check_updates":"true"}"#,
+        r#"{"theme":"graphite","motion":true,"auto_check_updates":1}"#,
+        r#"{"theme":"graphite","motion":true,"auto_check_updates":null}"#,
+        r#"{"theme":"graphite","motion":true,"auto_check_updates":{"on":true}}"#,
+    ] {
+        db.execute(
+            "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+            [bad],
+        )
+        .unwrap();
+        assert!(store.desktop_preferences().is_err(), "{bad}");
+    }
+    db.execute(
+        "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+        [raw],
+    )
+    .unwrap();
+    assert!(!store.desktop_preferences().unwrap().auto_check_updates);
+}

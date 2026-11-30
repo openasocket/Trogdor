@@ -303,6 +303,10 @@ target/debug/trogdor-desktop --data-dir .local/capture-demo --demo --capture .lo
 
 Capture renders an actual hidden Iced/wgpu window, audits the native layout for off-window controls and collapsed pagination, saves PNG, and exits. Capture-only view selectors are available for developer verification; they do not simulate mouse/keyboard interaction. Demo stores are permanently marked and cannot launch providers, log in, or start monitoring. Use another directory for real accounts. Reusing a demo preserves its cached values, including their age; use a new demo directory for fresh sample data.
 
+## Updates
+
+`trogdor update check` reads the latest GitHub release for this version and platform. `trogdor update check --json` prints that result as JSON. `trogdor update install` downloads and verifies the release only after `--yes` or a confirmation typed at a terminal. Neither command runs in a demonstration store. The desktop preference `auto_check_updates` defaults to on. `--demo` and `--capture` leave the saved flag alone and keep background checks off.
+
 ## Storage and verification
 
 Default storage uses the OS per-user application-data directory. `--data-dir PATH` on either binary selects another store. The layout is `state.sqlite3`, `monitor.lock`, `monitor.log`, and `profiles/ACCOUNT/`. On explicit import, Trogdor reads and copies only selected Codex `auth.json`, Claude `.credentials.json` or Antigravity file-token credentials into private profiles. Discovery reads metadata only; snapshots and receipts never contain credential contents. Native config, hooks, plugins and shell templates are not imported. Conversation checkpoints contain private user text and reported tool activity in SQLite; copy/export them only when intended. Directories use private Unix permissions; Windows relies on the per-user directory ACL. Symlinks/reparse points are refused in storage paths, so use a physical local directory.

@@ -31,6 +31,35 @@ fn cli(root: &std::path::Path) -> Command {
     c.arg("--standalone").arg("--data-dir").arg(root);
     c
 }
+
+#[test]
+fn update_check_refuses_a_demo_store_and_install_requires_yes_off_a_tty() {
+    let demo = tempfile::tempdir().unwrap();
+    let demo_root = demo.path().canonicalize().unwrap();
+    trogdor::store::Store::open(&demo_root)
+        .unwrap()
+        .mark_demo()
+        .unwrap();
+    let check = cli(&demo_root)
+        .args(["update", "check", "--json"])
+        .output()
+        .unwrap();
+    assert!(!check.status.success());
+    assert!(check.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&check.stderr).contains("demonstration"));
+
+    let live = tempfile::tempdir().unwrap();
+    let live_root = live.path().canonicalize().unwrap();
+    trogdor::store::Store::open(&live_root).unwrap();
+    let install = cli(&live_root)
+        .args(["update", "install"])
+        .output()
+        .unwrap();
+    assert!(!install.status.success());
+    let err = String::from_utf8_lossy(&install.stderr);
+    assert!(err.contains("--yes"), "{err}");
+    assert!(!live_root.join("updates").exists());
+}
 #[test]
 fn onboarding_policy_and_empty_route_exit_code() {
     let d = tempfile::tempdir().unwrap();

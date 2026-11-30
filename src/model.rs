@@ -142,6 +142,10 @@ pub struct DesktopPreferences {
     pub menu_bar: bool,
     #[serde(default = "enabled")]
     pub burnination_splash: bool,
+    /// Saved launch-check preference. `--demo` and `--capture` do not rewrite
+    /// this flag; [`Self::background_update_check`] keeps those launches off.
+    #[serde(default = "enabled")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub refresh: crate::refresh::Settings,
     #[serde(
@@ -161,6 +165,7 @@ impl Default for DesktopPreferences {
             fire: FirePreferences::default(),
             menu_bar: true,
             burnination_splash: true,
+            auto_check_updates: true,
             refresh: Default::default(),
             standby_quota_secs: DEFAULT_STANDBY_QUOTA_SECS,
             charts: ChartPreferences::default(),
@@ -169,6 +174,26 @@ impl Default for DesktopPreferences {
 }
 fn enabled() -> bool {
     true
+}
+
+impl DesktopPreferences {
+    pub fn validate(&self) -> Result<()> {
+        self.fire.validate()?;
+        self.refresh.validate()?;
+        validate_standby_quota_secs(self.standby_quota_secs)?;
+        self.charts.validate()?;
+        ensure!(
+            self.music.volume <= 100,
+            "Music volume must be between 0 and 100."
+        );
+        Ok(())
+    }
+
+    /// True only for a live launch. Demonstration and capture runs stay off
+    /// even when the saved preference is true.
+    pub fn background_update_check(&self, demo: bool, capture: bool) -> bool {
+        self.auto_check_updates && !demo && !capture
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

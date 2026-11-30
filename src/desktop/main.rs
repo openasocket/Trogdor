@@ -398,6 +398,7 @@ struct App {
     activity_polled: Option<Instant>,
     menu_bar_enabled: bool,
     burnination_splash: bool,
+    auto_check_updates: bool,
     burnination: burnination::Burnination,
     cached_live_burn: Option<f64>,
     player: Option<music::Player>,
@@ -832,6 +833,7 @@ impl App {
             activity_polled: None,
             menu_bar_enabled: preferences.menu_bar,
             burnination_splash: preferences.burnination_splash,
+            auto_check_updates: preferences.auto_check_updates,
             burnination: burnination::Burnination::new(Instant::now()),
             cached_live_burn: None,
             player: if capture {
@@ -4324,6 +4326,7 @@ impl App {
             fire: self.fire,
             menu_bar: self.menu_bar_enabled,
             burnination_splash: self.burnination_splash,
+            auto_check_updates: self.auto_check_updates,
             refresh: self.refresh.clone(),
             standby_quota_secs: self.standby_quota_secs,
             charts: self.charts,

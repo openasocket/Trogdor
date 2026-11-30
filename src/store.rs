@@ -163,27 +163,13 @@ impl Store {
                 ensure!(raw.len() <= 4096, "Appearance preferences are too large.");
                 let preferences: DesktopPreferences =
                     serde_json::from_str(&raw).context("Desktop preferences could not be read.")?;
-                preferences.fire.validate()?;
-                preferences.refresh.validate()?;
-                crate::model::validate_standby_quota_secs(preferences.standby_quota_secs)?;
-                preferences.charts.validate()?;
-                ensure!(
-                    preferences.music.volume <= 100,
-                    "Music volume must be between 0 and 100."
-                );
+                preferences.validate()?;
                 Ok(preferences)
             }
         }
     }
     pub fn save_desktop_preferences(&self, preferences: &DesktopPreferences) -> Result<()> {
-        preferences.fire.validate()?;
-        preferences.refresh.validate()?;
-        crate::model::validate_standby_quota_secs(preferences.standby_quota_secs)?;
-        preferences.charts.validate()?;
-        ensure!(
-            preferences.music.volume <= 100,
-            "Music volume must be between 0 and 100."
-        );
+        preferences.validate()?;
         let body = serde_json::to_string(preferences)?;
         ensure!(body.len() <= 4096, "Appearance preferences are too large.");
         self.connect()?.execute(

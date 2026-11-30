@@ -104,6 +104,12 @@ validation; the desktop reports the failure and uses Graphite until the user
 saves a valid choice. UI saving runs on a blocking worker, with one pending
 appearance write per window. Multiple windows sharing a store use last-writer
 appearance semantics; preferences contain no account secrets.
+`auto_check_updates` is a strict JSON boolean on those preferences. A missing
+key loads as true. `--demo` and `--capture` do not rewrite the saved flag;
+`DesktopPreferences::background_update_check` stays off for those launches.
+`trogdor update` is an explicit check or install. It refuses a demonstration
+store through `Store::require_live`. Install without a terminal requires
+`--yes`, and that refusal happens before any release download.
 
 `layout.rs` traverses the actual Iced widget tree during hidden captures. It
 checks named shell regions, widget containers and focusable controls against

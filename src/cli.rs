@@ -1,7 +1,13 @@
 use crate::{conversation, discovery, model::*, now_ms, profiles, service, store::Store};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use serde::Serialize;
+use std::{
+    io::{IsTerminal, Write},
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
 #[derive(Parser, Clone)]
 #[command(
     version,
@@ -184,6 +190,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: ShimsAction,
     },
+    /// Check or install a verified GitHub release. Never runs in a demonstration store.
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -223,6 +234,21 @@ pub enum ShimsAction {
     },
     /// Clear the system-wide default for one tool (or all tools if omitted).
     Clear { tool: Option<crate::shim::ShimTool> },
+}
+
+#[derive(Subcommand, Clone)]
+pub enum UpdateAction {
+    /// Read the latest release for this platform. Does not download or replace the app.
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download and verify the latest release. Replaces a writable signed macOS app only after confirmation.
+    Install {
+        /// Install without an interactive prompt. Required when stdin is not a terminal.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 pub async fn run(cli: Cli) -> std::process::ExitCode {
     std::process::ExitCode::from(run_exit_code(cli).await)
@@ -505,6 +531,7 @@ async fn execute(cli: Cli) -> Result<u8> {
             cli.command,
             Commands::Discover { .. }
                 | Commands::Status { .. }
+                | Commands::Update { .. }
                 | Commands::Context {
                     recover_from: None,
                     allow_providers: None,
@@ -903,6 +930,7 @@ async fn execute(cli: Cli) -> Result<u8> {
             return result;
         }
         Commands::Shim { .. } | Commands::Shims { .. } => {}
+        Commands::Update { action } => return update_command(&store, action).await,
     }
     Ok(0)
 }
@@ -927,5 +955,319 @@ async fn run_child(store: &Store, account: &Account, lease: &str, args: Vec<Stri
             status=child.wait()=>return Ok(status?.code().unwrap_or(1).clamp(0,255) as u8),
             _=heartbeat.tick()=>{let (s,l,a)=(store.clone(),lease.to_owned(),account.id.clone());if !matches!(tokio::task::spawn_blocking(move||s.renew_or_restore(&l,&a,now_ms())).await,Ok(Ok(()))){eprintln!("[trogdor] Session accounting delayed. Your CLI remains running.");}}
         }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct UpdateCheckReport {
+    current: String,
+    status: &'static str,
+    version: Option<String>,
+    tag: Option<String>,
+    html_url: Option<String>,
+    notes: Option<String>,
+    asset: Option<String>,
+    message: Option<String>,
+}
+
+struct PresentedUpdate {
+    report: UpdateCheckReport,
+    info: Option<crate::updater::UpdateInfo>,
+}
+
+fn rejected_update(current: &str, message: impl Into<String>) -> PresentedUpdate {
+    PresentedUpdate {
+        report: UpdateCheckReport {
+            current: current.to_string(),
+            status: "error",
+            version: None,
+            tag: None,
+            html_url: None,
+            notes: None,
+            asset: None,
+            message: Some(message.into()),
+        },
+        info: None,
+    }
+}
+
+fn one_line_update_message(text: &str) -> String {
+    crate::updater::public_error(&anyhow::anyhow!("{text}"))
+}
+
+fn safe_release_tag(tag: &str) -> Option<String> {
+    if tag.len() <= 128
+        && !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'v' | b'V'))
+    {
+        Some(tag.to_string())
+    } else {
+        None
+    }
+}
+
+fn present_update_check(
+    config: &crate::updater::UpdateConfig,
+    state: crate::updater::UpdateCheckState,
+) -> PresentedUpdate {
+    let current = config.current().to_string();
+    match state {
+        crate::updater::UpdateCheckState::UpToDate => PresentedUpdate {
+            report: UpdateCheckReport {
+                current,
+                status: "up_to_date",
+                version: None,
+                tag: None,
+                html_url: None,
+                notes: None,
+                asset: None,
+                message: None,
+            },
+            info: None,
+        },
+        crate::updater::UpdateCheckState::Available(info) => {
+            if info.version <= *config.current() {
+                return rejected_update(
+                    &current,
+                    "Refusing to install a release that is not newer.",
+                );
+            }
+            let expected = crate::updater::platform_asset_name(&info.version, config.target());
+            if info.asset.name != expected || info.sums.name != crate::updater::SUMS_NAME {
+                return rejected_update(
+                    &current,
+                    "Release archive name is not the expected platform asset.",
+                );
+            }
+            let html_url = match crate::updater::validate_release_page_url(&info.html_url, config) {
+                Ok(url) => url,
+                Err(err) => {
+                    return rejected_update(&current, crate::updater::public_error(&err));
+                }
+            };
+            let version = info.version.to_string();
+            let notes = crate::updater::sanitize_release_notes(&info.notes);
+            let notes = if notes.trim().is_empty() {
+                None
+            } else {
+                Some(notes)
+            };
+            PresentedUpdate {
+                report: UpdateCheckReport {
+                    current,
+                    status: "available",
+                    tag: safe_release_tag(&info.tag),
+                    version: Some(version),
+                    html_url: Some(html_url),
+                    notes,
+                    asset: Some(expected),
+                    message: None,
+                },
+                info: Some(*info),
+            }
+        }
+        crate::updater::UpdateCheckState::Error(message) => {
+            rejected_update(&current, one_line_update_message(&message))
+        }
+        crate::updater::UpdateCheckState::Idle
+        | crate::updater::UpdateCheckState::Checking
+        | crate::updater::UpdateCheckState::Installing
+        | crate::updater::UpdateCheckState::ReadyToRelaunch => {
+            rejected_update(&current, "Update check failed.")
+        }
+    }
+}
+
+fn print_update_check(report: &UpdateCheckReport) {
+    match report.status {
+        "up_to_date" => println!("Trogdor {} is up to date.", report.current),
+        "available" => {
+            println!(
+                "Update {} is available.",
+                report.version.as_deref().unwrap_or("unknown")
+            );
+            if let Some(url) = &report.html_url {
+                println!("Release page: {url}");
+            }
+            if let Some(notes) = &report.notes {
+                println!("Release notes:");
+                println!("{notes}");
+            }
+        }
+        _ => {
+            if let Some(message) = &report.message {
+                println!("{message}");
+            } else {
+                println!("Update check failed.");
+            }
+        }
+    }
+}
+
+fn confirm_install(version: &str) -> Result<bool> {
+    eprintln!(
+        "Install Trogdor {version}? A signed macOS app in an approved location is replaced in place. Otherwise the verified archive is saved in this data directory. [y/N]"
+    );
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let answer = line.trim();
+    Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+}
+
+async fn update_command(store: &Store, action: UpdateAction) -> Result<u8> {
+    store.require_live()?;
+    if matches!(action, UpdateAction::Install { yes: false }) && !std::io::stdin().is_terminal() {
+        anyhow::bail!("Pass --yes to install an update without a prompt.");
+    }
+    let config = crate::updater::UpdateConfig::builtin();
+    let state = crate::updater::check_for_updates(&config).await;
+    let presented = present_update_check(&config, state);
+    let failed = presented.report.status == "error";
+    match action {
+        UpdateAction::Check { json } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&presented.report)?);
+            } else {
+                print_update_check(&presented.report);
+            }
+            Ok(if failed { 1 } else { 0 })
+        }
+        UpdateAction::Install { yes } => {
+            print_update_check(&presented.report);
+            let Some(info) = presented.info else {
+                return Ok(if failed { 1 } else { 0 });
+            };
+            let version = presented
+                .report
+                .version
+                .as_deref()
+                .unwrap_or("this release");
+            if !yes && !confirm_install(version)? {
+                println!("Update not installed.");
+                return Ok(0);
+            }
+            match crate::updater::download_and_stage_update(&config, &info, &store.root).await {
+                Ok(crate::updater::InstallOutcome::ReadyToRelaunch) => {
+                    println!("Update installed. Relaunch Trogdor to finish.");
+                    Ok(0)
+                }
+                Ok(crate::updater::InstallOutcome::NeedsManualInstall {
+                    verified_archive,
+                    release_page,
+                }) => {
+                    println!("Verified archive saved to:");
+                    println!("{}", verified_archive.display());
+                    println!("Open the release page to install it:");
+                    println!("{release_page}");
+                    Ok(0)
+                }
+                Err(err) => anyhow::bail!("{}", crate::updater::public_error(&err)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod update_cli_tests {
+    use super::*;
+
+    fn info(
+        html_url: &str,
+        notes: &str,
+        asset_name: &str,
+        version: &str,
+    ) -> crate::updater::UpdateInfo {
+        crate::updater::UpdateInfo {
+            version: crate::updater::SemVer::parse(version).unwrap(),
+            tag: format!("v{version}"),
+            html_url: html_url.into(),
+            notes: notes.into(),
+            asset: crate::updater::UpdateAsset {
+                name: asset_name.into(),
+                url: "https://objects.githubusercontent.com/secret-not-for-display".into(),
+                size: 10,
+            },
+            sums: crate::updater::UpdateAsset {
+                name: crate::updater::SUMS_NAME.into(),
+                url: "https://github.com/not-printed".into(),
+                size: 10,
+            },
+        }
+    }
+
+    #[test]
+    fn update_report_keeps_download_urls_and_hostile_pages_out_of_the_result() {
+        let config = crate::updater::UpdateConfig::builtin();
+        let current = config.current().to_string();
+        let up = present_update_check(&config, crate::updater::UpdateCheckState::UpToDate);
+        assert_eq!(up.report.status, "up_to_date");
+        assert_eq!(up.report.current, current);
+        assert!(up.info.is_none());
+
+        let page = format!(
+            "https://github.com/{}/{}/releases/tag/v9.9.9",
+            config.owner(),
+            config.repo()
+        );
+        let asset = crate::updater::platform_asset_name(
+            &crate::updater::SemVer::parse("9.9.9").unwrap(),
+            config.target(),
+        );
+        let good = present_update_check(
+            &config,
+            crate::updater::UpdateCheckState::Available(Box::new(info(
+                &page,
+                "hello\u{1b}[31mred",
+                &asset,
+                "9.9.9",
+            ))),
+        );
+        assert_eq!(good.report.status, "available");
+        assert_eq!(good.report.html_url.as_deref(), Some(page.as_str()));
+        assert_eq!(good.report.notes.as_deref(), Some("hellored"));
+        assert!(good.info.is_some());
+        let rendered = serde_json::to_string(&good.report).unwrap();
+        assert!(!rendered.contains("objects.githubusercontent"));
+        assert!(!rendered.contains("secret-not-for-display"));
+        assert!(!rendered.contains('\u{1b}'));
+
+        for raw in [
+            "http://evil.example/rel",
+            "file:///tmp/app",
+            "https://evil.example/openasocket/Trogdor/releases/v9",
+            "https://github.com/other/repo/releases/tag/v9.9.9",
+        ] {
+            let bad = present_update_check(
+                &config,
+                crate::updater::UpdateCheckState::Available(Box::new(info(
+                    raw, "notes", &asset, "9.9.9",
+                ))),
+            );
+            assert_eq!(bad.report.status, "error", "{raw}");
+            assert!(bad.info.is_none());
+            assert!(bad.report.html_url.is_none());
+            let body = serde_json::to_string(&bad.report).unwrap();
+            assert!(!body.contains("evil.example"), "{raw}");
+            assert!(!body.contains("file:"), "{raw}");
+        }
+
+        let stale = present_update_check(
+            &config,
+            crate::updater::UpdateCheckState::Available(Box::new(info(
+                &page, "old", &asset, "0.0.1",
+            ))),
+        );
+        assert_eq!(stale.report.status, "error");
+        assert!(stale.info.is_none());
+
+        let hostile = present_update_check(
+            &config,
+            crate::updater::UpdateCheckState::Error("\u{1b}[2Jboom\nsecond".into()),
+        );
+        assert_eq!(hostile.report.status, "error");
+        assert_eq!(hostile.report.message.as_deref(), Some("boom second"));
     }
 }
