@@ -105,7 +105,7 @@ trogdor shims maestro disable
 
 ## Quota and usage intelligence
 
-Quota reads are in-process HTTPS. They do not send inference requests or refresh credentials, and they do not start an MCP server or a browser. At most four HTTPS probes run at once. `trogdor local-status` stays on HTTPS. A live desktop poll or Refresh may run one extra zero-inference CLI probe only when the keychain is locked or the provider returns HTTP 401 or 403. `--capture` never does. That path is described in [Security](SECURITY.md).
+All quota reads, including desktop polling and manual Refresh, use in-process HTTPS with at most four probes at once. They never launch a provider process, MCP server, or browser, send inference, or refresh credentials. Locked credentials and HTTP 401/403 remain failed reads; older observations retain their original age. See [Security](SECURITY.md).
 
 | Provider | Read |
 | --- | --- |
@@ -180,7 +180,7 @@ With Crew mode off, **Handoffs** shows Trogdor's own context transfers and accou
 
 **OpenRouter** appears first in Accounts with its account credit balance on the tile. Click it to open **Balance & models**, which shows account credit, the API key budget, and a searchable dropdown containing the full available-model catalog. Select a model to see its ID, context size, and input/output pricing. Selection only changes the displayed details. A verified null key limit is labeled **No key cap**. Account credits remain a separate, shared balance. Public-catalog fallbacks are marked unconfirmed for the configured key. Trogdor reads the existing Crew/environment credential for current-key spend, account credit balance, limits, and a searchable model catalog with prices and context lengths. Metadata refreshes every minute by default. Live spend intervals appear after two successful observations. Historical model analytics requires OpenRouter management access. Otherwise only published Crew attempts can supply model history. The UI labels missing permissions, stale data, credential source, and the difference between available models and measured use. No inference requests or credential writes are made by this observer.
 
-Local usage reads run every five seconds by default, off the UI thread. Cold scans index bounded history over successive refreshes. Partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity, and cost analysis, and reads provider quota APIs inside the same process. Trogdor owns quota collection in both routing modes. Existing Crew publications remain an optional read-only source with their original timestamps. HTTPS monitoring does not start an MCP server or a browser. The only provider process on that path is the live-desktop poll or Refresh fallback in [Security](SECURITY.md). `trogdor local-status` and capture launches skip it.
+Local usage reads run every five seconds by default, off the UI thread. Cold scans index bounded history over successive refreshes. Partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity, and cost analysis, and reads provider quota APIs inside the same process. Trogdor owns quota collection in both routing modes. Existing Crew publications remain an optional read-only source with their original timestamps. Automatic and manual quota checks run entirely inside Trogdor, including after authentication failures. They never launch a provider process, MCP server, or browser.
 
 ```sh
 trogdor-desktop crew-status
@@ -228,7 +228,7 @@ trogdor run claude -- "Review this change"
 
 `add` accepts `codex`, `claude`, or `antigravity`. Grok, Gemini, and Copilot are monitored. They are not managed routing providers.
 
-Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota reads make no inference requests and never refresh or migrate credentials. Locked or inaccessible credentials remain unavailable. Prior observations retain their original age. Native provider tools are used for explicit login, managed work, and the live-desktop quota fallback above. `--capture` does not invoke them.
+Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota reads make no inference requests and never refresh or migrate credentials. Locked or inaccessible credentials remain unavailable. Prior observations retain their original age. Native provider tools are used only for explicit login and managed work, never for quota collection.
 
 ## Explicit standalone import
 

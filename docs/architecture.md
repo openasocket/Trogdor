@@ -138,9 +138,8 @@ interval (45 seconds by default), and preserves
 original limit ages after failure. Read-only credential access uses bounded profile
 files and quiet in-process OS credential reads. Fixed HTTPS endpoints reject
 redirects/proxies/retries and bound responses to 256 KiB with six-second deadlines.
-`trogdor local-status` and `--capture` have no provider-process fallback. A live
-desktop poll or Refresh may run one zero-inference CLI probe only after a typed
-keychain-locked or HTTP 401/403 failure. Login and managed work still use native
+Automatic and manual quota checks never start a provider process, including
+after keychain lock or HTTP 401/403. Login and managed work still use native
 tools explicitly. See `crew-parity.md` for current behavior.
 
 `removed_accounts` stores local tombstones. Removing a managed account atomically
@@ -218,12 +217,11 @@ write Crew settings. Unsupported native quota adapters remain explicit in Settin
 
 Monitoring probes are in-process HTTPS to fixed hosts. Redirects, proxies, and
 transport retries are off. Responses are bounded. The reader does not refresh
-tokens or send inference. The collector default, including `trogdor local-status`,
-keeps `allow_cli_fallback` false, and `--capture` forces it off. A live desktop
-poll or Refresh may run one ephemeral zero-inference CLI probe only after the
-keychain is locked or the provider returns HTTP 401 or 403. That probe uses a
-mode `0700` working directory, a 15-minute backoff, and the two-permit
-`CLI_PROBES` pool. Failed reads keep the previous observation age.
+tokens or send inference. All callers use this same path: desktop polling,
+manual Refresh, single-account and standby checks, `trogdor local-status`, and
+`--capture`. Authentication failures stay unavailable, with no provider process
+fallback. Failed reads keep the previous observation age and mark retained
+limits unconfirmed. Legacy CLI-probe cache entries are discarded on load.
 
 | Provider | Request |
 | --- | --- |

@@ -48,14 +48,13 @@ Codex reset credits are displayed and never redeemed. OpenRouter calls are
 metadata GETs (current key, credits, models, and optional activity). They do
 not create keys or spend credits on a completion.
 
-The collector default is HTTPS only. `trogdor local-status` uses that default,
-and `--capture` forces the fallback off, so a failed HTTPS read stays a failed
-read. A live desktop poll or Refresh may run one extra probe only after a
-typed failure: the OS keychain is locked, or the provider returns HTTP 401 or
-403. That probe is an ephemeral, zero-inference CLI process in a mode `0700`
-working directory that is deleted on drop, with a 15-minute backoff and at
-most two such processes at a time. It does not log in and does not write
-provider credentials.
+Every quota read uses in-process HTTPS, including desktop polling, manual
+Refresh, single-account checks, standby checks, `trogdor local-status`, and
+`--capture`. There is no subprocess fallback. A locked keychain or HTTP 401/403
+remains an unavailable read. Retained observations are marked unconfirmed and
+keep their original timestamps. Quota collection does not log in, refresh
+tokens, or write provider credentials. Explicit login and managed work remain
+separate user actions.
 
 A failed read keeps the previous observation and its original age. Unknown,
 stale, or partial quota is not treated as remaining capacity.

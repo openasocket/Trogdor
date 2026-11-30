@@ -3,7 +3,7 @@ use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KeychainError {
-    /// OS Keychain is locked or ACL denies Trogdor read access (eligible for isolated CLI fallback).
+    /// OS Keychain is locked or ACL denies Trogdor read access; report the failure without launching a tool.
     Locked(String),
     /// Keychain returned a readable but oversized or malformed payload (must fail closed).
     Invalid(String),

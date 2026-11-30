@@ -18,7 +18,7 @@ Crew process continues to provide the existing metadata/log fallback.
 | Analysis | 1m/1h/5h/24h previous-period comparisons; 7d totals/buckets; 5m tok/s and 15m tok/min active-span averages | Rolling-window, future-clock, cache and duplicate-stream tests |
 | Economics | Input/output/cache/reasoning, cache-hit and savings, observed models (up to 100 per exported account, paged; dashboard shows four), session/turn counts, API-equivalent estimates | Crew pricing-rule snapshot dated 2026-11-28; unpriced models reported, not billed at a fabricated rate |
 | Visualizations | Per-provider/account charts, ranked velocity bars, minute burn, daily burn, expandable tiles, limits, models, source coverage. v0.1.0 themes are Graphite, Paper, Midnight, Dre-Synth, and Pedurple, each with its own flame palette | 20-account/eight-provider native captures in Graphite, Paper and Midnight at 980×640. Later hidden captures cover updater and shim screens in Graphite and Dre-Synth |
-| Provider quota | Trogdor reads Claude, Codex, Antigravity, Gemini, Copilot, and Grok quota APIs inside its own process. Antigravity posts to `daily-cloudcode-pa.googleapis.com` `retrieveUserQuotaSummary` | Crew is optional metadata. HTTPS does not refresh credentials, send inference, or start MCP. `local-status` stays HTTPS-only. A live desktop poll or Refresh may run one zero-inference CLI probe only after keychain lock or HTTP 401/403, never during `--capture`. Failed reads keep their original age |
+| Provider quota | Trogdor reads Claude, Codex, Antigravity, Gemini, Copilot, and Grok quota APIs inside its own process. Antigravity posts to `daily-cloudcode-pa.googleapis.com` `retrieveUserQuotaSummary` | Crew is optional metadata. All automatic and manual checks stay in-process, including after keychain lock or HTTP 401/403. No credential refresh, inference, provider process, or MCP launch. Failed reads keep their original age |
 | OpenRouter | Read existing Crew/environment credentials in process; key spend, credits, limits, catalog, minute spend differences, optional model history | Real key/credit/catalog GETs succeeded; this key received HTTP 403 for management analytics. No inference, key writes or shell subprocesses |
 | Other providers | All registered account summaries remain visible; Crew’s supported collectors publish their actual capability/status | Unsupported, pending, unavailable and sign-in-required states remain distinct |
 | Music | Both supplied MP3s compiled into the executable; enable, track and volume saved; looping Grove defaults to 20% | Full decode/loop tests plus silent real-device start/switch/stop test |
@@ -163,12 +163,11 @@ for diagnosis, without opening a private store or touching Crew configuration.
 incremental transcripts own burn/analysis. Existing Crew publications remain an
 optional source, retaining their actual observation age if a direct read fails.
 Native config and registered Crew account paths are read without migrating auth or
-modifying Crew routing. The fast path does not start MCP servers or a browser
-and does not refresh tokens. `trogdor local-status` and `--capture` never start
-a provider process. A live desktop poll or Refresh may start one ephemeral
-zero-inference CLI probe only for a typed keychain-locked or HTTP 401/403
-failure, inside a private `0700` working directory, at most two at a time, with
-a 15-minute backoff. Explicit login and managed work still use the provider CLI.
+modifying Crew routing. All automatic and manual quota checks run in-process,
+without starting provider tools, MCP servers, or a browser, and without
+refreshing tokens. Keychain lock and HTTP 401/403 remain unavailable reads;
+retained observations keep their original age. Explicit login and managed
+work still use the provider CLI.
 
 Claude uses its account-scoped OAuth usage endpoint; Codex uses account-scoped Wham
 usage plus a read-only reset-credits companion that is never redeemed. Antigravity

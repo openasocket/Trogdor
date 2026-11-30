@@ -1,9 +1,6 @@
-//! Trogdor-owned quota readers. Background and manual checks run fast in-process HTTPS first
-//! (`PROBES(4)`), and when `allow_cli_fallback` is enabled, typed Keychain-locked or HTTP 401/403
-//! failures run a bounded Phase-2 isolated zero-inference CLI fallback (`CLI_PROBES(2)`) with a
-//! 15-minute non-forced retry backoff.
+//! Trogdor-owned quota readers. All automatic and manual quota checks use in-process
+//! HTTPS, bounded to four concurrent requests. Authentication failures never launch a CLI.
 mod http;
-mod isolated;
 mod other;
 pub use http::CredentialMetadata;
 
@@ -30,10 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-static CLI_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 const MAX_BYTES: usize = 256 * 1024;
 pub const SOURCE: &str = "Trogdor · direct quota API";
 pub const SOURCE_ANTIGRAVITY: &str = "Trogdor · Antigravity quota API";
+// Historical provenance only; CLI observations are rejected when restoring the cache.
 pub const SOURCE_CLI: &str = "Trogdor · isolated CLI quota probe";
 
 pub fn is_trogdor_source(source: &str) -> bool {
@@ -44,10 +41,6 @@ pub fn is_trogdor_source(source: &str) -> bool {
 /// overage readiness without aggressive background polling. Standby readings still cannot
 /// authorize automatic routing without a fresh check.
 pub const INACTIVE_QUOTA_SECS: u64 = crate::model::DEFAULT_STANDBY_QUOTA_SECS;
-
-/// Minimum cooldown between automatic (non-forced) CLI fallback retries for an account whose
-/// prior CLI fallback failed, preventing 45s retry storms on Keychain-locked profiles.
-pub const CLI_RETRY_BACKOFF_SECS: u64 = 900;
 
 /// Single banked quota-reset credit (e.g., Codex `/backend-api/wham/rate-limit-reset-credits`).
 /// Strictly read-only observational metadata; Trogdor never redeems reset credits automatically.
@@ -131,6 +124,7 @@ pub struct PersistedQuota {
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
+    // Legacy cache field, read for validation only; no longer controls retries.
     pub cli_attempted_at_ms: i64,
     #[serde(default)]
     pub reset_credits: Option<ResetCredits>,
@@ -485,86 +479,9 @@ async fn probe_http_checked(
     })
 }
 
-async fn probe_cli_checked(
-    provider: Provider,
-    config: &Path,
-    expected_root: Option<&Path>,
-    native: bool,
-) -> Result<(Probe, &'static str)> {
-    // Strict lock order: CLI_PROBES -> PROBES so waiting CLI fallbacks never hold PROBES idle.
-    let _cli_permit = CLI_PROBES.acquire().await?;
-    let _permit = PROBES.acquire().await?;
-    let concrete = config.canonicalize()?;
-    if let Some(expected) = expected_root {
-        ensure!(
-            concrete == expected,
-            "Account alias changed before quota read."
-        );
-    }
-    let cli_res = isolated::probe(provider, &concrete, native).await;
-    ensure!(
-        config.canonicalize()? == concrete,
-        "Account alias changed during quota read."
-    );
-    cli_res.map(|p| (p, SOURCE_CLI))
-}
-
-async fn probe_with_fallback_checked(
-    provider: Provider,
-    config: &Path,
-    expected_root: Option<&Path>,
-    native: bool,
-    allow_cli_fallback: bool,
-) -> Result<(Probe, &'static str)> {
-    let concrete = {
-        let _permit = PROBES.acquire().await?;
-        let concrete = config.canonicalize()?;
-        if let Some(expected) = expected_root {
-            ensure!(
-                concrete == expected,
-                "Account alias changed before quota read."
-            );
-        }
-        match http::probe(provider, &concrete, native).await {
-            Ok(result) => {
-                ensure!(
-                    config.canonicalize()? == concrete,
-                    "Account alias changed during quota read."
-                );
-                return Ok((result, SOURCE));
-            }
-            Err(http_err) if allow_cli_fallback && http::is_fallback_eligible(&http_err) => {
-                // Drop PROBES before acquiring CLI_PROBES -> PROBES to preserve strict lock order.
-                concrete
-            }
-            Err(http_err) => {
-                ensure!(
-                    config.canonicalize()? == concrete,
-                    "Account alias changed during quota read."
-                );
-                return Err(http_err);
-            }
-        }
-    };
-    probe_cli_checked(provider, config, Some(&concrete), native).await
-}
-
-/// Read only the selected concrete account. Background monitoring (`allow_cli_fallback = false`)
-/// uses strictly in-process HTTPS. When `allow_cli_fallback = true`, in-process HTTPS runs first
-/// and only typed Keychain-locked or HTTP 401/403 failures fall back to an ephemeral,
-/// zero-inference isolated CLI probe bounded by `CLI_PROBES`.
-pub async fn probe_with_fallback(
-    provider: Provider,
-    config: &Path,
-    native: bool,
-    allow_cli_fallback: bool,
-) -> Result<(Probe, &'static str)> {
-    probe_with_fallback_checked(provider, config, None, native, allow_cli_fallback).await
-}
-
 /// Read only the selected concrete account in-process. No subprocess or login/refresh-token mutation.
 pub async fn probe(provider: Provider, config: &Path, native: bool) -> Result<Probe> {
-    probe_with_fallback(provider, config, native, false)
+    probe_http_checked(provider, config, None, native)
         .await
         .map(|(p, _)| p)
 }
@@ -577,30 +494,17 @@ struct Cached {
     confirmed: bool,
     error: Option<String>,
     source: &'static str,
-    cli_attempted_at_ms: i64,
     reset_credits: Option<ResetCredits>,
     extra_usage: Option<ExtraUsage>,
 }
 impl Cached {
-    #[cfg(test)]
     fn update(
         root: PathBuf,
         prior: Option<Self>,
         result: Result<(Probe, &'static str)>,
         now: i64,
     ) -> Self {
-        Self::update_with_cli(root, prior, result, now, false)
-    }
-
-    fn update_with_cli(
-        root: PathBuf,
-        prior: Option<Self>,
-        result: Result<(Probe, &'static str)>,
-        now: i64,
-        cli_attempted: bool,
-    ) -> Self {
         let prior = prior.filter(|old| old.root == root);
-        let prior_cli_at = prior.as_ref().map_or(0, |old| old.cli_attempted_at_ms);
         let error = result.as_ref().err().map(sanitize_error);
         let (limits, plan, confirmed, source, reset_credits, extra_usage) = match result {
             Ok((probe, src)) => (
@@ -642,11 +546,6 @@ impl Cached {
         };
         let max_observed = limits.iter().map(|l| l.observed_at).max().unwrap_or(0);
         let checked_at_ms = now.max(max_observed);
-        let cli_attempted_at_ms = if cli_attempted {
-            checked_at_ms
-        } else {
-            prior_cli_at.clamp(0, checked_at_ms)
-        };
         Self {
             root,
             checked: Some(Instant::now()),
@@ -656,7 +555,6 @@ impl Cached {
             confirmed,
             error,
             source,
-            cli_attempted_at_ms,
             reset_credits,
             extra_usage,
         }
@@ -693,7 +591,6 @@ impl Cached {
             return None;
         }
         let source = match p.source.as_deref() {
-            Some(s) if s == SOURCE_CLI => SOURCE_CLI,
             Some(s) if s == SOURCE_ANTIGRAVITY => SOURCE_ANTIGRAVITY,
             Some(s) if s == SOURCE => SOURCE,
             None => SOURCE,
@@ -724,7 +621,6 @@ impl Cached {
             confirmed: p.confirmed,
             error: p.error,
             source,
-            cli_attempted_at_ms: p.cli_attempted_at_ms,
             reset_credits: p.reset_credits,
             extra_usage: p.extra_usage,
         })
@@ -739,7 +635,7 @@ impl Cached {
             confirmed: self.confirmed,
             error: self.error.clone(),
             source: Some(self.source.into()),
-            cli_attempted_at_ms: self.cli_attempted_at_ms,
+            cli_attempted_at_ms: 0,
             reset_credits: self.reset_credits.clone(),
             extra_usage: self.extra_usage.clone(),
         }
@@ -756,15 +652,6 @@ impl Cached {
                 && self.checked_at_ms <= now
                 && now.saturating_sub(self.checked_at_ms) < interval_ms
         }
-    }
-
-    fn within_cli_backoff(&self, now: i64) -> bool {
-        let backoff_ms = i64::try_from(CLI_RETRY_BACKOFF_SECS)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000);
-        self.cli_attempted_at_ms > 0
-            && self.cli_attempted_at_ms <= now
-            && now.saturating_sub(self.cli_attempted_at_ms) < backoff_ms
     }
 }
 fn is_strict_descendant(path: &Path, container: &Path) -> bool {
@@ -816,7 +703,6 @@ pub enum RefreshFilter<'a> {
 pub struct RefreshOptions<'a> {
     pub store_root: Option<&'a Path>,
     pub force: bool,
-    pub allow_cli_fallback: bool,
     pub only_key: Option<&'a str>,
     pub filter: RefreshFilter<'a>,
     pub standby_quota_secs: u64,
@@ -828,7 +714,6 @@ impl Default for RefreshOptions<'_> {
         Self {
             store_root: None,
             force: false,
-            allow_cli_fallback: false,
             only_key: None,
             filter: RefreshFilter::All,
             standby_quota_secs: INACTIVE_QUOTA_SECS,
@@ -967,11 +852,6 @@ impl Collector {
                 if opts.force || cached.root != root {
                     return false;
                 }
-                // After a failed CLI fallback, skip re-probing and idle SQLite writes for the
-                // full 15-minute backoff window while preserving the CLI failure message.
-                if !cached.confirmed && cached.within_cli_backoff(now) {
-                    return true;
-                }
                 // Trigger an immediate recheck once when a confirmed reset boundary passes,
                 // but if we already checked at/after that reset_at, throttle via base_interval.
                 let unchecked_elapsed_reset = cached.confirmed
@@ -1009,79 +889,18 @@ impl Collector {
                         res
                     }
                 };
-                (ckey, root, requested, native, harness, result)
+                (ckey, root, result)
             });
         }
 
-        // Phase 1: Drain ALL fast HTTPS probes first so CLI subprocesses never starve HTTPS.
         let mut dirty = false;
-        let mut cli_queue: Vec<(String, PathBuf, PathBuf, bool, Provider)> = Vec::new();
         while let Some(joined) = http_jobs.join_next().await {
-            let Ok((ckey, root, requested, native, harness, result)) = joined else {
-                continue;
-            };
-            match result {
-                Ok(ok) => {
-                    let prior = self.cache.remove(&ckey);
-                    self.cache.insert(
-                        ckey,
-                        Cached::update_with_cli(root, prior, Ok(ok), now, false),
-                    );
-                    dirty = true;
-                }
-                Err(http_err) => {
-                    let provider_opt = harness.parse::<Provider>().ok();
-                    let in_cli_backoff = !opts.force
-                        && self
-                            .cache
-                            .get(&ckey)
-                            .is_some_and(|c| c.root == root && c.within_cli_backoff(now));
-                    let eligible = opts.allow_cli_fallback
-                        && !in_cli_backoff
-                        && http::is_fallback_eligible(&http_err)
-                        && provider_opt.is_some_and(|p| profiles::executable(p).is_ok());
-                    let preserve_cli_confirmed = in_cli_backoff
-                        && http::is_fallback_eligible(&http_err)
-                        && self.cache.get(&ckey).is_some_and(|c| {
-                            c.root == root && c.confirmed && c.source == SOURCE_CLI
-                        });
-                    if let (true, Some(provider)) = (eligible, provider_opt) {
-                        cli_queue.push((ckey, root, requested, native, provider));
-                    } else if preserve_cli_confirmed {
-                        if let Some(c) = self.cache.get_mut(&ckey) {
-                            c.checked = Some(Instant::now());
-                        }
-                    } else {
-                        let prior = self.cache.remove(&ckey);
-                        self.cache.insert(
-                            ckey,
-                            Cached::update_with_cli(root, prior, Err(http_err), now, false),
-                        );
-                        dirty = true;
-                    }
-                }
-            }
-        }
-
-        // Phase 2: Spawn bounded isolated CLI fallbacks only after Phase 1 HTTPS completes
-        // (`CLI_PROBES(2) -> PROBES(4)`).
-        let mut cli_jobs = tokio::task::JoinSet::new();
-        for (ckey, root, requested, native, provider) in cli_queue {
-            cli_jobs.spawn(async move {
-                let res = probe_cli_checked(provider, &requested, Some(&root), native).await;
-                (ckey, root, res)
-            });
-        }
-        while let Some(joined) = cli_jobs.join_next().await {
             let Ok((ckey, root, result)) = joined else {
                 continue;
             };
-            let cli_now = crate::now_ms();
             let prior = self.cache.remove(&ckey);
-            self.cache.insert(
-                ckey,
-                Cached::update_with_cli(root, prior, result, cli_now, true),
-            );
+            self.cache
+                .insert(ckey, Cached::update(root, prior, result, now));
             dirty = true;
         }
 
@@ -1199,12 +1018,67 @@ mod tests {
             ("codex:unchanged".into(), make(SOURCE)),
         ]));
         let saved = collector.export_persisted();
-        assert_eq!(saved.len(), 3);
-        for key in ["antigravity:current", "antigravity:cli", "codex:unchanged"] {
+        assert_eq!(saved.len(), 2);
+        assert!(!saved.contains_key("antigravity:cli"));
+        for key in ["antigravity:current", "codex:unchanged"] {
             assert_eq!(saved[key].checked_at_ms, at);
             assert_eq!(saved[key].limits[0].observed_at, at);
         }
         assert!(is_trogdor_source(SOURCE_ANTIGRAVITY));
+    }
+
+    #[test]
+    fn authentication_failures_keep_original_age_and_never_confirm_capacity() {
+        let at = crate::now_ms() - 30_000;
+        let root = PathBuf::from("/profiles/codex");
+        for error in [
+            http::CredentialAccessError::KeychainLocked("Keychain is locked.".into()),
+            http::CredentialAccessError::TokenUnauthorized { status: 401 },
+            http::CredentialAccessError::TokenUnauthorized { status: 403 },
+        ] {
+            let message = error.to_string();
+            let probe = parse_antigravity("Gemini Models\tWeekly Limit Remaining\t0%").unwrap();
+            let old = Cached::update(root.clone(), None, Ok((probe, SOURCE)), at);
+            let failed = Cached::update(
+                root.clone(),
+                Some(old),
+                Err(anyhow::Error::new(error)),
+                at + 30_000,
+            );
+            assert!(!failed.confirmed);
+            assert_eq!(failed.error.as_deref(), Some(message.as_str()));
+            assert_eq!(failed.limits[0].observed_at, at);
+            assert_eq!(failed.limits[0].used_pct, 100.);
+            assert!(failed.limits[0].unconfirmed);
+            assert!(!failed.limits[0].fresh(at + 30_000));
+            let restored = Cached::from_persisted(failed.to_persisted()).unwrap();
+            assert!(!restored.confirmed);
+            assert_eq!(restored.limits[0].observed_at, at);
+        }
+    }
+
+    #[test]
+    fn legacy_cli_cache_is_discarded_without_suppressing_direct_checks() {
+        let at = crate::now_ms();
+        let probe = parse_antigravity("Gemini Models\tWeekly Limit Remaining\t100%").unwrap();
+        let mut legacy = Cached::update(
+            PathBuf::from("/profiles/codex"),
+            None,
+            Ok((probe, SOURCE_CLI)),
+            at,
+        )
+        .to_persisted();
+        legacy.cli_attempted_at_ms = at;
+        let mut collector = Collector::default();
+        collector.load_persisted(BTreeMap::from([("codex:fixture".into(), legacy.clone())]));
+        assert!(collector.cache.is_empty());
+        // Direct observations survive migration, but the old CLI retry timestamp has no effect.
+        legacy.source = Some(SOURCE.into());
+        collector.load_persisted(BTreeMap::from([("codex:fixture".into(), legacy)]));
+        let restored = &collector.cache["codex:fixture"];
+        assert!(!restored.within_interval(45, at + 46_000));
+        assert_eq!(restored.to_persisted().cli_attempted_at_ms, 0);
+        assert_eq!(restored.limits[0].observed_at, at);
     }
 
     #[tokio::test]
@@ -1402,7 +1276,6 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: SOURCE,
-                cli_attempted_at_ms: 0,
                 reset_credits: None,
                 extra_usage: None,
             },
@@ -1669,7 +1542,6 @@ mod tests {
             confirmed: true,
             error: None,
             source,
-            cli_attempted_at_ms: 0,
             reset_credits: None,
             extra_usage: None,
         };
@@ -1740,11 +1612,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_with_fallback_disabled_stays_strictly_in_process() {
+    async fn quota_probe_stays_strictly_in_process() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join(".gemini/antigravity-cli");
         std::fs::create_dir_all(&root).unwrap();
-        let err = probe_with_fallback(Provider::Antigravity, &root, false, false)
+        let err = probe(Provider::Antigravity, &root, false)
             .await
             .unwrap_err()
             .to_string();
@@ -1809,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn standby_interval_and_fallback_eligibility_are_strictly_bounded() {
+    fn standby_interval_is_strictly_bounded() {
         let now = crate::now_ms();
         let settings = crate::refresh::Settings::default();
         let mut standby_acc = crate::crew::Account {
@@ -1839,20 +1711,6 @@ mod tests {
             interval_secs_with_standby(&standby_acc, &settings, 3_600, now),
             settings.get("claude").quota_secs
         );
-
-        // Typed FallbackEligible accepts only KeychainLocked and TokenUnauthorized(401/403).
-        assert!(http::is_fallback_eligible(&anyhow::Error::new(
-            http::FallbackEligible::KeychainLocked("locked".into())
-        )));
-        assert!(http::is_fallback_eligible(&anyhow::Error::new(
-            http::FallbackEligible::TokenUnauthorized { status: 401 }
-        )));
-        assert!(!http::is_fallback_eligible(&anyhow::anyhow!(
-            "Provider quota unavailable (HTTP 429)."
-        )));
-        assert!(!http::is_fallback_eligible(&anyhow::anyhow!(
-            "Provider quota unavailable (HTTP 500)."
-        )));
     }
 
     #[tokio::test]
@@ -1886,7 +1744,6 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: SOURCE,
-                cli_attempted_at_ms: 0,
                 reset_credits: None,
                 extra_usage: None,
             },
@@ -1910,7 +1767,6 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: SOURCE,
-                cli_attempted_at_ms: 0,
                 reset_credits: None,
                 extra_usage: None,
             },
@@ -1969,13 +1825,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lagging_elapsed_reset_and_cli_backoff_prevent_idle_storms_and_handle_clock_skew() {
+    async fn lagging_elapsed_reset_and_failed_reads_respect_poll_cadence() {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().canonicalize().unwrap();
         let lag_root = home.join(".codex-lag");
-        let cli_root = home.join(".claude-locked");
+        let locked_root = home.join(".claude-locked");
         std::fs::create_dir(&lag_root).unwrap();
-        std::fs::create_dir(&cli_root).unwrap();
+        std::fs::create_dir(&locked_root).unwrap();
         let now = crate::now_ms();
 
         let mut collector = Collector::default();
@@ -1998,24 +1854,22 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: SOURCE,
-                cli_attempted_at_ms: 0,
                 reset_credits: None,
                 extra_usage: None,
             },
         );
-        // Failed CLI fallback within 900s CLI_RETRY_BACKOFF_SECS window, even though checked >45s ago.
+        // A failed direct read remains throttled by the normal polling cadence.
         collector.cache.insert(
             "claude:locked".into(),
             Cached {
-                root: cli_root.clone(),
-                checked: Some(Instant::now() - Duration::from_secs(120)),
-                checked_at_ms: now - 120_000,
+                root: locked_root.clone(),
+                checked: Some(Instant::now() - Duration::from_secs(10)),
+                checked_at_ms: now - 10_000,
                 limits: vec![],
                 plan: None,
                 confirmed: false,
-                error: Some("Isolated CLI probe timed out.".into()),
-                source: SOURCE_CLI,
-                cli_attempted_at_ms: now - 120_000,
+                error: Some("Direct quota unavailable.".into()),
+                source: SOURCE,
                 reset_credits: None,
                 extra_usage: None,
             },
@@ -2036,7 +1890,7 @@ mod tests {
                     id: "locked".into(),
                     harness: "claude".into(),
                     active: false,
-                    root: cli_root.clone(),
+                    root: locked_root.clone(),
                     ..Default::default()
                 },
             ],
@@ -2044,41 +1898,29 @@ mod tests {
         };
         let settings = crate::refresh::Settings::default(); // base_interval = 45s
         let dirty = collector
-            .refresh_with_options(
-                &mut snap,
-                &home,
-                &settings,
-                RefreshOptions {
-                    allow_cli_fallback: true,
-                    ..Default::default()
-                },
-            )
+            .refresh_with_options(&mut snap, &home, &settings, RefreshOptions::default())
             .await;
-        // Neither lagging reset (checked at `now`) nor CLI-backed-off account may trigger probes/writes.
+        // Neither recently checked account may trigger repeated probes or writes.
         assert!(!dirty);
         assert_eq!(
             collector.cache["claude:locked"].error.as_deref(),
-            Some("Isolated CLI probe timed out.")
+            Some("Direct quota unavailable.")
         );
 
-        // Backward wall-clock jump (NTP step back) must still produce a valid PersistedQuota.
-        let first = Cached::update_with_cli(
-            cli_root.clone(),
+        // A backward wall-clock jump must still leave a valid failed observation.
+        let first = Cached::update(
+            locked_root.clone(),
             None,
-            Err(anyhow::anyhow!("cli failed")),
+            Err(anyhow::anyhow!("read failed")),
             20_000,
-            true,
         );
-        let second = Cached::update_with_cli(
-            cli_root,
+        let second = Cached::update(
+            locked_root,
             Some(first),
-            Err(anyhow::anyhow!("http failed")),
+            Err(anyhow::anyhow!("read failed")),
             18_000,
-            false,
         );
-        let persisted = second.to_persisted();
-        assert!(persisted.cli_attempted_at_ms <= persisted.checked_at_ms);
-        assert!(Cached::from_persisted(persisted).is_some());
+        assert!(Cached::from_persisted(second.to_persisted()).is_some());
     }
 
     #[tokio::test]
@@ -2109,7 +1951,6 @@ mod tests {
                 confirmed: true,
                 error: None,
                 source: SOURCE,
-                cli_attempted_at_ms: 0,
                 reset_credits: None,
                 extra_usage: None,
             },

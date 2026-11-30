@@ -558,16 +558,7 @@ fn quota_cards<'a>(
 }
 impl App {
     pub(super) fn load_quotas(&mut self, force: bool) -> Task<Message> {
-        // Live desktop polls & global Refresh allow bounded 2-phase isolated CLI fallback
-        // strictly for typed Keychain-locked / HTTP 401/403 accounts (never during captures).
-        let allow_cli = self.args.capture.is_none();
-        self.load_quotas_for(
-            true,
-            force,
-            allow_cli,
-            None,
-            trogdor::quota::RefreshFilter::All,
-        )
+        self.load_quotas_for(true, force, None, trogdor::quota::RefreshFilter::All)
     }
     pub(super) fn load_standby_quotas(&mut self) -> Task<Message> {
         if self.quota_polling
@@ -588,7 +579,6 @@ impl App {
         } else {
             return Task::none();
         };
-        let allow_cli = self.args.capture.is_none();
         let store_root = self.store.root.clone();
         self.quota_polling = true;
         let settings = self.refresh.clone();
@@ -611,7 +601,6 @@ impl App {
                                 trogdor::quota::RefreshOptions {
                                     store_root: None,
                                     force: true,
-                                    allow_cli_fallback: allow_cli,
                                     only_key: None,
                                     filter: trogdor::quota::RefreshFilter::StandbyOrUnconfirmed,
                                     standby_quota_secs,
@@ -629,7 +618,6 @@ impl App {
                                 trogdor::quota::RefreshOptions {
                                     store_root: Some(store_root.as_path()),
                                     force: true,
-                                    allow_cli_fallback: allow_cli,
                                     only_key: None,
                                     filter: trogdor::quota::RefreshFilter::StandbyOrUnconfirmed,
                                     standby_quota_secs,
@@ -650,13 +638,10 @@ impl App {
         )
     }
     pub(super) fn load_account_quota(&mut self, crew_owner: bool, key: String) -> Task<Message> {
-        // Explicit single-account "Check quota now" allows ephemeral isolated CLI fallback
-        // outside capture runs.
-        let allow_cli = self.args.capture.is_none();
+        // Manual checks use the same in-process transport as background polling.
         self.load_quotas_for(
             crew_owner,
             true,
-            allow_cli,
             Some(key),
             trogdor::quota::RefreshFilter::All,
         )
@@ -665,7 +650,6 @@ impl App {
         &mut self,
         crew_owner: bool,
         force: bool,
-        allow_cli_fallback: bool,
         only_key: Option<String>,
         filter: trogdor::quota::RefreshFilter<'static>,
     ) -> Task<Message> {
@@ -675,7 +659,6 @@ impl App {
         {
             return Task::none();
         }
-        let allow_cli_fallback = allow_cli_fallback && self.args.capture.is_none();
         let Some(mut snapshot) = (if crew_owner {
             self.crew_inventory.clone()
         } else {
@@ -710,7 +693,6 @@ impl App {
                             trogdor::quota::RefreshOptions {
                                 store_root: store_root.as_deref(),
                                 force,
-                                allow_cli_fallback,
                                 only_key: only_key.as_deref(),
                                 filter,
                                 standby_quota_secs,

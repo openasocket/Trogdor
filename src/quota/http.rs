@@ -4,15 +4,13 @@ use super::*;
 use base64::Engine;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Typed failure classes that are eligible for an isolated, zero-inference CLI fallback.
-/// Never wrap rate limits (429), 5xx, timeouts, network errors, symlink rejections, or
-/// missing credential files in this type.
+/// Authentication failures are reported to the user; they never authorize a subprocess.
 #[derive(Debug)]
-pub(super) enum FallbackEligible {
+pub(super) enum CredentialAccessError {
     KeychainLocked(String),
     TokenUnauthorized { status: u16 },
 }
-impl std::fmt::Display for FallbackEligible {
+impl std::fmt::Display for CredentialAccessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::KeychainLocked(msg) => f.write_str(msg),
@@ -23,11 +21,7 @@ impl std::fmt::Display for FallbackEligible {
         }
     }
 }
-impl std::error::Error for FallbackEligible {}
-
-pub(super) fn is_fallback_eligible(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<FallbackEligible>().is_some()
-}
+impl std::error::Error for CredentialAccessError {}
 
 pub(super) struct SecretJson(Value);
 impl Drop for SecretJson {
@@ -67,7 +61,7 @@ fn saved(service: &str, account: &str) -> Result<Option<SecretJson>> {
     crate::credentials::keychain(service, account)
         .map_err(|err| match err {
             crate::credentials::KeychainError::Locked(msg) => {
-                anyhow::Error::new(FallbackEligible::KeychainLocked(msg))
+                anyhow::Error::new(CredentialAccessError::KeychainLocked(msg))
             }
             crate::credentials::KeychainError::Invalid(msg) => anyhow::Error::msg(msg),
         })?
@@ -114,9 +108,9 @@ pub(super) async fn response(request: reqwest::RequestBuilder) -> Result<Value> 
     if !r.status().is_success() {
         let status = r.status().as_u16();
         if matches!(status, 401 | 403) {
-            return Err(anyhow::Error::new(FallbackEligible::TokenUnauthorized {
-                status,
-            }));
+            return Err(anyhow::Error::new(
+                CredentialAccessError::TokenUnauthorized { status },
+            ));
         }
         anyhow::bail!(
             "Provider quota unavailable (HTTP {status}). Open the native provider to refresh sign-in if needed."
@@ -817,13 +811,23 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn quota_transport_rejects_redirects_and_oversized_or_hostile_responses() {
+    async fn quota_transport_reports_auth_failures_and_rejects_unsafe_responses() {
         use std::io::{Read, Write};
         for (status, body, expected) in [
             (
                 "302 Found\r\nLocation: http://127.0.0.1:1/credential-sink",
                 "ignored".to_string(),
                 "HTTP 302",
+            ),
+            (
+                "401 Unauthorized",
+                "a-sensitive-response-value".into(),
+                "HTTP 401",
+            ),
+            (
+                "403 Forbidden",
+                "a-sensitive-response-value".into(),
+                "HTTP 403",
             ),
             ("200 OK", "x".repeat(MAX_BYTES + 1), "exceeded"),
             (
