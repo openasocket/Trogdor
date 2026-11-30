@@ -71,6 +71,90 @@ def platform_archive_names(version: str, os_name: str, suffixes: tuple[str, ...]
     return names
 
 
+def workflow_publish_names(version: str) -> tuple[str, ...]:
+    """Artifacts ``.github/workflows/release.yml`` may upload, in SHA256SUMS order.
+
+    The ``.tar.gz`` names are ``platform_asset_name`` in ``src/updater.rs``.
+    The Windows ``.zip`` is the download archive from ``bundle-windows.py``.
+    macOS disk images use the ``Trogdor-<version>-macos-<arch>.dmg`` stem.
+    The two ``macos-x86_64`` names are optional. ``write_publish_checksums``
+    includes them only when both are present.
+    """
+    names = (
+        f"trogdor-{version}-macos-arm64.tar.gz",
+        f"Trogdor-{version}-macos-arm64.dmg",
+        f"trogdor-{version}-macos-x86_64.tar.gz",
+        f"Trogdor-{version}-macos-x86_64.dmg",
+        f"trogdor-{version}-linux-x86_64.tar.gz",
+        f"trogdor-{version}-windows-x86_64.zip",
+        f"trogdor-{version}-windows-x86_64.tar.gz",
+    )
+    for name in names:
+        require_asset_name(name, "Release artifact")
+    return names
+
+
+def _intel_macos_names(version: str) -> tuple[str, str]:
+    return (
+        f"trogdor-{version}-macos-x86_64.tar.gz",
+        f"Trogdor-{version}-macos-x86_64.dmg",
+    )
+
+
+def write_publish_checksums(dist: pathlib.Path, repo_root: pathlib.Path) -> pathlib.Path:
+    """Write unified ``SHA256SUMS`` for the release workflow and re-read it.
+
+    ``dist`` must contain every required publish artifact. The Intel macOS
+    ``.tar.gz`` and ``.dmg`` are included together when both exist. A previous
+    ``SHA256SUMS`` in ``dist`` is replaced.
+    """
+    if dist.is_symlink() or not dist.is_dir():
+        raise RuntimeError(f"Artifact directory must be a real directory: {dist}")
+    version = cargo_version(repo_root)
+    expected = workflow_publish_names(version)
+    intel = _intel_macos_names(version)
+    required = tuple(name for name in expected if name not in intel)
+    found: list[str] = []
+    for path in dist.iterdir():
+        if path.name == SUMS_NAME:
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"Release artifact must be a regular file: {path}")
+        found.append(path.name)
+    present_intel = [name for name in intel if name in found]
+    if present_intel and len(present_intel) != len(intel):
+        raise RuntimeError(
+            "Intel macOS artifacts must be uploaded together. "
+            f"Found: {', '.join(present_intel)}. Expected both: {', '.join(intel)}."
+        )
+    selected = tuple(name for name in expected if name not in intel or name in present_intel)
+    missing = [name for name in required if name not in found]
+    extra = sorted(name for name in found if name not in expected)
+    if missing or extra:
+        raise RuntimeError(
+            "Release artifact set does not match workflow_publish_names. "
+            f"Missing: {', '.join(missing) or '(none)'}. "
+            f"Unexpected: {', '.join(extra) or '(none)'}."
+        )
+    dest = dist / SUMS_NAME
+    write_checksums([dist / name for name in selected], dest)
+    text = dest.read_text(encoding="ascii")
+    lines = text.splitlines()
+    if len(lines) != len(selected) or text.count("\n") != len(selected):
+        raise RuntimeError("SHA256SUMS line count does not match the publish set.")
+    for line, name in zip(lines, selected):
+        if len(line) < 67 or line[64:66] != "  " or line[66:] != name:
+            raise RuntimeError(
+                "Checksum line is not 64 hex digits, two spaces, and the asset basename."
+            )
+        hexpart = line[:64]
+        if any(char not in "0123456789abcdef" for char in hexpart):
+            raise RuntimeError("Checksum digest is not lowercase hex.")
+        if sha256_file(dist / name) != hexpart:
+            raise RuntimeError(f"Checksum did not match for {name}.")
+    return dest
+
+
 def require_archive_basename(name: str, allowed: tuple[str, ...]) -> None:
     if name not in allowed:
         raise RuntimeError(

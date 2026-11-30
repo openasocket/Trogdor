@@ -1,0 +1,394 @@
+# Tag pushes (v*) and manual runs. A tag must match Cargo.toml (v0.1.0 for
+# version 0.1.0). workflow_dispatch input dry_run builds and checks artifacts
+# with an ad-hoc macOS signature and does not open a GitHub Release.
+#
+# A real release signs the macOS app with APPLE_DEVELOPER_ID and notarizes it.
+# GitHub-hosted runners also need the Developer ID certificate:
+#   APPLE_CERTIFICATE_P12          base64-encoded .p12
+#   APPLE_CERTIFICATE_PASSWORD
+# Notarization is one of:
+#   APPLE_NOTARY_KEY               App Store Connect API .p8 contents
+#   APPLE_NOTARY_KEY_ID
+#   APPLE_NOTARY_ISSUER
+# or:
+#   APPLE_NOTARY_APPLE_ID
+#   APPLE_NOTARY_PASSWORD          app-specific password (notarytool @env:)
+#   APPLE_NOTARY_TEAM_ID
+# Missing credentials fail a real release. dry_run falls back to --sign -.
+#
+# Published names are release_common.workflow_publish_names. Windows ships the
+# .zip download and the .tar.gz that src/updater.rs platform_asset_name selects.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build artifacts and verify SHA256SUMS without opening a GitHub Release. macOS is signed ad-hoc.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: ${{ matrix.kind }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native Apple Silicon, plus an Intel cross build in the package step.
+          - os: macos-15
+            kind: macos
+            target: aarch64-apple-darwin
+            intel_target: x86_64-apple-darwin
+            asset_arch: ""
+          - os: ubuntu-latest
+            kind: linux
+            target: x86_64-unknown-linux-gnu
+            intel_target: ""
+            asset_arch: x86_64
+          - os: windows-latest
+            kind: windows
+            target: x86_64-pc-windows-msvc
+            intel_target: ""
+            asset_arch: x86_64
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+      CARGO_TARGET: ${{ matrix.target }}
+      INTEL_TARGET: ${{ matrix.intel_target }}
+      ASSET_ARCH: ${{ matrix.asset_arch }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Linux window libraries
+        if: matrix.kind == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libvulkan-dev libasound2-dev
+
+      - name: Read Cargo version
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          if [ -z "$version" ]; then
+            echo "::error::Cargo.toml has no package version"
+            exit 1
+          fi
+          echo "TROGDOR_VERSION=$version" >> "$GITHUB_ENV"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version v$version"
+            exit 1
+          fi
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets --features desktop -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked --all-targets --features desktop
+
+      - name: Select Python
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "PY=python3" >> "$GITHUB_ENV"
+          elif command -v python >/dev/null 2>&1; then
+            echo "PY=python" >> "$GITHUB_ENV"
+          else
+            echo "::error::Python 3 is required to run scripts/bundle-*.py"
+            exit 1
+          fi
+
+      - name: Release build
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --features desktop --bins
+
+      - name: Package macOS
+        if: matrix.kind == 'macos'
+        env:
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          p12_path=""
+          key_path=""
+          saved_umask=$(umask)
+          cleanup() {
+            # Leave the .p8 in place. The Intel step reads that path.
+            [ -n "$p12_path" ] && rm -f "$p12_path"
+          }
+          trap cleanup EXIT
+
+          sign_args=(--sign -)
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "SIGN_MODE=adhoc" >> "$GITHUB_ENV"
+            echo "Dry run: ad-hoc signature, notarization skipped."
+          else
+            has_api=0
+            if [ -n "${APPLE_NOTARY_KEY:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER:-}" ]; then
+              has_api=1
+            fi
+            has_apple=0
+            if [ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && [ -n "${APPLE_NOTARY_PASSWORD:-}" ] && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ]; then
+              has_apple=1
+            fi
+            missing_api=()
+            [ -n "${APPLE_NOTARY_KEY:-}" ] || missing_api+=(APPLE_NOTARY_KEY)
+            [ -n "${APPLE_NOTARY_KEY_ID:-}" ] || missing_api+=(APPLE_NOTARY_KEY_ID)
+            [ -n "${APPLE_NOTARY_ISSUER:-}" ] || missing_api+=(APPLE_NOTARY_ISSUER)
+            if [ "$has_api" -eq 0 ] && [ "${#missing_api[@]}" -gt 0 ] && [ "${#missing_api[@]}" -lt 3 ]; then
+              echo "::error::Incomplete App Store Connect API credentials. Missing: ${missing_api[*]}"
+              exit 1
+            fi
+            missing_apple=()
+            [ -n "${APPLE_NOTARY_APPLE_ID:-}" ] || missing_apple+=(APPLE_NOTARY_APPLE_ID)
+            [ -n "${APPLE_NOTARY_PASSWORD:-}" ] || missing_apple+=(APPLE_NOTARY_PASSWORD)
+            [ -n "${APPLE_NOTARY_TEAM_ID:-}" ] || missing_apple+=(APPLE_NOTARY_TEAM_ID)
+            if [ "$has_apple" -eq 0 ] && [ "${#missing_apple[@]}" -gt 0 ] && [ "${#missing_apple[@]}" -lt 3 ]; then
+              echo "::error::Incomplete Apple ID notarization credentials. Missing: ${missing_apple[*]}"
+              exit 1
+            fi
+            if [ -z "${APPLE_DEVELOPER_ID:-}" ] || { [ "$has_api" -eq 0 ] && [ "$has_apple" -eq 0 ]; }; then
+              echo "::error::A real release needs APPLE_DEVELOPER_ID and notarization credentials (APPLE_NOTARY_KEY, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER or APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_PASSWORD, APPLE_NOTARY_TEAM_ID). Re-run with dry_run=true for an ad-hoc build."
+              exit 1
+            fi
+            if [ -n "${APPLE_CERTIFICATE_P12:-}" ]; then
+              if [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+                echo "::error::APPLE_CERTIFICATE_PASSWORD is required when APPLE_CERTIFICATE_P12 is set."
+                exit 1
+              fi
+              umask 077
+              p12_path="$RUNNER_TEMP/trogdor-developer-id.p12"
+              keychain="$RUNNER_TEMP/trogdor-signing.keychain-db"
+              keychain_password=$(openssl rand -hex 16)
+              printf '%s' "$APPLE_CERTIFICATE_P12" | base64 -D > "$p12_path"
+              security create-keychain -p "$keychain_password" "$keychain"
+              security default-keychain -s "$keychain"
+              security unlock-keychain -p "$keychain_password" "$keychain"
+              security set-keychain-settings -lut 21600 "$keychain"
+              security import "$p12_path" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+              security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+              rm -f "$p12_path"
+              p12_path=""
+            else
+              echo "APPLE_CERTIFICATE_P12 is unset. codesign will use a certificate already in the runner keychain."
+            fi
+            if [ "$has_api" -eq 1 ]; then
+              umask 077
+              key_path="$RUNNER_TEMP/AuthKey_trogdor.p8"
+              printf '%s\n' "$APPLE_NOTARY_KEY" > "$key_path"
+              export APPLE_NOTARY_KEY="$key_path"
+              echo "APPLE_NOTARY_KEY=$key_path" >> "$GITHUB_ENV"
+            fi
+            umask "$saved_umask"
+            echo "SIGN_MODE=notarize" >> "$GITHUB_ENV"
+            sign_args=(--sign "$APPLE_DEVELOPER_ID" --notarize)
+          fi
+
+          if [ "$CARGO_TARGET" != "aarch64-apple-darwin" ] || [ "$INTEL_TARGET" != "x86_64-apple-darwin" ]; then
+            echo "::error::macos matrix must be aarch64-apple-darwin plus x86_64-apple-darwin"
+            exit 1
+          fi
+          host_arch=$(uname -m)
+          case "$host_arch" in
+            arm64|aarch64) host_arch=arm64 ;;
+            *)
+              echo "::error::macos-15 must be Apple Silicon so the arm64 archive is a native build (got $host_arch)."
+              exit 1
+              ;;
+          esac
+          dist="$RUNNER_TEMP/trogdor-dist"
+          mkdir -p "$dist"
+
+          package_macos() {
+            local arch="$1"
+            local bindir="$2"
+            local app_parent="$RUNNER_TEMP/app-${arch}"
+            local desktop_info cli_info needle=""
+            mkdir -p "$app_parent"
+            desktop_info=$(file -b "${bindir}/trogdor-desktop")
+            cli_info=$(file -b "${bindir}/trogdor")
+            case "$arch" in
+              arm64) needle=arm64 ;;
+              x86_64) needle=x86_64 ;;
+              *)
+                echo "::error::unexpected macOS arch $arch"
+                exit 1
+                ;;
+            esac
+            if [[ "$desktop_info" != *"$needle"* || "$cli_info" != *"$needle"* ]]; then
+              echo "::error::Expected $needle binaries in $bindir. desktop: $desktop_info cli: $cli_info"
+              exit 1
+            fi
+            "$PY" scripts/bundle-macos.py \
+              --binary "${bindir}/trogdor-desktop" \
+              --cli "${bindir}/trogdor" \
+              --output "${app_parent}/Trogdor.app" \
+              --archive "${dist}/trogdor-${TROGDOR_VERSION}-macos-${arch}.tar.gz" \
+              --dmg "${dist}/Trogdor-${TROGDOR_VERSION}-macos-${arch}.dmg" \
+              "${sign_args[@]}"
+          }
+
+          package_macos arm64 target/release
+
+      - name: Package macOS Intel
+        if: matrix.kind == 'macos'
+        continue-on-error: true
+        env:
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$CARGO_TARGET" != "aarch64-apple-darwin" ] || [ "$INTEL_TARGET" != "x86_64-apple-darwin" ]; then
+            echo "::error::macos matrix must be aarch64-apple-darwin plus x86_64-apple-darwin"
+            exit 1
+          fi
+          if [ "${SIGN_MODE:-}" = "notarize" ]; then
+            sign_args=(--sign "$APPLE_DEVELOPER_ID" --notarize)
+          else
+            sign_args=(--sign -)
+          fi
+          dist="$RUNNER_TEMP/trogdor-dist"
+          mkdir -p "$dist"
+          rustup target add "$INTEL_TARGET"
+          cargo build --locked --release --features desktop --bins --target "$INTEL_TARGET"
+          app_parent="$RUNNER_TEMP/app-x86_64"
+          bindir="target/${INTEL_TARGET}/release"
+          mkdir -p "$app_parent"
+          desktop_info=$(file -b "${bindir}/trogdor-desktop")
+          cli_info=$(file -b "${bindir}/trogdor")
+          if [[ "$desktop_info" != *x86_64* || "$cli_info" != *x86_64* ]]; then
+            echo "::error::Expected x86_64 binaries in $bindir. desktop: $desktop_info cli: $cli_info"
+            exit 1
+          fi
+          "$PY" scripts/bundle-macos.py \
+            --binary "${bindir}/trogdor-desktop" \
+            --cli "${bindir}/trogdor" \
+            --output "${app_parent}/Trogdor.app" \
+            --archive "${dist}/trogdor-${TROGDOR_VERSION}-macos-x86_64.tar.gz" \
+            --dmg "${dist}/Trogdor-${TROGDOR_VERSION}-macos-x86_64.dmg" \
+            "${sign_args[@]}"
+
+      - name: Package Linux
+        if: matrix.kind == 'linux'
+        run: |
+          set -euo pipefail
+          if [ "$CARGO_TARGET" != "x86_64-unknown-linux-gnu" ] || [ "$ASSET_ARCH" != "x86_64" ]; then
+            echo "::error::linux matrix must be x86_64-unknown-linux-gnu"
+            exit 1
+          fi
+          case "$(uname -m)" in
+            x86_64) ;;
+            *)
+              echo "::error::ubuntu-latest must be x86_64 to match $CARGO_TARGET"
+              exit 1
+              ;;
+          esac
+          dist="$RUNNER_TEMP/trogdor-dist"
+          mkdir -p "$dist"
+          "$PY" scripts/bundle-linux.py \
+            --binary target/release/trogdor-desktop \
+            --cli target/release/trogdor \
+            --prefix "$RUNNER_TEMP/linux-prefix" \
+            --exec-path trogdor-desktop \
+            --archive "$dist/trogdor-${TROGDOR_VERSION}-linux-${ASSET_ARCH}.tar.gz"
+
+      - name: Package Windows
+        if: matrix.kind == 'windows'
+        run: |
+          set -euo pipefail
+          if [ "$CARGO_TARGET" != "x86_64-pc-windows-msvc" ] || [ "$ASSET_ARCH" != "x86_64" ]; then
+            echo "::error::windows matrix must be x86_64-pc-windows-msvc"
+            exit 1
+          fi
+          dist="$RUNNER_TEMP/trogdor-dist"
+          stage="$RUNNER_TEMP/windows-stage"
+          mkdir -p "$dist"
+          "$PY" scripts/bundle-windows.py \
+            --binary target/release/trogdor-desktop.exe \
+            --cli target/release/trogdor.exe \
+            --output "$stage" \
+            --archive "$dist/trogdor-${TROGDOR_VERSION}-windows-${ASSET_ARCH}.zip"
+          "$PY" scripts/bundle-windows.py \
+            --binary target/release/trogdor-desktop.exe \
+            --cli target/release/trogdor.exe \
+            --output "$stage" \
+            --archive "$dist/trogdor-${TROGDOR_VERSION}-windows-${ASSET_ARCH}.tar.gz"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.kind }}
+          path: ${{ runner.temp }}/trogdor-dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: publish
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          python3 -c 'import pathlib, sys; sys.path.insert(0, "scripts"); import release_common; release_common.write_publish_checksums(pathlib.Path("dist"), pathlib.Path("."))'
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Refuse to publish without a version tag
+        if: github.ref_type != 'tag' && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+        run: |
+          echo "::error::This ref is not a version tag. Push a v* tag that matches Cargo.toml, or dispatch with dry_run=true."
+          exit 1
+
+      - name: Draft GitHub Release
+        if: github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          draft: true
+          body_path: CHANGELOG.md
+          fail_on_unmatched_files: true
+          files: dist/*

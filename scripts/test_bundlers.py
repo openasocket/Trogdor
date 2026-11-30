@@ -1,7 +1,8 @@
 """Release-layout tests for the macOS, Linux, and Windows bundlers.
 
 Covers updater tar.gz and SHA256SUMS lines, macOS plist generation, symlink
-rejection, the Linux desktop entry, and the Windows zip/.ico layout.
+rejection, the Linux desktop entry, the Windows zip/.ico layout, and the
+release workflow's publish artifact names.
 """
 
 from __future__ import annotations
@@ -450,6 +451,102 @@ class WindowsReleaseTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as raised:
                 module.write_release_archive(output, archive, version, include_cli=True)
             self.assertIn("symbolic link", str(raised.exception))
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_publish_names_match_updater_and_checksums(self) -> None:
+        module = _load(REPO_ROOT / "scripts" / "release_common.py", "release_common_publish")
+        version = module.cargo_version(REPO_ROOT)
+        names = module.workflow_publish_names(version)
+        self.assertEqual(
+            names,
+            (
+                f"trogdor-{version}-macos-arm64.tar.gz",
+                f"Trogdor-{version}-macos-arm64.dmg",
+                f"trogdor-{version}-macos-x86_64.tar.gz",
+                f"Trogdor-{version}-macos-x86_64.dmg",
+                f"trogdor-{version}-linux-x86_64.tar.gz",
+                f"trogdor-{version}-windows-x86_64.zip",
+                f"trogdor-{version}-windows-x86_64.tar.gz",
+            ),
+        )
+        for os_name, arch in (
+            ("macos", "arm64"),
+            ("macos", "x86_64"),
+            ("linux", "x86_64"),
+            ("windows", "x86_64"),
+        ):
+            self.assertIn(f"trogdor-{version}-{os_name}-{arch}.tar.gz", names)
+        with self.assertRaises(RuntimeError):
+            module.workflow_publish_names("0.1.0 bad")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = pathlib.Path(tmp)
+            artifacts = []
+            for name in names:
+                path = dist / name
+                path.write_bytes(name.encode("ascii"))
+                artifacts.append(path)
+            sums = module.write_publish_checksums(dist, REPO_ROOT)
+            _assert_sums(self, sums, artifacts)
+            (dist / "extra.bin").write_bytes(b"nope")
+            with self.assertRaises(RuntimeError) as raised:
+                module.write_publish_checksums(dist, REPO_ROOT)
+            self.assertIn("Unexpected", str(raised.exception))
+            (dist / "extra.bin").unlink()
+            for name in module._intel_macos_names(version):
+                (dist / name).unlink()
+            sums = module.write_publish_checksums(dist, REPO_ROOT)
+            listed = [line[66:] for line in sums.read_text(encoding="ascii").splitlines()]
+            self.assertEqual(listed, [name for name in names if "macos-x86_64" not in name])
+            (dist / f"trogdor-{version}-macos-x86_64.tar.gz").write_bytes(b"only-one")
+            with self.assertRaises(RuntimeError) as raised:
+                module.write_publish_checksums(dist, REPO_ROOT)
+            self.assertIn("together", str(raised.exception))
+
+    def test_release_workflow_and_cask_contract(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn('tags:\n      - "v*"', workflow)
+        self.assertIn("dry_run:", workflow)
+        self.assertIn("macos-15", workflow)
+        self.assertIn("ubuntu-latest", workflow)
+        self.assertIn("windows-latest", workflow)
+        self.assertIn("aarch64-apple-darwin", workflow)
+        self.assertIn("x86_64-apple-darwin", workflow)
+        self.assertIn("x86_64-unknown-linux-gnu", workflow)
+        self.assertIn("x86_64-pc-windows-msvc", workflow)
+        self.assertIn("cargo fmt --check", workflow)
+        self.assertIn(
+            "cargo clippy --locked --all-targets --features desktop -- -D warnings",
+            workflow,
+        )
+        self.assertIn("cargo test --locked --all-targets --features desktop", workflow)
+        self.assertIn("contents: read", workflow)
+        self.assertEqual(workflow.count("contents: write"), 1)
+        self.assertIn("draft: true", workflow)
+        self.assertIn("body_path: CHANGELOG.md", workflow)
+        self.assertIn("write_publish_checksums", workflow)
+        self.assertIn("sha256sum -c SHA256SUMS", workflow)
+        self.assertIn("--sign -", workflow)
+        self.assertIn("continue-on-error: true", workflow)
+        self.assertIn("APPLE_DEVELOPER_ID", workflow)
+        self.assertIn("APPLE_NOTARY_KEY", workflow)
+        self.assertIn(
+            "softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3",
+            workflow,
+        )
+        publish = workflow.split("publish:", 1)[1]
+        self.assertIn("contents: write", publish)
+        self.assertNotIn("contents: write", workflow.split("publish:", 1)[0])
+
+        cask = (REPO_ROOT / "packaging/homebrew/trogdor.rb").read_text(encoding="utf-8")
+        version = _version()
+        self.assertIn(f'version "{version}"', cask)
+        self.assertIn('cask "trogdor" do', cask)
+        self.assertIn("Trogdor-#{version}-macos-arm64.dmg", cask)
+        self.assertIn('binary "#{appdir}/Trogdor.app/Contents/MacOS/trogdor"', cask)
+        self.assertIn("PLACEHOLDER_SHA256_FROM_SHA256SUMS", cask)
+        self.assertIn("brew tap", cask)
 
 
 if __name__ == "__main__":
