@@ -1612,6 +1612,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_refresh_checks_cached_idle_accounts_in_both_ownership_namespaces() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let store_root = home.join("store");
+        let mut collector = Collector::default();
+        let observed = crate::now_ms() - 60_000;
+        let settings = crate::refresh::Settings::default();
+        for private in [false, true] {
+            let mut snapshot = crate::crew::Snapshot::default();
+            for i in 0..10 {
+                let root = if private {
+                    store_root.join(format!("profiles/account-{i}/.codex"))
+                } else {
+                    home.join(format!(".codex-account-{i}"))
+                };
+                std::fs::create_dir_all(&root).unwrap();
+                // Invalid credentials make a real direct read fail before any network call.
+                std::fs::write(root.join("auth.json"), b"{}").unwrap();
+                let key = format!("codex:account-{i}");
+                collector.cache.insert(
+                    cache_key(private, &key),
+                    Cached::update(
+                        root.clone(),
+                        None,
+                        Ok((
+                            Probe {
+                                windows: vec![QuotaWindow {
+                                    key: "weekly".into(),
+                                    label: "Weekly".into(),
+                                    used_pct: i as f64,
+                                    resets_at_ms: Some(observed + 86_400_000),
+                                }],
+                                ..Default::default()
+                            },
+                            SOURCE,
+                        )),
+                        observed,
+                    ),
+                );
+                snapshot.accounts.push(crate::crew::Account {
+                    key,
+                    id: format!("account-{i}"),
+                    harness: "codex".into(),
+                    root,
+                    active: false,
+                    ..Default::default()
+                });
+            }
+            let opts = RefreshOptions {
+                store_root: private.then_some(store_root.as_path()),
+                ..Default::default()
+            };
+            assert!(
+                !collector
+                    .refresh_with_options(&mut snapshot, &home, &settings, opts)
+                    .await
+            );
+            assert!(
+                collector
+                    .refresh_with_options(
+                        &mut snapshot,
+                        &home,
+                        &settings,
+                        RefreshOptions {
+                            force: true,
+                            ..opts
+                        }
+                    )
+                    .await
+            );
+            for account in &snapshot.accounts {
+                assert!(account.quota_checked_at > observed);
+                assert_eq!(account.limits[0].observed_at, observed);
+                assert!(account.limits[0].unconfirmed);
+                assert!(!account.limits[0].fresh(crate::now_ms()));
+                assert!(!collector.cache[&cache_key(private, &account.key)].confirmed);
+            }
+            assert!(
+                !collector
+                    .refresh_with_options(&mut snapshot, &home, &settings, opts)
+                    .await
+            );
+        }
+        assert_eq!(collector.cache.len(), 20);
+    }
+
+    #[tokio::test]
     async fn quota_probe_stays_strictly_in_process() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join(".gemini/antigravity-cli");

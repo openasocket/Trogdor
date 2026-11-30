@@ -558,13 +558,15 @@ fn quota_cards<'a>(
 }
 impl App {
     pub(super) fn load_quotas(&mut self, force: bool) -> Task<Message> {
-        self.load_quotas_for(true, force, None, trogdor::quota::RefreshFilter::All)
-    }
-    pub(super) fn load_standby_quotas(&mut self) -> Task<Message> {
-        if self.quota_polling
-            || self.args.demo
-            || (self.args.capture.is_some() && !self.args.capture_live_quotas)
-        {
+        if self.args.demo || (self.args.capture.is_some() && !self.args.capture_live_quotas) {
+            return Task::none();
+        }
+        if force {
+            self.quota_refresh_pending = [true; 2];
+        }
+        if self.quota_polling {
+            // Coalesce refreshes instead of discarding a click or an inventory arriving mid-check.
+            self.quota_reload_pending = true;
             return Task::none();
         }
         let mut crew_snap = self.crew_inventory.clone();
@@ -579,6 +581,15 @@ impl App {
         } else {
             return Task::none();
         };
+        let force_crew = self.quota_refresh_pending[0];
+        let force_private = self.quota_refresh_pending[1];
+        if crew_snap.is_some() {
+            self.quota_refresh_pending[0] = false;
+        }
+        if private_snap.is_some() {
+            self.quota_refresh_pending[1] = false;
+        }
+        self.quota_reload_pending = false;
         let store_root = self.store.root.clone();
         self.quota_polling = true;
         let settings = self.refresh.clone();
@@ -600,9 +611,9 @@ impl App {
                                 &settings,
                                 trogdor::quota::RefreshOptions {
                                     store_root: None,
-                                    force: true,
+                                    force: force_crew,
                                     only_key: None,
-                                    filter: trogdor::quota::RefreshFilter::StandbyOrUnconfirmed,
+                                    filter: trogdor::quota::RefreshFilter::All,
                                     standby_quota_secs,
                                     active_defaults: active_defaults.as_ref(),
                                 },
@@ -617,9 +628,9 @@ impl App {
                                 &settings,
                                 trogdor::quota::RefreshOptions {
                                     store_root: Some(store_root.as_path()),
-                                    force: true,
+                                    force: force_private,
                                     only_key: None,
-                                    filter: trogdor::quota::RefreshFilter::StandbyOrUnconfirmed,
+                                    filter: trogdor::quota::RefreshFilter::All,
                                     standby_quota_secs,
                                     active_defaults: active_defaults.as_ref(),
                                 },
@@ -634,8 +645,21 @@ impl App {
                 }
                 (crew_snap, private_snap)
             },
-            |(crew_q, priv_q)| Message::StandbyQuotasLoaded(Box::new((crew_q, priv_q))),
+            |(crew_q, priv_q)| Message::PoolQuotasLoaded(Box::new((crew_q, priv_q))),
         )
+    }
+    pub(super) fn resume_quotas(&mut self) -> Task<Message> {
+        if self.quota_reload_pending
+            || (self.quota_refresh_pending[0] && self.crew_inventory.is_some())
+            || (self.quota_refresh_pending[1] && self.private_inventory.is_some())
+        {
+            self.load_quotas(false)
+        } else {
+            Task::none()
+        }
+    }
+    pub(super) fn refresh_screen_quotas(&mut self) -> Task<Message> {
+        Task::batch([self.load_quotas(true), self.load_openrouter(true)])
     }
     pub(super) fn load_account_quota(&mut self, crew_owner: bool, key: String) -> Task<Message> {
         // Manual checks use the same in-process transport as background polling.
@@ -986,11 +1010,11 @@ impl App {
             button(if self.quota_polling {
                 "Checking…"
             } else {
-                "Check standby"
+                "Refresh quotas"
             })
             .padding([9, 10])
             .style(secondary)
-            .on_press_maybe((!self.quota_polling).then_some(Message::CheckStandbyQuotas)),
+            .on_press_maybe((!self.quota_polling).then_some(Message::RefreshQuotas)),
             button(if self.openrouter_polling || self.inventory_polling {
                 "Reading…"
             } else {
@@ -4109,6 +4133,101 @@ pub(super) async fn read_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quota_refresh_app(root: &std::path::Path) -> App {
+        let store = Store::open(root.join("private")).unwrap();
+        let mut args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        args.capture = Some(root.join("capture.png"));
+        args.capture_home = Some(root.into());
+        let mut app = App::new(store, args).0;
+        // Exercise live scheduling against isolated inventories without running initial UI tasks.
+        app.args.capture_live_quotas = true;
+        app.crew_inventory = None;
+        app.private_inventory = None;
+        app
+    }
+
+    #[test]
+    fn opening_quota_screens_and_refreshing_while_busy_coalesce_a_full_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = quota_refresh_app(dir.path());
+        app.crew_inventory = Some(Default::default());
+        app.private_inventory = Some(Default::default());
+        app.quota_refresh_pending = [false; 2];
+        app.quota_polling = true;
+        app.account_filter = "one account".into();
+        app.usage_provider = "codex".into();
+        for page in [Page::Accounts, Page::Providers] {
+            let _ = app.update(Message::Navigate(page));
+            assert_eq!(app.quota_refresh_pending, [true; 2]);
+        }
+        for _ in 0..20 {
+            let _ = app.update(Message::RefreshQuotas);
+        }
+        assert!(app.quota_reload_pending);
+        assert_eq!(app.quota_refresh_pending, [true; 2]);
+        let next = app.update(Message::PoolQuotasLoaded(Box::new((None, None))));
+        assert!(next.units() > 0);
+        assert!(app.quota_polling);
+        assert!(!app.quota_reload_pending);
+        assert_eq!(app.quota_refresh_pending, [false; 2]);
+        let idle = app.update(Message::PoolQuotasLoaded(Box::new((None, None))));
+        assert_eq!(idle.units(), 0);
+        assert!(!app.quota_polling);
+    }
+
+    #[test]
+    fn initial_check_waits_for_each_inventory_and_resumes_after_single_account_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = quota_refresh_app(dir.path());
+        assert_eq!(app.quota_refresh_pending, [true; 2]);
+        assert_eq!(app.load_quotas(false).units(), 0);
+        assert!(!app.quota_polling);
+        app.crew_inventory = Some(Default::default());
+        assert!(app.load_quotas(false).units() > 0);
+        assert_eq!(app.quota_refresh_pending, [false, true]);
+        // The private inventory arrives while the first owner's quota check is running.
+        let _ = app.update(Message::InventoryLoaded(
+            false,
+            Ok(Default::default()),
+            None,
+        ));
+        assert!(app.quota_reload_pending);
+        assert!(app.private_inventory.is_some());
+        let _ = app.update(Message::PoolQuotasLoaded(Box::new((None, None))));
+        assert!(app.quota_polling);
+        assert_eq!(app.quota_refresh_pending, [false; 2]);
+        let _ = app.update(Message::PoolQuotasLoaded(Box::new((None, None))));
+        assert!(!app.quota_polling);
+        let _ = app.load_account_quota(false, "codex:standby".into());
+        let _ = app.update(Message::RefreshQuotas);
+        assert_eq!(app.quota_refresh_pending, [true; 2]);
+        // A failed single-account request must still release the queued whole-pool refresh.
+        let next = app.update(Message::QuotasLoaded(false, Err("unavailable".into())));
+        assert!(next.units() > 0);
+        assert_eq!(app.quota_refresh_pending, [false; 2]);
+        assert!(app.quota_polling);
+    }
+
+    #[test]
+    fn standalone_inventory_and_capture_guards_do_not_lose_initial_quota_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = quota_refresh_app(dir.path());
+        let epoch = app.mode_epoch;
+        let _ = app.update(Message::StandaloneUsage(epoch, Ok(Default::default())));
+        assert!(app.quota_polling);
+        assert_eq!(app.quota_refresh_pending, [true, false]);
+        let _ = app.update(Message::PoolQuotasLoaded(Box::new((None, None))));
+        assert!(!app.quota_polling);
+        // Ordinary offline captures and demo launches must never schedule real quota reads.
+        app.args.capture_live_quotas = false;
+        let _ = app.update(Message::Navigate(Page::Accounts));
+        assert!(!app.quota_polling);
+        app.args.capture_live_quotas = true;
+        app.args.demo = true;
+        let _ = app.update(Message::RefreshQuotas);
+        assert!(!app.quota_polling);
+    }
     #[test]
     fn account_grid_uses_available_space_before_reserving_pagination() {
         let (cols, capacity, paged) = grid_capacity(iced::Size::new(948., 500.), 9);
@@ -4496,7 +4615,7 @@ mod tests {
             QuotaDisplayState::Unconfirmed
         );
 
-        // StandbyQuotasLoaded arriving mid-routing-transition must still clear quota_polling.
+        // PoolQuotasLoaded arriving mid-routing-transition must still clear quota_polling.
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("private")).unwrap();
         let mut args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
@@ -4505,7 +4624,7 @@ mod tests {
         let mut app = App::new(store, args).0;
         app.quota_polling = true;
         app.routing_target = Some(RoutingMode::Standalone);
-        let _ = app.update(Message::StandbyQuotasLoaded(Box::new((None, None))));
+        let _ = app.update(Message::PoolQuotasLoaded(Box::new((None, None))));
         assert!(!app.quota_polling);
     }
 

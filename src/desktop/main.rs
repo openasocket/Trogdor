@@ -182,14 +182,14 @@ enum Message {
     ),
     OpenRouterLoaded(trogdor::openrouter::Overview),
     QuotasLoaded(bool, Result<trogdor::crew::Snapshot, String>),
-    StandbyQuotasLoaded(
+    PoolQuotasLoaded(
         Box<(
             Option<trogdor::crew::Snapshot>,
             Option<trogdor::crew::Snapshot>,
         )>,
     ),
     CheckAccountQuota(bool, String),
-    CheckStandbyQuotas,
+    RefreshQuotas,
     StandbyQuotaInterval(u64),
     OpenRouterModelSelected(accounts::ModelChoice),
     AccountTab(accounts::Detail),
@@ -423,6 +423,9 @@ struct App {
     refresh_usage: String,
     refresh_quota: String,
     quota_polling: bool,
+    // Crew/native, then private. Keep a forced request until that inventory is available.
+    quota_refresh_pending: [bool; 2],
+    quota_reload_pending: bool,
     native_quotas: Option<trogdor::crew::Snapshot>,
     private_quotas: Option<trogdor::crew::Snapshot>,
     activity_polled: Option<Instant>,
@@ -968,6 +971,8 @@ impl App {
             refresh: preferences.refresh.clone(),
             standby_quota_secs: preferences.standby_quota_secs,
             quota_polling: false,
+            quota_refresh_pending: [true; 2],
+            quota_reload_pending: false,
             native_quotas: None,
             private_quotas: None,
             activity_polled: None,
@@ -1345,7 +1350,7 @@ impl App {
                 &message,
                 Message::InventoryLoaded(_, _, _)
                     | Message::QuotasLoaded(_, _)
-                    | Message::StandbyQuotasLoaded(_)
+                    | Message::PoolQuotasLoaded(_)
                     | Message::OpenRouterLoaded(_)
                     | Message::RoutingChanged(_)
                     | Message::CrewAvailability(_)
@@ -1458,7 +1463,8 @@ impl App {
                             self.apply_capture_reset_credits_fixture();
                             let burn_task = self.evaluate_burnination();
                             let drain_task = self.evaluate_pending_drains();
-                            return Task::batch([burn_task, drain_task]);
+                            let quotas = self.load_quotas(false);
+                            return Task::batch([burn_task, drain_task, quotas]);
                         }
                     }
                     Err(e) => {
@@ -1480,8 +1486,9 @@ impl App {
                     }
                     Err(error) => self.error = Some(error),
                 }
+                return self.resume_quotas();
             }
-            Message::StandbyQuotasLoaded(loaded) => {
+            Message::PoolQuotasLoaded(loaded) => {
                 self.quota_polling = false;
                 let (crew_quotas, private_quotas) = *loaded;
                 if let Some(quotas) = crew_quotas {
@@ -1492,12 +1499,13 @@ impl App {
                     self.apply_quotas(false, &quotas);
                     self.private_quotas = Some(quotas);
                 }
+                return self.resume_quotas();
             }
             Message::CheckAccountQuota(crew_owner, key) => {
                 return self.load_account_quota(crew_owner, key);
             }
-            Message::CheckStandbyQuotas => {
-                return self.load_standby_quotas();
+            Message::RefreshQuotas => {
+                return self.refresh_screen_quotas();
             }
             Message::StandbyQuotaInterval(secs) => {
                 if trogdor::model::validate_standby_quota_secs(secs).is_ok() {
@@ -1934,6 +1942,7 @@ impl App {
                     self.account_filter.clear();
                     self.page = Page::Accounts;
                     self.setup = None;
+                    return self.refresh_screen_quotas();
                 }
             }
             Message::ProviderAccountLimits(key) => {
@@ -1948,6 +1957,7 @@ impl App {
                     self.inspected = None;
                     let _ = self.update(Message::Inspect(key));
                     self.account_tab = accounts::Detail::Limits;
+                    return self.refresh_screen_quotas();
                 }
             }
             Message::UsageProvider(p) => {
@@ -1980,7 +1990,8 @@ impl App {
                         self.apply_capture_reset_credits_fixture();
                         let burn_task = self.evaluate_burnination();
                         let drain_task = self.evaluate_pending_drains();
-                        return Task::batch([burn_task, drain_task]);
+                        let quotas = self.load_quotas(false);
+                        return Task::batch([burn_task, drain_task, quotas]);
                     }
                     Err(e) => {
                         self.error = Some(e);
@@ -2097,6 +2108,9 @@ impl App {
                     self.setup = None;
                     if page == Page::Conversation {
                         return self.discover_ollama();
+                    }
+                    if matches!(page, Page::Accounts | Page::Providers) {
+                        return self.refresh_screen_quotas();
                     }
                 }
             }
