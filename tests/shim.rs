@@ -929,8 +929,17 @@ fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc()
         st_missing.path_diagnostic
     );
 
-    // 2) Marker present, but shadowed by real_bin ahead of shims
-    install_shims(&home, &fake_trogdor, None, std::slice::from_ref(&zshrc)).unwrap();
+    // 2) Marker present in the profile this shell inspects, but shadowed by real_bin.
+    // macOS bash reads ~/.bash_profile. GitHub's macOS runner is bash, so a marker
+    // written only to ~/.zshrc never counts and the missing-marker check wins.
+    let primary = default_rc_targets(&home)
+        .into_iter()
+        .next()
+        .expect("shell has an rc target");
+    if fs::symlink_metadata(&primary).is_err() {
+        fs::write(&primary, "export FOO=1\n").unwrap();
+    }
+    install_shims(&home, &fake_trogdor, None, std::slice::from_ref(&primary)).unwrap();
     let st_shadow = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
     assert_eq!(st_shadow.master, MasterShimState::NeedsPath);
     assert!(
@@ -942,8 +951,8 @@ fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc()
         st_shadow.path_diagnostic
     );
 
-    // 3) Unbalanced markers in ~/.zshrc
-    fs::write(&zshrc, format!("export FOO=1\n{RC_MARKER_START}\n")).unwrap();
+    // 3) Unbalanced markers in that same profile
+    fs::write(&primary, format!("export FOO=1\n{RC_MARKER_START}\n")).unwrap();
     let st_unbal = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
     assert!(
         st_unbal
@@ -954,13 +963,13 @@ fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc()
         st_unbal.path_diagnostic
     );
 
-    // 4) Symlinked ~/.zshrc
+    // 4) Symlinked primary profile
     #[cfg(unix)]
     {
-        fs::remove_file(&zshrc).unwrap();
-        let dot = root.join("dotfiles-zshrc");
+        fs::remove_file(&primary).unwrap();
+        let dot = root.join("dotfiles-rc");
         fs::write(&dot, "export FOO=1\n").unwrap();
-        std::os::unix::fs::symlink(&dot, &zshrc).unwrap();
+        std::os::unix::fs::symlink(&dot, &primary).unwrap();
         let st_sym = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
         assert!(
             st_sym
