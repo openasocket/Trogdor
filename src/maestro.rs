@@ -10,6 +10,9 @@
 //! running PID, and never opens `maestro-sessions.json` or
 //! `maestro-settings.json`.
 //!
+//! `trogdor shims maestro status|enable|disable` and Settings → System shims
+//! call the three functions below. Neither path restarts Maestro.
+//!
 //! Supported pin, and the only field later tasks may write: provider
 //! `customPath` in `~/Library/Application Support/maestro/maestro-agent-configs.json`.
 //!
@@ -119,6 +122,42 @@ pub fn trogdor_data_dir(home: &Path) -> PathBuf {
 
 pub fn maestro_backup_dir(home: &Path) -> PathBuf {
     trogdor_data_dir(home).join("maestro-backups")
+}
+
+/// Maestro's application-support directory for `home`.
+/// On macOS this is the live store `~/Library/Application Support/maestro`.
+pub fn default_maestro_dir(home: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library/Application Support/maestro")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        home.join(".config/maestro")
+    }
+    #[cfg(windows)]
+    {
+        home.join("AppData/Roaming/maestro")
+    }
+}
+
+/// Status pill shared by the CLI and Settings. Partial stays "Not connected";
+/// the per-tool rows show which providers are already pinned.
+pub fn connection_pill(connection: MaestroConnection) -> &'static str {
+    match connection {
+        MaestroConnection::Connected => "Connected",
+        MaestroConnection::Disconnected | MaestroConnection::Partial => "Not connected",
+        MaestroConnection::NotInstalled => "Maestro not found",
+    }
+}
+
+pub fn connection_slug(connection: MaestroConnection) -> &'static str {
+    match connection {
+        MaestroConnection::NotInstalled => "not_installed",
+        MaestroConnection::Disconnected => "disconnected",
+        MaestroConnection::Partial => "partial",
+        MaestroConnection::Connected => "connected",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -101,6 +101,9 @@ struct Args {
     capture_shim_needs_path: bool,
     #[arg(long, requires = "capture", hide = true)]
     capture_shim_active: bool,
+    /// In-memory Maestro card for captures. Does not read Maestro's data directory.
+    #[arg(long, value_enum, requires = "capture", hide = true)]
+    capture_maestro: Option<CaptureMaestro>,
     /// Draw Settings → About as if a newer release is available. No network.
     #[arg(long, hide = true, requires = "capture")]
     capture_update_available: bool,
@@ -124,6 +127,13 @@ enum CaptureCrewStatus {
     Stopped,
     Missing,
     Unknown,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CaptureMaestro {
+    Connected,
+    Disconnected,
+    Partial,
+    Missing,
 }
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum CaptureView {
@@ -338,6 +348,13 @@ enum Message {
             String,
         >,
     ),
+    MaestroStatusLoaded(u64, Result<trogdor::maestro::MaestroShimStatus, String>),
+    MaestroConnect,
+    MaestroDisconnect,
+    MaestroActionDone(
+        u64,
+        Result<(String, trogdor::maestro::MaestroShimStatus), String>,
+    ),
     ShimDrainCommitted(
         trogdor::shim::ShimTool,
         Result<
@@ -511,6 +528,12 @@ struct App {
     pending_drains:
         std::collections::BTreeMap<trogdor::shim::ShimTool, trogdor::shim::PendingDrain>,
     shim_confirm_account: Option<String>,
+    maestro_status: Option<trogdor::maestro::MaestroShimStatus>,
+    maestro_generation: u64,
+    maestro_loading: bool,
+    maestro_busy: bool,
+    maestro_connecting: bool,
+    maestro_error: Option<String>,
     handoff_set_system_default: bool,
     store: Store,
     snapshot: Option<Snapshot>,
@@ -1114,6 +1137,12 @@ impl App {
             shim_bypass_copied: false,
             pending_drains: Default::default(),
             shim_confirm_account: None,
+            maestro_status: None,
+            maestro_generation: 0,
+            maestro_loading: false,
+            maestro_busy: false,
+            maestro_connecting: false,
+            maestro_error: None,
             handoff_set_system_default: false,
             store,
             snapshot: None,
@@ -1221,6 +1250,14 @@ impl App {
         } else {
             app.load_shim_status()
         };
+        // Capture never reads Maestro's data directory. `--capture-maestro` only
+        // selects an in-memory pill. Live loads stay off the UI thread.
+        let maestro_load = if app.args.capture.is_some() {
+            app.maestro_status = Some(Self::capture_maestro_fixture(app.args.capture_maestro));
+            Task::none()
+        } else {
+            app.load_maestro_status()
+        };
         let switch = app
             .args
             .capture_routing_switch
@@ -1247,6 +1284,7 @@ impl App {
                 routes,
                 cli_probe,
                 shim_load,
+                maestro_load,
                 update_check,
             ]),
         )
@@ -1332,6 +1370,8 @@ impl App {
                     | Message::ShimStatusLoaded(_, _)
                     | Message::ShimActionDone(_)
                     | Message::ShimDrainCommitted(_, _)
+                    | Message::MaestroStatusLoaded(_, _)
+                    | Message::MaestroActionDone(_, _)
                     | Message::OllamaDiscovered(_)
                     | Message::OllamaContextLoaded(_, _)
                     | Message::HomestarOpened(_)
@@ -1575,7 +1615,9 @@ impl App {
                 }
                 self.settings_tab = tab;
                 if tab == settings::SettingsTab::Shims && !self.shim_busy {
-                    return self.load_shim_status();
+                    let shim = self.load_shim_status();
+                    let maestro = self.load_maestro_status();
+                    return Task::batch([shim, maestro]);
                 }
             }
             Message::OpenHomestarUrl => {
@@ -2575,7 +2617,9 @@ impl App {
             }
             Message::RefreshShimStatus => {
                 if !self.shim_busy && !self.shim_loading && !self.args.demo {
-                    return self.load_shim_status();
+                    let shim = self.load_shim_status();
+                    let maestro = self.load_maestro_status();
+                    return Task::batch([shim, maestro]);
                 }
             }
             Message::ShimStatusLoaded(epoch, payload) => {
@@ -2895,6 +2939,43 @@ impl App {
                     },
                     Message::ShimActionDone,
                 );
+            }
+            Message::MaestroStatusLoaded(epoch, result) => {
+                if epoch == self.maestro_generation {
+                    self.maestro_loading = false;
+                }
+                if epoch != self.maestro_generation || self.maestro_busy {
+                    return Task::none();
+                }
+                match result {
+                    Ok(status) => {
+                        self.maestro_status = Some(status);
+                        self.maestro_error = None;
+                    }
+                    Err(error) => {
+                        self.maestro_error = Some(error);
+                    }
+                }
+            }
+            Message::MaestroConnect => return self.start_maestro_op(true),
+            Message::MaestroDisconnect => return self.start_maestro_op(false),
+            Message::MaestroActionDone(epoch, result) => {
+                if epoch != self.maestro_generation {
+                    return Task::none();
+                }
+                self.maestro_busy = false;
+                self.maestro_loading = false;
+                match result {
+                    Ok((msg, status)) => {
+                        self.maestro_status = Some(status);
+                        self.maestro_error = None;
+                        self.notice = Some(msg);
+                    }
+                    Err(error) => {
+                        self.maestro_error = Some(error.clone());
+                        self.error = Some(error);
+                    }
+                }
             }
             Message::ShimActionDone(result) => {
                 self.shim_busy = false;
@@ -4069,6 +4150,53 @@ impl App {
         }
     }
 
+    /// In-memory Maestro card. Capture never calls `detect_maestro_shim_status`.
+    fn capture_maestro_fixture(
+        kind: Option<CaptureMaestro>,
+    ) -> trogdor::maestro::MaestroShimStatus {
+        use trogdor::maestro::{
+            MaestroConnection, ToolMaestroStatus, ToolWireState, maestro_tool_type,
+        };
+        use trogdor::shim::ShimTool;
+        let connection = match kind {
+            Some(CaptureMaestro::Connected) => MaestroConnection::Connected,
+            Some(CaptureMaestro::Partial) => MaestroConnection::Partial,
+            Some(CaptureMaestro::Missing) => MaestroConnection::NotInstalled,
+            Some(CaptureMaestro::Disconnected) | None => MaestroConnection::Disconnected,
+        };
+        let home = PathBuf::from("/Users/demo");
+        let maestro_dir = trogdor::maestro::default_maestro_dir(&home);
+        let tools = ShimTool::ALL
+            .into_iter()
+            .map(|tool| {
+                let state = match connection {
+                    MaestroConnection::NotInstalled => ToolWireState::Unavailable,
+                    MaestroConnection::Connected => ToolWireState::Shimmed,
+                    MaestroConnection::Partial
+                        if matches!(tool, ShimTool::Antigravity | ShimTool::Claude) =>
+                    {
+                        ToolWireState::Shimmed
+                    }
+                    MaestroConnection::Partial | MaestroConnection::Disconnected => {
+                        ToolWireState::Unset
+                    }
+                };
+                ToolMaestroStatus {
+                    tool,
+                    tool_type: maestro_tool_type(tool),
+                    state,
+                }
+            })
+            .collect();
+        trogdor::maestro::MaestroShimStatus {
+            connection,
+            config_path: maestro_dir.join(trogdor::maestro::AGENT_CONFIGS_FILE),
+            maestro_dir,
+            shims_dir: trogdor::shim::shims_dir(&home),
+            tools,
+        }
+    }
+
     fn load_shim_status(&mut self) -> Task<Message> {
         if self.args.demo || self.shim_busy || self.shim_loading {
             return Task::none();
@@ -4090,6 +4218,76 @@ impl App {
                 (epoch, loaded)
             },
             |(epoch, loaded)| Message::ShimStatusLoaded(epoch, loaded),
+        )
+    }
+
+    /// Read Maestro provider paths off the UI thread. Demo and capture never probe.
+    fn load_maestro_status(&mut self) -> Task<Message> {
+        if self.args.demo
+            || self.args.capture.is_some()
+            || self.maestro_busy
+            || self.maestro_loading
+        {
+            return Task::none();
+        }
+        let Some(home) = self.shim_home() else {
+            self.maestro_error = Some("Could not locate your home directory.".into());
+            return Task::none();
+        };
+        let maestro_dir = trogdor::maestro::default_maestro_dir(&home);
+        self.maestro_loading = true;
+        self.maestro_generation = self.maestro_generation.wrapping_add(1);
+        let epoch = self.maestro_generation;
+        Task::perform(
+            async move {
+                let loaded = tokio::task::spawn_blocking(move || {
+                    trogdor::maestro::detect_maestro_shim_status(&home, &maestro_dir)
+                        .map_err(|err| err.to_string())
+                })
+                .await
+                .unwrap_or_else(|_| Err("Maestro status check stopped.".into()));
+                (epoch, loaded)
+            },
+            |(epoch, loaded)| Message::MaestroStatusLoaded(epoch, loaded),
+        )
+    }
+
+    fn start_maestro_op(&mut self, enable: bool) -> Task<Message> {
+        if self.maestro_busy || self.args.demo || self.args.capture.is_some() {
+            return Task::none();
+        }
+        let Some(home) = self.shim_home() else {
+            self.maestro_error = Some("Could not locate your home directory.".into());
+            return Task::none();
+        };
+        let maestro_dir = trogdor::maestro::default_maestro_dir(&home);
+        self.maestro_busy = true;
+        self.maestro_connecting = enable;
+        self.maestro_loading = false;
+        self.maestro_generation = self.maestro_generation.wrapping_add(1);
+        self.maestro_error = None;
+        let epoch = self.maestro_generation;
+        Task::perform(
+            async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let status = if enable {
+                        trogdor::maestro::enable_maestro_shims(&home, &maestro_dir)?
+                    } else {
+                        trogdor::maestro::disable_maestro_shims(&home, &maestro_dir)?
+                    };
+                    let msg = if enable {
+                        "Maestro is connected. New turns use Trogdor's system default. Already-running agents stay pinned."
+                    } else {
+                        "Disconnected Maestro. New turns use Maestro's own discovery. Already-running agents stay pinned."
+                    };
+                    Ok::<_, anyhow::Error>((msg.to_string(), status))
+                })
+                .await
+                .map_err(|_| "Maestro update stopped.".to_string())
+                .and_then(|inner| inner.map_err(|err| err.to_string()));
+                (epoch, result)
+            },
+            |(epoch, result)| Message::MaestroActionDone(epoch, result),
         )
     }
 
@@ -5658,6 +5856,108 @@ mod ux_tests {
         assert_eq!(
             app.shim_status.as_ref().map(|s| s.master.clone()),
             Some(trogdor::shim::MasterShimState::Active)
+        );
+    }
+
+    #[test]
+    fn maestro_capture_uses_a_fixture_and_stale_results_do_not_land() {
+        use trogdor::maestro::{MaestroConnection, ToolWireState};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut app = app(store.clone());
+        let status = app.maestro_status.as_ref().unwrap();
+        assert_eq!(status.connection, MaestroConnection::Disconnected);
+        assert!(status.maestro_dir.starts_with("/Users/demo"));
+        assert!(!app.maestro_loading);
+        assert!(!app.maestro_busy);
+        let _ = app.update(Message::MaestroConnect);
+        let _ = app.update(Message::MaestroDisconnect);
+        assert!(!app.maestro_busy);
+        assert_eq!(
+            app.maestro_status.as_ref().unwrap().connection,
+            MaestroConnection::Disconnected
+        );
+
+        app.args.demo = true;
+        app.args.capture = None;
+        let _ = app.load_maestro_status();
+        assert!(!app.maestro_loading);
+        let _ = app.update(Message::MaestroConnect);
+        assert!(!app.maestro_busy);
+
+        let capture = dir.path().join("proof.png");
+        assert!(
+            Args::try_parse_from(["trogdor-desktop", "--capture-maestro", "connected"]).is_err()
+        );
+        let connected = Args::try_parse_from([
+            "trogdor-desktop",
+            "--standalone",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "--capture",
+            capture.to_str().unwrap(),
+            "--capture-maestro",
+            "connected",
+        ])
+        .unwrap();
+        let connected_app = App::new(store.clone(), connected).0;
+        assert_eq!(
+            connected_app.maestro_status.as_ref().unwrap().connection,
+            MaestroConnection::Connected
+        );
+        assert!(
+            connected_app
+                .maestro_status
+                .as_ref()
+                .unwrap()
+                .maestro_dir
+                .starts_with("/Users/demo")
+        );
+        assert!(!connected_app.maestro_loading);
+
+        let partial = App::capture_maestro_fixture(Some(CaptureMaestro::Partial));
+        assert_eq!(partial.connection, MaestroConnection::Partial);
+        assert_eq!(
+            partial
+                .tools
+                .iter()
+                .filter(|tool| tool.state == ToolWireState::Shimmed)
+                .count(),
+            2
+        );
+        let missing = App::capture_maestro_fixture(Some(CaptureMaestro::Missing));
+        assert_eq!(missing.connection, MaestroConnection::NotInstalled);
+
+        let connected = App::capture_maestro_fixture(Some(CaptureMaestro::Connected));
+        let disconnected = App::capture_maestro_fixture(None);
+        app.maestro_generation = 5;
+        app.maestro_busy = true;
+        app.maestro_status = Some(connected);
+        let _ = app.update(Message::MaestroActionDone(
+            4,
+            Ok((
+                "stale".into(),
+                App::capture_maestro_fixture(Some(CaptureMaestro::Disconnected)),
+            )),
+        ));
+        assert!(app.maestro_busy);
+        assert_eq!(
+            app.maestro_status.as_ref().unwrap().connection,
+            MaestroConnection::Connected
+        );
+        let _ = app.update(Message::MaestroStatusLoaded(4, Ok(disconnected.clone())));
+        assert_eq!(
+            app.maestro_status.as_ref().unwrap().connection,
+            MaestroConnection::Connected
+        );
+        let _ = app.update(Message::MaestroActionDone(
+            5,
+            Ok(("disconnected".into(), disconnected)),
+        ));
+        assert!(!app.maestro_busy);
+        assert_eq!(
+            app.maestro_status.as_ref().unwrap().connection,
+            MaestroConnection::Disconnected
         );
     }
 

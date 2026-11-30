@@ -234,6 +234,24 @@ pub enum ShimsAction {
     },
     /// Clear the system-wide default for one tool (or all tools if omitted).
     Clear { tool: Option<crate::shim::ShimTool> },
+    /// Point Maestro provider binaries at Trogdor shims, or remove that pin.
+    Maestro {
+        #[command(subcommand)]
+        action: MaestroShimsAction,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+pub enum MaestroShimsAction {
+    /// Report whether Maestro provider configs point at ~/.trogdor/shims.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write Maestro provider customPath values to ~/.trogdor/shims/<tool>.
+    Enable,
+    /// Remove Trogdor shim customPath overrides from Maestro.
+    Disable,
 }
 
 #[derive(Subcommand, Clone)]
@@ -280,12 +298,6 @@ async fn execute(cli: Cli) -> Result<u8> {
         let home = directories_next::BaseDirs::new()
             .map(|d| d.home_dir().to_path_buf())
             .context("Could not locate user home directory.")?;
-        let check_not_demo = |dir: &std::path::Path| -> Result<()> {
-            if dir.join("state.sqlite3").exists() {
-                Store::open(dir)?.require_live()?;
-            }
-            Ok(())
-        };
         match action {
             ShimsAction::Install { shell_rc } => {
                 check_not_demo(&data_dir)?;
@@ -465,6 +477,13 @@ async fn execute(cli: Cli) -> Result<u8> {
                     Some(t) => println!("Cleared system default for {}.", t.binary_name()),
                     None => println!("Cleared all system defaults."),
                 }
+                return Ok(0);
+            }
+            ShimsAction::Maestro { action } => {
+                check_not_demo(&data_dir)?;
+                let maestro_dir = crate::maestro::default_maestro_dir(&home);
+                let status = maestro_shims_apply(&home, &maestro_dir, action)?;
+                report_maestro_shims(action, &status)?;
                 return Ok(0);
             }
         }
@@ -1080,6 +1099,112 @@ fn present_update_check(
     }
 }
 
+fn check_not_demo(dir: &std::path::Path) -> Result<()> {
+    if dir.join("state.sqlite3").exists() {
+        Store::open(dir)?.require_live()?;
+    }
+    Ok(())
+}
+
+fn maestro_shims_apply(
+    home: &std::path::Path,
+    maestro_dir: &std::path::Path,
+    action: &MaestroShimsAction,
+) -> Result<crate::maestro::MaestroShimStatus> {
+    match action {
+        MaestroShimsAction::Status { .. } => {
+            crate::maestro::detect_maestro_shim_status(home, maestro_dir)
+        }
+        MaestroShimsAction::Enable => crate::maestro::enable_maestro_shims(home, maestro_dir),
+        MaestroShimsAction::Disable => crate::maestro::disable_maestro_shims(home, maestro_dir),
+    }
+}
+
+fn maestro_status_json(status: &crate::maestro::MaestroShimStatus) -> serde_json::Value {
+    let tools: Vec<_> = status
+        .tools
+        .iter()
+        .map(|tool| {
+            let (state, custom_path) = match &tool.state {
+                crate::maestro::ToolWireState::Unavailable => ("unavailable", None),
+                crate::maestro::ToolWireState::Unset => ("unset", None),
+                crate::maestro::ToolWireState::Shimmed => ("shimmed", None),
+                crate::maestro::ToolWireState::Other(path) => ("other", Some(path.clone())),
+                crate::maestro::ToolWireState::Invalid => ("invalid", None),
+            };
+            serde_json::json!({
+                "tool": tool.tool.binary_name(),
+                "tool_type": tool.tool_type,
+                "state": state,
+                "custom_path": custom_path,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "connection": crate::maestro::connection_slug(status.connection),
+        "pill": crate::maestro::connection_pill(status.connection),
+        "maestro_dir": status.maestro_dir,
+        "config_path": status.config_path,
+        "shims_dir": status.shims_dir,
+        "tools": tools,
+    })
+}
+
+fn wire_label(state: &crate::maestro::ToolWireState) -> String {
+    match state {
+        crate::maestro::ToolWireState::Unavailable => "unavailable".into(),
+        crate::maestro::ToolWireState::Unset => "unset".into(),
+        crate::maestro::ToolWireState::Shimmed => "shim".into(),
+        crate::maestro::ToolWireState::Invalid => "invalid".into(),
+        crate::maestro::ToolWireState::Other(path) => {
+            let flat: String = path
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            format!("other: {flat}")
+        }
+    }
+}
+
+fn report_maestro_shims(
+    action: &MaestroShimsAction,
+    status: &crate::maestro::MaestroShimStatus,
+) -> Result<()> {
+    if matches!(action, MaestroShimsAction::Status { json: true }) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&maestro_status_json(status))?
+        );
+        return Ok(());
+    }
+    match action {
+        MaestroShimsAction::Enable => {
+            println!("Connected Maestro provider paths to ~/.trogdor/shims.");
+        }
+        MaestroShimsAction::Disable => {
+            println!("Removed Trogdor shim paths from Maestro.");
+        }
+        MaestroShimsAction::Status { .. } => {}
+    }
+    println!("Maestro directory: {}", status.maestro_dir.display());
+    let pill = crate::maestro::connection_pill(status.connection);
+    if status.connection == crate::maestro::MaestroConnection::Partial {
+        println!("Status: {pill} (partial)");
+    } else {
+        println!("Status: {pill}");
+    }
+    for tool in &status.tools {
+        println!(
+            "  {:<8}  {:<12}  {}",
+            tool.tool.binary_name(),
+            tool.tool_type,
+            wire_label(&tool.state)
+        );
+    }
+    println!("New Maestro turns use Trogdor's system default. Already-running agents stay pinned.");
+    Ok(())
+}
+
 fn print_update_check(report: &UpdateCheckReport) {
     match report.status {
         "up_to_date" => println!("Trogdor {} is up to date.", report.current),
@@ -1269,5 +1394,118 @@ mod update_cli_tests {
         );
         assert_eq!(hostile.report.status, "error");
         assert_eq!(hostile.report.message.as_deref(), Some("boom second"));
+    }
+}
+
+#[cfg(test)]
+mod maestro_cli_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn maestro_shim_subcommands_parse() {
+        let status =
+            Cli::try_parse_from(["trogdor", "shims", "maestro", "status", "--json"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Commands::Shims {
+                action: ShimsAction::Maestro {
+                    action: MaestroShimsAction::Status { json: true }
+                }
+            }
+        ));
+        let enable = Cli::try_parse_from(["trogdor", "shims", "maestro", "enable"]).unwrap();
+        assert!(matches!(
+            enable.command,
+            Commands::Shims {
+                action: ShimsAction::Maestro {
+                    action: MaestroShimsAction::Enable
+                }
+            }
+        ));
+        let disable = Cli::try_parse_from(["trogdor", "shims", "maestro", "disable"]).unwrap();
+        assert!(matches!(
+            disable.command,
+            Commands::Shims {
+                action: ShimsAction::Maestro {
+                    action: MaestroShimsAction::Disable
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn demo_store_blocks_maestro_shim_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(check_not_demo(dir.path()).is_ok());
+        crate::service::seed_demo(&store).unwrap();
+        let err = check_not_demo(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("demonstration store"), "{err}");
+    }
+
+    #[test]
+    fn default_maestro_dir_matches_the_live_macos_store() {
+        let home = PathBuf::from("/Users/demo");
+        let dir = crate::maestro::default_maestro_dir(&home);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            dir,
+            PathBuf::from("/Users/demo/Library/Application Support/maestro")
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(dir.ends_with("maestro"));
+    }
+
+    #[test]
+    fn missing_maestro_status_json_names_gemini_cli() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let maestro = root.path().join("maestro");
+        std::fs::create_dir_all(&home).unwrap();
+        let status = crate::maestro::detect_maestro_shim_status(&home, &maestro).unwrap();
+        let json = maestro_status_json(&status);
+        assert_eq!(json["connection"], "not_installed");
+        assert_eq!(json["pill"], "Maestro not found");
+        let tools = json["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        assert!(tools.iter().any(|tool| {
+            tool["tool"] == "gemini"
+                && tool["tool_type"] == "gemini-cli"
+                && tool["state"] == "unavailable"
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn maestro_cli_enable_and_disable_round_trip_on_a_temp_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let maestro = base.join("maestro");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&maestro).unwrap();
+        let bin = home.join("bin").join("trogdor");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::shim::install_shims(&home, &bin, None, &[]).unwrap();
+
+        let enabled = maestro_shims_apply(&home, &maestro, &MaestroShimsAction::Enable).unwrap();
+        assert_eq!(
+            enabled.connection,
+            crate::maestro::MaestroConnection::Connected
+        );
+        let again = maestro_shims_apply(&home, &maestro, &MaestroShimsAction::Enable).unwrap();
+        assert_eq!(
+            again.connection,
+            crate::maestro::MaestroConnection::Connected
+        );
+        let disabled = maestro_shims_apply(&home, &maestro, &MaestroShimsAction::Disable).unwrap();
+        assert_eq!(
+            disabled.connection,
+            crate::maestro::MaestroConnection::Disconnected
+        );
     }
 }

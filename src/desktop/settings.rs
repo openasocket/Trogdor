@@ -305,6 +305,108 @@ impl App {
         .into()
     }
 
+    fn maestro_card(&self, c: appearance::Colors) -> Element<'_, Message> {
+        use trogdor::maestro::{MaestroConnection, ToolWireState, connection_pill};
+        let connection = self.maestro_status.as_ref().map(|status| status.connection);
+        let (pill, pill_color) = match connection {
+            Some(conn) => (
+                connection_pill(conn),
+                match conn {
+                    MaestroConnection::Connected => c.positive,
+                    MaestroConnection::NotInstalled => c.muted,
+                    MaestroConnection::Disconnected | MaestroConnection::Partial => c.warning,
+                },
+            ),
+            None if self.maestro_loading => ("Checking…", c.accent),
+            None => ("Not connected", c.muted),
+        };
+        let locked = self.maestro_busy || self.args.demo;
+        let maestro_missing = connection == Some(MaestroConnection::NotInstalled);
+        let show_disconnect = matches!(
+            connection,
+            Some(MaestroConnection::Connected | MaestroConnection::Partial)
+        );
+        let show_connect = !matches!(connection, Some(MaestroConnection::Connected));
+        let connect_label = if self.maestro_busy && self.maestro_connecting {
+            "Connecting…"
+        } else {
+            "Connect Maestro"
+        };
+        let disconnect_label = if self.maestro_busy && !self.maestro_connecting {
+            "Disconnecting…"
+        } else {
+            "Disconnect"
+        };
+        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+        if show_connect {
+            actions = actions.push(
+                button(
+                    text(connect_label)
+                        .size(12)
+                        .font(appearance::font_semibold()),
+                )
+                .padding([6, 12])
+                .style(primary)
+                .on_press_maybe((!locked && !maestro_missing).then_some(Message::MaestroConnect)),
+            );
+        }
+        if show_disconnect {
+            actions = actions.push(
+                button(
+                    text(disconnect_label)
+                        .size(12)
+                        .font(appearance::font_semibold()),
+                )
+                .padding([6, 12])
+                .style(secondary)
+                .on_press_maybe((!locked).then_some(Message::MaestroDisconnect)),
+            );
+        }
+        let mut body = column![
+            row![
+                text("Maestro integration")
+                    .size(13)
+                    .font(appearance::font_semibold())
+                    .width(Fill),
+                appearance::status_pill(pill, pill_color, c),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(
+                "New Maestro turns use Trogdor's system default. Already-running agents stay pinned.",
+            )
+            .size(11)
+            .color(c.muted)
+            .width(Fill),
+            actions,
+        ]
+        .spacing(6);
+        if connection == Some(MaestroConnection::Partial)
+            && let Some(status) = &self.maestro_status
+        {
+            let pinned = status
+                .tools
+                .iter()
+                .filter(|tool| tool.state == ToolWireState::Shimmed)
+                .count();
+            body = body.push(
+                text(format!("{pinned} of 5 tools pinned"))
+                    .size(11)
+                    .color(c.muted),
+            );
+        }
+        if let Some(error) = &self.maestro_error {
+            body = body.push(
+                text(appearance::compact(error, 120))
+                    .size(11)
+                    .color(c.negative),
+            );
+        }
+        appearance::sub_card(body, c)
+            .id("maestro-integration")
+            .into()
+    }
+
     fn shims_view(&self) -> Element<'_, Message> {
         use trogdor::shim::{MasterShimState, PathResolutionState, ShimTool};
 
@@ -423,7 +525,7 @@ impl App {
 
         if self.args.demo {
             left = left.push(
-                text("Demo mode — shim installs and PATH edits are disabled.")
+                text("Demo mode — shim installs, PATH edits, and Maestro connection are disabled.")
                     .size(11)
                     .color(c.muted),
             );
@@ -577,6 +679,7 @@ impl App {
                 .spacing(5),
                 c,
             ))
+            .push(self.maestro_card(c))
             .push(Space::new().height(Fill))
             .push(
                 text(
