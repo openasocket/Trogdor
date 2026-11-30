@@ -335,6 +335,11 @@ impl App {
     }
 
     pub(super) fn load_selected_handoff_preview(&mut self) -> Task<Message> {
+        // Background discovery is metadata-only. Workspace Git inspection belongs to
+        // the user's Continue workflow, never startup or quota/usage monitoring.
+        if self.page != Page::Conversation || self.advanced_runner {
+            return Task::none();
+        }
         let Some(session) = self.selected_session().cloned() else {
             self.handoff_preview = None;
             return Task::none();

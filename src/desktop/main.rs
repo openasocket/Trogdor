@@ -2107,7 +2107,10 @@ impl App {
                     self.page = page;
                     self.setup = None;
                     if page == Page::Conversation {
-                        return self.discover_ollama();
+                        return Task::batch([
+                            self.discover_ollama(),
+                            self.load_selected_handoff_preview(),
+                        ]);
                     }
                     if matches!(page, Page::Accounts | Page::Providers) {
                         return self.refresh_screen_quotas();
@@ -5490,6 +5493,44 @@ mod ux_tests {
 
         let _ = app.update(Message::AppearanceSaved(Ok(())));
         assert!(!app.preferences_saving);
+    }
+
+    #[test]
+    fn background_session_discovery_does_not_prepare_git_handoffs_until_continue_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        let session = trogdor::harvest::LiveSession {
+            harness: trogdor::harvest::Harness::Codex,
+            account_key: "codex:fixture".into(),
+            account_label: "Fixture".into(),
+            session_id: "session".into(),
+            workspace: Some(dir.path().into()),
+            project_name: "Fixture".into(),
+            title: "Saved work".into(),
+            last_active_ms: now_ms(),
+            transcript_path: dir.path().join("session.jsonl"),
+            source_config_root: dir.path().into(),
+            file_bytes: 100,
+        };
+        for page in [Page::Accounts, Page::Providers, Page::Usage] {
+            app.page = page;
+            let task = app.update(Message::SessionsScanned(
+                app.mode_epoch,
+                vec![session.clone()],
+            ));
+            assert_eq!(
+                task.units(),
+                0,
+                "Background scan scheduled workspace inspection"
+            );
+            assert!(app.handoff_preview.is_none());
+            assert_eq!(app.live_sessions.len(), 1);
+        }
+        // The explicit Continue navigation still prepares the selected handoff.
+        let task = app.update(Message::Navigate(Page::Conversation));
+        assert!(task.units() > 0);
+        app.advanced_runner = true;
+        assert_eq!(app.load_selected_handoff_preview().units(), 0);
     }
 
     #[test]

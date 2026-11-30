@@ -118,6 +118,8 @@ All quota reads, including desktop polling and manual Refresh, use in-process HT
 | OpenRouter | Key spend, account credit, and the model catalog. No inference call. |
 | Gemini, Copilot | Observation-only adapters. They never become managed routing providers on their own. |
 
+Background session discovery only reads session metadata; workspace Git inspection waits until you open **Continue**.
+
 Opening **Accounts** or **Providers** checks every supported account, including inactive profiles in both Crew and private Trogdor inventories. **Refresh quotas** repeats the full check regardless of standby age or account filters. If a check is already running, requests combine into one follow-up refresh. Cached readings remain visible while checks run; failed reads retain their original age.
 
 Active accounts poll on the provider cadence: 45 seconds by default, 60 seconds for OpenRouter. **Standby quota cadence** covers accounts that are idle: default 24 hours, configurable from 15 minutes to 24 hours. **Active-system-default polling** keeps the account named in `active-defaults.json` on the active cadence even when that account is otherwise idle, so the default you will launch next does not sit on the standby clock.
