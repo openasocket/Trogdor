@@ -276,6 +276,41 @@ pub fn shims_dir(home: &Path) -> PathBuf {
     home.join(".trogdor").join("shims")
 }
 
+/// Fail unless `~/.trogdor/shims` contains all five Trogdor-authored shim binaries.
+/// Maestro integration calls this before it rewrites any provider `customPath`.
+pub fn require_installed_shims(home: &Path) -> Result<PathBuf> {
+    let dir = shims_dir(home);
+    let ready = match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+        Ok(meta) => {
+            profiles::reject_symlink_ancestors(&dir, "Trogdor shims directory")?;
+            !profiles::is_link(&meta)
+                && meta.is_dir()
+                && ShimTool::ALL
+                    .iter()
+                    .all(|tool| shim_binary_installed(&dir, *tool))
+        }
+    };
+    ensure!(
+        ready,
+        "Trogdor shims are not installed in {}. Run `trogdor shims install` before connecting Maestro.",
+        dir.display()
+    );
+    Ok(dir)
+}
+
+fn shim_binary_installed(dir: &Path, tool: ShimTool) -> bool {
+    let path = dir.join(tool.binary_name());
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    !profiles::is_link(&meta)
+        && meta.is_file()
+        && is_executable_file(&path)
+        && file_has_shim_magic(&path)
+}
+
 pub fn path_export_snippet() -> String {
     r#"export PATH="$HOME/.trogdor/shims:$PATH""#.to_string()
 }
