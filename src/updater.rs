@@ -1743,6 +1743,106 @@ fn read_limited_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Newer release used to draw Settings → About without contacting the network.
+///
+/// Asset URLs are the canonical GitHub release paths for this owner and repo.
+/// Capture runs never download them.
+pub fn capture_available_fixture() -> UpdateInfo {
+    let config = UpdateConfig::builtin();
+    let version = fixture_newer_than(config.current());
+    let asset_name = platform_asset_name(&version, config.target());
+    let tag = format!("v{version}");
+    let html_url = format!(
+        "https://github.com/{}/{}/releases/tag/{tag}",
+        config.owner(),
+        config.repo()
+    );
+    let html_url = validate_release_page_url(&html_url, &config).expect("fixture release page");
+    let asset_url = format!(
+        "https://github.com/{}/{}/releases/download/{tag}/{asset_name}",
+        config.owner(),
+        config.repo()
+    );
+    let sums_url = format!(
+        "https://github.com/{}/{}/releases/download/{tag}/{SUMS_NAME}",
+        config.owner(),
+        config.repo()
+    );
+    validate_asset_url(&asset_url, &config, &version, &asset_name).expect("fixture asset");
+    validate_asset_url(&sums_url, &config, &version, SUMS_NAME).expect("fixture sums");
+    UpdateInfo {
+        version,
+        tag,
+        html_url,
+        notes: "Maintenance release.".into(),
+        asset: UpdateAsset {
+            name: asset_name,
+            url: asset_url,
+            size: 1024,
+        },
+        sums: UpdateAsset {
+            name: SUMS_NAME.into(),
+            url: sums_url,
+            size: 128,
+        },
+    }
+}
+
+fn fixture_newer_than(current: &SemVer) -> SemVer {
+    let showcase = SemVer::parse("0.2.0").expect("showcase version");
+    if current < &showcase {
+        return showcase;
+    }
+    let bumped = format!(
+        "{}.{}.{}",
+        current.major,
+        current.minor,
+        current.patch.saturating_add(1)
+    );
+    let parsed = SemVer::parse(&bumped).unwrap_or(showcase);
+    if &parsed > current {
+        parsed
+    } else {
+        SemVer::parse(&format!("{}.0.0", current.major.saturating_add(1))).expect("major bump")
+    }
+}
+
+/// Spawn this same executable again. Used only after a verified in-place install.
+///
+/// Arguments are separate argv entries. Control characters are rejected before
+/// any process is created.
+pub fn relaunch_current_app(args: &[std::ffi::OsString]) -> Result<()> {
+    validate_relaunch_args(args)?;
+    let exe = std::env::current_exe().context("Could not relaunch Trogdor.")?;
+    profiles::reject_symlink_ancestors(&exe, "Running executable")?;
+    let meta = fs::symlink_metadata(&exe).context("Could not relaunch Trogdor.")?;
+    ensure!(
+        meta.is_file() && !profiles::is_link(&meta),
+        "Could not relaunch Trogdor."
+    );
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn().context("Could not relaunch Trogdor.")?;
+    Ok(())
+}
+
+fn validate_relaunch_args(args: &[std::ffi::OsString]) -> Result<()> {
+    ensure!(args.len() <= 12, "Could not relaunch Trogdor.");
+    for arg in args {
+        let Some(text) = arg.to_str() else {
+            bail!("Could not relaunch Trogdor.");
+        };
+        ensure!(
+            !text.is_empty() && text.len() <= 4096 && !text.chars().any(|c| c.is_control()),
+            "Could not relaunch Trogdor."
+        );
+    }
+    Ok(())
+}
+
 fn remove_tree(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if profiles::is_link(&meta) => {
@@ -1764,7 +1864,28 @@ fn remove_tree(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Write};
+    use std::{ffi::OsString, fs, io::Write};
+
+    #[test]
+    fn capture_fixture_is_a_newer_allowlisted_release() {
+        let config = UpdateConfig::builtin();
+        let info = capture_available_fixture();
+        assert!(info.version > *config.current());
+        assert_eq!(
+            validate_release_page_url(&info.html_url, &config).unwrap(),
+            info.html_url
+        );
+        validate_asset_url(&info.asset.url, &config, &info.version, &info.asset.name).unwrap();
+        validate_asset_url(&info.sums.url, &config, &info.version, SUMS_NAME).unwrap();
+        assert!(!info.notes.chars().any(|c| c.is_control()));
+        assert!(!info.html_url.chars().any(|c| c.is_control()));
+    }
+
+    #[test]
+    fn relaunch_rejects_control_characters_before_spawning() {
+        let err = relaunch_current_app(&[OsString::from("ok\n")]).unwrap_err();
+        assert!(err.to_string().contains("Could not relaunch"));
+    }
 
     fn config_at(version: &str, os: &str, arch: &str) -> UpdateConfig {
         UpdateConfig::builtin()

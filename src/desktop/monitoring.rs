@@ -503,14 +503,10 @@ impl App {
                 Message::Navigate(page)
             };
             nav_items = nav_items.push(
-                button(text(label).size(13).font(if active {
-                    appearance::font_semibold()
-                } else {
-                    Font::DEFAULT
-                }))
-                .padding([7, 13])
-                .style(appearance::nav_button(active))
-                .on_press(target),
+                button(self.nav_button_content(page, label, active))
+                    .padding([7, 13])
+                    .style(appearance::nav_button(active))
+                    .on_press(target),
             );
         }
         let mut nav = row![appearance::segmented_track(nav_items, c)]

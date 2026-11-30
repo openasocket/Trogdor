@@ -101,6 +101,9 @@ struct Args {
     capture_shim_needs_path: bool,
     #[arg(long, requires = "capture", hide = true)]
     capture_shim_active: bool,
+    /// Draw Settings → About as if a newer release is available. No network.
+    #[arg(long, hide = true, requires = "capture")]
+    capture_update_available: bool,
     #[arg(long, value_enum, requires = "capture", hide = true)]
     capture_limit_banner: Option<CaptureLimitBanner>,
     #[arg(long, value_enum)]
@@ -194,6 +197,15 @@ enum Message {
     OpenHomestarUrl,
     HomestarOpened(Result<(), String>),
     CopyHomestarUrl,
+    CheckForUpdates,
+    AutoCheckUpdates(bool),
+    InstallUpdate,
+    RelaunchUpdate,
+    OpenReleaseNotes,
+    ReleaseNotesOpened(Result<(), String>),
+    UpdateChecked(u64, trogdor::updater::UpdateCheckState),
+    UpdateInstalled(u64, Result<trogdor::updater::InstallOutcome, String>),
+    UpdateRelaunched(Result<(), String>),
     FirePreviewStage(Option<usize>),
     MusicScrub(f32),
     MusicSeekCommit,
@@ -399,6 +411,11 @@ struct App {
     menu_bar_enabled: bool,
     burnination_splash: bool,
     auto_check_updates: bool,
+    update_state: trogdor::updater::UpdateCheckState,
+    update_generation: u64,
+    update_offer: Option<trogdor::updater::UpdateInfo>,
+    update_installable: bool,
+    update_verified_path: Option<PathBuf>,
     burnination: burnination::Burnination,
     cached_live_burn: Option<f64>,
     player: Option<music::Player>,
@@ -582,12 +599,44 @@ fn tray_panel_settings() -> iced::window::Settings {
 
 const HOMESTAR_URL: &str = "https://homestarrunner.com";
 
-/// Launch the fixed Homestar Runner URL via OS-native non-shell opener (zero untrusted inputs).
+fn validate_opener_url(url: &str) -> Result<(), String> {
+    if url.len() > 2048
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("That link is not allowed.".into());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| "That link is not allowed.".to_string())?;
+    let host = parsed.host_str().unwrap_or("");
+    if parsed.scheme() != "https"
+        || !matches!(host, "github.com" | "homestarrunner.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("That link is not allowed.".into());
+    }
+    Ok(())
+}
+
+/// Launch a fixed allowlisted HTTPS URL via the OS opener. No shell.
+fn open_allowlisted_https(url: &str) -> Result<(), String> {
+    validate_opener_url(url)?;
+    spawn_opener(url)
+}
+
 fn open_homestar_website() -> Result<(), String> {
+    open_allowlisted_https(HOMESTAR_URL)
+}
+
+fn spawn_opener(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let mut child = std::process::Command::new("/usr/bin/open")
-            .arg(HOMESTAR_URL)
+            .arg(url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -604,7 +653,7 @@ fn open_homestar_website() -> Result<(), String> {
         let mut cmd = std::process::Command::new(bin);
         trogdor::profiles::scrub_environment(&mut cmd);
         let mut child = cmd
-            .arg(HOMESTAR_URL)
+            .arg(url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -624,7 +673,7 @@ fn open_homestar_website() -> Result<(), String> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let url: Vec<u16> = std::ffi::OsStr::new(HOMESTAR_URL)
+        let url: Vec<u16> = std::ffi::OsStr::new(url)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -648,6 +697,63 @@ fn open_homestar_website() -> Result<(), String> {
     {
         Err("Opening external URLs is not supported on this platform.".into())
     }
+}
+
+fn one_line_update(message: &str) -> String {
+    let clean = trogdor::updater::sanitize_release_notes(message);
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return "Update check failed.".to_string();
+    }
+    if clean.len() <= 240 {
+        return clean;
+    }
+    let mut end = 240;
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &clean[..end])
+}
+
+fn verified_archive_notice(path: &std::path::Path) -> String {
+    match path.to_str() {
+        Some(text)
+            if text.len() <= 512 && !text.chars().any(|c| c.is_control()) && !text.is_empty() =>
+        {
+            format!("Verified archive saved to {text}")
+        }
+        _ => "Verified archive saved in the Trogdor data directory.".into(),
+    }
+}
+
+fn theme_cli_value(theme: DesktopTheme) -> &'static str {
+    match theme {
+        DesktopTheme::Graphite => "graphite",
+        DesktopTheme::Paper => "paper",
+        DesktopTheme::Midnight => "midnight",
+        DesktopTheme::DreSynth => "dre-synth",
+        DesktopTheme::Pedurple => "pedurple",
+    }
+}
+
+fn relaunch_arg_list(args: &Args) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::new();
+    if let Some(dir) = &args.data_dir {
+        out.push(std::ffi::OsString::from("--data-dir"));
+        out.push(dir.as_os_str().to_os_string());
+    }
+    if args.standalone {
+        out.push(std::ffi::OsString::from("--standalone"));
+    }
+    if let Some(dir) = &args.crew_dir {
+        out.push(std::ffi::OsString::from("--crew-dir"));
+        out.push(dir.as_os_str().to_os_string());
+    }
+    if let Some(theme) = args.theme {
+        out.push(std::ffi::OsString::from("--theme"));
+        out.push(std::ffi::OsString::from(theme_cli_value(theme)));
+    }
+    out
 }
 
 fn main() -> anyhow::Result<()> {
@@ -727,7 +833,10 @@ impl App {
             Task::none()
         }
     }
-    fn new(store: Store, args: Args) -> (Self, Task<Message>) {
+    fn new(store: Store, mut args: Args) -> (Self, Task<Message>) {
+        if args.capture_update_available && args.capture_view.is_none() {
+            args.capture_view = Some(CaptureView::SettingsAbout);
+        }
         let capture = args.capture.is_some();
         let capture_status_panel = matches!(args.capture_view, Some(CaptureView::StatusPanel));
         let (main_window, open_window) = iced::window::open(main_window_settings(&args));
@@ -773,6 +882,7 @@ impl App {
             // Invalid preferences must not unexpectedly start independent routing.
             Some(RoutingMode::Crew)
         });
+        let launch_check = preferences.background_update_check(args.demo, capture);
         let mode = routing::initial_mode(
             args.standalone || args.demo,
             args.crew_dir.is_some(),
@@ -834,6 +944,11 @@ impl App {
             menu_bar_enabled: preferences.menu_bar,
             burnination_splash: preferences.burnination_splash,
             auto_check_updates: preferences.auto_check_updates,
+            update_state: trogdor::updater::UpdateCheckState::Idle,
+            update_generation: 0,
+            update_offer: None,
+            update_installable: false,
+            update_verified_path: None,
             burnination: burnination::Burnination::new(Instant::now()),
             cached_live_burn: None,
             player: if capture {
@@ -1012,6 +1127,14 @@ impl App {
             args,
         };
 
+        app.update_installable = trogdor::updater::in_place_install_target().is_some();
+        if app.args.capture_update_available {
+            let info = trogdor::updater::capture_available_fixture();
+            app.update_offer = Some(info.clone());
+            app.update_state = trogdor::updater::UpdateCheckState::Available(Box::new(info));
+        } else if app.args.capture.is_some() {
+            app.update_state = trogdor::updater::UpdateCheckState::UpToDate;
+        }
         if let Some(provider) = app.args.capture_refresh_provider.clone() {
             app.edit_refresh_provider(provider);
         }
@@ -1098,6 +1221,11 @@ impl App {
             .map_or_else(Task::none, |mode| {
                 Task::done(Message::UseCrewRouting(mode == RoutingMode::Crew))
             });
+        let update_check = if launch_check {
+            app.start_update_check()
+        } else {
+            Task::none()
+        };
         (
             app,
             Task::batch([
@@ -1113,6 +1241,7 @@ impl App {
                 routes,
                 cli_probe,
                 shim_load,
+                update_check,
             ]),
         )
     }
@@ -1200,6 +1329,10 @@ impl App {
                     | Message::OllamaDiscovered(_)
                     | Message::OllamaContextLoaded(_, _)
                     | Message::HomestarOpened(_)
+                    | Message::ReleaseNotesOpened(_)
+                    | Message::UpdateChecked(_, _)
+                    | Message::UpdateInstalled(_, _)
+                    | Message::UpdateRelaunched(_)
                     | Message::MusicTick
                     | Message::DismissBurnination
                     | Message::DisableBurninationSplash
@@ -1466,6 +1599,48 @@ impl App {
                 self.notice = Some("Copied https://homestarrunner.com to clipboard.".into());
                 return iced::clipboard::write(HOMESTAR_URL.to_string());
             }
+            Message::CheckForUpdates => return self.start_update_check(),
+            Message::AutoCheckUpdates(enabled) => {
+                self.auto_check_updates = enabled;
+                if self.args.demo || self.args.capture.is_some() {
+                    return Task::none();
+                }
+                return self.persist_preferences();
+            }
+            Message::InstallUpdate => return self.begin_install(),
+            Message::RelaunchUpdate => {
+                if self.args.capture.is_some()
+                    || self.args.demo
+                    || !matches!(
+                        self.update_state,
+                        trogdor::updater::UpdateCheckState::ReadyToRelaunch
+                    )
+                {
+                    return Task::none();
+                }
+                return self.schedule_relaunch();
+            }
+            Message::OpenReleaseNotes => return self.open_release_notes(),
+            Message::ReleaseNotesOpened(result) => match result {
+                Ok(()) => {
+                    self.notice = Some("Opened the release page in your browser.".into());
+                }
+                Err(e) => {
+                    self.error = Some(format!(
+                        "Could not open the release page ({e}). Use the button again when a browser is available."
+                    ));
+                }
+            },
+            Message::UpdateChecked(epoch, state) => self.apply_update_check(epoch, state),
+            Message::UpdateInstalled(epoch, result) => return self.finish_install(epoch, result),
+            Message::UpdateRelaunched(result) => match result {
+                Ok(()) => return iced::exit(),
+                Err(e) => {
+                    self.error = Some(e);
+                    self.notice =
+                        Some("The update is installed. Relaunch Trogdor to finish.".into());
+                }
+            },
             Message::FirePreviewStage(stage) => {
                 self.fire_preview_stage = stage.filter(|&i| i < 4);
             }
@@ -4303,6 +4478,224 @@ impl App {
             |s| s.burn(now_ms()),
         )
     }
+    pub(crate) fn update_badge_visible(&self) -> bool {
+        self.update_state.update().is_some()
+    }
+    pub(crate) fn update_press(&self, message: Message) -> Option<Message> {
+        let busy = matches!(
+            self.update_state,
+            trogdor::updater::UpdateCheckState::Checking
+                | trogdor::updater::UpdateCheckState::Installing
+        );
+        if self.args.capture.is_some() {
+            return Some(message);
+        }
+        if self.args.demo || busy {
+            return None;
+        }
+        Some(message)
+    }
+    fn start_update_check(&mut self) -> Task<Message> {
+        if self.args.demo || self.args.capture.is_some() {
+            return Task::none();
+        }
+        if matches!(
+            self.update_state,
+            trogdor::updater::UpdateCheckState::Checking
+                | trogdor::updater::UpdateCheckState::Installing
+        ) {
+            return Task::none();
+        }
+        self.update_generation = self.update_generation.wrapping_add(1);
+        let epoch = self.update_generation;
+        self.update_state = trogdor::updater::UpdateCheckState::Checking;
+        let config = trogdor::updater::UpdateConfig::builtin();
+        Task::perform(
+            async move {
+                match tokio::spawn(
+                    async move { trogdor::updater::check_for_updates(&config).await },
+                )
+                .await
+                {
+                    Ok(state) => state,
+                    Err(_) => {
+                        trogdor::updater::UpdateCheckState::Error("Update check failed.".into())
+                    }
+                }
+            },
+            move |state| Message::UpdateChecked(epoch, state),
+        )
+    }
+    fn apply_update_check(&mut self, epoch: u64, state: trogdor::updater::UpdateCheckState) {
+        if epoch != self.update_generation || self.args.capture.is_some() || self.args.demo {
+            return;
+        }
+        match state {
+            trogdor::updater::UpdateCheckState::UpToDate => {
+                self.update_offer = None;
+                self.update_verified_path = None;
+                self.update_state = trogdor::updater::UpdateCheckState::UpToDate;
+            }
+            trogdor::updater::UpdateCheckState::Available(info) => {
+                let config = trogdor::updater::UpdateConfig::builtin();
+                if info.version <= *config.current()
+                    || trogdor::updater::validate_release_page_url(&info.html_url, &config).is_err()
+                {
+                    self.update_offer = None;
+                    self.update_state =
+                        trogdor::updater::UpdateCheckState::Error("Update check failed.".into());
+                    return;
+                }
+                self.update_offer = Some((*info).clone());
+                self.update_state = trogdor::updater::UpdateCheckState::Available(info);
+            }
+            trogdor::updater::UpdateCheckState::Error(message) => {
+                self.update_offer = None;
+                self.update_state =
+                    trogdor::updater::UpdateCheckState::Error(one_line_update(&message));
+            }
+            trogdor::updater::UpdateCheckState::Idle
+            | trogdor::updater::UpdateCheckState::Checking
+            | trogdor::updater::UpdateCheckState::Installing
+            | trogdor::updater::UpdateCheckState::ReadyToRelaunch => {
+                self.update_state =
+                    trogdor::updater::UpdateCheckState::Error("Update check failed.".into());
+            }
+        }
+    }
+    fn begin_install(&mut self) -> Task<Message> {
+        if self.args.capture.is_some() || self.args.demo {
+            return Task::none();
+        }
+        if matches!(
+            self.update_state,
+            trogdor::updater::UpdateCheckState::Checking
+                | trogdor::updater::UpdateCheckState::Installing
+        ) {
+            return Task::none();
+        }
+        let Some(info) = self.update_state.update().cloned() else {
+            return Task::none();
+        };
+        let config = trogdor::updater::UpdateConfig::builtin();
+        if info.version <= *config.current() {
+            self.update_offer = None;
+            self.update_state = trogdor::updater::UpdateCheckState::UpToDate;
+            return Task::none();
+        }
+        if trogdor::updater::validate_release_page_url(&info.html_url, &config).is_err() {
+            self.update_offer = None;
+            self.update_state = trogdor::updater::UpdateCheckState::Error(
+                "Release page URL is not allowed.".into(),
+            );
+            return Task::none();
+        }
+        self.update_generation = self.update_generation.wrapping_add(1);
+        let epoch = self.update_generation;
+        self.update_offer = Some(info.clone());
+        self.update_state = trogdor::updater::UpdateCheckState::Installing;
+        let root = self.store.root.clone();
+        Task::perform(
+            async move {
+                match tokio::spawn(async move {
+                    trogdor::updater::download_and_stage_update(&config, &info, &root)
+                        .await
+                        .map_err(|err| trogdor::updater::public_error(&err))
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err("Update install failed.".into()),
+                }
+            },
+            move |result| Message::UpdateInstalled(epoch, result),
+        )
+    }
+    fn finish_install(
+        &mut self,
+        epoch: u64,
+        result: Result<trogdor::updater::InstallOutcome, String>,
+    ) -> Task<Message> {
+        if epoch != self.update_generation || self.args.capture.is_some() || self.args.demo {
+            return Task::none();
+        }
+        match result {
+            Ok(trogdor::updater::InstallOutcome::ReadyToRelaunch) => {
+                self.update_state = trogdor::updater::UpdateCheckState::ReadyToRelaunch;
+                self.schedule_relaunch()
+            }
+            Ok(trogdor::updater::InstallOutcome::NeedsManualInstall {
+                verified_archive,
+                release_page,
+            }) => {
+                let config = trogdor::updater::UpdateConfig::builtin();
+                if trogdor::updater::validate_release_page_url(&release_page, &config).is_err() {
+                    self.error = Some("Release page URL is not allowed.".into());
+                }
+                self.update_verified_path = Some(verified_archive.clone());
+                self.notice = Some(verified_archive_notice(&verified_archive));
+                if let Some(info) = self.update_offer.clone() {
+                    self.update_state =
+                        trogdor::updater::UpdateCheckState::Available(Box::new(info));
+                }
+                Task::none()
+            }
+            Err(message) => {
+                let message = one_line_update(&message);
+                self.error = Some(message.clone());
+                if let Some(info) = self.update_offer.clone() {
+                    self.update_state =
+                        trogdor::updater::UpdateCheckState::Available(Box::new(info));
+                } else {
+                    self.update_state = trogdor::updater::UpdateCheckState::Error(message);
+                }
+                Task::none()
+            }
+        }
+    }
+    fn open_release_notes(&mut self) -> Task<Message> {
+        if self.args.capture.is_some() || self.args.demo {
+            return Task::none();
+        }
+        let Some(info) = self
+            .update_state
+            .update()
+            .cloned()
+            .or_else(|| self.update_offer.clone())
+        else {
+            return Task::none();
+        };
+        let config = trogdor::updater::UpdateConfig::builtin();
+        let url = match trogdor::updater::validate_release_page_url(&info.html_url, &config) {
+            Ok(url) => url,
+            Err(err) => {
+                self.error = Some(trogdor::updater::public_error(&err));
+                return Task::none();
+            }
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || open_allowlisted_https(&url))
+                    .await
+                    .unwrap_or_else(|_| Err("Browser launcher stopped.".into()))
+            },
+            Message::ReleaseNotesOpened,
+        )
+    }
+    fn schedule_relaunch(&self) -> Task<Message> {
+        let args = relaunch_arg_list(&self.args);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    trogdor::updater::relaunch_current_app(&args)
+                        .map_err(|err| trogdor::updater::public_error(&err))
+                })
+                .await
+                .unwrap_or_else(|_| Err("Could not relaunch Trogdor.".into()))
+            },
+            Message::UpdateRelaunched,
+        )
+    }
     fn persist_preferences(&mut self) -> Task<Message> {
         if self.preferences_saving {
             self.preferences_dirty = true;
@@ -5260,5 +5653,131 @@ mod ux_tests {
             app.shim_status.as_ref().map(|s| s.master.clone()),
             Some(trogdor::shim::MasterShimState::Active)
         );
+    }
+
+    #[test]
+    fn opener_rejects_urls_outside_the_allowlist() {
+        assert!(super::validate_opener_url(HOMESTAR_URL).is_ok());
+        assert!(
+            super::validate_opener_url(
+                "https://github.com/openasocket/Trogdor/releases/tag/v0.2.0"
+            )
+            .is_ok()
+        );
+        assert!(super::validate_opener_url("http://github.com/openasocket/Trogdor").is_err());
+        assert!(super::validate_opener_url("https://evil.example/releases").is_err());
+        assert!(super::validate_opener_url("https://github.com/a/b?x=1").is_err());
+        assert!(super::validate_opener_url("https://github.com/a/b\n").is_err());
+        assert!(super::validate_opener_url("https://user:pw@github.com/a/b").is_err());
+    }
+
+    #[test]
+    fn capture_update_available_is_offline_and_blocks_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let capture = dir.path().join("proof.png");
+        assert!(Args::try_parse_from(["trogdor-desktop", "--capture-update-available"]).is_err());
+        let args = Args::try_parse_from([
+            "trogdor-desktop",
+            "--standalone",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "--capture",
+            capture.to_str().unwrap(),
+            "--capture-update-available",
+        ])
+        .unwrap();
+        let mut app = App::new(store, args).0;
+        assert!(matches!(
+            app.args.capture_view,
+            Some(CaptureView::SettingsAbout)
+        ));
+        assert_eq!(app.settings_tab, settings::SettingsTab::About);
+        let info = app.update_state.update().expect("available fixture");
+        let current = trogdor::updater::SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        assert!(info.version > current);
+        assert!(info.html_url.starts_with("https://github.com/"));
+        assert!(!info.html_url.chars().any(|c| c.is_control()));
+        assert!(app.update_badge_visible());
+        let _ = app.update(Message::InstallUpdate);
+        let _ = app.update(Message::CheckForUpdates);
+        let _ = app.update(Message::OpenReleaseNotes);
+        assert!(app.update_state.update().is_some());
+        assert!(app.error.is_none());
+        let _ = app.update(Message::AutoCheckUpdates(false));
+        assert!(!app.auto_check_updates);
+        assert!(!app.preferences_saving);
+    }
+
+    #[test]
+    fn update_results_are_generation_guarded_and_hostile_pages_stay_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        assert!(matches!(
+            app.update_state,
+            trogdor::updater::UpdateCheckState::UpToDate
+        ));
+        assert!(!app.update_badge_visible());
+        app.args.capture = None;
+        app.args.demo = false;
+        app.update_generation = 3;
+        app.update_state = trogdor::updater::UpdateCheckState::Checking;
+        let _ = app.update(Message::UpdateChecked(
+            2,
+            trogdor::updater::UpdateCheckState::Error("stale\u{1b}[31m".into()),
+        ));
+        assert!(matches!(
+            app.update_state,
+            trogdor::updater::UpdateCheckState::Checking
+        ));
+        let _ = app.update(Message::UpdateChecked(
+            3,
+            trogdor::updater::UpdateCheckState::Error("nope\nline".into()),
+        ));
+        match &app.update_state {
+            trogdor::updater::UpdateCheckState::Error(message) => {
+                assert_eq!(message, "nope line");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut hostile = trogdor::updater::capture_available_fixture();
+        hostile.html_url = "https://evil.example/pwn".into();
+        app.update_generation = 4;
+        let _ = app.update(Message::UpdateChecked(
+            4,
+            trogdor::updater::UpdateCheckState::Available(Box::new(hostile.clone())),
+        ));
+        assert!(matches!(
+            app.update_state,
+            trogdor::updater::UpdateCheckState::Error(_)
+        ));
+        app.update_offer = Some(hostile.clone());
+        app.update_state = trogdor::updater::UpdateCheckState::Available(Box::new(hostile));
+        let _ = app.update(Message::OpenReleaseNotes);
+        assert!(
+            app.error
+                .as_ref()
+                .is_some_and(|e| !e.contains("evil.example"))
+        );
+        let good = trogdor::updater::capture_available_fixture();
+        app.update_generation = 5;
+        app.error = None;
+        let _ = app.update(Message::UpdateChecked(
+            5,
+            trogdor::updater::UpdateCheckState::Available(Box::new(good)),
+        ));
+        assert!(app.update_badge_visible());
+        app.args.demo = true;
+        let _ = app.update(Message::InstallUpdate);
+        assert!(
+            !matches!(
+                app.update_state,
+                trogdor::updater::UpdateCheckState::Installing
+            ),
+            "demo must not start an install"
+        );
+        let _ = app.update(Message::AutoCheckUpdates(true));
+        assert!(app.auto_check_updates);
+        assert!(!app.preferences_saving);
     }
 }

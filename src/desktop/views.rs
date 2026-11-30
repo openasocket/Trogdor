@@ -78,6 +78,29 @@ pub(super) fn handoff_safeguard_strip<'a>(
 }
 
 impl App {
+    pub(crate) fn nav_button_content(
+        &self,
+        page: Page,
+        label: &'static str,
+        active: bool,
+    ) -> Element<'_, Message> {
+        let label = text(label).size(13).font(if active {
+            appearance::font_semibold()
+        } else {
+            Font::DEFAULT
+        });
+        if page == Page::Settings && self.update_badge_visible() {
+            row![
+                label,
+                appearance::status_dot(appearance::colors(self.theme).accent, 6.0)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            label.into()
+        }
+    }
     pub fn view(&self) -> Element<'_, Message> {
         if self.routing_mode() == RoutingMode::Crew {
             return self.monitoring_view();
@@ -177,14 +200,10 @@ impl App {
                 Message::Navigate(page)
             };
             nav_items = nav_items.push(
-                button(text(label).size(13).font(if active {
-                    appearance::font_semibold()
-                } else {
-                    Font::DEFAULT
-                }))
-                .padding([7, 13])
-                .on_press_maybe((!locked).then_some(target))
-                .style(appearance::nav_button(active)),
+                button(self.nav_button_content(page, label, active))
+                    .padding([7, 13])
+                    .on_press_maybe((!locked).then_some(target))
+                    .style(appearance::nav_button(active)),
             );
         }
         let nav = row![

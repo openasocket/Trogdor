@@ -844,6 +844,82 @@ impl App {
         fire.validate().map_err(|e| e.to_string())?;
         Ok(fire)
     }
+    fn updates_card(&self, c: appearance::Colors) -> Element<'_, Message> {
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let (pill_label, pill_color) = match &self.update_state {
+            trogdor::updater::UpdateCheckState::Idle => ("Not checked".to_string(), c.muted),
+            trogdor::updater::UpdateCheckState::Checking => ("Checking…".to_string(), c.accent),
+            trogdor::updater::UpdateCheckState::UpToDate => ("Up to date".to_string(), c.positive),
+            trogdor::updater::UpdateCheckState::Available(info) => {
+                (format!("Update v{} available", info.version), c.warning)
+            }
+            trogdor::updater::UpdateCheckState::Installing => ("Installing…".to_string(), c.accent),
+            trogdor::updater::UpdateCheckState::ReadyToRelaunch => {
+                ("Ready to relaunch".to_string(), c.positive)
+            }
+            trogdor::updater::UpdateCheckState::Error(_) => {
+                ("Check failed".to_string(), c.negative)
+            }
+        };
+        let action = |label: &'static str, message: Message, primary_style: bool| {
+            let style: fn(&iced::Theme, button::Status) -> button::Style =
+                if primary_style { primary } else { secondary };
+            button(text(label).size(12).font(appearance::font_semibold()))
+                .padding([7, 11])
+                .style(style)
+                .on_press_maybe(self.update_press(message))
+        };
+        let mut header = row![
+            column![
+                appearance::kicker("Updates", c),
+                text(version).size(15).font(Font::MONOSPACE).color(c.ink),
+            ]
+            .spacing(1),
+            appearance::status_pill(pill_label, pill_color, c),
+            Space::new().width(Fill),
+            action("Check for updates", Message::CheckForUpdates, false),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if matches!(
+            self.update_state,
+            trogdor::updater::UpdateCheckState::ReadyToRelaunch
+        ) {
+            header = header.push(action("Relaunch", Message::RelaunchUpdate, true));
+        } else if self.update_state.update().is_some() {
+            let install_label = if self.update_installable {
+                "Install & relaunch"
+            } else {
+                "Download release"
+            };
+            header = header.push(action(install_label, Message::InstallUpdate, true));
+        }
+        if self.update_state.update().is_some() || self.update_offer.is_some() {
+            header = header.push(action("Release notes", Message::OpenReleaseNotes, false));
+        }
+        let mut body = column![
+            header,
+            checkbox(self.auto_check_updates)
+                .label("Check automatically on launch")
+                .on_toggle(Message::AutoCheckUpdates),
+        ]
+        .spacing(8);
+        if let trogdor::updater::UpdateCheckState::Error(message) = &self.update_state {
+            body = body.push(
+                text(appearance::compact(message, 110))
+                    .size(11)
+                    .color(c.negative),
+            );
+        } else if self.update_verified_path.is_some() {
+            body = body.push(
+                text("Verified archive saved in the Trogdor data directory.")
+                    .size(11)
+                    .color(c.muted),
+            );
+        }
+        appearance::sub_card(body, c).id("updates-card").into()
+    }
+
     pub(super) fn settings_view(&self) -> Element<'_, Message> {
         let c = appearance::colors(self.theme);
 
@@ -1409,7 +1485,7 @@ impl App {
                 c.accent,
                 c,
             )
-            .height(74);
+            .height(56);
 
             let info_tile = |k: &'static str, v: &'static str| {
                 appearance::well_box(
@@ -1425,7 +1501,7 @@ impl App {
 
             let left_col = column![
                 row![
-                    image(self.wordmark.clone()).width(56).height(56),
+                    image(self.wordmark.clone()).width(48).height(48),
                     column![
                         text("TROGDOR").size(22).font(appearance::font_mono_bold()),
                         text(format!(
@@ -1474,7 +1550,7 @@ impl App {
                     .size(12)
                     .color(c.muted),
             ]
-            .spacing(11);
+            .spacing(8);
 
             let support_item = |title: &'static str, detail: &'static str| {
                 appearance::well_box(
@@ -1538,15 +1614,19 @@ impl App {
                 .spacing(8)
                 .align_y(Alignment::Center),
             ]
-            .spacing(9);
+            .spacing(8);
 
-            row![
+            let body = row![
                 panel(left_col, c).width(Fill).height(Fill),
                 panel(right_col, c).width(Fill).height(Fill),
             ]
-            .spacing(14)
-            .height(Fill)
-            .into()
+            .spacing(12)
+            .height(Fill);
+
+            column![self.updates_card(c), body]
+                .spacing(8)
+                .height(Fill)
+                .into()
         };
 
         let content: Element<'_, Message> = match self.settings_tab {
@@ -1586,7 +1666,26 @@ impl App {
                     tab_button("Music", SettingsTab::Music),
                     tab_button("Refresh rates", SettingsTab::Refresh),
                     tab_button("System shims", SettingsTab::Shims),
-                    tab_button("About", SettingsTab::About),
+                    {
+                        let active = self.settings_tab == SettingsTab::About;
+                        let label = text("About").size(12).font(if active {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        });
+                        let body: Element<'_, Message> = if self.update_badge_visible() {
+                            row![label, appearance::status_dot(c.accent, 6.0)]
+                                .spacing(6)
+                                .align_y(Alignment::Center)
+                                .into()
+                        } else {
+                            label.into()
+                        };
+                        button(body)
+                            .padding([7, 13])
+                            .style(appearance::segment_button(active))
+                            .on_press(Message::SettingsTab(SettingsTab::About))
+                    },
                 ]
                 .spacing(3),
                 c,
