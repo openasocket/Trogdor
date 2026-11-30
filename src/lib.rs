@@ -6,6 +6,7 @@ pub mod crew;
 pub mod discovery;
 pub mod handoff;
 pub mod harvest;
+pub mod maestro;
 pub mod model;
 pub mod ollama;
 pub mod onboarding;
