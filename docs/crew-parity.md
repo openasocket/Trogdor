@@ -80,8 +80,7 @@ unreported five-hour windows. Two separate Claude profiles reported sign-in
 required. No provider inference or login was performed.
 
 The legacy optional `active-accounts/telemetry-cache.json` reader remains for
-compatibility. The earlier JSON-only patch has been superseded by the ledger
-integration in [crew-telemetry-export.patch](crew-telemetry-export.patch).
+compatibility. Ledger integration superseded that JSON-only cache.
 
 ## Verification limits
 
@@ -188,8 +187,7 @@ Credential files are bounded, symlink-safe reads; OS credential access is quiet 
 in process. Locked or inaccessible credentials are reported without automatically
 refreshing tokens, changing ACLs or starting a sign-in flow. Last-known limits
 remain visible with their original age and source. No copied credentials are stored
-in snapshots. The macOS live validation and provider limitations are recorded in
-`verification.md`.
+in snapshots.
 
 Accounts now have reversible local removal and restoration. Managed profiles are
 removed from selection transactionally; their credentials, live leases and
@@ -239,8 +237,7 @@ install also requires `codesign --verify --deep --strict` and bundle id
 archive. Demonstration stores cannot update. Details and the private-report
 path are in [SECURITY.md](../SECURITY.md).
 
-Platform proof for this release is local macOS, recorded in
-[verification.md](verification.md): hidden Iced/wgpu captures, zero regions
+Platform proof for this release is local macOS: hidden Iced/wgpu captures, zero regions
 outside the viewport on the audited frames, and the locked Rust checks through
 the 2026-11-30 updater and Maestro shim regressions (281 passed, one ignored
 audio-device test). `tests/updater.rs` does not run `codesign` or swap an

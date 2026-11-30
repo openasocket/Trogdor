@@ -324,7 +324,7 @@ cargo test --locked --all-targets --features desktop
 cargo clippy --locked --all-targets --features desktop -- -D warnings
 ```
 
-Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retention, no-op previews, lease recovery, hostile paths, log parsers, detached monitor lifecycle, and fake CLI argument/exit behavior. See [architecture and Crew decisions](docs/architecture.md), [verification evidence](docs/verification.md), and [parity status](docs/crew-parity.md).
+Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retention, no-op previews, lease recovery, hostile paths, log parsers, detached monitor lifecycle, and fake CLI argument/exit behavior. See [architecture](docs/architecture.md) and [Crew parity](docs/crew-parity.md).
 
 [Changelog](CHANGELOG.md) is the draft GitHub Release body for `v0.1.0`. [Security](SECURITY.md) describes the read-only quota model, private files, and how to report a vulnerability in private.
 
