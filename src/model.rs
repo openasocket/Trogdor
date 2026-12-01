@@ -147,6 +147,8 @@ pub struct DesktopPreferences {
     #[serde(default = "enabled")]
     pub auto_check_updates: bool,
     #[serde(default)]
+    pub update_channel: crate::updater::UpdateChannel,
+    #[serde(default)]
     pub refresh: crate::refresh::Settings,
     #[serde(
         default = "default_standby_quota_secs",
@@ -166,6 +168,7 @@ impl Default for DesktopPreferences {
             menu_bar: true,
             burnination_splash: true,
             auto_check_updates: true,
+            update_channel: crate::updater::UpdateChannel::default(),
             refresh: Default::default(),
             standby_quota_secs: DEFAULT_STANDBY_QUOTA_SECS,
             charts: ChartPreferences::default(),

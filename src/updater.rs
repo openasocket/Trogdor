@@ -27,7 +27,9 @@ pub const EXPECTED_BUNDLE_ID: &str = "dev.trogdor.desktop";
 pub const DEFAULT_GITHUB_OWNER: &str = "openasocket";
 pub const DEFAULT_GITHUB_REPO: &str = "Trogdor";
 pub const SUMS_NAME: &str = "SHA256SUMS";
-pub const NO_PUBLISHED_RELEASE: &str = "No public stable release is available. Draft releases and CI builds are not offered by the updater.";
+pub const NO_PUBLISHED_RELEASE: &str = "No public release is available on this update channel. Draft releases and CI builds are not offered.";
+const MAX_RELEASES: usize = 100;
+const MAX_RELEASE_LIST_BYTES: usize = 4 * 1024 * 1024;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Fits the 128 MiB archive cap at about 1 Mbit/s. A stalled read still dies
@@ -102,6 +104,10 @@ impl SemVer {
 
     pub fn is_prerelease(&self) -> bool {
         !self.pre.is_empty()
+    }
+
+    pub fn is_release_candidate(&self) -> bool {
+        matches!(self.pre.as_slice(), [PreId::Text(label), PreId::Num(n)] if label == "rc" && *n > 0)
     }
 }
 
@@ -265,12 +271,37 @@ impl PlatformTarget {
     }
 }
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Rc,
+}
+
+impl UpdateChannel {
+    pub fn allows(self, version: &SemVer) -> bool {
+        !version.is_prerelease() || (self == Self::Rc && version.is_release_candidate())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateConfig {
     owner: String,
     repo: String,
     current: SemVer,
     target: PlatformTarget,
+    channel: UpdateChannel,
 }
 
 impl UpdateConfig {
@@ -293,6 +324,7 @@ impl UpdateConfig {
             repo,
             current,
             target: PlatformTarget::current(),
+            channel: UpdateChannel::default(),
         }
     }
 
@@ -310,6 +342,15 @@ impl UpdateConfig {
 
     pub fn target(&self) -> &PlatformTarget {
         &self.target
+    }
+
+    pub fn channel(&self) -> UpdateChannel {
+        self.channel
+    }
+
+    pub fn with_channel(mut self, channel: UpdateChannel) -> Self {
+        self.channel = channel;
+        self
     }
 
     pub fn with_current(mut self, version: SemVer) -> Self {
@@ -788,6 +829,10 @@ struct ReleaseDoc {
     tag_name: String,
     html_url: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     body: Option<String>,
     assets: Vec<AssetDoc>,
 }
@@ -806,9 +851,47 @@ pub fn parse_latest_release(bytes: &[u8], config: &UpdateConfig) -> Result<Updat
         "Release response is too large."
     );
     let doc: ReleaseDoc = serde_json::from_slice(bytes).context("Release response is invalid.")?;
+    let version = SemVer::parse(&doc.tag_name)?;
+    if !release_allowed(&doc, &version, config) {
+        return Ok(UpdateCheckState::NoPublishedRelease);
+    }
+    parse_release_doc(doc, version, config)
+}
+
+fn release_allowed(doc: &ReleaseDoc, version: &SemVer, config: &UpdateConfig) -> bool {
+    !doc.draft && config.channel.allows(version) && doc.prerelease == version.is_prerelease()
+}
+
+/// Select by semantic version, never GitHub list order. The RC channel includes
+/// stable releases so a candidate can graduate to its final release.
+pub fn parse_release_list(bytes: &[u8], config: &UpdateConfig) -> Result<UpdateCheckState> {
+    ensure!(
+        bytes.len() <= MAX_RELEASE_LIST_BYTES,
+        "Release response is too large."
+    );
+    let docs: Vec<ReleaseDoc> =
+        serde_json::from_slice(bytes).context("Release response is invalid.")?;
+    ensure!(docs.len() <= MAX_RELEASES, "Release response is too large.");
+    let newest = docs
+        .into_iter()
+        .filter_map(|doc| {
+            let version = SemVer::parse(&doc.tag_name).ok()?;
+            release_allowed(&doc, &version, config).then_some((version, doc))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b));
+    match newest {
+        Some((version, doc)) => parse_release_doc(doc, version, config),
+        None => Ok(UpdateCheckState::NoPublishedRelease),
+    }
+}
+
+fn parse_release_doc(
+    doc: ReleaseDoc,
+    version: SemVer,
+    config: &UpdateConfig,
+) -> Result<UpdateCheckState> {
     ensure!(doc.assets.len() <= 64, "Release response is invalid.");
     ensure!(doc.tag_name.len() <= 128, "Release response is invalid.");
-    let version = SemVer::parse(&doc.tag_name)?;
     let html_url = validate_release_page_url(&doc.html_url, config)?;
     let notes = sanitize_release_notes(doc.body.as_deref().unwrap_or(""));
     if version <= config.current {
@@ -874,7 +957,11 @@ pub async fn check_for_updates(config: &UpdateConfig) -> UpdateCheckState {
 }
 
 async fn fetch_release(config: &UpdateConfig) -> Result<UpdateCheckState> {
-    let url = releases_latest_url(config)?;
+    let mut url = releases_latest_url(config)?;
+    if config.channel == UpdateChannel::Rc {
+        url.set_path(&format!("/repos/{}/{}/releases", config.owner, config.repo));
+        url.set_query(Some("per_page=100"));
+    }
     let client = api_client()?;
     let response = client
         .get(url)
@@ -894,8 +981,13 @@ async fn fetch_release(config: &UpdateConfig) -> Result<UpdateCheckState> {
         final_url.scheme() == "https" && final_url.host_str() == Some("api.github.com"),
         "Update check failed."
     );
-    let bytes = read_response(response, MAX_RELEASE_JSON_BYTES).await?;
-    parse_latest_release(&bytes, config)
+    if config.channel == UpdateChannel::Rc {
+        let bytes = read_response(response, MAX_RELEASE_LIST_BYTES).await?;
+        parse_release_list(&bytes, config)
+    } else {
+        let bytes = read_response(response, MAX_RELEASE_JSON_BYTES).await?;
+        parse_latest_release(&bytes, config)
+    }
 }
 
 fn release_http_state(
@@ -921,6 +1013,10 @@ pub async fn download_and_stage_update(
     info: &UpdateInfo,
     data_dir: &Path,
 ) -> Result<InstallOutcome> {
+    ensure!(
+        config.channel.allows(&info.version),
+        "Release is not allowed on this update channel."
+    );
     ensure!(
         info.version > config.current,
         "Refusing to install a release that is not newer."

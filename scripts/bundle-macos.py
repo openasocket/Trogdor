@@ -538,6 +538,13 @@ def build_bundle(
         (res_dir / "Trogdor.icns").write_bytes(b"icns" + struct.pack(">I", len(chunk) + 8) + chunk)
 
         version = cargo_version(repo_root)
+        # Apple's marketing version accepts only three numeric components.
+        # Keep the complete SemVer separately; the updater uses the binary's
+        # compiled Cargo version, including rc.N, for comparison.
+        short_version = version.split("-", 1)[0].split("+", 1)[0]
+        build_number = os.environ.get("GITHUB_RUN_NUMBER", "1")
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", short_version) or not re.fullmatch(r"[1-9][0-9]*", build_number):
+            raise RuntimeError("macOS requires a numeric X.Y.Z version and a positive build number.")
         info = {
             "CFBundleIdentifier": "dev.trogdor.render" if render else "dev.trogdor.desktop",
             "CFBundleName": "Trogdor Render" if render else "Trogdor",
@@ -545,8 +552,9 @@ def build_bundle(
             "CFBundleExecutable": "trogdor-desktop",
             "CFBundleIconFile": "Trogdor.icns",
             "CFBundlePackageType": "APPL",
-            "CFBundleShortVersionString": version,
-            "CFBundleVersion": "1",
+            "CFBundleShortVersionString": short_version,
+            "CFBundleVersion": build_number,
+            "TrogdorVersion": version,
             "NSHighResolutionCapable": True,
             "LSUIElement": render,
         }

@@ -141,6 +141,26 @@ class MacosReleaseTests(unittest.TestCase):
                 archived = plistlib.loads(extracted.read())
             self.assertEqual(archived["CFBundleIdentifier"], "dev.trogdor.desktop")
 
+    def test_rc_bundle_keeps_full_version_and_numeric_apple_metadata(self) -> None:
+        module = _load(MACOS_SCRIPT, "bundle_macos_rc_test")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "Cargo.toml").write_text('[package]\nversion = "0.2.0-rc.10"\n')
+            icon = root / "assets/brand/options/02-burninator-ink/icon-1024.png"
+            icon.parent.mkdir(parents=True)
+            icon.write_bytes((REPO_ROOT / "assets/brand/options/02-burninator-ink/icon-1024.png").read_bytes())
+            binary = root / "desktop"
+            _fake_binary(binary, "fixture")
+            app = module.build_bundle(root, binary, root / "Trogdor.app", None, False)
+            info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            self.assertEqual(info["CFBundleShortVersionString"], "0.2.0")
+            self.assertRegex(info["CFBundleVersion"], r"^[1-9][0-9]*$")
+            self.assertEqual(info["TrogdorVersion"], "0.2.0-rc.10")
+            archive = root / "trogdor-0.2.0-rc.10-macos-arm64.tar.gz"
+            module.write_release_archive(app, archive, "0.2.0-rc.10")
+            with tarfile.open(archive) as packed:
+                self.assertIn("Trogdor.app/Contents/Info.plist", packed.getnames())
+
     def test_archive_rejects_symlink_and_unsafe_name(self) -> None:
         version = _version()
         module = _load(MACOS_SCRIPT, "bundle_macos_under_test")
@@ -504,6 +524,57 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 module.write_publish_checksums(dist, REPO_ROOT)
             self.assertIn("together", str(raised.exception))
 
+    def test_rc_and_stable_release_plan_and_rejections(self) -> None:
+        module = _load(REPO_ROOT / "scripts" / "release_common.py", "release_plan_test")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            def version(v):
+                (root / "Cargo.toml").write_text(f'[package]\nname = "trogdor"\nversion = "{v}"\n')
+                (root / "Cargo.lock").write_text(f'[[package]]\nname = "trogdor"\nversion = "{v}"\n')
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True)
+            git("init", "-b", "main")
+            version("0.2.0")
+            git("add", "Cargo.toml", "Cargo.lock")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            self.assertEqual(module.release_plan(root, "tag", "v0.2.0", False)["prerelease"], "false")
+            git("checkout", "-b", "candidate")
+            version("0.3.0")
+            git("add", "Cargo.toml", "Cargo.lock")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "off-main")
+            with self.assertRaisesRegex(RuntimeError, "origin/main"):
+                module.release_plan(root, "tag", "v0.3.0", False)
+            for v in ("0.2.0-rc.1", "0.2.0-rc.10"):
+                version(v)
+                self.assertEqual(module.release_plan(root, "tag", "v" + v, False)["prerelease"], "true")
+                self.assertEqual(module.release_plan(root, "branch", "candidate", True)["dry_run"], "true")
+                with self.assertRaisesRegex(RuntimeError, "matching version tag"):
+                    module.release_plan(root, "branch", "candidate", False)
+                with self.assertRaisesRegex(RuntimeError, "exactly match"):
+                    module.release_plan(root, "tag", "v0.2.0", True)
+            for v in ("0.2.0-beta.1", "0.2.0-rc.0", "0.2.0-rc.01", "0.2.0+build", "01.2.3", "0.2.0;echo bad", "0.2.0-rc.18446744073709551616"):
+                version(v)
+                with self.assertRaisesRegex(RuntimeError, "Release version"):
+                    module.release_plan(root, "tag", "v" + v, False)
+            version("0.2.0-rc.1")
+            (root / "Cargo.lock").write_text('[[package]]\nname = "trogdor"\nversion = "0.2.0"\n')
+            with self.assertRaisesRegex(RuntimeError, "Cargo.lock"):
+                module.release_plan(root, "tag", "v0.2.0-rc.1", True)
+
+    def test_public_releases_require_complete_signing_credentials(self) -> None:
+        module = _load(REPO_ROOT / "scripts" / "release_common.py", "release_secrets_test")
+        with self.assertRaisesRegex(RuntimeError, "APPLE_DEVELOPER_ID"):
+            module.validate_release_secrets({})
+        base = {k: "fixture-secret-not-logged" for k in ("APPLE_DEVELOPER_ID", "APPLE_CERTIFICATE_P12", "APPLE_CERTIFICATE_PASSWORD")}
+        for method in (("APPLE_NOTARY_KEY", "APPLE_NOTARY_KEY_ID", "APPLE_NOTARY_ISSUER"), ("APPLE_NOTARY_APPLE_ID", "APPLE_NOTARY_PASSWORD", "APPLE_NOTARY_TEAM_ID")):
+            env = dict(base, **{k: "fixture-secret-not-logged" for k in method})
+            module.validate_release_secrets(env)
+            del env[method[0]]
+            with self.assertRaises(RuntimeError) as raised:
+                module.validate_release_secrets(env)
+            self.assertNotIn("fixture-secret-not-logged", str(raised.exception))
+
     def test_release_workflow_and_cask_contract(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn('tags:\n      - "v*"', workflow)
@@ -524,6 +595,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("contents: read", workflow)
         self.assertEqual(workflow.count("contents: write"), 1)
         self.assertIn("draft: true", workflow)
+        self.assertIn('prerelease: ${{ needs.prepare.outputs.prerelease == \'true\' }}', workflow)
+        self.assertIn('gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false', workflow)
+        self.assertIn("needs: [prepare, package]", workflow)
+        self.assertIn("release_plan", workflow)
+        self.assertIn("validate_release_secrets", workflow)
         self.assertIn("body_path: CHANGELOG.md", workflow)
         self.assertIn("write_publish_checksums", workflow)
         self.assertIn("sha256sum -c SHA256SUMS", workflow)
@@ -540,8 +616,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("contents: write", workflow.split("publish:", 1)[0])
 
         cask = (REPO_ROOT / "packaging/homebrew/trogdor.rb").read_text(encoding="utf-8")
-        version = _version()
-        self.assertIn(f'version "{version}"', cask)
+        # The Cask is a stable template, independent of an RC build version.
+        self.assertRegex(cask, r'version "[0-9]+\.[0-9]+\.[0-9]+"')
         self.assertIn('cask "trogdor" do', cask)
         self.assertIn("Trogdor-#{version}-macos-arm64.dmg", cask)
         self.assertIn('binary "#{appdir}/Trogdor.app/Contents/MacOS/trogdor"', cask)

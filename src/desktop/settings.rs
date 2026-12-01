@@ -1010,6 +1010,19 @@ impl App {
             checkbox(self.auto_check_updates)
                 .label("Check automatically on launch")
                 .on_toggle(Message::AutoCheckUpdates),
+            checkbox(self.update_channel == trogdor::updater::UpdateChannel::Rc)
+                .label("Include release candidates (RC)")
+                .on_toggle_maybe(
+                    (!matches!(
+                        self.update_state,
+                        trogdor::updater::UpdateCheckState::Installing
+                            | trogdor::updater::UpdateCheckState::ReadyToRelaunch
+                    ))
+                    .then_some(Message::IncludeReleaseCandidates)
+                ),
+            text("RCs are preview releases. Installation always requires your confirmation.")
+                .size(11)
+                .color(c.muted),
         ]
         .spacing(8);
         if let trogdor::updater::UpdateCheckState::Error(message) = &self.update_state {

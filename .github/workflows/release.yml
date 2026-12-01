@@ -1,5 +1,6 @@
 # Tag pushes (v*) and manual runs. A tag must match Cargo.toml (v0.1.0 for
-# version 0.1.0). workflow_dispatch input dry_run builds and checks artifacts
+# version 0.1.0, or v0.2.0-rc.1 for version 0.2.0-rc.1). Stable tags
+# must be on main; RC tags publish prereleases and never become Latest. workflow_dispatch input dry_run builds and checks artifacts
 # with an ad-hoc macOS signature and does not open a GitHub Release.
 #
 # A real release signs the macOS app with APPLE_DEVELOPER_ID and notarizes it.
@@ -29,7 +30,7 @@ on:
       dry_run:
         description: Build artifacts and verify SHA256SUMS without opening a GitHub Release. macOS is signed ad-hoc.
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -39,7 +40,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Validate stable or RC release
+        id: plan
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+        run: |
+          python3 - <<'PYTHON'
+          import os, pathlib, sys
+          sys.path.insert(0, "scripts")
+          from release_common import release_plan, validate_release_secrets
+          plan = release_plan(pathlib.Path("."), os.environ["GITHUB_REF_TYPE"], os.environ["GITHUB_REF_NAME"], os.environ["DRY_RUN"] == "true")
+          if plan["dry_run"] == "false":
+              validate_release_secrets(os.environ)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              for key, value in plan.items():
+                  print(f"{key}={value}", file=output)
+          PYTHON
+
+      - name: Packaging and release contract tests
+        run: python3 scripts/test_bundlers.py
+
   package:
+    needs: prepare
     name: ${{ matrix.kind }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
@@ -67,7 +108,8 @@ jobs:
             intel_target: ""
             asset_arch: x86_64
     env:
-      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+      DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+      TROGDOR_VERSION: ${{ needs.prepare.outputs.version }}
       CARGO_TARGET: ${{ matrix.target }}
       INTEL_TARGET: ${{ matrix.intel_target }}
       ASSET_ARCH: ${{ matrix.asset_arch }}
@@ -83,20 +125,6 @@ jobs:
       - name: Linux window libraries
         if: matrix.kind == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libvulkan-dev libasound2-dev
-
-      - name: Read Cargo version
-        run: |
-          set -euo pipefail
-          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
-          if [ -z "$version" ]; then
-            echo "::error::Cargo.toml has no package version"
-            exit 1
-          fi
-          echo "TROGDOR_VERSION=$version" >> "$GITHUB_ENV"
-          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version v$version"
-            exit 1
-          fi
 
       - name: cargo fmt
         run: cargo fmt --check
@@ -357,7 +385,7 @@ jobs:
 
   publish:
     name: publish
-    needs: package
+    needs: [prepare, package]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -378,17 +406,27 @@ jobs:
           python3 -c 'import pathlib, sys; sys.path.insert(0, "scripts"); import release_common; release_common.write_publish_checksums(pathlib.Path("dist"), pathlib.Path("."))'
           (cd dist && sha256sum -c SHA256SUMS)
 
-      - name: Refuse to publish without a version tag
-        if: github.ref_type != 'tag' && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
-        run: |
-          echo "::error::This ref is not a version tag. Push a v* tag that matches Cargo.toml, or dispatch with dry_run=true."
-          exit 1
-
-      - name: Draft GitHub Release
-        if: github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+      # Keep the release hidden until every archive and checksum is uploaded.
+      - name: Stage GitHub Release
+        if: needs.prepare.outputs.dry_run == 'false'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           draft: true
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           body_path: CHANGELOG.md
           fail_on_unmatched_files: true
           files: dist/*
+
+      - name: Publish stable or RC release
+        if: needs.prepare.outputs.dry_run == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: v${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$RELEASE_TAG" --draft=false --prerelease=false
+          fi

@@ -17,6 +17,12 @@ jobs:
       - name: Linux window libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libvulkan-dev libasound2-dev
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Linux'
+        with:
+          python-version: "3.x"
+      - run: python scripts/test_bundlers.py
+        if: runner.os == 'Linux'
       - run: cargo fmt --check
       - run: cargo test --locked --all-targets --features desktop
       - run: cargo clippy --locked --all-targets --features desktop -- -D warnings

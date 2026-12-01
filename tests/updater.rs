@@ -41,6 +41,8 @@ fn release_json(
         .collect();
     serde_json::to_vec(&serde_json::json!({
         "tag_name": tag,
+        "draft": false,
+        "prerelease": SemVer::parse(tag).is_ok_and(|v| v.is_prerelease()),
         "html_url": html_url,
         "body": body,
         "assets": assets,
@@ -193,14 +195,18 @@ fn prerelease_tags_do_not_outrank_the_stable_release() {
     );
     assert!(matches!(
         parse_latest_release(&rc, &config("0.2.0", "macos", "arm64")).unwrap(),
-        UpdateCheckState::UpToDate
+        UpdateCheckState::NoPublishedRelease
     ));
     let offered = parse_latest_release(&rc, &config("0.2.0-rc.1", "macos", "arm64"));
     assert!(
-        matches!(offered, Ok(UpdateCheckState::UpToDate)),
+        matches!(offered, Ok(UpdateCheckState::NoPublishedRelease)),
         "the same prerelease is not an update: {offered:?}"
     );
-    let newer = parse_latest_release(&rc, &config("0.1.0", "macos", "arm64")).unwrap();
+    let newer = parse_latest_release(
+        &rc,
+        &config("0.1.0", "macos", "arm64").with_channel(trogdor::updater::UpdateChannel::Rc),
+    )
+    .unwrap();
     assert_eq!(
         newer.update().unwrap().version,
         SemVer::parse("0.2.0-rc.1").unwrap()
@@ -702,4 +708,140 @@ fn link_exists(root: &Path) -> bool {
         false
     }
     walk(root)
+}
+
+#[test]
+fn release_channels_filter_and_order_the_real_feed_parser() {
+    use trogdor::updater::{UpdateChannel, parse_release_list};
+    fn doc(version: &str) -> serde_json::Value {
+        let tag = format!("v{version}");
+        let assets = platform_assets(&tag, version);
+        let refs: Vec<_> = assets
+            .iter()
+            .map(|(n, u, s)| (n.as_str(), u.as_str(), *s))
+            .collect();
+        serde_json::from_slice(&release_json(&tag, &page(&tag), "release", &refs)).unwrap()
+    }
+    let stable = config("0.1.0", "macos", "arm64");
+    let rc = stable.clone().with_channel(UpdateChannel::Rc);
+    let parse = |docs: Vec<serde_json::Value>, cfg: &UpdateConfig| {
+        parse_release_list(&serde_json::to_vec(&docs).unwrap(), cfg)
+    };
+    let mut draft = doc("9.0.0");
+    draft["draft"] = true.into();
+    let mut misflagged = doc("8.0.0");
+    misflagged["prerelease"] = true.into();
+    let mut unflagged_rc = doc("7.0.0-rc.1");
+    unflagged_rc["prerelease"] = false.into();
+    let docs = vec![
+        doc("0.2.0-rc.9"),
+        doc("0.1.1"),
+        draft,
+        doc("0.2.0-rc.10"),
+        doc("9.0.0-beta.1"),
+        misflagged,
+        unflagged_rc,
+    ];
+    assert_eq!(
+        parse(docs.clone(), &rc)
+            .unwrap()
+            .update()
+            .unwrap()
+            .version
+            .to_string(),
+        "0.2.0-rc.10"
+    );
+    assert_eq!(
+        parse(docs, &stable)
+            .unwrap()
+            .update()
+            .unwrap()
+            .version
+            .to_string(),
+        "0.1.1"
+    );
+    assert_eq!(
+        parse(vec![], &rc).unwrap(),
+        UpdateCheckState::NoPublishedRelease
+    );
+    assert_eq!(
+        parse(vec![doc("0.2.0-rc.1")], &stable).unwrap(),
+        UpdateCheckState::NoPublishedRelease
+    );
+    assert_eq!(
+        parse(vec![doc("0.2.0-rc.10"), doc("0.2.0")], &rc)
+            .unwrap()
+            .update()
+            .unwrap()
+            .version
+            .to_string(),
+        "0.2.0"
+    );
+    assert_eq!(
+        parse(
+            vec![doc("0.2.0-rc.10")],
+            &rc.clone().with_current(SemVer::parse("0.2.0").unwrap())
+        )
+        .unwrap(),
+        UpdateCheckState::UpToDate
+    );
+    let mut hostile = doc("0.2.0-rc.11");
+    hostile["assets"][0]["browser_download_url"] = "https://evil.example/rc.tar.gz".into();
+    assert!(parse(vec![doc("0.2.0-rc.10"), hostile], &rc).is_err());
+    let mut missing = doc("0.3.0-rc.1");
+    missing["assets"] = serde_json::json!([]);
+    assert!(parse(vec![doc("0.2.0-rc.10"), missing], &rc).is_err());
+    assert!(parse(vec![doc("0.2.0"); 101], &rc).is_err());
+    assert!(parse_release_list(&vec![b' '; 4 * 1024 * 1024 + 1], &rc).is_err());
+    for bad in [
+        "0.2.0-rc.0",
+        "0.2.0-rc",
+        "0.2.0-alpha.1",
+        "0.2.0-rc.1.extra",
+    ] {
+        assert!(!UpdateChannel::Rc.allows(&SemVer::parse(bad).unwrap()));
+    }
+}
+
+#[tokio::test]
+async fn installer_refuses_wrong_channel_before_network_or_disk_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut info = trogdor::updater::capture_available_fixture();
+    info.version = SemVer::parse("9.0.0-rc.1").unwrap();
+    let error =
+        trogdor::updater::download_and_stage_update(&UpdateConfig::builtin(), &info, dir.path())
+            .await
+            .unwrap_err();
+    assert!(error.to_string().contains("update channel"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn channel_preferences_are_strict_persistent_and_migrate_to_stable() {
+    use trogdor::{model::DesktopPreferences, updater::UpdateChannel};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut prefs: DesktopPreferences =
+        serde_json::from_str(r#"{"theme":"graphite","motion":true}"#).unwrap();
+    assert_eq!(prefs.update_channel, UpdateChannel::Stable);
+    prefs.update_channel = UpdateChannel::Rc;
+    store.save_desktop_preferences(&prefs).unwrap();
+    assert_eq!(
+        Store::open(dir.path())
+            .unwrap()
+            .desktop_preferences()
+            .unwrap()
+            .update_channel,
+        UpdateChannel::Rc
+    );
+    for value in [
+        serde_json::json!(true),
+        serde_json::json!(null),
+        serde_json::json!("beta"),
+        serde_json::json!("RC"),
+    ] {
+        let mut raw = serde_json::to_value(&prefs).unwrap();
+        raw["update_channel"] = value;
+        assert!(serde_json::from_value::<DesktopPreferences>(raw).is_err());
+    }
 }

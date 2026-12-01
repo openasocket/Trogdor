@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import tarfile
 import zipfile
 from contextlib import contextmanager
@@ -55,6 +56,43 @@ def cargo_version(repo_root: pathlib.Path) -> str:
         if match:
             return match.group(1)
     return "0.1.0"
+
+
+def release_plan(repo_root: pathlib.Path, ref_type: str, ref_name: str, dry_run: bool) -> dict[str, str]:
+    """Validate the version/tag before running expensive builds or using secrets."""
+    version = cargo_version(repo_root)
+    number = r"(?:0|[1-9][0-9]*)"
+    match = re.fullmatch(rf"({number})\.({number})\.({number})(?:-rc\.([1-9][0-9]*))?", version)
+    if not match or len(version) > 64 or any(int(n) > 2**64 - 1 for n in match.groups() if n):
+        raise RuntimeError("Release version must be X.Y.Z or X.Y.Z-rc.N (N starts at 1).")
+    lock = (repo_root / "Cargo.lock").read_text(encoding="utf-8")
+    if not re.search(r'\[\[package\]\]\nname = "trogdor"\nversion = "' + re.escape(version) + r'"\n', lock):
+        raise RuntimeError("Cargo.lock must match the Cargo.toml package version.")
+    if ref_type == "tag":
+        if ref_name != f"v{version}":
+            raise RuntimeError("Release tag must exactly match Cargo.toml: v" + version)
+    elif not dry_run:
+        raise RuntimeError("Publishing requires a matching version tag. Use dry_run for branch builds.")
+    prerelease = bool(match.group(4))
+    if not dry_run and not prerelease:
+        result = subprocess.run(["git", "merge-base", "--is-ancestor", "HEAD", "origin/main"], cwd=repo_root, capture_output=True)
+        if result.returncode:
+            raise RuntimeError("Stable releases must point to a commit on origin/main.")
+    return {"version": version, "prerelease": str(prerelease).lower(), "dry_run": str(dry_run).lower()}
+
+
+def validate_release_secrets(env: dict[str, str]) -> None:
+    required = ("APPLE_DEVELOPER_ID", "APPLE_CERTIFICATE_P12", "APPLE_CERTIFICATE_PASSWORD")
+    missing = [key for key in required if not env.get(key)]
+    methods = (("APPLE_NOTARY_KEY", "APPLE_NOTARY_KEY_ID", "APPLE_NOTARY_ISSUER"),
+               ("APPLE_NOTARY_APPLE_ID", "APPLE_NOTARY_PASSWORD", "APPLE_NOTARY_TEAM_ID"))
+    for method in methods:
+        if any(env.get(k) for k in method) and not all(env.get(k) for k in method):
+            missing.extend(k for k in method if not env.get(k))
+    if not any(all(env.get(k) for k in method) for method in methods):
+        missing.append("one complete APPLE_NOTARY_* credential set")
+    if missing:
+        raise RuntimeError("Public RC/stable releases require signing secrets: " + ", ".join(missing) + ". Use dry_run=true to test packaging.")
 
 
 def platform_archive_names(version: str, os_name: str, suffixes: tuple[str, ...]) -> tuple[str, ...]:

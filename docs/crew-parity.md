@@ -239,8 +239,11 @@ archive. Demonstration stores cannot update. Details and the private-report
 path are in [SECURITY.md](../SECURITY.md).
 
 Automatic updates mean one check on launch, not unattended installation. An empty
-public stable release feed shows **No published release**; drafts and CI artifacts
-do not count. No release was public as of December 1, 2026. Desktop relaunch waits
+selected release channel shows **No published release**; drafts and CI artifacts
+do not count. Stable is the default; Settings → About can opt into `rc.N` prereleases, and CLI
+`--channel rc` overrides the saved preference for one command. RC also offers
+newer stable releases. Both channels require the same checksums and signature.
+No release was public as of December 1, 2026. Desktop relaunch waits
 for the old process's store lock before creating the replacement window.
 
 Local macOS verification includes hidden Iced/wgpu captures and the locked Rust

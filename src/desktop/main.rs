@@ -226,6 +226,7 @@ enum Message {
     CopyHomestarUrl,
     CheckForUpdates,
     AutoCheckUpdates(bool),
+    IncludeReleaseCandidates(bool),
     InstallUpdate,
     RelaunchUpdate,
     OpenReleaseNotes,
@@ -450,6 +451,7 @@ struct App {
     menu_bar_enabled: bool,
     burnination_splash: bool,
     auto_check_updates: bool,
+    update_channel: trogdor::updater::UpdateChannel,
     update_state: trogdor::updater::UpdateCheckState,
     update_generation: u64,
     update_offer: Option<trogdor::updater::UpdateInfo>,
@@ -1008,6 +1010,7 @@ impl App {
             menu_bar_enabled: preferences.menu_bar,
             burnination_splash: preferences.burnination_splash,
             auto_check_updates: preferences.auto_check_updates,
+            update_channel: preferences.update_channel,
             update_state: trogdor::updater::UpdateCheckState::Idle,
             update_generation: 0,
             update_offer: None,
@@ -1721,6 +1724,29 @@ impl App {
                     return Task::none();
                 }
                 return self.persist_preferences();
+            }
+            Message::IncludeReleaseCandidates(enabled) => {
+                // An installation already in progress must finish on its selected channel.
+                if matches!(
+                    self.update_state,
+                    trogdor::updater::UpdateCheckState::Installing
+                        | trogdor::updater::UpdateCheckState::ReadyToRelaunch
+                ) {
+                    return Task::none();
+                }
+                self.update_channel = if enabled {
+                    trogdor::updater::UpdateChannel::Rc
+                } else {
+                    trogdor::updater::UpdateChannel::Stable
+                };
+                self.update_generation = self.update_generation.wrapping_add(1);
+                self.update_state = trogdor::updater::UpdateCheckState::Idle;
+                self.update_offer = None;
+                self.update_verified_path = None;
+                if self.args.demo || self.args.capture.is_some() {
+                    return Task::none();
+                }
+                return Task::batch([self.persist_preferences(), self.start_update_check()]);
             }
             Message::InstallUpdate => return self.begin_install(),
             Message::RelaunchUpdate => {
@@ -4821,7 +4847,7 @@ impl App {
         self.update_generation = self.update_generation.wrapping_add(1);
         let epoch = self.update_generation;
         self.update_state = trogdor::updater::UpdateCheckState::Checking;
-        let config = trogdor::updater::UpdateConfig::builtin();
+        let config = trogdor::updater::UpdateConfig::builtin().with_channel(self.update_channel);
         Task::perform(
             async move {
                 match tokio::spawn(
@@ -4854,8 +4880,10 @@ impl App {
                 self.update_state = trogdor::updater::UpdateCheckState::UpToDate;
             }
             trogdor::updater::UpdateCheckState::Available(info) => {
-                let config = trogdor::updater::UpdateConfig::builtin();
-                if info.version <= *config.current()
+                let config =
+                    trogdor::updater::UpdateConfig::builtin().with_channel(self.update_channel);
+                if !config.channel().allows(&info.version)
+                    || info.version <= *config.current()
                     || trogdor::updater::validate_release_page_url(&info.html_url, &config).is_err()
                 {
                     self.update_offer = None;
@@ -4894,8 +4922,8 @@ impl App {
         let Some(info) = self.update_state.update().cloned() else {
             return Task::none();
         };
-        let config = trogdor::updater::UpdateConfig::builtin();
-        if info.version <= *config.current() {
+        let config = trogdor::updater::UpdateConfig::builtin().with_channel(self.update_channel);
+        if !config.channel().allows(&info.version) || info.version <= *config.current() {
             self.update_offer = None;
             self.update_state = trogdor::updater::UpdateCheckState::UpToDate;
             return Task::none();
@@ -4945,7 +4973,8 @@ impl App {
                 verified_archive,
                 release_page,
             }) => {
-                let config = trogdor::updater::UpdateConfig::builtin();
+                let config =
+                    trogdor::updater::UpdateConfig::builtin().with_channel(self.update_channel);
                 if trogdor::updater::validate_release_page_url(&release_page, &config).is_err() {
                     self.error = Some("Release page URL is not allowed.".into());
                 }
@@ -4982,7 +5011,7 @@ impl App {
         else {
             return Task::none();
         };
-        let config = trogdor::updater::UpdateConfig::builtin();
+        let config = trogdor::updater::UpdateConfig::builtin().with_channel(self.update_channel);
         let url = match trogdor::updater::validate_release_page_url(&info.html_url, &config) {
             Ok(url) => url,
             Err(err) => {
@@ -5037,6 +5066,7 @@ impl App {
             menu_bar: self.menu_bar_enabled,
             burnination_splash: self.burnination_splash,
             auto_check_updates: self.auto_check_updates,
+            update_channel: self.update_channel,
             refresh: self.refresh.clone(),
             standby_quota_secs: self.standby_quota_secs,
             charts: self.charts,
@@ -6162,6 +6192,45 @@ mod ux_tests {
         assert!(super::validate_opener_url("https://github.com/a/b?x=1").is_err());
         assert!(super::validate_opener_url("https://github.com/a/b\n").is_err());
         assert!(super::validate_opener_url("https://user:pw@github.com/a/b").is_err());
+    }
+
+    #[test]
+    fn channel_change_invalidates_old_offers_and_cannot_interrupt_install() {
+        use trogdor::updater::{SemVer, UpdateChannel, UpdateCheckState};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        // Capture mode exercises state transitions without starting network tasks.
+        let _ = app.update(Message::IncludeReleaseCandidates(true));
+        assert_eq!(app.update_channel, UpdateChannel::Rc);
+        let mut offer = trogdor::updater::capture_available_fixture();
+        offer.version = SemVer::parse("9.9.9-rc.1").unwrap();
+        app.update_offer = Some(offer.clone());
+        app.update_state = UpdateCheckState::Available(Box::new(offer.clone()));
+        let previous = app.update_generation;
+        let _ = app.update(Message::IncludeReleaseCandidates(false));
+        assert_eq!(app.update_channel, UpdateChannel::Stable);
+        assert!(app.update_offer.is_none());
+        app.args.capture = None;
+        app.args.demo = false;
+        app.apply_update_check(
+            previous,
+            UpdateCheckState::Available(Box::new(offer.clone())),
+        );
+        assert_eq!(app.update_state, UpdateCheckState::Idle);
+        app.apply_update_check(
+            app.update_generation,
+            UpdateCheckState::Available(Box::new(offer)),
+        );
+        assert!(matches!(app.update_state, UpdateCheckState::Error(_)));
+        for state in [
+            UpdateCheckState::Installing,
+            UpdateCheckState::ReadyToRelaunch,
+        ] {
+            app.update_state = state.clone();
+            let _ = app.update(Message::IncludeReleaseCandidates(true));
+            assert_eq!(app.update_channel, UpdateChannel::Stable);
+            assert_eq!(app.update_state, state);
+        }
     }
 
     #[test]

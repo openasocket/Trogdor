@@ -60,7 +60,18 @@ python3 scripts/bundle-windows.py --binary target/release/trogdor-desktop.exe --
 
 `scripts/bundle-linux.py` installs into `--prefix` (default `~/.local`): `bin/trogdor-desktop`, optional `bin/trogdor`, `share/applications/dev.trogdor.Trogdor.desktop`, and hicolor icons. Pass `--exec-path trogdor-desktop` when the desktop entry should stay relocatable. `scripts/bundle-windows.py` fills `--output` with `trogdor-desktop.exe`, optional `trogdor.exe`, and `Trogdor.ico`.
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) runs on `v*` tags (the tag must match `Cargo.toml`) and on `workflow_dispatch`. A tag creates a **draft** GitHub Release after the macOS, Linux, and Windows checks. Required artifacts are Apple Silicon macOS (`.tar.gz` and `.dmg`), Linux `x86_64` `.tar.gz`, Windows `x86_64` `.zip` and updater `.tar.gz`, and `SHA256SUMS`. Intel macOS packaging is best effort. A manual `dry_run` produces CI artifacts with an ad-hoc macOS signature and creates no release. A real tag signs with `APPLE_DEVELOPER_ID` and notarizes with `APPLE_NOTARY_*` (and `APPLE_CERTIFICATE_P12` on GitHub-hosted runners). Review and publish the draft to make it available to users and the updater; neither drafts nor CI artifacts appear in the update feed.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds and publishes two channels after the same macOS, Linux, and Windows checks:
+
+| Tag (must match `Cargo.toml` and `Cargo.lock`) | Published result |
+| --- | --- |
+| `vX.Y.Z-rc.N`, starting at `rc.1` | GitHub prerelease, offered to RC users; never marked Latest |
+| `vX.Y.Z`, pointing to a commit on `main` | Stable GitHub Release, offered to stable and RC users |
+
+Set the package version and matching lockfile version, commit, then push the matching tag. Ordinary pushes to `main` and pull requests run validation; they do not invent a version or publish a release. The release stays draft until every required artifact and `SHA256SUMS` has uploaded, then the workflow publishes it automatically. Alpha/beta tags, mismatched versions, off-main stable tags, and missing signing credentials fail before packaging. Both channels require the same public distribution signature and notarization. macOS uses numeric `X.Y.Z` bundle metadata and the Actions run number as its build number; `TrogdorVersion`, the app, CLI, and archives retain the complete `X.Y.Z-rc.N` version.
+
+Required artifacts are Apple Silicon macOS (`.tar.gz` and `.dmg`), Linux `x86_64` `.tar.gz`, Windows `x86_64` `.zip` and updater `.tar.gz`, and `SHA256SUMS`. Intel macOS packaging is best effort. A manual `workflow_dispatch` defaults to `dry_run=true`: it produces CI artifacts with an ad-hoc macOS signature and creates no release. A non-dry run requires a version tag. To exercise RC artifact names without publishing, run a dry run on a branch whose package version is `X.Y.Z-rc.N`.
+
+GitHub-hosted release jobs need repository secrets `APPLE_DEVELOPER_ID` (a **Developer ID Application** identity), `APPLE_CERTIFICATE_P12` (base64 certificate with private key), and `APPLE_CERTIFICATE_PASSWORD`, plus one complete notarization set: `APPLE_NOTARY_KEY` (the `.p8` contents), `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER`; or `APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_PASSWORD`, `APPLE_NOTARY_TEAM_ID`. An Apple Development or Apple Distribution certificate is not a substitute. Credentials are required for both RC and stable publication; dry runs are the packaging check when they are absent.
 
 The in-app updater looks up `trogdor-<version>-<os>-<arch>.tar.gz` on every platform, including Windows (`platform_asset_name` in `src/updater.rs`). `bundle-windows.py --archive` accepts that tar.gz name as well as the `.zip`. The updater does not select the `.zip`. Linux and Windows checksum lines use the same `SHA256SUMS` format as macOS.
 
@@ -164,15 +175,17 @@ Managed multi-turn routing, explicit route approval, and reviewed recovery stay 
 ```sh
 trogdor update check
 trogdor update check --json
+trogdor update check --channel rc --json
 trogdor update install
 trogdor update install --yes
+trogdor update install --channel rc --yes
 ```
 
-`update check` compares the latest published stable GitHub release with the running version and selects this platform's archive. It does not download the app. An empty public release feed reports **No published release** (`status: "no_published_release"` in JSON, exit 0). Connection failures, API rate limits, and malformed releases remain errors. `update install` downloads and verifies `SHA256SUMS`, then replaces a writable signed macOS `.app` only after `--yes` or a confirmation typed at a terminal. Neither command runs in a demonstration store.
+`update check` uses the saved channel (stable by default); `--channel stable|rc` overrides it for one command. Stable checks the latest published stable GitHub Release. RC examines up to 100 recent release records, choosing the highest semantic version among published stable releases and `X.Y.Z-rc.N` prereleases, including numeric ordering such as `rc.10` after `rc.9`. Alpha/beta releases, drafts, and inconsistent prerelease flags are excluded. Neither channel offers a downgrade; RC users can advance to the final stable version. The selected release must provide this platform's archive and checksums. It does not download the app. An empty public release feed reports **No published release** (`status: "no_published_release"` in JSON, exit 0). Connection failures, API rate limits, and malformed releases remain errors. `update install` downloads and verifies `SHA256SUMS`, then replaces a writable signed macOS `.app` only after `--yes` or a confirmation typed at a terminal. Neither command runs in a demonstration store.
 
-**Settings → About** shows the running version. A live launch with automatic checks on (the default) runs one background check and never installs by itself. **Check for updates** repeats that check. **Check automatically on launch** saves the preference. When a newer release exists, **Install & relaunch** replaces a writable macOS `.app` after the checksum and code-signature check. Otherwise **Download release** keeps the verified archive in the data directory and **Release notes** opens that release's GitHub page. `--demo` and `--capture` leave the saved preference alone and keep background checks off.
+**Settings → About** shows the running version. A live launch with automatic checks on (the default) runs one background check and never installs by itself. **Check for updates** repeats that check. **Check automatically on launch** saves the preference. **Include release candidates (RC)** opts into previews, saves the channel per data directory, clears the previous offer, and immediately checks the selected channel. Channel changes are disabled during installation and while waiting to relaunch. When a newer release exists, **Install & relaunch** replaces a writable macOS `.app` after the checksum and code-signature check. Otherwise **Download release** keeps the verified archive in the data directory and **Release notes** opens that release's GitHub page. `--demo` and `--capture` leave the saved preference alone and keep background checks off.
 
-The replacement waits up to 30 seconds for the previous desktop process to release its store lock before opening its window. Ordinary duplicate launches still fail immediately. Source commits do not themselves become updates: increment `Cargo.toml`/`Cargo.lock`, tag the matching version, and publish the workflow's draft with its assets and checksums.
+The replacement waits up to 30 seconds for the previous desktop process to release its store lock before opening its window. Ordinary duplicate launches still fail immediately. Source commits do not themselves become updates: increment `Cargo.toml`/`Cargo.lock`, tag the matching version, and let the release workflow publish the verified assets and checksums.
 
 ## Crew compatibility and live usage
 

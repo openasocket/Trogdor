@@ -5,12 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-The release workflow attaches this whole file as the draft GitHub Release
+The release workflow attaches this whole file as the GitHub Release
 body (`body_path: CHANGELOG.md` in `.github/workflows/release.yml`). The
 `[0.1.0]` section below contains the planned notes for tag `v0.1.0`.
 No public release had been published as of December 1, 2026.
 
 ## Unreleased
+
+### Added
+
+- Opt-in RC update channel in Settings → About and CLI `update --channel rc`,
+  with persisted preference, semantic version selection, and stable graduation.
+- Tag-driven RC and stable release publishing after platform checks, signing,
+  notarization and complete artifact/checksum uploads. Stable tags must be on
+  main; manual dry runs validate packaging without publishing.
 
 ### Fixed
 

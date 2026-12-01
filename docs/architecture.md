@@ -304,8 +304,17 @@ where Maestro wrote them. Symlinked or corrupt config fails closed.
 
 ## Verified updates (`src/updater.rs`)
 
-`check_for_updates` only reads the latest public stable GitHub Release. The fixed
-feed's 404 is `NoPublishedRelease`, exposed as `no_published_release` in CLI JSON
+`check_for_updates` defaults to the latest public stable GitHub Release. The saved
+`update_channel` is a strict `stable|rc` enum, defaulting to stable for existing
+preferences. CLI `--channel` overrides it without changing the saved preference.
+RC reads a bounded list (100 records, 4 MiB) and picks the highest semantic
+version among published stable and `rc.N` releases (N > 0), independent of list
+order. Drafts, alpha/beta versions and inconsistent prerelease flags are excluded.
+The selected version must have a valid platform archive and checksums; an invalid
+newer offer does not silently fall back to an older offer. A channel switch clears
+the old offer and increments the request generation so late callbacks cannot
+restore it. Installation rechecks the channel and refuses non-newer versions.
+The fixed feed's 404 or an empty eligible list is `NoPublishedRelease`, exposed as `no_published_release` in CLI JSON
 with exit 0. Network errors, rate limits and invalid releases remain errors.
 Drafts and CI artifacts are not update offers; a published version must be newer
 than `Cargo.toml`'s running version. `download_and_stage_update`

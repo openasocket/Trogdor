@@ -192,6 +192,9 @@ pub enum Commands {
     },
     /// Check or install a verified GitHub release. Never runs in a demonstration store.
     Update {
+        /// Override the saved update channel for this command (stable or rc).
+        #[arg(long, value_enum, global = true)]
+        channel: Option<crate::updater::UpdateChannel>,
         #[command(subcommand)]
         action: UpdateAction,
     },
@@ -949,7 +952,9 @@ async fn execute(cli: Cli) -> Result<u8> {
             return result;
         }
         Commands::Shim { .. } | Commands::Shims { .. } => {}
-        Commands::Update { action } => return update_command(&store, action).await,
+        Commands::Update { action, channel } => {
+            return update_command(&store, action, channel).await;
+        }
     }
     Ok(0)
 }
@@ -1060,7 +1065,7 @@ fn present_update_check(
             info: None,
         },
         crate::updater::UpdateCheckState::Available(info) => {
-            if info.version <= *config.current() {
+            if !config.channel().allows(&info.version) || info.version <= *config.current() {
                 return rejected_update(
                     &current,
                     "Refusing to install a release that is not newer.",
@@ -1255,12 +1260,20 @@ fn confirm_install(version: &str) -> Result<bool> {
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
-async fn update_command(store: &Store, action: UpdateAction) -> Result<u8> {
+async fn update_command(
+    store: &Store,
+    action: UpdateAction,
+    channel: Option<crate::updater::UpdateChannel>,
+) -> Result<u8> {
     store.require_live()?;
     if matches!(action, UpdateAction::Install { yes: false }) && !std::io::stdin().is_terminal() {
         anyhow::bail!("Pass --yes to install an update without a prompt.");
     }
-    let config = crate::updater::UpdateConfig::builtin();
+    let channel = match channel {
+        Some(channel) => channel,
+        None => store.desktop_preferences()?.update_channel,
+    };
+    let config = crate::updater::UpdateConfig::builtin().with_channel(channel);
     let state = crate::updater::check_for_updates(&config).await;
     let presented = present_update_check(&config, state);
     let failed = presented.report.status == "error";
@@ -1350,13 +1363,7 @@ mod update_cli_tests {
         );
         assert_eq!(absent.report.status, "no_published_release");
         assert!(absent.info.is_none() && absent.report.version.is_none());
-        assert!(
-            absent
-                .report
-                .message
-                .unwrap()
-                .contains("No public stable release")
-        );
+        assert!(absent.report.message.unwrap().contains("No public release"));
 
         let page = format!(
             "https://github.com/{}/{}/releases/tag/v9.9.9",
@@ -1534,4 +1541,21 @@ mod maestro_cli_tests {
             crate::maestro::MaestroConnection::Disconnected
         );
     }
+}
+#[test]
+fn update_channel_flag_works_before_or_after_the_subcommand() {
+    for args in [
+        vec!["trogdor", "update", "--channel", "rc", "check", "--json"],
+        vec!["trogdor", "update", "install", "--yes", "--channel", "rc"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Update {
+                channel: Some(crate::updater::UpdateChannel::Rc),
+                ..
+            }
+        ));
+    }
+    assert!(Cli::try_parse_from(["trogdor", "update", "check", "--channel", "beta"]).is_err());
 }
