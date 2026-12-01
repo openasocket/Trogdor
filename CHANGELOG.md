@@ -23,7 +23,9 @@ No public release had been published as of December 1, 2026.
 ### Fixed
 
 - Recognize platform-specific lock contention when waiting for desktop relaunch,
-  including Windows; make native-client test startup deterministic across Unix
+  including Windows; keep caller pipes out of detached Windows CLI monitors so
+  `trogdor start` returns when its output is captured. Make native-client test
+  startup deterministic across Unix
   runners and keep platform-specific code clean under strict CI warnings.
 
 - Label Antigravity's moving full-quota reset dates as estimates while retaining

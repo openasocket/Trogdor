@@ -143,19 +143,32 @@ fn monitor_is_exclusive_and_once_releases_lock() {
     );
     assert!(!s.snapshot(trogdor::now_ms()).unwrap().service_running());
 }
-#[test]
-fn detached_monitor_acknowledges_start_and_stop() {
+#[tokio::test]
+async fn detached_monitor_acknowledges_start_and_stop() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
-    let out = cli(&root).arg("start").output().unwrap();
+    let mut start = tokio::process::Command::from(cli(&root));
+    start.arg("start").kill_on_drop(true);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(15), start.output()).await;
+    let s = trogdor::store::Store::open(&root).unwrap();
+    if result.is_err() {
+        let _ = trogdor::service::stop(&s);
+    }
+    let out = result
+        .expect("start retained a pipe or did not exit within 15 seconds")
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let s = trogdor::store::Store::open(&root).unwrap();
     let running = s.snapshot(trogdor::now_ms()).unwrap().service_running();
-    let stopped = cli(&root).arg("stop").output().unwrap();
+    let mut stop = tokio::process::Command::from(cli(&root));
+    stop.arg("stop").kill_on_drop(true);
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(15), stop.output())
+        .await
+        .expect("stop did not exit within 15 seconds")
+        .unwrap();
     assert!(stopped.status.success());
     assert!(running);
     assert!(!s.snapshot(trogdor::now_ms()).unwrap().service_running());

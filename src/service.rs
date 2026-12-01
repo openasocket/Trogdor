@@ -143,7 +143,27 @@ pub fn start(store: &Store) -> Result<()> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{
+            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
+        // Command duplicates the explicitly selected streams, but also inherits
+        // other inheritable handles. Do not let the daemon retain the caller's
+        // original pipes: `trogdor start` must close them when it exits.
+        for handle in [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                anyhow::ensure!(
+                    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0,
+                    "Could not detach monitor streams: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
         command.creation_flags(0x08000000 | 0x00000200);
     }
     let mut child = command
