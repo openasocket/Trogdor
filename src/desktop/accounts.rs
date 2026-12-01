@@ -564,8 +564,12 @@ fn quota_cards<'a>(
                     "No reported allowance to plot".into(),
                     if a.quota_status == "fresh" {
                         format!("{} did not return this window", provider_name(&a.harness))
+                    } else if trogdor::quota::is_rate_limited(&a.quota_status) {
+                        "Provider cooldown · Trogdor will check again automatically".into()
+                    } else if trogdor::quota::needs_keychain_access(&a.quota_status) {
+                        "Allow Keychain access below to read this account".into()
                     } else {
-                        "Check profile sign-in, then Refresh".into()
+                        "See the quota status below for the next step".into()
                     },
                     false,
                 ),
@@ -775,7 +779,7 @@ impl App {
             (!self.args.demo && self.args.capture.is_none()).then(|| self.store.clone());
         Task::perform(
             async move {
-                let persisted = {
+                let (persisted, authorization) = {
                     let mut guard = collector.lock().await;
                     let dirty = guard
                         .refresh_with_options(
@@ -793,15 +797,27 @@ impl App {
                             },
                         )
                         .await;
-                    (dirty && persist_store.is_some()).then(|| guard.export_persisted())
+                    let authorization =
+                        only_key.as_ref().filter(|_| authorize_keychain).map(|key| {
+                            snapshot
+                                .accounts
+                                .iter()
+                                .find(|a| a.key == *key)
+                                .ok_or_else(|| "Account is no longer available.".to_string())
+                                .and_then(|a| guard.account_result(!crew_owner, a))
+                        });
+                    (
+                        (dirty && persist_store.is_some()).then(|| guard.export_persisted()),
+                        authorization,
+                    )
                 };
                 if let (Some(store), Some(cache)) = (persist_store, persisted) {
                     let _ =
                         tokio::task::spawn_blocking(move || store.save_quota_cache(&cache)).await;
                 }
-                (crew_owner, Ok(snapshot))
+                (crew_owner, Ok(snapshot), authorization)
             },
-            |(owner, res)| Message::QuotasLoaded(owner, res),
+            |(owner, res, authorization)| Message::QuotasLoaded(owner, res, authorization),
         )
     }
     pub(super) fn apply_quotas(&mut self, crew_owner: bool, quotas: &crew::Snapshot) {
@@ -4186,6 +4202,79 @@ mod tests {
         app
     }
 
+    #[test]
+    fn authorization_completion_reports_provider_failure_in_successful_task_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = quota_refresh_app(dir.path());
+        app.quota_refresh_pending = [false; 2];
+        for status in [
+            "unavailable · Provider temporarily limited quota checks (HTTP 429). Next automatic check after cooldown.",
+            "unavailable · Keychain access required (macOS -25293).",
+            "fresh",
+        ] {
+            app.quota_polling = true;
+            app.quota_authorizing = Some((true, "claude:fyc".into()));
+            let _ = app.update(Message::QuotasLoaded(
+                true,
+                Ok(crew::Snapshot {
+                    accounts: vec![crew::Account {
+                        key: "claude:fyc".into(),
+                        label: "Claude — fyc".into(),
+                        harness: "claude".into(),
+                        quota_status: status.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(if status == "fresh" {
+                    Ok(())
+                } else {
+                    Err(status.into())
+                }),
+            ));
+            assert!(app.quota_authorizing.is_none());
+            assert!(!app.quota_polling);
+            if status == "fresh" {
+                assert!(app.error.is_none());
+                assert!(
+                    app.notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("access approved and quota updated")
+                );
+            } else {
+                let error = app.error.as_deref().unwrap();
+                assert!(error.contains("fyc") && error.contains(status));
+                assert_eq!(
+                    error.contains("credentials read successfully"),
+                    status.contains("HTTP 429")
+                );
+            }
+        }
+        // A fresh observation from Crew is not proof the direct credential read succeeded.
+        app.quota_authorizing = Some((true, "claude:fyc".into()));
+        let _ = app.update(Message::QuotasLoaded(
+            true,
+            Ok(crew::Snapshot {
+                accounts: vec![crew::Account {
+                    key: "claude:fyc".into(),
+                    label: "Claude — fyc".into(),
+                    quota_status: "fresh".into(),
+                    vendor_source: "Crew".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            Some(Err("Keychain access required".into())),
+        ));
+        assert!(
+            app.error
+                .as_deref()
+                .unwrap()
+                .contains("Keychain access required")
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn explicit_keychain_recovery_is_scoped_guarded_and_cleared_after_cancellation() {
@@ -4236,6 +4325,7 @@ mod tests {
         let follow_up = app.update(Message::QuotasLoaded(
             true,
             Err("Authorization cancelled".into()),
+            None,
         ));
         assert!(app.quota_authorizing.is_none());
         assert!(follow_up.units() > 0);
@@ -4306,7 +4396,11 @@ mod tests {
         let _ = app.update(Message::RefreshQuotas);
         assert_eq!(app.quota_refresh_pending, [true; 2]);
         // A failed single-account request must still release the queued whole-pool refresh.
-        let next = app.update(Message::QuotasLoaded(false, Err("unavailable".into())));
+        let next = app.update(Message::QuotasLoaded(
+            false,
+            Err("unavailable".into()),
+            None,
+        ));
         assert!(next.units() > 0);
         assert_eq!(app.quota_refresh_pending, [false; 2]);
         assert!(app.quota_polling);

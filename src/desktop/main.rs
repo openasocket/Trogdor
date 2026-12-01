@@ -181,7 +181,11 @@ enum Message {
         Option<trogdor::openrouter::Activity>,
     ),
     OpenRouterLoaded(trogdor::openrouter::Overview),
-    QuotasLoaded(bool, Result<trogdor::crew::Snapshot, String>),
+    QuotasLoaded(
+        bool,
+        Result<trogdor::crew::Snapshot, String>,
+        Option<Result<(), String>>,
+    ),
     PoolQuotasLoaded(
         Box<(
             Option<trogdor::crew::Snapshot>,
@@ -1353,7 +1357,7 @@ impl App {
             && !matches!(
                 &message,
                 Message::InventoryLoaded(_, _, _)
-                    | Message::QuotasLoaded(_, _)
+                    | Message::QuotasLoaded(_, _, _)
                     | Message::PoolQuotasLoaded(_)
                     | Message::OpenRouterLoaded(_)
                     | Message::RoutingChanged(_)
@@ -1477,11 +1481,34 @@ impl App {
                     }
                 }
             }
-            Message::QuotasLoaded(crew_owner, result) => {
+            Message::QuotasLoaded(crew_owner, result, authorization) => {
                 self.quota_polling = false;
-                self.quota_authorizing = None;
+                let authorizing = self.quota_authorizing.take();
                 match result {
                     Ok(quotas) => {
+                        if let Some((owner, key)) = authorizing
+                            && owner == crew_owner
+                            && let Some(account) = quotas.accounts.iter().find(|a| a.key == key)
+                        {
+                            if authorization == Some(Ok(())) {
+                                self.error = None;
+                                self.notice = Some(format!(
+                                    "{}: access approved and quota updated.",
+                                    account.label
+                                ));
+                            } else {
+                                let error =
+                                    authorization.and_then(Result::err).unwrap_or_else(|| {
+                                        "No authorization result was returned.".into()
+                                    });
+                                let outcome = if trogdor::quota::is_rate_limited(&error) {
+                                    "credentials read successfully"
+                                } else {
+                                    "quota check did not complete"
+                                };
+                                self.error = Some(format!("{}: {outcome}. {error}", account.label));
+                            }
+                        }
                         self.apply_quotas(crew_owner, &quotas);
                         if crew_owner {
                             self.native_quotas = Some(quotas);
@@ -5568,7 +5595,7 @@ mod ux_tests {
             }],
             ..Default::default()
         };
-        let _ = app.update(Message::QuotasLoaded(false, Ok(checked)));
+        let _ = app.update(Message::QuotasLoaded(false, Ok(checked), None));
 
         // Subsequent StandaloneUsage poll returns fresh usage without direct quota windows;
         // checked private quotas must be preserved on both private_inventory and crew_snapshot.

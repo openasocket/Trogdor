@@ -12,6 +12,10 @@ pub fn needs_keychain_access(status: &str) -> bool {
             || status.contains("Credential access is locked or not granted to Trogdor"))
 }
 
+pub fn is_rate_limited(status: &str) -> bool {
+    status.contains("HTTP 429")
+}
+
 pub fn inspect_credential_metadata(
     provider: Provider,
     config: &Path,
@@ -36,6 +40,7 @@ use std::{
 };
 static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const MAX_BYTES: usize = 256 * 1024;
+const MAX_RETRY_DELAY_MS: i64 = 86_400_000;
 pub const SOURCE: &str = "Trogdor · direct quota API";
 pub const SOURCE_ANTIGRAVITY: &str = "Trogdor · Antigravity quota API";
 // Historical provenance only; CLI observations are rejected when restoring the cache.
@@ -138,6 +143,10 @@ pub struct PersistedQuota {
     pub reset_credits: Option<ResetCredits>,
     #[serde(default)]
     pub extra_usage: Option<ExtraUsage>,
+    #[serde(default)]
+    pub retry_at_ms: i64,
+    #[serde(default)]
+    pub rate_limit_attempts: u8,
 }
 
 /// Active accounts use the configured per-provider cadence; inactive standby accounts
@@ -505,6 +514,8 @@ struct Cached {
     source: &'static str,
     reset_credits: Option<ResetCredits>,
     extra_usage: Option<ExtraUsage>,
+    retry_at_ms: i64,
+    rate_limit_attempts: u8,
 }
 impl Cached {
     fn update(
@@ -514,7 +525,35 @@ impl Cached {
         now: i64,
     ) -> Self {
         let prior = prior.filter(|old| old.root == root);
-        let error = result.as_ref().err().map(sanitize_error);
+        let rate_limit = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<http::RateLimited>());
+        let rate_limit_attempts = if rate_limit.is_some() {
+            prior
+                .as_ref()
+                .map_or(1, |old| old.rate_limit_attempts.saturating_add(1).min(8))
+        } else {
+            0
+        };
+        let retry_at_ms = rate_limit.map_or(0, |limited| {
+            let backoff = (60_000_i64 << rate_limit_attempts.saturating_sub(1)).min(900_000);
+            now.saturating_add(limited.retry_after_ms.unwrap_or(0).max(backoff))
+        });
+        let error = if retry_at_ms > 0 {
+            let at = chrono::DateTime::from_timestamp_millis(retry_at_ms)
+                .map(|at| {
+                    at.with_timezone(&chrono::Local)
+                        .format("%b %-d, %-I:%M:%S %p %Z")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "the provider cooldown".into());
+            Some(format!(
+                "Provider temporarily limited quota checks (HTTP 429). Next automatic check after {at}."
+            ))
+        } else {
+            result.as_ref().err().map(sanitize_error)
+        };
         let (limits, plan, confirmed, source, reset_credits, extra_usage) = match result {
             Ok((probe, src)) => (
                 probe
@@ -566,6 +605,8 @@ impl Cached {
             source,
             reset_credits,
             extra_usage,
+            retry_at_ms,
+            rate_limit_attempts,
         }
     }
 
@@ -576,6 +617,13 @@ impl Cached {
             || !p.root.is_absolute()
             || (p.confirmed && p.limits.is_empty())
             || p.limits.len() > 16
+            || p.rate_limit_attempts > 8
+            || p.retry_at_ms < 0
+            || (p.retry_at_ms > 0
+                && (p.confirmed
+                    || p.rate_limit_attempts == 0
+                    || p.retry_at_ms < p.checked_at_ms
+                    || p.retry_at_ms.saturating_sub(p.checked_at_ms) > MAX_RETRY_DELAY_MS))
         {
             return None;
         }
@@ -632,6 +680,8 @@ impl Cached {
             source,
             reset_credits: p.reset_credits,
             extra_usage: p.extra_usage,
+            retry_at_ms: p.retry_at_ms,
+            rate_limit_attempts: p.rate_limit_attempts,
         })
     }
 
@@ -647,6 +697,8 @@ impl Cached {
             cli_attempted_at_ms: 0,
             reset_credits: self.reset_credits.clone(),
             extra_usage: self.extra_usage.clone(),
+            retry_at_ms: self.retry_at_ms,
+            rate_limit_attempts: self.rate_limit_attempts,
         }
     }
 
@@ -753,6 +805,27 @@ pub struct Collector {
     cache: BTreeMap<String, Cached>,
 }
 impl Collector {
+    /// Direct probe result, independent of separately observed limits retained in the UI.
+    pub fn account_result(
+        &self,
+        is_private: bool,
+        account: &crate::crew::Account,
+    ) -> Result<(), String> {
+        let cached = self
+            .cache
+            .get(&cache_key(is_private, &account.key))
+            .filter(|c| account.root.canonicalize().is_ok_and(|root| root == c.root))
+            .ok_or_else(|| "No quota result is available for this account.".to_string())?;
+        if cached.confirmed && !cached.limits.is_empty() {
+            Ok(())
+        } else {
+            Err(cached
+                .error
+                .clone()
+                .unwrap_or_else(|| "Provider quota is unavailable.".into()))
+        }
+    }
+
     /// Restore previously persisted direct-quota observations (preserving original timestamps).
     pub fn load_persisted(&mut self, entries: BTreeMap<String, PersistedQuota>) {
         let max_ts = crate::now_ms().saturating_add(5_000);
@@ -875,7 +948,14 @@ impl Collector {
                 interval_secs_with_standby(account, settings, opts.standby_quota_secs, now)
             };
             if self.cache.get(&ckey).is_some_and(|cached| {
-                if opts.force || cached.root != root {
+                if cached.root != root {
+                    return false;
+                }
+                // Provider cooldowns also apply to screen entry and manual Refresh.
+                if cached.retry_at_ms > now {
+                    return true;
+                }
+                if opts.force {
                     return false;
                 }
                 // Trigger an immediate recheck once when a confirmed reset boundary passes,
@@ -1010,6 +1090,127 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rate_limit_cooldown_survives_restart_and_forced_refresh_but_not_root_change() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let root = home.join(".claude-fyc");
+        std::fs::create_dir(&root).unwrap();
+        // Invalid fixture prevents any Keychain/network read if a probe runs.
+        std::fs::write(root.join(".credentials.json"), "invalid").unwrap();
+        let now = crate::now_ms();
+        let probe = parse_claude(
+            &json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":100}}}),
+        )
+        .unwrap();
+        let old = Cached::update(root.clone(), None, Ok((probe, SOURCE)), now - 5_000);
+        let limited = Cached::update(
+            root.clone(),
+            Some(old),
+            Err(http::RateLimited {
+                retry_after_ms: Some(180_000),
+            }
+            .into()),
+            now,
+        );
+        assert_eq!(limited.retry_at_ms, now + 180_000);
+        assert!(limited.limits[0].unconfirmed);
+        assert_eq!(limited.limits[0].observed_at, now - 5_000);
+        let mut collector = Collector::default();
+        let persisted =
+            serde_json::from_str(&serde_json::to_string(&limited.to_persisted()).unwrap()).unwrap();
+        collector.load_persisted(BTreeMap::from([("claude:fyc".into(), persisted)]));
+        let mut snapshot = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "claude:fyc".into(),
+                harness: "claude".into(),
+                root: root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default();
+        let opts = RefreshOptions {
+            force: true,
+            only_key: Some("claude:fyc"),
+            ..Default::default()
+        };
+        assert!(
+            !collector
+                .refresh_with_options(&mut snapshot, &home, &settings, opts)
+                .await
+        );
+        assert_eq!(snapshot.accounts[0].quota_checked_at, now);
+        assert!(is_rate_limited(&snapshot.accounts[0].quota_status));
+        assert!(
+            snapshot.accounts[0]
+                .quota_status
+                .contains("Next automatic check")
+        );
+        assert!(!snapshot.accounts[0].limits[0].fresh(now));
+        // The retry becomes eligible when the server cooldown has elapsed.
+        collector.cache.get_mut("claude:fyc").unwrap().retry_at_ms = now - 1;
+        assert!(
+            collector
+                .refresh_with_options(&mut snapshot, &home, &settings, opts)
+                .await
+        );
+        assert!(!is_rate_limited(&snapshot.accounts[0].quota_status));
+        assert_eq!(collector.cache["claude:fyc"].retry_at_ms, 0);
+        collector.cache.insert("claude:fyc".into(), limited);
+        let replacement = home.join(".claude-iquint");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join(".credentials.json"), "invalid").unwrap();
+        snapshot.accounts[0].root = replacement;
+        assert!(
+            collector
+                .refresh_with_options(&mut snapshot, &home, &settings, opts)
+                .await
+        );
+        assert!(snapshot.accounts[0].limits.is_empty());
+        assert_eq!(collector.cache["claude:fyc"].retry_at_ms, 0);
+    }
+
+    #[test]
+    fn missing_retry_after_backs_off_and_recovery_resets_retry_state() {
+        let now = crate::now_ms();
+        let root = absolute_profile("claude");
+        let mut prior = None;
+        for seconds in [60, 120, 240, 480, 900, 900, 900, 900, 900] {
+            let failed = Cached::update(
+                root.clone(),
+                prior,
+                Err(http::RateLimited {
+                    retry_after_ms: None,
+                }
+                .into()),
+                now,
+            );
+            assert_eq!(failed.retry_at_ms, now + seconds * 1_000);
+            assert!(
+                failed
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .contains("Next automatic check")
+            );
+            prior = Cached::from_persisted(failed.to_persisted());
+            assert!(prior.is_some());
+        }
+        let mut corrupt = prior.as_ref().unwrap().to_persisted();
+        corrupt.retry_at_ms = now + MAX_RETRY_DELAY_MS + 1;
+        assert!(Cached::from_persisted(corrupt).is_none());
+        let probe = parse_claude(
+            &json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":20}}}),
+        )
+        .unwrap();
+        let recovered = Cached::update(root, prior, Ok((probe, SOURCE)), now);
+        assert!(recovered.confirmed);
+        assert_eq!(recovered.rate_limit_attempts, 0);
+        assert_eq!(recovered.retry_at_ms, 0);
+        assert!(recovered.error.is_none());
+    }
 
     fn absolute_profile(name: &str) -> PathBuf {
         if cfg!(windows) {
@@ -1357,6 +1558,8 @@ mod tests {
                 source: SOURCE,
                 reset_credits: None,
                 extra_usage: None,
+                retry_at_ms: 0,
+                rate_limit_attempts: 0,
             },
         );
         store.save_quota_cache(&first.export_persisted()).unwrap();
@@ -1623,6 +1826,8 @@ mod tests {
             source,
             reset_credits: None,
             extra_usage: None,
+            retry_at_ms: 0,
+            rate_limit_attempts: 0,
         };
 
         let mut collector = Collector::default();
@@ -1912,6 +2117,8 @@ mod tests {
                 source: SOURCE,
                 reset_credits: None,
                 extra_usage: None,
+                retry_at_ms: 0,
+                rate_limit_attempts: 0,
             },
         );
         // Standby account whose reset_at has already elapsed (past now)
@@ -1935,6 +2142,8 @@ mod tests {
                 source: SOURCE,
                 reset_credits: None,
                 extra_usage: None,
+                retry_at_ms: 0,
+                rate_limit_attempts: 0,
             },
         );
         assert!(has_elapsed_reset(
@@ -2022,6 +2231,8 @@ mod tests {
                 source: SOURCE,
                 reset_credits: None,
                 extra_usage: None,
+                retry_at_ms: 0,
+                rate_limit_attempts: 0,
             },
         );
         // A failed direct read remains throttled by the normal polling cadence.
@@ -2038,6 +2249,8 @@ mod tests {
                 source: SOURCE,
                 reset_credits: None,
                 extra_usage: None,
+                retry_at_ms: 0,
+                rate_limit_attempts: 0,
             },
         );
 
@@ -2119,6 +2332,8 @@ mod tests {
                 source: SOURCE,
                 reset_credits: None,
                 extra_usage: None,
+                retry_at_ms: 0,
+                rate_limit_attempts: 0,
             },
         );
         let mk_snap = || crate::crew::Snapshot {

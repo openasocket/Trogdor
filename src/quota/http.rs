@@ -24,6 +24,32 @@ impl std::fmt::Display for CredentialAccessError {
 }
 impl std::error::Error for CredentialAccessError {}
 
+#[derive(Debug)]
+pub(super) struct RateLimited {
+    pub retry_after_ms: Option<i64>,
+}
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Provider temporarily limited quota checks (HTTP 429).")
+    }
+}
+impl std::error::Error for RateLimited {}
+
+fn retry_after_ms(value: &str, now: i64) -> Option<i64> {
+    let value = value.trim();
+    let delay = if let Ok(seconds) = value.parse::<u64>() {
+        i64::try_from(seconds).ok()?.checked_mul(1_000)?
+    } else {
+        chrono::DateTime::parse_from_rfc2822(value)
+            .ok()?
+            .timestamp_millis()
+            .saturating_sub(now)
+    };
+    (0..=super::MAX_RETRY_DELAY_MS)
+        .contains(&delay)
+        .then_some(delay)
+}
+
 pub(super) struct SecretJson(Value);
 impl Drop for SecretJson {
     fn drop(&mut self) {
@@ -108,13 +134,23 @@ pub(super) async fn response(request: reqwest::RequestBuilder) -> Result<Value> 
         .context("Provider quota request failed.")?;
     if !r.status().is_success() {
         let status = r.status().as_u16();
+        if status == 429 {
+            return Err(RateLimited {
+                retry_after_ms: r
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| retry_after_ms(s, crate::now_ms())),
+            }
+            .into());
+        }
         if matches!(status, 401 | 403) {
             return Err(anyhow::Error::new(
                 CredentialAccessError::TokenUnauthorized { status },
             ));
         }
         anyhow::bail!(
-            "Provider quota unavailable (HTTP {status}). Open the native provider to refresh sign-in if needed."
+            "Provider quota request failed (HTTP {status}). Trogdor will check again automatically."
         );
     }
     let mut bytes = Vec::new();
@@ -842,6 +878,11 @@ mod tests {
                 "a-sensitive-response-value".into(),
                 "HTTP 403",
             ),
+            (
+                "429 Too Many Requests\r\nRetry-After: 180",
+                "a-sensitive-response-value".into(),
+                "HTTP 429",
+            ),
             ("200 OK", "x".repeat(MAX_BYTES + 1), "exceeded"),
             (
                 "200 OK",
@@ -879,9 +920,16 @@ mod tests {
                     .bearer_auth("fixture-secret"),
             )
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
             server.join().unwrap();
+            if expected == "HTTP 429" {
+                assert_eq!(
+                    error.downcast_ref::<RateLimited>().unwrap().retry_after_ms,
+                    Some(180_000)
+                );
+                assert!(!error.to_string().contains("sign-in"));
+            }
+            let error = error.to_string();
             assert!(error.contains(expected), "{error}");
             assert!(!error.contains("fixture-secret") && !error.contains("sensitive-response"));
         }
@@ -893,6 +941,27 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates_without_unbounded_delays() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(retry_after_ms("120", now), Some(120_000));
+        assert_eq!(
+            retry_after_ms("Tue, 01 Dec 2026 12:02:00 GMT", now),
+            Some(120_000)
+        );
+        for bad in [
+            "-1",
+            "nonsense",
+            "18446744073709551615",
+            "86401",
+            "Tue, 01 Dec 2026 11:00:00 GMT",
+        ] {
+            assert_eq!(retry_after_ms(bad, now), None, "{bad}");
+        }
     }
 
     #[cfg(unix)]
