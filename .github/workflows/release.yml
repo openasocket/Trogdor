@@ -171,7 +171,9 @@ jobs:
           saved_umask=$(umask)
           cleanup() {
             # Leave the .p8 in place. The Intel step reads that path.
-            [ -n "$p12_path" ] && rm -f "$p12_path"
+            if [ -n "$p12_path" ]; then
+              rm -f "$p12_path"
+            fi
           }
           trap cleanup EXIT
 

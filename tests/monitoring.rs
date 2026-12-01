@@ -128,7 +128,9 @@ fn fast_provider_growth_cannot_overrun_the_shared_sample_budget_with_slow_cached
     for i in 0..8 {
         let path = slow.join(format!("{i}.jsonl"));
         write(&path, &history);
-        fs::File::open(&path)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
             .unwrap();
