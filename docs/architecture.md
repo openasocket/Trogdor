@@ -138,9 +138,12 @@ interval (45 seconds by default), and preserves
 original limit ages after failure. Read-only credential access uses bounded profile
 files and quiet in-process OS credential reads. Fixed HTTPS endpoints reject
 redirects/proxies/retries and bound responses to 256 KiB with six-second deadlines.
-Automatic and manual quota checks never start a provider process, including
-after keychain lock or HTTP 401/403. Login and managed work still use native
-tools explicitly. See `crew-parity.md` for current behavior.
+Desktop checks enable a Claude-only fallback after keychain lock or HTTP 401/403.
+It runs native `initialize` / `get_usage` control messages with no conversation
+prompt, in an empty private directory and a minimal environment pinned to the
+selected account. At most two native clients share the four-probe limit; timeout
+and cancellation kill their Unix process groups. HTTP 429 never triggers fallback.
+See `crew-parity.md` for current behavior.
 
 `removed_accounts` stores local tombstones. Removing a managed account atomically
 disables it, clears active selection and excludes it from future selection; profile
@@ -217,11 +220,14 @@ write Crew settings. Unsupported native quota adapters remain explicit in Settin
 
 Monitoring probes are in-process HTTPS to fixed hosts. Redirects, proxies, and
 transport retries are off. Responses are bounded. The reader does not refresh
-tokens or send inference. All callers use this same path: desktop polling,
-manual Refresh, single-account and standby checks, `trogdor local-status`, and
-`--capture`. Authentication failures stay unavailable, with no provider process
-fallback. Failed reads keep the previous observation age and mark retained
-limits unconfirmed. Legacy CLI-probe cache entries are discarded on load.
+tokens or send inference. Generic CLI/library probes stay on this path. Desktop
+polling, manual Refresh, and explicitly live captures can use the Claude native
+fallback on authentication failures. Offline captures cannot launch it. Claude
+can refresh its own tokens; its quota-only response omits observation age, so
+those readings remain unconfirmed across restarts. Failed native checks back off
+for 15 minutes unless manually refreshed. Provider HTTP 429 cooldowns apply even
+to manual refresh. Failed reads keep previous observation age. Legacy generic
+CLI-probe cache entries are still discarded on load.
 
 | Provider | Request |
 | --- | --- |

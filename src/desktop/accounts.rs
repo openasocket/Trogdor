@@ -650,6 +650,7 @@ impl App {
                                     force: force_crew,
                                     only_key: None,
                                     authorize_keychain: false,
+                                    allow_native_fallback: true,
                                     filter: trogdor::quota::RefreshFilter::All,
                                     standby_quota_secs,
                                     active_defaults: active_defaults.as_ref(),
@@ -668,6 +669,7 @@ impl App {
                                     force: force_private,
                                     only_key: None,
                                     authorize_keychain: false,
+                                    allow_native_fallback: true,
                                     filter: trogdor::quota::RefreshFilter::All,
                                     standby_quota_secs,
                                     active_defaults: active_defaults.as_ref(),
@@ -791,6 +793,7 @@ impl App {
                                 force,
                                 only_key: only_key.as_deref(),
                                 authorize_keychain,
+                                allow_native_fallback: true,
                                 filter,
                                 standby_quota_secs,
                                 active_defaults: active_defaults.as_ref(),
@@ -2713,6 +2716,18 @@ impl App {
                                 (!self.quota_polling)
                                     .then(|| Message::AuthorizeQuotaAccess(owner, a.key.clone())),
                             ),
+                        );
+                    }
+                    if a.harness == "claude" && trogdor::quota::needs_native_claude(&a.quota_status)
+                    {
+                        plan_row = plan_row.push(
+                            button("Open Claude")
+                                .style(primary)
+                                .padding([6, 12])
+                                .on_press_maybe(
+                                    (!self.busy && !self.quota_polling)
+                                        .then(|| Message::OpenNativeClaude(owner, a.key.clone())),
+                                ),
                         );
                     }
                     plan_row = plan_row.push(

@@ -395,6 +395,7 @@ enum Message {
     Select(String),
     Toggle(String, bool),
     LaunchLogin(String),
+    OpenNativeClaude(bool, String),
     LoginLaunched(Result<trogdor::onboarding::LoginLaunchOutcome, String>),
     VerifyAuth(String),
     AuthVerified(Result<trogdor::onboarding::AuthVerification, String>),
@@ -3690,6 +3691,39 @@ impl App {
                     Message::LoginLaunched,
                 );
             }
+            Message::OpenNativeClaude(crew_owner, key) => {
+                if self.busy || self.args.demo || self.args.capture.is_some() {
+                    return Task::none();
+                }
+                let account = (if crew_owner {
+                    self.crew_inventory.as_ref()
+                } else {
+                    self.private_inventory.as_ref()
+                })
+                .and_then(|s| {
+                    s.accounts
+                        .iter()
+                        .find(|a| a.key == key && a.harness == "claude")
+                })
+                .filter(|a| trogdor::quota::needs_native_claude(&a.quota_status))
+                .cloned();
+                let Some(account) = account else {
+                    return Task::none();
+                };
+                self.busy = true;
+                let store = self.store.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            trogdor::onboarding::open_native_claude(&store, &account, crew_owner)
+                        })
+                        .await
+                        .map_err(|_| "Could not open Claude.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::LoginLaunched,
+                );
+            }
             Message::LoginLaunched(result) => {
                 self.busy = false;
                 match result {
@@ -3700,9 +3734,15 @@ impl App {
                         ..
                     }) => {
                         self.error = None;
-                        self.notice = Some(format!(
-                            "Opened {terminal} for {account_id} ({env_preview}). Complete sign-in there, then click Verify sign-in."
-                        ));
+                        self.notice = Some(if terminal == "Claude" {
+                            format!(
+                                "Opened Claude for {account_id}. Complete sign-in if prompted, then check quota again."
+                            )
+                        } else {
+                            format!(
+                                "Opened {terminal} for {account_id} ({env_preview}). Complete sign-in there, then click Verify sign-in."
+                            )
+                        });
                     }
                     Ok(trogdor::onboarding::LoginLaunchOutcome::ClipboardOnly {
                         reason,

@@ -1,0 +1,577 @@
+//! Quiet Claude quota-only control session in the exact selected profile.
+//! No prompt, inference, tools, user hooks, MCP servers or session persistence.
+//! Native credentials stay with Claude; only quota metadata crosses back into Trogdor.
+use super::*;
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const CLAUDE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_LINE_BYTES: usize = 128 * 1024;
+const MAX_RPC_LINES: usize = 64;
+
+/// Ensures macOS/Linux GUI launches (where LaunchServices PATH omits Homebrew/local)
+/// can resolve helper runtimes like `node`, while strictly dropping relative PATH entries.
+fn augmented_path(bin: &Path) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = bin.parent()
+        && parent.is_absolute()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&existing) {
+            if dir.is_absolute() && !dirs.iter().any(|d| d == &dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    #[cfg(unix)]
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        let p = PathBuf::from(extra);
+        if !dirs.iter().any(|d| d == &p) {
+            dirs.push(p);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+fn ephemeral_cwd() -> Result<tempfile::TempDir> {
+    #[cfg(not(test))]
+    let base = profiles::default_data_dir()?.join("quota-probes");
+    #[cfg(test)]
+    let base = std::env::temp_dir().join("quota-probes");
+    profiles::private_dir(&base)?;
+    let dir = tempfile::Builder::new()
+        .prefix("claude-")
+        .tempdir_in(base)
+        .context("Could not create isolated quota directory.")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+/// Build an isolated command using `env_clear()` + a minimal explicit allowlist
+/// (blocking inherited proxy/CA/shell-hook/provider/secret variables) and a dedicated
+/// Unix process group so grandchildren are killed cleanly on timeout/drop.
+pub(crate) fn prepare_command(bin: &Path, cwd: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.env_clear();
+    const ALLOW_UNIX: &[&str] = &[
+        "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    ];
+    #[cfg(windows)]
+    const ALLOW_WIN: &[&str] = &[
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "TEMP",
+        "TMP",
+    ];
+    for key in ALLOW_UNIX {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    #[cfg(windows)]
+    for key in ALLOW_WIN {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("PATH", augmented_path(bin))
+        .current_dir(cwd)
+        .env("DISABLE_AUTOUPDATER", "1")
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        // Put the CLI and any helper grandchildren in their own process group so
+        // `kill_process_tree` can reap the entire tree on exit or timeout.
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+async fn kill_process_tree(child: &mut ChildGuard) {
+    child.kill_group();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| anyhow::anyhow!("Claude quota output is not valid UTF-8."));
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            ensure!(
+                buf.len() + pos < max_bytes,
+                "Quota probe line exceeded its size limit."
+            );
+            buf.extend_from_slice(&chunk[..=pos]);
+            reader.consume(pos + 1);
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| anyhow::anyhow!("Claude quota output is not valid UTF-8."));
+        }
+        ensure!(
+            buf.len() + chunk.len() <= max_bytes,
+            "Quota probe line exceeded its size limit."
+        );
+        let len = chunk.len();
+        buf.extend_from_slice(chunk);
+        reader.consume(len);
+    }
+}
+
+async fn probe_with_bin(
+    bin: &Path,
+    concrete: &Path,
+    native: bool,
+    timeout: Duration,
+) -> Result<Probe> {
+    let cwd = ephemeral_cwd()?;
+    let mut cmd = prepare_command(bin, cwd.path());
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--safe-mode",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+        "{\"mcpServers\":{}}",
+        "--tools",
+        "",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped());
+    // Native Claude omits CLAUDE_CONFIG_DIR so macOS Keychain resolves the default namespace;
+    // isolated profiles pin CLAUDE_CONFIG_DIR to their exact canonical directory.
+    if !native {
+        cmd.env("CLAUDE_CONFIG_DIR", concrete);
+    }
+
+    let mut child = ChildGuard::new(cmd.spawn().context("Could not start Claude CLI.")?);
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Claude CLI stdin unavailable.")?;
+    let mut stdout = BufReader::new(
+        child
+            .stdout
+            .take()
+            .context("Claude CLI stdout unavailable.")?,
+    );
+
+    let outcome = tokio::time::timeout(timeout, async {
+        let mut total_bytes = 0usize;
+        let send = async |stdin: &mut tokio::process::ChildStdin, payload: Value| -> Result<()> {
+            let line = format!("{payload}\n");
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.flush().await?;
+            Ok(())
+        };
+
+        send(
+            &mut stdin,
+            json!({
+                "type": "control_request",
+                "request_id": "trogdor-init",
+                "request": { "subtype": "initialize", "hooks": {} }
+            }),
+        )
+        .await?;
+
+        let mut sent_usage = false;
+        for _ in 0..MAX_RPC_LINES {
+            let Some(line) = read_bounded_line(&mut stdout, MAX_LINE_BYTES).await? else {
+                break;
+            };
+            total_bytes += line.len();
+            ensure!(
+                total_bytes <= MAX_BYTES,
+                "Claude quota probe output exceeded its size limit."
+            );
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if value["type"] == "auth_status" && value["error"].is_string() {
+                anyhow::bail!("Claude sign-in is required. Open Claude to continue.");
+            }
+            if value["type"] != "control_response" {
+                continue;
+            }
+            let resp = &value["response"];
+            let req_id = resp["request_id"].as_str().unwrap_or("");
+            if req_id == "trogdor-init" && !sent_usage {
+                ensure!(
+                    resp["subtype"] == "success",
+                    "Claude CLI rejected quota control initialization."
+                );
+                sent_usage = true;
+                send(
+                    &mut stdin,
+                    json!({
+                        "type": "control_request",
+                        "request_id": "trogdor-usage",
+                        "request": {
+                            "subtype": "get_usage",
+                            "skip_behaviors": true,
+                            "detached": true
+                        }
+                    }),
+                )
+                .await?;
+            } else if req_id == "trogdor-usage" && sent_usage {
+                ensure!(
+                    resp["subtype"] == "success",
+                    "Claude CLI could not read account quota."
+                );
+                let data = &resp["response"];
+                ensure!(data["rate_limits_available"] == true,
+                    "Claude sign-in is required, or this account has no subscription quota. Open Claude to continue.");
+                if data["rate_limits_available"] == true && data["rate_limits"].is_null() {
+                    anyhow::bail!(
+                        "Claude returned no quota for this account. Open Claude to check sign-in; Trogdor will retry automatically."
+                    );
+                }
+                let mut probe = super::parse_claude(data)?;
+                // Claude may serve persisted quota after a failed API read, without its age.
+                // Display the figures but never treat this as freshly verified routing capacity.
+                probe.unconfirmed = true;
+                return Ok(probe);
+            }
+        }
+        anyhow::bail!("Claude CLI did not return a quota response.")
+    })
+    .await;
+
+    if outcome.is_ok() {
+        // Let the native client finish its own credential/cache writes before hard cleanup.
+        // This is a lifecycle control message, never a prompt or an inference request.
+        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+            let _ = stdin.write_all(b"{\"type\":\"control_request\",\"request_id\":\"trogdor-end\",\"request\":{\"subtype\":\"end_session\"}}\n").await;
+            let _ = stdin.shutdown().await;
+            let _ = child.wait().await;
+        }).await;
+    }
+    drop(stdin);
+    kill_process_tree(&mut child).await;
+
+    match outcome {
+        Ok(res) => res,
+        Err(_) => anyhow::bail!("Claude quota probe timed out."),
+    }
+}
+
+/// Kill the whole dedicated process group even when the async task is cancelled.
+struct ChildGuard {
+    child: tokio::process::Child,
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+impl ChildGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        Self {
+            #[cfg(unix)]
+            pgid: child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|id| *id > 1),
+            child,
+        }
+    }
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pgid.take() {
+            // Created exclusively for this native child; also reap helpers after parent exit.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+impl std::ops::Deref for ChildGuard {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_group();
+        let _ = self.child.start_kill();
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct NativeQuotaError(String);
+impl std::fmt::Display for NativeQuotaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Native Claude quota check failed: {}", self.0)
+    }
+}
+impl std::error::Error for NativeQuotaError {}
+
+pub(super) async fn probe(concrete: &Path, native: bool) -> Result<Probe> {
+    let result = async {
+        let bin = profiles::executable(Provider::Claude)?;
+        probe_with_bin(&bin, concrete, native, CLAUDE_TIMEOUT).await
+    }
+    .await;
+    result.map_err(|error: anyhow::Error| NativeQuotaError(super::sanitize_error(&error)).into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    }
+
+    #[test]
+    fn child_environment_is_an_allowlist_and_drops_other_accounts_and_shell_hooks() {
+        let command = prepare_command(Path::new("/usr/bin/claude"), Path::new("/private/work"));
+        let env: BTreeMap<_, _> = command.as_std().get_envs().collect();
+        for blocked in [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "HTTPS_PROXY",
+            "NODE_OPTIONS",
+            "NODE_EXTRA_CA_CERTS",
+            "BASH_ENV",
+        ] {
+            assert!(!env.contains_key(std::ffi::OsStr::new(blocked)));
+        }
+        assert!(
+            std::env::split_paths(env[std::ffi::OsStr::new("PATH")].unwrap())
+                .all(|p| p.is_absolute())
+        );
+    }
+
+    #[tokio::test]
+    async fn native_protocol_rejects_unsolicited_quota_auth_and_large_output() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("profile");
+        std::fs::create_dir(&config).unwrap();
+        for (name, body, expected) in [
+            (
+                "unsolicited",
+                "printf '%s\\n' '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"trogdor-usage\",\"response\":{\"rate_limits_available\":true,\"rate_limits\":{\"seven_day\":{\"utilization\":0}}}}}'",
+                "did not return",
+            ),
+            (
+                "auth",
+                "printf '%s\\n' '{\"type\":\"auth_status\",\"error\":\"sensitive-fixture-token\"}'",
+                "sign-in is required",
+            ),
+            (
+                "oversized",
+                "head -c 140000 /dev/zero | tr '\\000' x",
+                "size limit",
+            ),
+        ] {
+            let script = write_script(d.path(), name, &format!("#!/bin/sh\n{body}\n"));
+            let error = probe_with_bin(&script, &config, false, Duration::from_secs(2))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{name}: {error}");
+            assert!(!error.contains("sensitive-fixture-token"));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_unavailable_and_invalid_quota_never_fabricate_capacity() {
+        let d = tempfile::tempdir().unwrap();
+        for data in [
+            json!({"rate_limits_available":true,"rate_limits":null}),
+            json!({"rate_limits_available":false}),
+            json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":101}}}),
+        ] {
+            let init = json!({"type":"control_response","response":{"subtype":"success","request_id":"trogdor-init","response":{}}});
+            let usage = json!({"type":"control_response","response":{"subtype":"success","request_id":"trogdor-usage","response":data}});
+            let script = write_script(
+                d.path(),
+                "unavailable",
+                &format!(
+                    "#!/bin/sh\nread -r first\nprintf '%s\\n' '{init}'\nread -r second\nprintf '%s\\n' '{usage}'\n"
+                ),
+            );
+            assert!(
+                probe_with_bin(&script, d.path(), false, Duration::from_secs(2))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Explicit live account check; reads native credentials and calls the provider, never inference"]
+    async fn live_native_claude_account() {
+        let root = PathBuf::from(
+            std::env::var_os("TROGDOR_LIVE_CLAUDE_CONFIG_DIR")
+                .expect("Set TROGDOR_LIVE_CLAUDE_CONFIG_DIR"),
+        );
+        let root = root.canonicalize().unwrap();
+        let result = probe(&root, false).await;
+        match &result {
+            Ok(probe) => println!(
+                "Native quota: {}",
+                json!({"windows":probe.windows,"plan":probe.plan,"unconfirmed":probe.unconfirmed})
+            ),
+            Err(error) => println!("Native quota: {error}"),
+        }
+        assert!(
+            result.is_ok(),
+            "Native quota unavailable; see the sanitized diagnostic above"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_and_cancellation_kill_native_descendants_and_remove_temporary_directory() {
+        for cancel in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let config = d.path().join("profile");
+            std::fs::create_dir(&config).unwrap();
+            let marker = d.path().join("cwd");
+            let pidfile = d.path().join("pid");
+            let script = write_script(
+                d.path(),
+                "hang",
+                &format!(
+                    "#!/bin/sh\npwd > '{}'\nsleep 30 &\necho $! > '{}'\nwait\n",
+                    marker.display(),
+                    pidfile.display()
+                ),
+            );
+            let task = tokio::spawn(async move {
+                probe_with_bin(&script, &config, false, Duration::from_secs(1)).await
+            });
+            for _ in 0..100 {
+                if pidfile.is_file() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let pid: i32 = std::fs::read_to_string(&pidfile)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(
+                    task.await
+                        .unwrap()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("timed out")
+                );
+            }
+            let cwd = std::fs::read_to_string(marker).unwrap();
+            assert!(!Path::new(cwd.trim()).exists());
+            let mut alive = true;
+            for _ in 0..100 {
+                alive = unsafe { libc::kill(pid, 0) } == 0;
+                #[cfg(target_os = "linux")]
+                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    if stat
+                        .split_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with('Z'))
+                    {
+                        alive = false;
+                    }
+                }
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!alive, "native grandchild survived cleanup");
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_isolated_cli_probe_pins_config_dir_and_clears_proxy_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join(".claude-claude-claude-fyc");
+        std::fs::create_dir(&cfg).unwrap();
+        let expected_cfg = cfg.to_string_lossy().into_owned();
+        let script = write_script(
+            dir.path(),
+            "fake-claude",
+            &format!(
+                r#"#!/bin/sh
+if [ "$CLAUDE_CONFIG_DIR" != "{expected_cfg}" ]; then
+  exit 2
+fi
+if [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$HTTPS_PROXY" ] || [ -n "$NODE_EXTRA_CA_CERTS" ] || [ -n "$BASH_ENV" ]; then
+  exit 3
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *trogdor-init*)
+      printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"trogdor-init","response":{{}}}}}}'
+      ;;
+    *trogdor-usage*)
+      printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"trogdor-usage","response":{{"subscription_type":"max","rate_limits_available":true,"rate_limits":{{"five_hour":{{"utilization":14.5,"resets_at":"2026-12-01T08:00:00Z"}},"seven_day":{{"utilization":82.0,"resets_at":"2026-12-05T00:00:00Z"}}}}}}}}}}'
+      exit 0
+      ;;
+  esac
+done
+"#
+            ),
+        );
+        let probe = probe_with_bin(&script, &cfg, false, CLAUDE_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(probe.unconfirmed);
+        assert_eq!(probe.plan.as_deref(), Some("max"));
+        assert_eq!(probe.windows.len(), 2);
+        assert_eq!(probe.windows[0].used_pct, 14.5);
+        assert_eq!(probe.windows[1].used_pct, 82.0);
+    }
+}

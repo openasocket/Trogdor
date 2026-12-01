@@ -121,6 +121,123 @@ pub fn native_login_preview(provider: Provider, profile_root: &Path) -> String {
     }
 }
 
+/// Explicit recovery for observed Claude profiles, using the same isolated environment as
+/// silent quota reads. It starts Claude itself, never another Trogdor application.
+pub fn open_native_claude(
+    store: &Store,
+    account: &crate::crew::Account,
+    crew_owner: bool,
+) -> Result<LoginLaunchOutcome> {
+    store.require_live()?;
+    let (root, native) =
+        quota::native_claude_target(account, (!crew_owner).then_some(store.root.as_path()))?;
+    let bin = profiles::executable(Provider::Claude)?;
+    let cwd = store.root.join("native-sign-in");
+    profiles::private_dir(&cwd)?;
+    let mut command = quota::native_claude::prepare_command(&bin, &cwd);
+    command.args([
+        "--safe-mode",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+        "{\"mcpServers\":{}}",
+    ]);
+    if !native {
+        command.env("CLAUDE_CONFIG_DIR", &root);
+    }
+    let std_command = command.as_std();
+    // All values come from the minimal environment allowlist, never from native stdout.
+    #[cfg(not(windows))]
+    let parts = {
+        let mut parts = vec!["env".to_string(), "-i".to_string()];
+        for (key, value) in std_command.get_envs() {
+            if let Some(value) = value {
+                parts.push(shell_quote(&format!(
+                    "{}={}",
+                    key.to_string_lossy(),
+                    value.to_string_lossy()
+                )));
+            }
+        }
+        parts.push(shell_quote(&bin.to_string_lossy()));
+        parts.extend(
+            std_command
+                .get_args()
+                .map(|arg| shell_quote(&arg.to_string_lossy())),
+        );
+        parts
+    };
+    #[cfg(not(windows))]
+    let fallback_command = format!(
+        "cd {} && {}",
+        shell_quote(&cwd.to_string_lossy()),
+        parts.join(" ")
+    );
+    #[cfg(windows)]
+    let fallback_command = {
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let mut script = format!(
+            r#"& {{ $claudeStart = New-Object System.Diagnostics.ProcessStartInfo; $claudeStart.UseShellExecute = $false; $claudeStart.FileName = {}; $claudeStart.WorkingDirectory = {}; $claudeStart.Arguments = '--safe-mode --setting-sources "" --strict-mcp-config --mcp-config {{\"mcpServers\":{{}}}}'; $claudeStart.EnvironmentVariables.Clear(); "#,
+            quote(&bin.to_string_lossy()),
+            quote(&cwd.to_string_lossy())
+        );
+        for (key, value) in std_command.get_envs() {
+            if let Some(value) = value {
+                script.push_str(&format!(
+                    "$claudeStart.EnvironmentVariables[{}] = {}; ",
+                    quote(&key.to_string_lossy()),
+                    quote(&value.to_string_lossy())
+                ));
+            }
+        }
+        script.push_str("$claudeChild = [System.Diagnostics.Process]::Start($claudeStart); $claudeChild.WaitForExit() }");
+        script
+    };
+    let env_preview = if native {
+        "Native Claude profile".into()
+    } else {
+        format!("CLAUDE_CONFIG_DIR={}", root.display())
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let dir = login_dir(store)?;
+        prune_login_files(&dir, crate::now_ms());
+        let script = dir.join(format!("login-{}.command", uuid::Uuid::new_v4()));
+        let contents = format!(
+            "#!/bin/sh\nrm -f -- {}\ncd {} || exit 1\nexec {}\n",
+            shell_quote(&script.to_string_lossy()),
+            shell_quote(&cwd.to_string_lossy()),
+            parts.join(" ")
+        );
+        profiles::write_private_new_exec(&script, contents.as_bytes())?;
+        if Command::new("/usr/bin/open")
+            .args(["-a", "Terminal"])
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(LoginLaunchOutcome::TerminalLaunched {
+                terminal: "Claude".into(),
+                account_id: account.label.clone(),
+                fallback_command,
+                env_preview,
+            });
+        }
+        let _ = fs::remove_file(script);
+    }
+    Ok(LoginLaunchOutcome::ClipboardOnly {
+        reason: "Open the copied command in a terminal to continue with this Claude account."
+            .into(),
+        account_id: account.label.clone(),
+        fallback_command,
+        env_preview,
+    })
+}
+
 fn format_remaining_expiry(expires_at_ms: i64, now_ms: i64) -> String {
     let delta_s = expires_at_ms.saturating_sub(now_ms) / 1_000;
     if delta_s < 3_600 {

@@ -113,7 +113,7 @@ trogdor shims maestro disable
 
 ## Quota and usage intelligence
 
-All quota reads, including desktop polling and manual Refresh, use in-process HTTPS with at most four probes at once. They never launch a provider process, MCP server, or browser, send inference, or refresh credentials. Locked credentials and HTTP 401/403 remain failed reads; older observations retain their original age. See [Security](SECURITY.md).
+Quota reads use in-process HTTPS first, with at most four probes at once. Desktop Claude checks recover from locked credentials or HTTP 401/403 through a quiet native Claude control session in the exact account profile. At most two native checks run concurrently, with a ten-second deadline and process cleanup. Claude can refresh its own credentials; Trogdor sends no conversation prompt or inference request. Native readings without an observation timestamp are shown as last known and cannot authorize routing. HTTP 429 retains its cooldown. See [Security](SECURITY.md).
 
 | Provider | Read |
 | --- | --- |
@@ -128,7 +128,7 @@ Background session discovery only reads session metadata; workspace Git inspecti
 
 Opening **Accounts** or **Providers** checks every supported account, including inactive profiles in both Crew and private Trogdor inventories. **Refresh quotas** repeats the full check regardless of standby age or account filters. If a check is already running, requests combine into one follow-up refresh. Cached readings remain visible while checks run; failed reads retain their original age.
 
-On macOS, an account reporting **Keychain access needed** has a recovery action in **Limits & balance**: click **Allow Keychain access** and approve the native macOS dialog. Trogdor then reads that account's quota in process. Cancelling leaves its quota unavailable or last known; automatic refresh never opens an authorization dialog.
+Claude checks run silently in an isolated profile first. If native recovery cannot provide quota, **Open Claude** in **Limits & balance** opens that account's client; complete sign-in only if prompted, then check quota again. On macOS, **Allow Keychain access** remains an explicit recovery action for direct credential reads. Failed reads preserve prior values and their age.
 
 Active accounts poll on the provider cadence: 45 seconds by default, 60 seconds for OpenRouter. **Standby quota cadence** covers accounts that are idle: default 24 hours, configurable from 15 minutes to 24 hours. **Active-system-default polling** keeps the account named in `active-defaults.json` on the active cadence even when that account is otherwise idle, so the default you will launch next does not sit on the standby clock.
 
@@ -194,7 +194,7 @@ With Crew mode off, **Handoffs** shows Trogdor's own context transfers and accou
 
 **OpenRouter** appears first in Accounts with its account credit balance on the tile. Click it to open **Balance & models**, which shows account credit, the API key budget, and a searchable dropdown containing the full available-model catalog. Select a model to see its ID, context size, and input/output pricing. Selection only changes the displayed details. A verified null key limit is labeled **No key cap**. Account credits remain a separate, shared balance. Public-catalog fallbacks are marked unconfirmed for the configured key. Trogdor reads the existing Crew/environment credential for current-key spend, account credit balance, limits, and a searchable model catalog with prices and context lengths. Metadata refreshes every minute by default. Live spend intervals appear after two successful observations. Historical model analytics requires OpenRouter management access. Otherwise only published Crew attempts can supply model history. The UI labels missing permissions, stale data, credential source, and the difference between available models and measured use. No inference requests or credential writes are made by this observer.
 
-Local usage reads run every five seconds by default, off the UI thread. Cold scans index bounded history over successive refreshes. Partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity, and cost analysis, and reads provider quota APIs inside the same process. Trogdor owns quota collection in both routing modes. Existing Crew publications remain an optional read-only source with their original timestamps. Automatic and manual quota checks run entirely inside Trogdor, including after authentication failures. They never launch a provider process, MCP server, or browser.
+Local usage reads run every five seconds by default, off the UI thread. Cold scans index bounded history over successive refreshes. Partial coverage is labeled. Unchanged files are cached and new records are read incrementally. Trogdor reads native session logs for usage, minute/day charts, model activity, and cost analysis, and reads provider quota APIs inside the same process. Trogdor owns quota collection in both routing modes. Existing Crew publications remain an optional read-only source with their original timestamps. Desktop Claude checks may use the isolated native fallback after authentication failures. Other quota adapters and generic CLI probes remain in-process.
 
 ```sh
 trogdor-desktop crew-status
@@ -242,7 +242,7 @@ trogdor run claude -- "Review this change"
 
 `add` accepts `codex`, `claude`, or `antigravity`. Grok, Gemini, and Copilot are monitored. They are not managed routing providers.
 
-Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota reads make no inference requests and never refresh or migrate credentials. Locked or inaccessible credentials remain unavailable. Prior observations retain their original age. Native provider tools are used only for explicit login and managed work, never for quota collection.
+Local usage covers these managed profiles on this machine. It does not measure another computer or a separately used native profile. A local budget is not the provider's subscription allowance. Quota reads make no inference requests or credential migrations. Desktop Claude recovery lets its native client refresh its own credentials in the selected profile. If recovery fails, quota remains unavailable or last known. Native results without observation age cannot authorize automatic routing.
 
 ## Explicit standalone import
 

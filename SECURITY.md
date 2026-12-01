@@ -48,18 +48,28 @@ Codex reset credits are displayed and never redeemed. OpenRouter calls are
 metadata GETs (current key, credits, models, and optional activity). They do
 not create keys or spend credits on a completion.
 
-Every quota read uses in-process HTTPS, including desktop polling, manual
-Refresh, single-account checks, standby checks, `trogdor local-status`, and
-`--capture`. There is no subprocess fallback. A locked keychain or HTTP 401/403
-remains an unavailable read. Retained observations are marked unconfirmed and
-keep their original timestamps. Quota collection does not log in, refresh
-tokens, or write provider credentials. On macOS, **Allow Keychain access** is an
-explicit, selected-account action that permits the OS authorization dialog and
-then retries that account's read. Background checks, navigation, and Refresh
-never request consent. A process-wide lock isolates the dialog from silent
-readers and restores the prior Keychain interaction setting afterwards. Trogdor
-does not edit Keychain ACLs; any approval is made by the user in macOS. Explicit login and managed work remain
-separate user actions.
+Desktop Claude checks enable a native fallback after a locked keychain or HTTP
+401/403. The native client runs in the selected canonical profile, with a private
+empty working directory, a minimal environment, safe mode, no tools, no custom
+MCP servers, and no session persistence. Trogdor sends only initialize, get_usage,
+and end_session control requests. Claude may refresh its own credentials through
+its normal mechanisms. No token is transferred back to Trogdor by this protocol.
+At most two native clients share the four-probe limit, with a ten-second deadline
+and a bounded shutdown grace period. Unix process groups are terminated on
+completion, timeout, or cancellation. Windows uses no-window child execution.
+
+HTTP 429 never triggers fallback or bypasses its cooldown. Failed native checks
+back off for 15 minutes unless explicitly refreshed. Native quota can come from
+the client cache without an observation timestamp; these values remain last
+known and cannot authorize routing. Empty responses never imply available quota.
+Generic CLI/library probes and offline captures do not enable this fallback.
+
+**Open Claude** is an explicit selected-account recovery action when native reads
+fail; sign-in happens only if needed in the client. On macOS, **Allow Keychain
+access** remains an explicit direct-read authorization action. A process-wide
+lock isolates its OS dialog from silent Trogdor readers and restores the prior
+Keychain interaction setting afterwards. Trogdor never changes Keychain ACLs.
+Native Claude may request its own OS authorization if required.
 
 A failed read keeps the previous observation and its original age. Unknown,
 stale, or partial quota is not treated as remaining capacity.

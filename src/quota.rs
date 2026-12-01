@@ -1,6 +1,7 @@
-//! Trogdor-owned quota readers. All automatic and manual quota checks use in-process
-//! HTTPS, bounded to four concurrent requests. Authentication failures never launch a CLI.
+//! Trogdor-owned quota readers. HTTPS first, with an explicitly enabled, isolated
+//! Claude client fallback for authentication failures. Four total probes, two native clients.
 mod http;
+pub(crate) mod native_claude;
 mod other;
 use crate::credentials::KeychainAccess;
 pub use http::CredentialMetadata;
@@ -39,15 +40,21 @@ use std::{
     time::{Duration, Instant},
 };
 static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static NATIVE_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const NATIVE_RETRY_SECS: u64 = 900;
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_RETRY_DELAY_MS: i64 = 86_400_000;
 pub const SOURCE: &str = "Trogdor · direct quota API";
 pub const SOURCE_ANTIGRAVITY: &str = "Trogdor · Antigravity quota API";
 // Historical provenance only; CLI observations are rejected when restoring the cache.
 pub const SOURCE_CLI: &str = "Trogdor · isolated CLI quota probe";
+pub const SOURCE_NATIVE_CLAUDE: &str = "Trogdor · native Claude quota";
 
 pub fn is_trogdor_source(source: &str) -> bool {
-    source == SOURCE || source == SOURCE_CLI || source == SOURCE_ANTIGRAVITY
+    source == SOURCE
+        || source == SOURCE_CLI
+        || source == SOURCE_ANTIGRAVITY
+        || source == SOURCE_NATIVE_CLAUDE
 }
 
 /// Inactive standby accounts default to a once-per-day check cadence so users can see
@@ -147,6 +154,8 @@ pub struct PersistedQuota {
     pub retry_at_ms: i64,
     #[serde(default)]
     pub rate_limit_attempts: u8,
+    #[serde(default)]
+    pub native_attempted_at_ms: i64,
 }
 
 /// Active accounts use the configured per-provider cadence; inactive standby accounts
@@ -227,6 +236,8 @@ pub struct Probe {
     pub plan: Option<String>,
     pub reset_credits: Option<ResetCredits>,
     pub extra_usage: Option<ExtraUsage>,
+    /// Native get_usage can return cached values without an observation timestamp.
+    pub unconfirmed: bool,
 }
 fn label(s: &str) -> Result<String> {
     ensure!(
@@ -432,6 +443,7 @@ pub fn parse_antigravity(raw: &str) -> Result<Probe> {
         plan: None,
         reset_credits: None,
         extra_usage: None,
+        unconfirmed: false,
     })
 }
 fn sanitize_error(err: &anyhow::Error) -> String {
@@ -497,6 +509,33 @@ async fn probe_http_checked(
     })
 }
 
+async fn probe_native_checked(
+    config: &Path,
+    expected_root: &Path,
+    native: bool,
+) -> Result<(Probe, &'static str)> {
+    // Always take the narrower native limit first; queued children cannot hold HTTP permits.
+    let _native = NATIVE_PROBES.acquire().await?;
+    let _probe = PROBES.acquire().await?;
+    ensure!(
+        config.canonicalize()? == expected_root,
+        "Account alias changed before native quota read."
+    );
+    let result = native_claude::probe(expected_root, native).await;
+    ensure!(
+        config.canonicalize()? == expected_root,
+        "Account alias changed during native quota read."
+    );
+    result.map(|p| (p, SOURCE_NATIVE_CLAUDE))
+}
+
+fn native_fallback_eligible(provider: Provider, error: &anyhow::Error) -> bool {
+    provider == Provider::Claude
+        && error
+            .downcast_ref::<http::CredentialAccessError>()
+            .is_some()
+}
+
 /// Read only the selected concrete account in-process. No subprocess or login/refresh-token mutation.
 pub async fn probe(provider: Provider, config: &Path, native: bool) -> Result<Probe> {
     probe_http_checked(provider, config, None, native, KeychainAccess::Silent)
@@ -516,6 +555,7 @@ struct Cached {
     extra_usage: Option<ExtraUsage>,
     retry_at_ms: i64,
     rate_limit_attempts: u8,
+    native_attempted_at_ms: i64,
 }
 impl Cached {
     fn update(
@@ -525,6 +565,17 @@ impl Cached {
         now: i64,
     ) -> Self {
         let prior = prior.filter(|old| old.root == root);
+        let native_attempted_at_ms = if result
+            .as_ref()
+            .is_ok_and(|(_, source)| *source == SOURCE_NATIVE_CLAUDE)
+            || result.as_ref().err().is_some_and(|e| {
+                e.downcast_ref::<native_claude::NativeQuotaError>()
+                    .is_some()
+            }) {
+            now
+        } else {
+            prior.as_ref().map_or(0, |old| old.native_attempted_at_ms)
+        };
         let rate_limit = result
             .as_ref()
             .err()
@@ -563,13 +614,13 @@ impl Cached {
                         label: w.label,
                         used_pct: w.used_pct,
                         reset_at: w.resets_at_ms,
-                        observed_at: now,
+                        observed_at: if probe.unconfirmed { 0 } else { now },
                         local_budget: false,
-                        unconfirmed: false,
+                        unconfirmed: probe.unconfirmed,
                     })
                     .collect(),
                 probe.plan,
-                true,
+                !probe.unconfirmed,
                 src,
                 probe.reset_credits,
                 probe.extra_usage,
@@ -607,6 +658,7 @@ impl Cached {
             extra_usage,
             retry_at_ms,
             rate_limit_attempts,
+            native_attempted_at_ms,
         }
     }
 
@@ -618,6 +670,8 @@ impl Cached {
             || (p.confirmed && p.limits.is_empty())
             || p.limits.len() > 16
             || p.rate_limit_attempts > 8
+            || p.native_attempted_at_ms < 0
+            || p.native_attempted_at_ms > p.checked_at_ms
             || p.retry_at_ms < 0
             || (p.retry_at_ms > 0
                 && (p.confirmed
@@ -650,6 +704,7 @@ impl Cached {
         let source = match p.source.as_deref() {
             Some(s) if s == SOURCE_ANTIGRAVITY => SOURCE_ANTIGRAVITY,
             Some(s) if s == SOURCE => SOURCE,
+            Some(s) if s == SOURCE_NATIVE_CLAUDE && !p.confirmed => SOURCE_NATIVE_CLAUDE,
             None => SOURCE,
             Some(_) => return None,
         };
@@ -658,7 +713,8 @@ impl Cached {
                 && (p.confirmed || l.unconfirmed)
                 && l.used_pct.is_finite()
                 && (0.0..=100.0).contains(&l.used_pct)
-                && l.observed_at > 0
+                && (l.observed_at > 0
+                    || (l.observed_at == 0 && l.unconfirmed && source == SOURCE_NATIVE_CLAUDE))
                 && l.observed_at <= p.checked_at_ms
                 && l.reset_at
                     .is_none_or(|r| r > 0 && r <= MAX_REASONABLE_TIMESTAMP_MS)
@@ -682,6 +738,7 @@ impl Cached {
             extra_usage: p.extra_usage,
             retry_at_ms: p.retry_at_ms,
             rate_limit_attempts: p.rate_limit_attempts,
+            native_attempted_at_ms: p.native_attempted_at_ms,
         })
     }
 
@@ -699,6 +756,7 @@ impl Cached {
             extra_usage: self.extra_usage.clone(),
             retry_at_ms: self.retry_at_ms,
             rate_limit_attempts: self.rate_limit_attempts,
+            native_attempted_at_ms: self.native_attempted_at_ms,
         }
     }
 
@@ -745,6 +803,39 @@ fn allowed_root(
                 .is_some_and(|s| s.starts_with(&format!(".{harness}-")))
 }
 
+/// Validate a selected UI account before opening its native client for authentication.
+pub fn native_claude_target(
+    account: &crate::crew::Account,
+    store_root: Option<&Path>,
+) -> Result<(PathBuf, bool)> {
+    ensure!(
+        account.harness == "claude",
+        "This action requires a Claude account."
+    );
+    let home = directories_next::BaseDirs::new().context("Home directory unavailable.")?;
+    let home = home.home_dir().canonicalize()?;
+    let root = account.root.canonicalize()?;
+    let store_profiles = store_root
+        .map(|r| r.join("profiles"))
+        .and_then(|p| p.canonicalize().ok());
+    ensure!(
+        allowed_root(&home, store_profiles.as_deref(), "claude", &root),
+        "Claude account path is outside its profile storage."
+    );
+    let native = store_root.is_none() && (account.id == "local" || account.id == "claude-local");
+    if native {
+        ensure!(
+            root == home.join(".claude"),
+            "Native Claude profile changed."
+        );
+    }
+    Ok((root, native))
+}
+
+pub fn needs_native_claude(status: &str) -> bool {
+    status.contains("Native Claude quota check failed:")
+}
+
 fn cache_key(is_private: bool, account_key: &str) -> String {
     if is_private {
         format!("private:{account_key}")
@@ -767,6 +858,8 @@ pub struct RefreshOptions<'a> {
     pub only_key: Option<&'a str>,
     /// Explicit desktop consent only. Ignored unless force + only_key select this one account.
     pub authorize_keychain: bool,
+    /// Desktop quota-only Claude recovery; offline captures and generic probes stay in-process.
+    pub allow_native_fallback: bool,
     pub filter: RefreshFilter<'a>,
     pub standby_quota_secs: u64,
     pub active_defaults: Option<&'a crate::shim::ActiveDefaults>,
@@ -779,6 +872,7 @@ impl Default for RefreshOptions<'_> {
             force: false,
             only_key: None,
             authorize_keychain: false,
+            allow_native_fallback: false,
             filter: RefreshFilter::All,
             standby_quota_secs: INACTIVE_QUOTA_SECS,
             active_defaults: None,
@@ -958,12 +1052,22 @@ impl Collector {
                 if opts.force {
                     return false;
                 }
+                if cached.error.is_some()
+                    && cached.native_attempted_at_ms > 0
+                    && now.saturating_sub(cached.native_attempted_at_ms)
+                        < (NATIVE_RETRY_SECS * 1_000) as i64
+                {
+                    return true;
+                }
                 // Trigger an immediate recheck once when a confirmed reset boundary passes,
                 // but if we already checked at/after that reset_at, throttle via base_interval.
-                let unchecked_elapsed_reset = cached.confirmed
+                let native_reading = cached.source == SOURCE_NATIVE_CLAUDE
+                    && cached.error.is_none()
+                    && !cached.limits.is_empty();
+                let unchecked_elapsed_reset = (cached.confirmed || native_reading)
                     && cached.limits.iter().any(|l| {
                         !l.local_budget
-                            && !l.unconfirmed
+                            && (!l.unconfirmed || native_reading)
                             && l.reset_at
                                 .is_some_and(|r| r <= now && cached.checked_at_ms < r)
                     });
@@ -971,7 +1075,9 @@ impl Collector {
                     return false;
                 }
                 // Failed probes or lagging elapsed resets use base_interval instead of 24h.
-                let effective = if cached.confirmed && !has_elapsed_reset(&cached.limits, now) {
+                let effective = if (cached.confirmed || native_reading)
+                    && !has_elapsed_reset(&cached.limits, now)
+                {
                     interval
                 } else {
                     base_interval
@@ -985,9 +1091,20 @@ impl Collector {
             let requested = account.root.clone();
             let access = opts.keychain_access(&account.key);
             let harness = harness.to_string();
+            let allow_native_fallback = opts.allow_native_fallback;
             http_jobs.spawn(async move {
                 let result = if let Ok(provider) = harness.parse::<Provider>() {
-                    probe_http_checked(provider, &requested, Some(&root), native, access).await
+                    let direct =
+                        probe_http_checked(provider, &requested, Some(&root), native, access).await;
+                    match direct {
+                        Err(error)
+                            if allow_native_fallback
+                                && native_fallback_eligible(provider, &error) =>
+                        {
+                            probe_native_checked(&requested, &root, native).await
+                        }
+                        result => result,
+                    }
                 } else {
                     let res = other::probe(&harness, &root).await.map(|p| (p, SOURCE));
                     if requested.canonicalize().ok().as_deref() != Some(root.as_path()) {
@@ -1070,6 +1187,11 @@ impl Collector {
                     }
                 } else if cached.confirmed {
                     "unavailable".into()
+                } else if cached.source == SOURCE_NATIVE_CLAUDE
+                    && cached.error.is_none()
+                    && !cached.limits.is_empty()
+                {
+                    "stale · Native Claude quota; observation time not supplied. Shown as last known.".into()
                 } else {
                     format!(
                         "{} · {}",
@@ -1090,6 +1212,121 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_fallback_is_only_for_claude_auth_failures_and_never_rate_limits_or_bad_profiles() {
+        for error in [
+            http::CredentialAccessError::TokenUnauthorized { status: 401 },
+            http::CredentialAccessError::TokenUnauthorized { status: 403 },
+            http::CredentialAccessError::KeychainLocked("locked".into()),
+        ] {
+            let error = anyhow::Error::new(error);
+            assert!(native_fallback_eligible(Provider::Claude, &error));
+            assert!(!native_fallback_eligible(Provider::Codex, &error));
+            assert!(!native_fallback_eligible(Provider::Antigravity, &error));
+        }
+        for error in [
+            anyhow::Error::new(http::RateLimited {
+                retry_after_ms: Some(60_000),
+            }),
+            anyhow::anyhow!("Saved credential is invalid."),
+            anyhow::anyhow!("Account alias changed during quota read."),
+        ] {
+            assert!(!native_fallback_eligible(Provider::Claude, &error));
+        }
+        assert!(!RefreshOptions::default().allow_native_fallback);
+    }
+
+    #[test]
+    fn native_quota_without_observation_age_is_last_known_after_restart() {
+        let now = crate::now_ms();
+        let mut probe = parse_claude(&json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":100,"resets_at":"2027-01-01T12:00:00Z"}}})).unwrap();
+        probe.unconfirmed = true;
+        let cached = Cached::update(
+            absolute_profile("claude"),
+            None,
+            Ok((probe, SOURCE_NATIVE_CLAUDE)),
+            now,
+        );
+        assert!(!cached.confirmed);
+        assert_eq!(cached.native_attempted_at_ms, now);
+        assert_eq!(cached.limits[0].observed_at, 0);
+        assert_eq!(cached.limits[0].used_pct, 100.0);
+        assert!(!cached.limits[0].fresh(now));
+        let restored = Cached::from_persisted(cached.to_persisted()).unwrap();
+        assert!(!restored.confirmed && restored.limits[0].unconfirmed);
+        let mut invalid = cached.to_persisted();
+        invalid.confirmed = true;
+        assert!(Cached::from_persisted(invalid).is_none());
+    }
+
+    #[tokio::test]
+    async fn native_retry_delay_survives_restart_and_reset_boundary_triggers_a_new_read() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let root = home.join(".claude-native");
+        std::fs::create_dir(&root).unwrap();
+        // Any attempted read fails locally: these tests never access live credentials/providers.
+        std::fs::write(root.join(".credentials.json"), "invalid").unwrap();
+        let now = crate::now_ms();
+        let mut probe = parse_claude(
+            &json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":100}}}),
+        )
+        .unwrap();
+        probe.unconfirmed = true;
+        let original = Cached::update(root.clone(), None, Ok((probe, SOURCE_NATIVE_CLAUDE)), now);
+        let mut failed = Cached::from_persisted(original.to_persisted()).unwrap();
+        failed.error = Some("Native Claude quota check failed: Claude sign-in is required.".into());
+        let mut snapshot = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "claude:native".into(),
+                harness: "claude".into(),
+                root,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default();
+        for force in [false, true] {
+            let mut collector = Collector::default();
+            collector.load_persisted(BTreeMap::from([(
+                "claude:native".into(),
+                failed.to_persisted(),
+            )]));
+            let changed = collector
+                .refresh_with_options(
+                    &mut snapshot,
+                    &home,
+                    &settings,
+                    RefreshOptions {
+                        force,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert_eq!(changed, force);
+            assert_eq!(
+                needs_native_claude(&snapshot.accounts[0].quota_status),
+                !force
+            );
+            assert!(!snapshot.accounts[0].limits[0].fresh(crate::now_ms()));
+        }
+        let mut reset = original;
+        reset.checked_at_ms = now - 2_000;
+        reset.native_attempted_at_ms = now - 2_000;
+        reset.limits[0].reset_at = Some(now - 1_000);
+        let mut collector = Collector::default();
+        collector.load_persisted(BTreeMap::from([(
+            "claude:native".into(),
+            reset.to_persisted(),
+        )]));
+        assert!(
+            collector
+                .refresh_with_options(&mut snapshot, &home, &settings, RefreshOptions::default())
+                .await
+        );
+        assert!(snapshot.accounts[0].quota_checked_at >= now);
+    }
 
     #[tokio::test]
     async fn rate_limit_cooldown_survives_restart_and_forced_refresh_but_not_root_change() {
@@ -1560,6 +1797,7 @@ mod tests {
                 extra_usage: None,
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
+                native_attempted_at_ms: 0,
             },
         );
         store.save_quota_cache(&first.export_persisted()).unwrap();
@@ -1828,6 +2066,7 @@ mod tests {
             extra_usage: None,
             retry_at_ms: 0,
             rate_limit_attempts: 0,
+            native_attempted_at_ms: 0,
         };
 
         let mut collector = Collector::default();
@@ -2119,6 +2358,7 @@ mod tests {
                 extra_usage: None,
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
+                native_attempted_at_ms: 0,
             },
         );
         // Standby account whose reset_at has already elapsed (past now)
@@ -2144,6 +2384,7 @@ mod tests {
                 extra_usage: None,
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
+                native_attempted_at_ms: 0,
             },
         );
         assert!(has_elapsed_reset(
@@ -2233,6 +2474,7 @@ mod tests {
                 extra_usage: None,
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
+                native_attempted_at_ms: 0,
             },
         );
         // A failed direct read remains throttled by the normal polling cadence.
@@ -2251,6 +2493,7 @@ mod tests {
                 extra_usage: None,
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
+                native_attempted_at_ms: 0,
             },
         );
 
@@ -2334,6 +2577,7 @@ mod tests {
                 extra_usage: None,
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
+                native_attempted_at_ms: 0,
             },
         );
         let mk_snap = || crate::crew::Snapshot {

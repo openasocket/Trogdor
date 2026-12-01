@@ -5,7 +5,7 @@ use crate::credentials::KeychainAccess;
 use base64::Engine;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Authentication failures are reported to the user; they never authorize a subprocess.
+/// Typed authentication failures allow the desktop collector's opt-in native Claude recovery.
 #[derive(Debug)]
 pub(super) enum CredentialAccessError {
     KeychainLocked(String),
