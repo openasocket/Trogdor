@@ -128,6 +128,8 @@ Background session discovery only reads session metadata; workspace Git inspecti
 
 Opening **Accounts** or **Providers** checks every supported account, including inactive profiles in both Crew and private Trogdor inventories. **Refresh quotas** repeats the full check regardless of standby age or account filters. If a check is already running, requests combine into one follow-up refresh. Cached readings remain visible while checks run; failed reads retain their original age.
 
+On macOS, an account reporting **Keychain access needed** has a recovery action in **Limits & balance**: click **Allow Keychain access** and approve the native macOS dialog. Trogdor then reads that account's quota in process. Cancelling leaves its quota unavailable or last known; automatic refresh never opens an authorization dialog.
+
 Active accounts poll on the provider cadence: 45 seconds by default, 60 seconds for OpenRouter. **Standby quota cadence** covers accounts that are idle: default 24 hours, configurable from 15 minutes to 24 hours. **Active-system-default polling** keeps the account named in `active-defaults.json` on the active cadence even when that account is otherwise idle, so the default you will launch next does not sit on the standby clock.
 
 **Smart limit-alert suppression** drops a depleted-account alert when the system default for that provider already points at a different account that is enabled, healthy, and under the routing threshold. The alert still fires if that default is missing, disabled, unhealthy, depleted, or the same profile. Unknown or stale quota never authorizes automatic routing.

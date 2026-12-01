@@ -2,7 +2,15 @@
 //! HTTPS, bounded to four concurrent requests. Authentication failures never launch a CLI.
 mod http;
 mod other;
+use crate::credentials::KeychainAccess;
 pub use http::CredentialMetadata;
+
+/// Recognize current and pre-upgrade access errors without exposing secret data.
+pub fn needs_keychain_access(status: &str) -> bool {
+    cfg!(target_os = "macos")
+        && (status.contains(crate::credentials::KEYCHAIN_ACCESS_REQUIRED)
+            || status.contains("Credential access is locked or not granted to Trogdor"))
+}
 
 pub fn inspect_credential_metadata(
     provider: Provider,
@@ -453,6 +461,7 @@ async fn probe_http_checked(
     config: &Path,
     expected_root: Option<&Path>,
     native: bool,
+    access: KeychainAccess,
 ) -> Result<(Probe, &'static str)> {
     let _permit = PROBES.acquire().await?;
     let concrete = config.canonicalize()?;
@@ -462,7 +471,7 @@ async fn probe_http_checked(
             "Account alias changed before quota read."
         );
     }
-    let res = http::probe(provider, &concrete, native).await;
+    let res = http::probe(provider, &concrete, native, access).await;
     ensure!(
         config.canonicalize()? == concrete,
         "Account alias changed during quota read."
@@ -481,7 +490,7 @@ async fn probe_http_checked(
 
 /// Read only the selected concrete account in-process. No subprocess or login/refresh-token mutation.
 pub async fn probe(provider: Provider, config: &Path, native: bool) -> Result<Probe> {
-    probe_http_checked(provider, config, None, native)
+    probe_http_checked(provider, config, None, native, KeychainAccess::Silent)
         .await
         .map(|(p, _)| p)
 }
@@ -704,6 +713,8 @@ pub struct RefreshOptions<'a> {
     pub store_root: Option<&'a Path>,
     pub force: bool,
     pub only_key: Option<&'a str>,
+    /// Explicit desktop consent only. Ignored unless force + only_key select this one account.
+    pub authorize_keychain: bool,
     pub filter: RefreshFilter<'a>,
     pub standby_quota_secs: u64,
     pub active_defaults: Option<&'a crate::shim::ActiveDefaults>,
@@ -715,9 +726,24 @@ impl Default for RefreshOptions<'_> {
             store_root: None,
             force: false,
             only_key: None,
+            authorize_keychain: false,
             filter: RefreshFilter::All,
             standby_quota_secs: INACTIVE_QUOTA_SECS,
             active_defaults: None,
+        }
+    }
+}
+
+impl RefreshOptions<'_> {
+    fn keychain_access(&self, key: &str) -> KeychainAccess {
+        if cfg!(target_os = "macos")
+            && self.authorize_keychain
+            && self.force
+            && self.only_key == Some(key)
+        {
+            KeychainAccess::UserInitiated
+        } else {
+            KeychainAccess::Silent
         }
     }
 }
@@ -877,10 +903,11 @@ impl Collector {
             let native =
                 !is_private && (account.id == "local" || account.id == format!("{harness}-local"));
             let requested = account.root.clone();
+            let access = opts.keychain_access(&account.key);
             let harness = harness.to_string();
             http_jobs.spawn(async move {
                 let result = if let Ok(provider) = harness.parse::<Provider>() {
-                    probe_http_checked(provider, &requested, Some(&root), native).await
+                    probe_http_checked(provider, &requested, Some(&root), native, access).await
                 } else {
                     let res = other::probe(&harness, &root).await.map(|p| (p, SOURCE));
                     if requested.canonicalize().ok().as_deref() != Some(root.as_path()) {
@@ -900,7 +927,7 @@ impl Collector {
             };
             let prior = self.cache.remove(&ckey);
             self.cache
-                .insert(ckey, Cached::update(root, prior, result, now));
+                .insert(ckey, Cached::update(root, prior, result, crate::now_ms()));
             dirty = true;
         }
 
@@ -989,6 +1016,53 @@ mod tests {
             PathBuf::from(format!(r"C:\profiles\{name}"))
         } else {
             PathBuf::from(format!("/profiles/{name}"))
+        }
+    }
+
+    #[test]
+    fn keychain_consent_requires_an_explicit_forced_single_account_request() {
+        let mut opts = RefreshOptions::default();
+        assert_eq!(opts.keychain_access("claude:fyc"), KeychainAccess::Silent);
+        opts.force = true;
+        assert_eq!(opts.keychain_access("claude:fyc"), KeychainAccess::Silent);
+        opts.authorize_keychain = true;
+        // Bulk refresh must remain silent even if its caller sets the consent flag.
+        assert_eq!(opts.keychain_access("claude:fyc"), KeychainAccess::Silent);
+        opts.filter = RefreshFilter::OnlyKey("claude:fyc");
+        assert_eq!(opts.keychain_access("claude:fyc"), KeychainAccess::Silent);
+        opts.only_key = Some("claude:fyc");
+        assert_eq!(
+            opts.keychain_access("claude:iquint"),
+            KeychainAccess::Silent
+        );
+        assert_eq!(opts.keychain_access("claude:local"), KeychainAccess::Silent);
+        assert_eq!(
+            opts.keychain_access("claude:fyc"),
+            if cfg!(target_os = "macos") {
+                KeychainAccess::UserInitiated
+            } else {
+                KeychainAccess::Silent
+            }
+        );
+        opts.force = false;
+        assert_eq!(opts.keychain_access("claude:fyc"), KeychainAccess::Silent);
+    }
+
+    #[test]
+    fn keychain_access_errors_remain_actionable_across_cache_versions() {
+        for status in [
+            "unavailable · Keychain access required (macOS -25293).",
+            "stale · Keychain access required: authorization was cancelled.",
+            "unavailable · Credential access is locked or not granted to Trogdor. Unlock it and grant access, then refresh.",
+        ] {
+            assert_eq!(needs_keychain_access(status), cfg!(target_os = "macos"));
+        }
+        for status in [
+            "fresh",
+            "unavailable · Provider quota unavailable (HTTP 401)",
+            "stale",
+        ] {
+            assert!(!needs_keychain_access(status));
         }
     }
 

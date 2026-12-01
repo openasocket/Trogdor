@@ -189,6 +189,7 @@ enum Message {
         )>,
     ),
     CheckAccountQuota(bool, String),
+    AuthorizeQuotaAccess(bool, String),
     RefreshQuotas,
     StandbyQuotaInterval(u64),
     OpenRouterModelSelected(accounts::ModelChoice),
@@ -423,6 +424,7 @@ struct App {
     refresh_usage: String,
     refresh_quota: String,
     quota_polling: bool,
+    quota_authorizing: Option<(bool, String)>,
     // Crew/native, then private. Keep a forced request until that inventory is available.
     quota_refresh_pending: [bool; 2],
     quota_reload_pending: bool,
@@ -972,6 +974,7 @@ impl App {
             refresh: preferences.refresh.clone(),
             standby_quota_secs: preferences.standby_quota_secs,
             quota_polling: false,
+            quota_authorizing: None,
             quota_refresh_pending: [true; 2],
             quota_reload_pending: false,
             native_quotas: None,
@@ -1476,6 +1479,7 @@ impl App {
             }
             Message::QuotasLoaded(crew_owner, result) => {
                 self.quota_polling = false;
+                self.quota_authorizing = None;
                 match result {
                     Ok(quotas) => {
                         self.apply_quotas(crew_owner, &quotas);
@@ -1501,6 +1505,9 @@ impl App {
                     self.private_quotas = Some(quotas);
                 }
                 return self.resume_quotas();
+            }
+            Message::AuthorizeQuotaAccess(crew_owner, key) => {
+                return self.authorize_account_quota(crew_owner, key);
             }
             Message::CheckAccountQuota(crew_owner, key) => {
                 return self.load_account_quota(crew_owner, key);

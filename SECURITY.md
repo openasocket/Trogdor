@@ -53,7 +53,12 @@ Refresh, single-account checks, standby checks, `trogdor local-status`, and
 `--capture`. There is no subprocess fallback. A locked keychain or HTTP 401/403
 remains an unavailable read. Retained observations are marked unconfirmed and
 keep their original timestamps. Quota collection does not log in, refresh
-tokens, or write provider credentials. Explicit login and managed work remain
+tokens, or write provider credentials. On macOS, **Allow Keychain access** is an
+explicit, selected-account action that permits the OS authorization dialog and
+then retries that account's read. Background checks, navigation, and Refresh
+never request consent. A process-wide lock isolates the dialog from silent
+readers and restores the prior Keychain interaction setting afterwards. Trogdor
+does not edit Keychain ACLs; any approval is made by the user in macOS. Explicit login and managed work remain
 separate user actions.
 
 A failed read keeps the previous observation and its original age. Unknown,

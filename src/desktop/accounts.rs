@@ -262,6 +262,9 @@ pub(super) fn compact_dual_reset(limits: &[&trogdor::usage::Limit], now: i64) ->
 /// non-exhausted window must never imply that the account will be usable sooner.
 fn quota_reset_summary(a: &crew::Account, now: i64) -> String {
     let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+    if limits.is_empty() && trogdor::quota::needs_keychain_access(&a.quota_status) {
+        return "Keychain access needed · open account".into();
+    }
     if limits.is_empty() {
         return "Open limits for quota details".into();
     }
@@ -642,6 +645,7 @@ impl App {
                                     store_root: None,
                                     force: force_crew,
                                     only_key: None,
+                                    authorize_keychain: false,
                                     filter: trogdor::quota::RefreshFilter::All,
                                     standby_quota_secs,
                                     active_defaults: active_defaults.as_ref(),
@@ -659,6 +663,7 @@ impl App {
                                     store_root: Some(store_root.as_path()),
                                     force: force_private,
                                     only_key: None,
+                                    authorize_keychain: false,
                                     filter: trogdor::quota::RefreshFilter::All,
                                     standby_quota_secs,
                                     active_defaults: active_defaults.as_ref(),
@@ -697,6 +702,35 @@ impl App {
             true,
             Some(key),
             trogdor::quota::RefreshFilter::All,
+            false,
+        )
+    }
+    pub(super) fn authorize_account_quota(
+        &mut self,
+        crew_owner: bool,
+        key: String,
+    ) -> Task<Message> {
+        let snapshot = if crew_owner {
+            &self.crew_inventory
+        } else {
+            &self.private_inventory
+        };
+        let eligible = snapshot.as_ref().is_some_and(|s| {
+            s.accounts.iter().any(|a| {
+                a.key == key
+                    && a.harness.parse::<Provider>().is_ok()
+                    && trogdor::quota::needs_keychain_access(&a.quota_status)
+            })
+        });
+        if !eligible {
+            return Task::none();
+        }
+        self.load_quotas_for(
+            crew_owner,
+            true,
+            Some(key),
+            trogdor::quota::RefreshFilter::All,
+            true,
         )
     }
     fn load_quotas_for(
@@ -705,6 +739,7 @@ impl App {
         force: bool,
         only_key: Option<String>,
         filter: trogdor::quota::RefreshFilter<'static>,
+        authorize_keychain: bool,
     ) -> Task<Message> {
         if self.quota_polling
             || self.args.demo
@@ -728,6 +763,10 @@ impl App {
         };
         let store_root = (!crew_owner).then(|| self.store.root.clone());
         self.quota_polling = true;
+        self.quota_authorizing = only_key
+            .as_ref()
+            .filter(|_| authorize_keychain)
+            .map(|key| (crew_owner, key.clone()));
         let settings = self.refresh.clone();
         let standby_quota_secs = self.standby_quota_secs;
         let active_defaults = self.shim_status.as_ref().map(|s| s.defaults.clone());
@@ -747,6 +786,7 @@ impl App {
                                 store_root: store_root.as_deref(),
                                 force,
                                 only_key: only_key.as_deref(),
+                                authorize_keychain,
                                 filter,
                                 standby_quota_secs,
                                 active_defaults: active_defaults.as_ref(),
@@ -2640,6 +2680,25 @@ impl App {
                     a.harness.as_str(),
                     "claude" | "codex" | "antigravity" | "gemini" | "copilot" | "grok"
                 ) {
+                    if trogdor::quota::needs_keychain_access(&a.quota_status) {
+                        let authorizing = self
+                            .quota_authorizing
+                            .as_ref()
+                            .is_some_and(|(who, key)| *who == owner && key == &a.key);
+                        plan_row = plan_row.push(
+                            button(if authorizing {
+                                "Waiting for macOS…"
+                            } else {
+                                "Allow Keychain access"
+                            })
+                            .style(primary)
+                            .padding([6, 12])
+                            .on_press_maybe(
+                                (!self.quota_polling)
+                                    .then(|| Message::AuthorizeQuotaAccess(owner, a.key.clone())),
+                            ),
+                        );
+                    }
                     plan_row = plan_row.push(
                         button(if self.quota_polling {
                             "Checking…"
@@ -4125,6 +4184,70 @@ mod tests {
         app.crew_inventory = None;
         app.private_inventory = None;
         app
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explicit_keychain_recovery_is_scoped_guarded_and_cleared_after_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = quota_refresh_app(dir.path());
+        app.quota_refresh_pending = [false; 2];
+        app.crew_inventory = Some(crew::Snapshot {
+            accounts: ["fyc", "iquint"]
+                .iter()
+                .map(|name| crew::Account {
+                    key: format!("claude:{name}"),
+                    harness: "claude".into(),
+                    quota_status: "unavailable · Keychain access required (macOS -25293).".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.authorize_account_quota(false, "claude:fyc".into())
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.authorize_account_quota(true, "claude:missing".into())
+                .units(),
+            0
+        );
+        app.args.capture_live_quotas = false;
+        assert_eq!(
+            app.authorize_account_quota(true, "claude:fyc".into())
+                .units(),
+            0
+        );
+        assert!(app.quota_authorizing.is_none());
+        app.args.capture_live_quotas = true;
+        let task = app.update(Message::AuthorizeQuotaAccess(true, "claude:fyc".into()));
+        assert!(task.units() > 0);
+        assert_eq!(app.quota_authorizing, Some((true, "claude:fyc".into())));
+        // Do not execute these tasks: no live credential access is used in this state test.
+        assert_eq!(
+            app.authorize_account_quota(true, "claude:iquint".into())
+                .units(),
+            0
+        );
+        assert_eq!(app.quota_authorizing, Some((true, "claude:fyc".into())));
+        let _ = app.update(Message::RefreshQuotas);
+        let follow_up = app.update(Message::QuotasLoaded(
+            true,
+            Err("Authorization cancelled".into()),
+        ));
+        assert!(app.quota_authorizing.is_none());
+        assert!(follow_up.units() > 0);
+        assert!(app.quota_polling);
+        let _ = app.update(Message::PoolQuotasLoaded(Box::new((None, None))));
+        assert!(!app.quota_polling);
+        assert!(
+            app.authorize_account_quota(true, "claude:iquint".into())
+                .units()
+                > 0
+        );
+        assert_eq!(app.quota_authorizing, Some((true, "claude:iquint".into())));
     }
 
     #[test]

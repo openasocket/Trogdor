@@ -1,6 +1,7 @@
 //! Read-only HTTPS adapters; fixed provider hosts, no redirects, token refresh or CLI fallback.
 use super::*;
 
+use crate::credentials::KeychainAccess;
 use base64::Engine;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -57,8 +58,8 @@ pub(super) fn file(path: &Path) -> Result<SecretJson> {
     let bytes = Zeroizing::new(profiles::read_bounded(path, MAX_BYTES)?);
     document(&bytes)
 }
-fn saved(service: &str, account: &str) -> Result<Option<SecretJson>> {
-    crate::credentials::keychain(service, account)
+fn saved(service: &str, account: &str, access: KeychainAccess) -> Result<Option<SecretJson>> {
+    crate::credentials::keychain_with_access(service, account, access)
         .map_err(|err| match err {
             crate::credentials::KeychainError::Locked(msg) => {
                 anyhow::Error::new(CredentialAccessError::KeychainLocked(msg))
@@ -168,6 +169,7 @@ fn account_credentials_with_source(
     provider: Provider,
     config: &Path,
     native: bool,
+    access: KeychainAccess,
 ) -> Result<(SecretJson, &'static str)> {
     match provider {
         Provider::Codex => {
@@ -176,7 +178,7 @@ fn account_credentials_with_source(
                 return Ok((file(&path)?, "Profile file"));
             }
             let hash = config_hash(config);
-            saved("Codex Auth", &format!("cli|{}", &hash[..16]))?
+            saved("Codex Auth", &format!("cli|{}", &hash[..16]), access)?
                 .map(|c| (c, "OS Keychain"))
                 .context("Codex sign-in is unavailable.")
         }
@@ -194,7 +196,7 @@ fn account_credentials_with_source(
             let user = std::env::var("USER")
                 .or_else(|_| std::env::var("USERNAME"))
                 .unwrap_or_else(|_| "claude-code-user".into());
-            saved(&format!("Claude Code-credentials{suffix}"), &user)?
+            saved(&format!("Claude Code-credentials{suffix}"), &user, access)?
                 .map(|c| (c, "OS Keychain"))
                 .context("Claude sign-in is unavailable.")
         }
@@ -206,15 +208,17 @@ fn account_credentials_with_source(
                 }
             }
             ensure!(native, "This Antigravity profile has no readable sign-in.");
-            saved("gemini", "antigravity")?
+            saved("gemini", "antigravity", access)?
                 .map(|c| (c, "OS Keychain"))
                 .context("Antigravity sign-in is unavailable to Trogdor.")
         }
     }
 }
 
+#[cfg(test)]
 fn account_credentials(provider: Provider, config: &Path, native: bool) -> Result<SecretJson> {
-    account_credentials_with_source(provider, config, native).map(|(c, _)| c)
+    account_credentials_with_source(provider, config, native, KeychainAccess::Silent)
+        .map(|(c, _)| c)
 }
 
 /// Read-only, zero-secret inspection of a profile's credentials (file or OS Keychain).
@@ -223,7 +227,8 @@ pub(super) fn inspect_credential_metadata(
     config: &Path,
     native: bool,
 ) -> Option<CredentialMetadata> {
-    let (cred, storage) = account_credentials_with_source(provider, config, native).ok()?;
+    let (cred, storage) =
+        account_credentials_with_source(provider, config, native, KeychainAccess::Silent).ok()?;
     match provider {
         Provider::Codex => {
             let tok = token(&cred["tokens"]["access_token"]).ok();
@@ -269,10 +274,18 @@ pub(super) fn inspect_credential_metadata(
         }
     }
 }
-pub(super) async fn probe(provider: Provider, config: &Path, native: bool) -> Result<Probe> {
+pub(super) async fn probe(
+    provider: Provider,
+    config: &Path,
+    native: bool,
+    access: KeychainAccess,
+) -> Result<Probe> {
     let root = config.to_path_buf();
-    let credential =
-        tokio::task::spawn_blocking(move || account_credentials(provider, &root, native)).await??;
+    let credential = tokio::task::spawn_blocking(move || {
+        account_credentials_with_source(provider, &root, native, access)
+            .map(|(credential, _)| credential)
+    })
+    .await??;
     let client = client()?;
     match provider {
         Provider::Codex => {
@@ -894,6 +907,15 @@ mod tests {
         assert!(account_credentials(Provider::Codex, &config, false).is_err());
         std::fs::write(config.join(".credentials.json"), vec![b'x'; MAX_BYTES + 1]).unwrap();
         assert!(account_credentials(Provider::Claude, &config, true).is_err());
+        assert!(
+            account_credentials_with_source(
+                Provider::Claude,
+                &config,
+                false,
+                KeychainAccess::UserInitiated
+            )
+            .is_err()
+        );
         assert!(account_credentials(Provider::Antigravity, &config, false).is_err());
     }
 }
