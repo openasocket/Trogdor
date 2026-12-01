@@ -253,7 +253,8 @@ format, all-target desktop test, and Clippy checks documented in the README.
 Live-provider and real-audio-device tests are separate opt-in checks.
 `tests/updater.rs` does not run `codesign` or swap an
 `.app`. Maestro tests use a stand-in binary, not a live Maestro or provider
-process. CI in `.github/workflows/ci.yml` is configured for Ubuntu, macOS, and
-Windows and had not been recorded as a completed remote run from this checkout.
-Windows runtime presence stays unconfirmed by design. Notarized distribution,
-launch-at-login, and live provider continuity remain unverified.
+process. CI in `.github/workflows/ci.yml` runs tests, strict linting, and builds
+on Ubuntu, macOS, and Windows. These checks cover native process lifecycle and
+isolated fixtures, not live provider sessions or Windows/Linux GPU rendering.
+Notarized distribution, launch-at-login, and live provider continuity remain
+separate verification steps.

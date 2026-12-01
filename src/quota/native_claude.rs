@@ -576,23 +576,37 @@ mod tests {
                 ),
             );
             let task = tokio::spawn(async move {
-                probe_with_bin(&script, &config, false, Duration::from_secs(1)).await
+                probe_with_bin(&script, &config, false, Duration::from_secs(30)).await
             });
-            for _ in 0..100 {
-                if pidfile.is_file() {
-                    break;
+            // Wait for a complete PID, not merely file creation. Real child startup can
+            // exceed a second on CI; start the synthetic timeout only after it is ready.
+            let ready = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(raw) = std::fs::read_to_string(&pidfile)
+                        && let Ok(pid) = raw.trim().parse::<i32>()
+                        && pid > 1
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let pid: i32 = std::fs::read_to_string(&pidfile)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
+            })
+            .await;
+            let pid = match ready {
+                Ok(pid) => pid,
+                Err(error) => {
+                    task.abort();
+                    let _ = task.await;
+                    panic!("Native cleanup fixture did not start: {error}");
+                }
+            };
             if cancel {
                 task.abort();
                 assert!(task.await.unwrap_err().is_cancelled());
             } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(31)).await;
+                tokio::time::resume();
                 assert!(
                     task.await
                         .unwrap()
