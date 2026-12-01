@@ -7,9 +7,13 @@ use trogdor::shim::{
     ActiveDefaults, DrainState, DrainStep, MasterShimState, PathResolutionState, PendingDrain,
     ProviderActivity, RC_MARKER_END, RC_MARKER_START, SCHEMA_VERSION, SHIM_MAGIC_HEADER, ShimTool,
     ToolDefault, build_shim_command_with_env, clear_default, default_rc_targets, defaults_path,
-    inspect_status, inspect_status_live, inspect_status_live_with_path, install_shims,
-    move_rc_block_to_end, read_defaults, repair_shim_path, resolve_real_binary, set_default,
+    inspect_status, install_shims, read_defaults, repair_shim_path, set_default,
     shell_reload_snippet, shims_dir, uninstall_shims, validate_tool_default,
+};
+
+#[cfg(unix)]
+use trogdor::shim::{
+    inspect_status_live, inspect_status_live_with_path, move_rc_block_to_end, resolve_real_binary,
 };
 
 fn make_exec(path: &Path, body: &str) {

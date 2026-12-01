@@ -712,7 +712,7 @@ pub fn tray_rgba(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
 }
 
 /// Convert the square tray icon to big-endian ARGB32 bytes for KDE/Ubuntu StatusNotifierItem.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub fn tray_argb32(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
     let rgba = tray_rgba(size, intensity, theme);
     let mut argb = Vec::with_capacity(rgba.len());

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::{fs, path::Path, process::Command};
 
 fn make_exec(path: &Path, body: &str) {
