@@ -14,6 +14,13 @@ No public release had been published as of December 1, 2026.
 
 ### Fixed
 
+- Label Antigravity's moving full-quota reset dates as estimates while retaining
+  the provider's reported times and observation age. Partial and exhausted
+  windows retain their exact reset dates.
+- Use shared timestamp validation for Codex API, native and log reset fields;
+  reject epoch placeholders and preserve seconds/milliseconds and explicit UTC
+  offsets. Duplicate quota windows use the latest reset rather than the earliest.
+
 - Preserve original observation times for matching native Claude quota snapshots,
   including scoped weekly windows. Newer local snapshots refresh existing
   last-known readings; unknown-age responses no longer wait a full standby day.

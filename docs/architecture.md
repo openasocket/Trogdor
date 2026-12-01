@@ -218,6 +218,22 @@ write Crew settings. Unsupported native quota adapters remain explicit in Settin
 
 ## Direct quota endpoints (`src/quota/`)
 
+`parse_timestamp_ms` validates RFC3339 offsets and epoch seconds/milliseconds;
+Codex direct, native-response and log reset paths use the same bounded parser.
+Zero/epoch placeholders never become displayed reset dates. When native Codex
+windows with the same duration are merged, the reset is the latest known date;
+one missing date keeps the combined reset unknown.
+
+Antigravity can report unused windows as request time plus five hours/seven days.
+`quota::reset_is_estimate` recognizes exactly zero usage and that date shape within
+ten seconds of the original observation time. It annotates the account summary
+and detail display without changing raw dates, quota, persistence or routing
+freshness. The tolerance covers the six-second request deadline and timestamp
+precision; a just-started real window may conservatively receive the same label.
+Classification uses the saved observation time, never the current UI clock, so
+restarts and stale cached observations retain their meaning. Other providers and
+partial/exhausted Antigravity windows are not classified by this rule.
+
 Monitoring probes are in-process HTTPS to fixed hosts. Redirects, proxies, and
 transport retries are off. Responses are bounded. The reader does not refresh
 tokens or send inference. Generic CLI/library probes stay on this path. Desktop

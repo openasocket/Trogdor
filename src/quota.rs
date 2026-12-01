@@ -250,6 +250,10 @@ fn label(s: &str) -> Result<String> {
 }
 const MAX_REASONABLE_TIMESTAMP_MS: i64 = 32_503_680_000_000; // year 3000 UTC
 
+pub(crate) fn valid_timestamp_ms(ms: i64) -> Option<i64> {
+    (ms > 86_400_000 && ms <= MAX_REASONABLE_TIMESTAMP_MS).then_some(ms)
+}
+
 pub(super) fn parse_timestamp_ms(v: &Value) -> Option<i64> {
     match v {
         Value::Number(n) => {
@@ -267,18 +271,50 @@ pub(super) fn parse_timestamp_ms(v: &Value) -> Option<i64> {
             } else {
                 return None;
             };
-            (ms > 86_400_000 && ms <= MAX_REASONABLE_TIMESTAMP_MS).then_some(ms)
+            valid_timestamp_ms(ms)
         }
         Value::String(s) => chrono::DateTime::parse_from_rfc3339(s.trim())
             .ok()
             .map(|dt| dt.timestamp_millis())
-            .filter(|&ms| ms > 86_400_000 && ms <= MAX_REASONABLE_TIMESTAMP_MS),
+            .and_then(valid_timestamp_ms),
         _ => None,
     }
 }
 
 fn reset(s: Option<&str>) -> Option<i64> {
     s.and_then(|s| parse_timestamp_ms(&Value::String(s.to_string())))
+}
+
+pub fn is_five_hour_window(label: &str) -> bool {
+    let label = label.to_ascii_lowercase();
+    ["5-hour", "5 hour", "five hour", "5h"]
+        .iter()
+        .any(|s| label.contains(s))
+}
+
+/// Antigravity can report now + one full window for unused quota, advancing on
+/// every read. Conservatively label that shape as an estimate; preserve the raw
+/// date, quota and observation time, including when a real new window matches it.
+pub fn reset_is_estimate(harness: &str, limit: &crate::usage::Limit) -> bool {
+    if harness != "antigravity" || limit.local_budget || limit.used_pct != 0.0 {
+        return false;
+    }
+    let Some(at) = limit.reset_at else {
+        return false;
+    };
+    let label = limit.label.to_ascii_lowercase();
+    let duration = if label.contains("weekly") {
+        Some(7 * 86_400_000)
+    } else if is_five_hour_window(&label) {
+        Some(5 * 3_600_000)
+    } else {
+        None
+    };
+    // Six-second HTTP deadline plus timestamp precision and scheduling allowance.
+    limit.observed_at > 0
+        && duration
+            .and_then(|ms| limit.observed_at.checked_add(ms))
+            .is_some_and(|expected| at.abs_diff(expected) <= 10_000)
 }
 fn push(
     windows: &mut Vec<QuotaWindow>,
@@ -1275,6 +1311,73 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_reset_offsets_missing_dates_and_epoch_sentinels_stay_consistent() {
+        for (value, expected) in [
+            (json!("2026-12-01T08:00:00Z"), Some(1_796_112_000_000)),
+            (json!("2026-12-01T03:00:00-05:00"), Some(1_796_112_000_000)),
+            (json!("2026-12-01T04:00:00-04:00"), Some(1_796_112_000_000)),
+            (json!("2026-12-01T08:00:00.123Z"), Some(1_796_112_000_123)),
+            (json!("1970-01-01T00:00:00Z"), None),
+            (json!("2026-12-01T03:00:00"), None),
+            (json!("invalid"), None),
+            (json!(null), None),
+        ] {
+            let claude = parse_claude(&json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":0,"resets_at":value}}})).unwrap();
+            let gemini = other::parse_gemini(&json!({"buckets":[{"modelId":"gemini-pro","remainingFraction":1,"resetTime":value}]})).unwrap();
+            let copilot = other::parse_copilot(&json!({"quotaSnapshots":{"premium_interactions":{"remainingPercentage":100,"resetDate":value}}})).unwrap();
+            let grok = other::parse_grok(&json!({"creditUsagePercent":0,"resetAt":value})).unwrap();
+            for (provider, probe) in [
+                ("claude", claude),
+                ("gemini", gemini),
+                ("copilot", copilot),
+                ("grok", grok),
+            ] {
+                assert_eq!(
+                    probe.windows[0].resets_at_ms, expected,
+                    "{provider}: {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_estimate_classification_preserves_native_dates_and_persisted_quota_age() {
+        let now = crate::now_ms();
+        let iso = |at| {
+            chrono::DateTime::from_timestamp_millis(at)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let raw = format!(
+            "Gemini Models\tWeekly Limit Remaining\t100%\t{}\nGemini Models\tFive Hour Limit Remaining\t100%\t{}",
+            iso(now + 604_800_000),
+            iso(now + 18_000_000)
+        );
+        let probe = parse_antigravity(&raw).unwrap();
+        assert!(probe.windows.iter().all(|w| w.resets_at_ms.is_some()));
+        let cached = Cached::update(
+            absolute_profile("antigravity"),
+            None,
+            Ok((probe, SOURCE_ANTIGRAVITY)),
+            now,
+        );
+        let mut collector = Collector::default();
+        collector.load_persisted(BTreeMap::from([(
+            "antigravity:unused".into(),
+            cached.to_persisted(),
+        )]));
+        let restored = &collector.cache["antigravity:unused"];
+        assert!(restored.limits.iter().all(|l| l.reset_at.is_some()
+            && l.used_pct == 0.
+            && l.observed_at == now
+            && reset_is_estimate("antigravity", l)
+            && !reset_is_estimate("claude", l)
+            && !reset_is_estimate("codex", l)));
+        assert!(restored.confirmed);
+        assert_eq!(restored.checked_at_ms, now);
+    }
 
     #[test]
     fn native_fallback_is_only_for_claude_auth_failures_and_never_rate_limits_or_bad_profiles() {

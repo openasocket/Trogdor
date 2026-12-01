@@ -35,13 +35,10 @@ pub fn parse_codex_limits(result: &Value) -> Result<Vec<QuotaWindow>> {
             .context("Missing quota window duration.")?;
         ensure!((1..=525600).contains(&minutes), "Invalid quota duration.");
         let reset = match window.get("resetsAt").filter(|v| !v.is_null()) {
-            Some(v) => Some(
-                v.as_i64()
-                    .filter(|t| *t <= 32_503_680_000)
-                    .and_then(|t| t.checked_mul(1000))
-                    .filter(|t| *t > 0)
-                    .context("Invalid quota reset time.")?,
-            ),
+            Some(v) if v.as_i64() == Some(0) => None,
+            Some(v) => {
+                Some(crate::quota::parse_timestamp_ms(v).context("Invalid quota reset time.")?)
+            }
             None => None,
         };
         let (id, label) = match minutes {
@@ -56,7 +53,9 @@ pub fn parse_codex_limits(result: &Value) -> Result<Vec<QuotaWindow>> {
         if let Some(prior) = windows.iter_mut().find(|w: &&mut QuotaWindow| w.key == id) {
             prior.used_pct = prior.used_pct.max(used_pct);
             prior.resets_at_ms = match (prior.resets_at_ms, reset) {
-                (Some(a), Some(b)) => Some(a.min(b)),
+                // A merged allowance is constrained by both windows. Never promise
+                // recovery at the earlier reset while the other can still block it.
+                (Some(a), Some(b)) => Some(a.max(b)),
                 _ => None,
             };
         } else {

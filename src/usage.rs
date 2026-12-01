@@ -212,7 +212,9 @@ fn limit(v: &Value, at: i64) -> Option<Limit> {
             _ => format!("{mins}-minute allowance"),
         },
         used_pct: pct.min(100.),
-        reset_at: v.get("resets_at").and_then(timestamp),
+        reset_at: v
+            .get("resets_at")
+            .and_then(crate::quota::parse_timestamp_ms),
         observed_at: at,
         local_budget: false,
         unconfirmed: false,
@@ -1131,6 +1133,28 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_log_reset_timestamps_reject_epoch_defaults_and_preserve_units() {
+        for (value, expected) in [
+            (serde_json::json!(1_796_112_000), Some(1_796_112_000_000)),
+            (
+                serde_json::json!(1_796_112_000_000_i64),
+                Some(1_796_112_000_000),
+            ),
+            (
+                serde_json::json!("2026-12-01T03:00:00-05:00"),
+                Some(1_796_112_000_000),
+            ),
+            (serde_json::json!(0), None),
+            (serde_json::json!(-1), None),
+            (serde_json::json!("1970-01-01T00:00:00Z"), None),
+            (serde_json::json!(i64::MAX), None),
+        ] {
+            let v = serde_json::json!({"used_percent":50,"window_minutes":300,"resets_at":value});
+            assert_eq!(limit(&v, 1_796_108_400_000).unwrap().reset_at, expected);
+        }
+    }
     use crate::analytics::{DAY, HOUR};
 
     #[test]

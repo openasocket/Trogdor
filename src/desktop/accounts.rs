@@ -11,6 +11,7 @@ use iced::{
     },
 };
 use monitoring::{age, amount, rate, reset};
+use trogdor::quota::is_five_hour_window as hourly;
 use trogdor::{crew, openrouter};
 const TILE_HEIGHT: f32 = 158.;
 const TILE_MIN_WIDTH: f32 = 300.;
@@ -237,23 +238,35 @@ pub(super) fn earliest_reset_at(limits: &[&trogdor::usage::Limit]) -> Option<i64
     limits.iter().filter_map(|l| l.reset_at).min()
 }
 
-pub(super) fn compact_dual_reset(limits: &[&trogdor::usage::Limit], now: i64) -> Option<String> {
+pub(super) fn compact_dual_reset(
+    limits: &[&trogdor::usage::Limit],
+    now: i64,
+    harness: &str,
+) -> Option<String> {
     let five_h = limits
         .iter()
         .filter(|l| hourly(&l.label))
-        .filter_map(|l| l.reset_at)
-        .filter(|&r| r > 0 && r > now)
-        .min()?;
+        .filter_map(|l| {
+            l.reset_at
+                .map(|at| (at, trogdor::quota::reset_is_estimate(harness, l)))
+        })
+        .filter(|(at, _)| *at > 0 && *at > now)
+        .min_by_key(|(at, _)| *at)?;
     let weekly = limits
         .iter()
         .filter(|l| !hourly(&l.label) && l.label.to_lowercase().contains("weekly"))
-        .filter_map(|l| l.reset_at)
-        .filter(|&r| r > 0 && r > now)
-        .min()?;
+        .filter_map(|l| {
+            l.reset_at
+                .map(|at| (at, trogdor::quota::reset_is_estimate(harness, l)))
+        })
+        .filter(|(at, _)| *at > 0 && *at > now)
+        .min_by_key(|(at, _)| *at)?;
     Some(format!(
-        "5h {} · Wk {}",
-        monitoring::compact_duration(five_h.saturating_sub(now)),
-        monitoring::compact_duration(weekly.saturating_sub(now))
+        "5h {}{} · Wk {}{}",
+        if five_h.1 { "≈" } else { "" },
+        monitoring::compact_duration(five_h.0.saturating_sub(now)),
+        if weekly.1 { "≈" } else { "" },
+        monitoring::compact_duration(weekly.0.saturating_sub(now))
     ))
 }
 
@@ -280,7 +293,18 @@ fn quota_reset_summary(a: &crew::Account, now: i64) -> String {
     if trogdor::quota::has_elapsed_reset(&a.limits, now) {
         return "Reset due · awaiting refresh".into();
     }
-    compact_dual_reset(&limits, now).unwrap_or_else(|| reset(earliest_reset_at(&limits), now))
+    compact_dual_reset(&limits, now, &a.harness).unwrap_or_else(|| {
+        let at = earliest_reset_at(&limits);
+        let summary = reset(at, now);
+        if limits
+            .iter()
+            .any(|l| l.reset_at == at && trogdor::quota::reset_is_estimate(&a.harness, l))
+        {
+            format!("{summary} · estimate")
+        } else {
+            summary
+        }
+    })
 }
 
 fn effective_reset_credits(
@@ -459,12 +483,6 @@ fn capacity_card_with_badge<'a>(
     })
     .into()
 }
-fn hourly(label: &str) -> bool {
-    let label = label.to_lowercase();
-    ["5-hour", "5 hour", "five hour", "5h"]
-        .iter()
-        .any(|s| label.contains(s))
-}
 pub(super) fn quota_windows(a: &crew::Account) -> Vec<(&str, Option<&trogdor::usage::Limit>)> {
     let mut windows: Vec<(&str, Option<&trogdor::usage::Limit>)> = vec![];
     if matches!(a.harness.as_str(), "claude" | "codex") {
@@ -517,7 +535,11 @@ fn quota_cards<'a>(
                         && l.reset_at.is_none_or(|r| r > now);
                     let mut foot = format!(
                         "{} · {}",
-                        reset(l.reset_at, now),
+                        if trogdor::quota::reset_is_estimate(&a.harness, l) {
+                            format!("{} · estimate", reset(l.reset_at, now))
+                        } else {
+                            reset(l.reset_at, now)
+                        },
                         if l.observed_at > 0 {
                             format!("observed {}", age(l.observed_at, now))
                         } else {
@@ -4107,7 +4129,7 @@ fn format_usd_compact(v: Option<f64>) -> String {
 }
 
 fn quota_state(a: &crew::Account, standby_quota_secs: u64, now: i64) -> Option<String> {
-    match a.quota_status.as_str() {
+    let state: Option<String> = match a.quota_status.as_str() {
         "" | "fresh" => None,
         "standby_daily" if !trogdor::quota::has_elapsed_reset(&a.limits, now) => {
             let cadence = monitoring::standby_cadence_label(standby_quota_secs);
@@ -4151,6 +4173,18 @@ fn quota_state(a: &crew::Account, standby_quota_secs: u64, now: i64) -> Option<S
         }
         "not_applicable" => Some("No subscription quota applies to this account.".into()),
         _ => Some("Provider did not return quota. Check native sign-in and retry.".into()),
+    };
+    if a.limits
+        .iter()
+        .any(|l| trogdor::quota::reset_is_estimate(&a.harness, l))
+    {
+        let note = "Antigravity reset estimates (≈) can move while quota is full. Dates retain the provider's last report.";
+        Some(match state {
+            Some(state) => format!("{state} {note}"),
+            None => note.into(),
+        })
+    } else {
+        state
     }
 }
 
@@ -4993,11 +5027,11 @@ mod tests {
             unconfirmed: false,
         };
         assert_eq!(
-            compact_dual_reset(&[&l5h, &lwk], now).as_deref(),
+            compact_dual_reset(&[&l5h, &lwk], now, "codex").as_deref(),
             Some("5h 2h 14m · Wk 4d 3h")
         );
         // Single window returns None even if label mentions both "weekly" and "5h".
-        assert_eq!(compact_dual_reset(&[&l5h], now), None);
+        assert_eq!(compact_dual_reset(&[&l5h], now, "codex"), None);
         let hybrid = trogdor::usage::Limit {
             label: "Weekly · Claude 5h".into(),
             used_pct: 10.0,
@@ -5006,7 +5040,7 @@ mod tests {
             local_budget: false,
             unconfirmed: false,
         };
-        assert_eq!(compact_dual_reset(&[&hybrid], now), None);
+        assert_eq!(compact_dual_reset(&[&hybrid], now, "codex"), None);
 
         // Expired reset credits never count as active available.
         let expired_rc = trogdor::quota::ResetCredits {

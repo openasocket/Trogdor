@@ -400,10 +400,7 @@ pub(super) fn parse_codex(data: &Value) -> Result<Probe> {
                 format!("{fallback} · {} minutes", seconds / 60),
             ),
         };
-        let reset = w["reset_at"]
-            .as_i64()
-            .filter(|n| (1..=32_503_680_000).contains(n))
-            .and_then(|n| n.checked_mul(1000));
+        let reset = super::parse_timestamp_ms(&w["reset_at"]);
         push(
             &mut windows,
             key,
@@ -628,6 +625,84 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn antigravity_moving_full_window_estimates_are_not_fixed_reset_dates() {
+        let now = 1_796_108_400_000;
+        let iso = |ms| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let fixture = |checked, fraction| {
+            json!({"groups":[{"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-weekly","displayName":"Weekly Limit Remaining","remainingFraction":fraction,"resetTime":iso(checked + 604_800_000)},
+                {"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","remainingFraction":fraction,"resetTime":iso(checked + 18_000_000)}
+            ]}]})
+        };
+        let estimates = |data: Value, checked| {
+            let p = parse_antigravity(&data).unwrap();
+            assert!(p.windows.iter().all(|w| w.resets_at_ms.is_some()));
+            p.windows
+                .iter()
+                .map(|w| {
+                    super::super::reset_is_estimate(
+                        "antigravity",
+                        &crate::usage::Limit {
+                            label: w.label.clone(),
+                            used_pct: w.used_pct,
+                            reset_at: w.resets_at_ms,
+                            observed_at: checked,
+                            local_budget: false,
+                            unconfirmed: false,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // Sanitized live behavior: each new request moves both dates by the same amount.
+        for checked in [now, now + 120_000] {
+            assert!(
+                estimates(fixture(checked, 1.0), checked + 999)
+                    .iter()
+                    .all(|e| *e)
+            );
+        }
+        for fraction in [0.0, 0.75, 0.99999] {
+            assert!(estimates(fixture(now, fraction), now).iter().all(|e| !*e));
+        }
+        // A full balance alone is insufficient to discard a real fixed date.
+        assert!(
+            estimates(fixture(now, 1.0), now + 60_000)
+                .iter()
+                .all(|e| !*e)
+        );
+        assert!(
+            estimates(fixture(now, 1.0), now + 604_800_000)
+                .iter()
+                .all(|e| !*e)
+        );
+    }
+
+    #[test]
+    fn codex_direct_reset_units_and_sentinels_use_shared_validation() {
+        for (value, expected) in [
+            (json!(1796112000), Some(1796112000000)),
+            (json!(1796112000000_i64), Some(1796112000000)),
+            (json!("2026-12-01T03:00:00-05:00"), Some(1796112000000)),
+            (json!(0), None),
+            (json!(1), None),
+            (json!(-1), None),
+            (json!(i64::MAX), None),
+            (json!(null), None),
+        ] {
+            let data = json!({"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_at":value}}});
+            assert_eq!(
+                parse_codex(&data).unwrap().windows[0].resets_at_ms,
+                expected
+            );
+        }
+    }
+
     #[test]
     fn antigravity_request_and_quota_match_native_cli_contract() {
         let request = antigravity_request(&client().unwrap(), "fixture-token")

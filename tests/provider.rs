@@ -17,6 +17,21 @@ fn parses_both_windows_and_rejects_bad_values() {
     assert!(parse_codex_limits(&json!({})).is_err());
 }
 #[test]
+fn codex_reset_units_and_merged_windows_never_promise_early_recovery() {
+    let mut value = json!({"rateLimits":{
+        "primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":2000000000},
+        "secondary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":2000003600000_i64}
+    }});
+    let windows = parse_codex_limits(&value).unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].resets_at_ms, Some(2000003600000));
+    for missing in [json!(0), json!(null)] {
+        value["rateLimits"]["secondary"]["resetsAt"] = missing;
+        assert_eq!(parse_codex_limits(&value).unwrap()[0].resets_at_ms, None);
+    }
+}
+
+#[test]
 fn claude_deduplicates_streamed_usage_and_includes_cache() {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join("projects")).unwrap();

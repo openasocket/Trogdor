@@ -108,7 +108,7 @@ impl Observation {
                     && window.window_label.len() <= 160
                     && window.used_pct.is_finite()
                     && (0.0..=100.).contains(&window.used_pct)
-                    && window.reset_at_ms.is_none_or(|t| t > 0),
+                    && window.reset_at_ms.is_none_or(|t| t >= 0),
                 "Invalid quota window"
             );
         }
@@ -337,7 +337,7 @@ pub(super) fn apply(result: &mut Snapshot, cache: &mut BTreeMap<String, Observat
             .map(|w| Limit {
                 label: safe_text(&format!("{} · {}", w.group, w.window_label), 160),
                 used_pct: w.used_pct,
-                reset_at: w.reset_at_ms,
+                reset_at: w.reset_at_ms.and_then(crate::quota::valid_timestamp_ms),
                 observed_at: observation.quota_observed_at_ms.unwrap_or(0),
                 local_budget: false,
                 unconfirmed: observation.quota_status != "fresh",
@@ -422,6 +422,29 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn exported_reset_milliseconds_keep_valid_dates_and_drop_placeholders_without_losing_quota() {
+        for (at, expected) in [
+            (0, None),
+            (1, None),
+            (i64::MAX, None),
+            (NOW + 60_000, Some(NOW + 60_000)),
+        ] {
+            let db = database();
+            let mut body = observation("alpha");
+            body["vendorLimits"][0]["resetAtMs"] = json!(at);
+            put(&db, "alpha", body);
+            let mut cache = BTreeMap::new();
+            read(&db, NOW, &mut cache).unwrap();
+            let mut result = snapshot();
+            apply(&mut result, &mut cache);
+            let limit = &result.accounts[0].limits[0];
+            assert_eq!(limit.reset_at, expected);
+            assert_eq!(limit.used_pct, 25.);
+            assert_eq!(limit.observed_at, NOW - 90_000);
+        }
+    }
+
     #[test]
     fn same_account_metrics_and_original_quota_timestamp_without_double_counting() {
         let db = database();
