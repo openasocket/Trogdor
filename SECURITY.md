@@ -58,7 +58,11 @@ At most two native clients share the four-probe limit, with a ten-second deadlin
 and a bounded shutdown grace period. Unix process groups are terminated on
 completion, timeout, or cancellation. Windows uses no-window child execution.
 
-HTTP 429 never triggers fallback or bypasses its cooldown. Failed native checks
+HTTP 429 never triggers a native process or bypasses its cooldown. When quota is
+missing, the desktop can read Claude's local `cachedUsageUtilization` snapshot
+without a request. Its account UUID must match the profile, percentages must be
+valid, and its timestamp cannot be in the future. These values retain their
+original age and remain unconfirmed; the retry deadline is preserved. Failed native checks
 back off for 15 minutes unless explicitly refreshed. Native quota can come from
 the client cache without an observation timestamp; these values remain last
 known and cannot authorize routing. Empty responses never imply available quota.

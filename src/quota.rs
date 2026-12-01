@@ -1146,6 +1146,39 @@ impl Collector {
         let proj_now = crate::now_ms();
         for a in &mut snapshot.accounts {
             let ckey = cache_key(is_private, &a.key);
+            if opts.allow_native_fallback
+                && a.harness == "claude"
+                && let Some(cached) = self.cache.get_mut(&ckey)
+                && cached.limits.is_empty()
+                && cached.error.is_some()
+                && a.root.canonicalize().is_ok_and(|root| {
+                    root == cached.root
+                        && allowed_root(
+                            &home_canon,
+                            store_profiles_canon.as_deref(),
+                            "claude",
+                            &root,
+                        )
+                })
+                && let Some((probe, observed)) = native_claude::cached(&cached.root, proj_now)
+            {
+                let snapshot = Cached::update(
+                    cached.root.clone(),
+                    None,
+                    Ok((probe, SOURCE_NATIVE_CLAUDE)),
+                    proj_now,
+                );
+                cached.limits = snapshot.limits;
+                for limit in &mut cached.limits {
+                    limit.observed_at = observed;
+                }
+                cached.extra_usage = snapshot.extra_usage;
+                cached.source = SOURCE_NATIVE_CLAUDE;
+                cached.checked_at_ms = cached.checked_at_ms.max(observed);
+                // Preserve the failure, retry deadline and attempt counters. This read is local.
+                cached.confirmed = false;
+                dirty = true;
+            }
             if let Some(cached) = self.cache.get(&ckey).filter(|c| {
                 a.root.canonicalize().is_ok_and(|root| {
                     root == c.root
@@ -1172,8 +1205,8 @@ impl Collector {
                 a.limits = cached.limits.clone();
                 a.plan_type = cached.plan.clone();
                 a.vendor_source = cached.source.into();
-                if cached.error.is_none() && !cached.limits.is_empty() {
-                    // A successful Trogdor result supersedes an older source's availability note.
+                if !cached.limits.is_empty() {
+                    // Projected Trogdor windows supersede an older source's availability note.
                     a.quota_summary = None;
                 }
                 a.quota_checked_at = cached.checked_at_ms;
@@ -1330,6 +1363,67 @@ mod tests {
                 .await
         );
         assert!(snapshot.accounts[0].quota_checked_at >= now);
+    }
+
+    #[tokio::test]
+    async fn native_local_snapshot_populates_empty_quota_without_bypassing_provider_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join(".claude-iquint");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".credentials.json"), "invalid").unwrap();
+        let now = crate::now_ms();
+        let observed = now - 1_000;
+        let local = json!({"oauthAccount":{"accountUuid":"iquint"},"cachedUsageUtilization":{"accountUuid":"iquint","fetchedAtMs":observed,"utilization":{"seven_day":{"utilization":82}}}});
+        std::fs::write(root.join(".claude.json"), local.to_string()).unwrap();
+        let limited = Cached::update(
+            root.clone(),
+            None,
+            Err(http::RateLimited {
+                retry_after_ms: Some(3_600_000),
+            }
+            .into()),
+            now - 2_000,
+        );
+        let retry_at = limited.retry_at_ms;
+        let mut collector = Collector::default();
+        collector.cache.insert("claude:iquint".into(), limited);
+        let mut snapshot = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "claude:iquint".into(),
+                harness: "claude".into(),
+                root,
+                quota_summary: Some("Old source reported no quota".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default();
+        let options = RefreshOptions {
+            force: true,
+            allow_native_fallback: true,
+            ..Default::default()
+        };
+        assert!(
+            collector
+                .refresh_with_options(&mut snapshot, &home, &settings, options)
+                .await
+        );
+        let cached = &collector.cache["claude:iquint"];
+        assert_eq!(cached.retry_at_ms, retry_at);
+        assert_eq!(cached.rate_limit_attempts, 1);
+        assert_eq!(cached.native_attempted_at_ms, 0);
+        assert_eq!(cached.limits[0].observed_at, observed);
+        assert_eq!(cached.limits[0].used_pct, 82.);
+        assert!(!cached.limits[0].fresh(now));
+        assert!(Cached::from_persisted(cached.to_persisted()).is_some());
+        assert!(is_rate_limited(&snapshot.accounts[0].quota_status));
+        assert!(snapshot.accounts[0].quota_summary.is_none());
+        assert!(
+            !collector
+                .refresh_with_options(&mut snapshot, &home, &settings, options)
+                .await
+        );
     }
 
     #[tokio::test]

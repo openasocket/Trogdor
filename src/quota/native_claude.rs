@@ -355,10 +355,48 @@ pub(super) async fn probe(concrete: &Path, native: bool) -> Result<Probe> {
     result.map_err(|error: anyhow::Error| NativeQuotaError(super::sanitize_error(&error)).into())
 }
 
+/// Recover display-only values without a process or request while the provider is unavailable.
+/// Claude binds this snapshot to its account UUID; reject stale identity bindings and future ages.
+pub(super) fn cached(concrete: &Path, now: i64) -> Option<(Probe, i64)> {
+    let document = super::http::file(&concrete.join(".claude.json")).ok()?;
+    let account = document["oauthAccount"]["accountUuid"].as_str()?;
+    let snapshot = &document["cachedUsageUtilization"];
+    if account.is_empty() || snapshot["accountUuid"].as_str()? != account {
+        return None;
+    }
+    let observed = snapshot["fetchedAtMs"].as_i64()?;
+    if observed <= 0 || observed > now {
+        return None;
+    }
+    let mut probe = super::parse_claude(&json!({
+        "rate_limits_available":true, "rate_limits":snapshot["utilization"]
+    }))
+    .ok()?;
+    probe.unconfirmed = true;
+    Some((probe, observed))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn native_cache_rejects_wrong_identity_future_age_and_invalid_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::now_ms();
+        for (account, observed, used, valid) in [
+            ("account", now - 1_000, 82, true),
+            ("other", now - 1_000, 82, false),
+            ("account", now + 1_000, 82, false),
+            ("account", 0, 82, false),
+            ("account", now - 1_000, 101, false),
+        ] {
+            let value = json!({"oauthAccount":{"accountUuid":"account"},"cachedUsageUtilization":{"accountUuid":account,"fetchedAtMs":observed,"utilization":{"seven_day":{"utilization":used}}}});
+            std::fs::write(dir.path().join(".claude.json"), value.to_string()).unwrap();
+            assert_eq!(cached(dir.path(), now).is_some(), valid);
+        }
+    }
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);

@@ -113,7 +113,7 @@ trogdor shims maestro disable
 
 ## Quota and usage intelligence
 
-Quota reads use in-process HTTPS first, with at most four probes at once. Desktop Claude checks recover from locked credentials or HTTP 401/403 through a quiet native Claude control session in the exact account profile. At most two native checks run concurrently, with a ten-second deadline and process cleanup. Claude can refresh its own credentials; Trogdor sends no conversation prompt or inference request. Native readings without an observation timestamp are shown as last known and cannot authorize routing. HTTP 429 retains its cooldown. See [Security](SECURITY.md).
+Quota reads use in-process HTTPS first, with at most four probes at once. Desktop Claude checks recover from locked credentials or HTTP 401/403 through a quiet native Claude control session in the exact account profile. At most two native checks run concurrently, with a ten-second deadline and process cleanup. Claude can refresh its own credentials; Trogdor sends no conversation prompt or inference request. Native readings without an observation timestamp are shown as last known and cannot authorize routing. HTTP 429 retains its cooldown; any validated native snapshot already on disk remains visible as last known without another request. See [Security](SECURITY.md).
 
 | Provider | Read |
 | --- | --- |
