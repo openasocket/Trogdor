@@ -19,6 +19,8 @@ No public release had been published as of December 1, 2026.
   last-known readings; unknown-age responses no longer wait a full standby day.
 - Offer selected-account native recovery for last-known Claude readings while
   preserving provider cooldowns and excluding unconfirmed quota from routing.
+- Merge quota availability notes with their readings so an older “unavailable”
+  summary cannot reappear beneath successfully displayed native limits.
 - Treat an empty public release feed as **No published release**, with actionable
   connection and rate-limit errors. Wait for the old desktop lock during update
   relaunch so the replacement does not fail as a duplicate instance.

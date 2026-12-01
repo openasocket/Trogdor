@@ -4184,6 +4184,7 @@ pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot
             account.plan_type = q.plan_type.clone();
             account.vendor_source = q.vendor_source.clone();
             account.quota_status = q.quota_status.clone();
+            account.quota_summary = q.quota_summary.clone();
             account.quota_checked_at = q.quota_checked_at;
             account.reset_credits = q.reset_credits.clone();
             account.extra_usage = q.extra_usage.clone();
@@ -4496,6 +4497,7 @@ mod tests {
         let a = crew::Account {
             key: "codex:one".into(),
             root: "one".into(),
+            quota_summary: Some("Old source reports quota is unavailable".into()),
             metrics: trogdor::analytics::Metrics {
                 observed_at: 500,
                 tokens_24h: 123,
@@ -4511,6 +4513,7 @@ mod tests {
         let mut old = a;
         old.metrics.tokens_24h = 1;
         old.vendor_source = trogdor::quota::SOURCE.into();
+        old.quota_summary = None;
         old.limits = vec![trogdor::usage::Limit {
             label: "Weekly".into(),
             used_pct: 20.,
@@ -4528,6 +4531,7 @@ mod tests {
         assert_eq!(current.accounts[0].metrics.tokens_24h, 123);
         assert_eq!(current.observed_at, 500);
         assert_eq!(current.accounts[0].limits[0].observed_at, 100);
+        assert!(current.accounts[0].quota_summary.is_none());
         current.accounts[0].root = "replacement".into();
         quotas.accounts[0].limits[0].used_pct = 99.;
         merge_quotas(&mut current, &quotas);
