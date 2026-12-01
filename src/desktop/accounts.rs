@@ -516,9 +516,13 @@ fn quota_cards<'a>(
                         && a.quota_status == "standby_daily"
                         && l.reset_at.is_none_or(|r| r > now);
                     let mut foot = format!(
-                        "{} · observed {}",
+                        "{} · {}",
                         reset(l.reset_at, now),
-                        age(l.observed_at, now)
+                        if l.observed_at > 0 {
+                            format!("observed {}", age(l.observed_at, now))
+                        } else {
+                            "Observation time not supplied".into()
+                        }
                     );
                     if let Some(at) = l.reset_at.and_then(chrono::DateTime::from_timestamp_millis) {
                         foot.push_str(&format!(
@@ -4118,6 +4122,9 @@ fn quota_state(a: &crew::Account, standby_quota_secs: u64, now: i64) -> Option<S
             "Standby window reset has elapsed. Run Check quota now or wait for the next check."
                 .into(),
         ),
+        state if state.starts_with("stale · Native Claude quota; ") => Some(
+            "Claude returned quota without an observation time. Values are shown as last known; refresh time does not confirm their age.".into(),
+        ),
         state if state.starts_with("stale · ") => {
             let reason = state.trim_start_matches("stale · ");
             Some(format!(
@@ -4773,6 +4780,14 @@ mod tests {
             assert_eq!(pool.total.remaining, 0.);
         }
         a.limits[0].used_pct = 35.;
+        assert_eq!(quota_summary(&a, now), "65.0% remaining · last known");
+        a.quota_status =
+            "stale · Native Claude quota; observation time not supplied. Shown as last known."
+                .into();
+        a.limits[0].observed_at = 0;
+        let note = quota_state(&a, 86_400, now).unwrap();
+        assert!(note.contains("without an observation time"));
+        assert!(!note.contains("failed"));
         assert_eq!(quota_summary(&a, now), "65.0% remaining · last known");
         a.limits[0].reset_at = Some(now - 1);
         assert_eq!(quota_reset_summary(&a, now), "Reset due · awaiting refresh");

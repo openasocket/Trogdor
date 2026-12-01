@@ -3692,7 +3692,8 @@ impl App {
                 );
             }
             Message::OpenNativeClaude(crew_owner, key) => {
-                if self.busy || self.args.demo || self.args.capture.is_some() {
+                if self.busy || self.quota_polling || self.args.demo || self.args.capture.is_some()
+                {
                     return Task::none();
                 }
                 let account = (if crew_owner {
@@ -3933,9 +3934,7 @@ impl App {
                             println!("{note}");
                         }
                     }
-                    println!(
-                        "Trogdor live in-process quota task: accounts={accounts} fresh={fresh}"
-                    );
+                    println!("Trogdor live quota task: accounts={accounts} fresh={fresh}");
                     if fresh == 0 {
                         eprintln!("No direct quota observation arrived.");
                         std::process::exit(2);

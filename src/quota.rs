@@ -1172,6 +1172,10 @@ impl Collector {
                 a.limits = cached.limits.clone();
                 a.plan_type = cached.plan.clone();
                 a.vendor_source = cached.source.into();
+                if cached.error.is_none() && !cached.limits.is_empty() {
+                    // A successful Trogdor result supersedes an older source's availability note.
+                    a.quota_summary = None;
+                }
                 a.quota_checked_at = cached.checked_at_ms;
                 a.reset_credits = cached.reset_credits.clone();
                 a.extra_usage = cached.extra_usage.clone();
