@@ -179,9 +179,9 @@ pub fn stop(store: &Store) -> Result<()> {
                 return Ok(());
             }
             Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) => {}
+                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    e.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                }) => {}
             Err(error) => return Err(error),
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -315,9 +315,9 @@ pub fn desktop_lock_with_wait(store: &Store, wait: Duration) -> Result<File> {
             Ok(file) => return Ok(file),
             Err(error)
                 if std::time::Instant::now() < deadline
-                    && error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+                    && error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        e.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                    }) =>
             {
                 std::thread::sleep(Duration::from_millis(50))
             }

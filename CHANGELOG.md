@@ -22,6 +22,10 @@ No public release had been published as of December 1, 2026.
 
 ### Fixed
 
+- Recognize platform-specific lock contention when waiting for desktop relaunch,
+  including Windows; make native-client test startup deterministic across Unix
+  runners and keep platform-specific code clean under strict CI warnings.
+
 - Label Antigravity's moving full-quota reset dates as estimates while retaining
   the provider's reported times and observation age. Partial and exhausted
   windows retain their exact reset dates.
