@@ -415,6 +415,7 @@ impl App {
         let master = status.map_or(MasterShimState::NotInstalled, |s| s.master.clone());
         let (master_label, master_color) = match master {
             MasterShimState::Active => ("App PATH active", c.positive),
+            MasterShimState::ShellConfigured => ("Shell configured", c.muted),
             MasterShimState::NeedsPath => ("Check PATH", c.warning),
             MasterShimState::NotInstalled => ("Not installed", c.muted),
         };
@@ -476,7 +477,7 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
-            MasterShimState::Active => row![
+            MasterShimState::Active | MasterShimState::ShellConfigured => row![
                 button(
                     text(if self.shim_busy {
                         "Updating…"
@@ -533,10 +534,13 @@ impl App {
             );
         }
 
-        if master == MasterShimState::NeedsPath
-            && let Some(diag) = status.and_then(|s| s.path_diagnostic.as_deref())
-        {
-            let warn_bg = appearance::drain_strip_bg(c);
+        if let Some(diag) = status.and_then(|s| s.path_diagnostic.as_deref()) {
+            let needs_repair = master == MasterShimState::NeedsPath;
+            let warn_bg = if needs_repair {
+                appearance::drain_strip_bg(c)
+            } else {
+                c.surface
+            };
             let compact_diag = appearance::compact(diag, 170);
             let callout = container(text(compact_diag).size(11).color(c.ink))
                 .width(Fill)
@@ -545,7 +549,7 @@ impl App {
                     background: Some(warn_bg.into()),
                     border: Border {
                         width: 1.0,
-                        color: c.warning,
+                        color: if needs_repair { c.warning } else { c.line },
                         radius: 8.into(),
                     },
                     ..Default::default()
@@ -589,7 +593,10 @@ impl App {
         let reload_snippet = status
             .map(|s| s.reload_snippet.clone())
             .unwrap_or_else(trogdor::shim::shell_reload_snippet);
-        let primary_well = if master == MasterShimState::Active {
+        let primary_well = if matches!(
+            master,
+            MasterShimState::Active | MasterShimState::ShellConfigured
+        ) {
             appearance::well_box(
                 column![
                     row![
@@ -620,9 +627,9 @@ impl App {
         } else {
             let path_kicker = match master {
                 MasterShimState::NeedsPath => "PATH line written by Fix PATH",
-                MasterShimState::NotInstalled | MasterShimState::Active => {
-                    "PATH line added by Install shims"
-                }
+                MasterShimState::NotInstalled
+                | MasterShimState::Active
+                | MasterShimState::ShellConfigured => "PATH line added by Install shims",
             };
             appearance::well_box(
                 column![
@@ -705,6 +712,11 @@ impl App {
 
             let (path_label, path_color) = match tool_status.map(|t| &t.path_state) {
                 Some(PathResolutionState::Shimmed) => ("Shimmed", c.positive),
+                Some(PathResolutionState::Shadowed(_))
+                    if master == MasterShimState::ShellConfigured =>
+                {
+                    ("Configured", c.muted)
+                }
                 Some(PathResolutionState::Shadowed(_)) => ("Needs PATH", c.warning),
                 Some(PathResolutionState::NotInstalled) | None => ("Not installed", c.muted),
             };
@@ -793,7 +805,9 @@ impl App {
 
             let path_pill: Element<'_, Message> = match tool_status.map(|t| &t.path_state) {
                 Some(PathResolutionState::Shadowed(blocker)) => {
-                    let tip = if status.is_some_and(|s| *blocker == s.shims_dir) {
+                    let tip = if master == MasterShimState::ShellConfigured {
+                        "Shell profile configured. This app's inherited PATH is different; check 'trogdor shims status' in your terminal.".to_string()
+                    } else if status.is_some_and(|s| *blocker == s.shims_dir) {
                         "~/.trogdor/shims is not on your shell PATH".to_string()
                     } else {
                         format!(

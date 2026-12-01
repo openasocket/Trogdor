@@ -748,7 +748,7 @@ fn shim_install_uninstall_and_rc_blocks_are_idempotent_and_safe() {
     fs::create_dir_all(&data).unwrap();
     make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
 
-    let zshrc = home.join(".zshrc");
+    let zshrc = default_rc_targets(&home).remove(0);
     let original_rc = "# user config\nexport FOO=bar\n";
     fs::write(&zshrc, original_rc).unwrap();
 
@@ -782,7 +782,13 @@ fn shim_install_uninstall_and_rc_blocks_are_idempotent_and_safe() {
 
     let path_shadowed = std::env::join_paths([real_bin.clone(), shims_dir(&home)]).unwrap();
     let st_bad = inspect_status(&data, &home, Some(path_shadowed.as_os_str()));
-    assert_eq!(st_bad.master, MasterShimState::NeedsPath);
+    assert_eq!(st_bad.master, MasterShimState::ShellConfigured);
+    assert!(
+        st_bad
+            .tools
+            .iter()
+            .all(|t| matches!(t.path_state, PathResolutionState::Shadowed(_)))
+    );
 
     // Drop an unrelated user file in ~/.trogdor/shims; uninstall must preserve it.
     let unrelated = shims_dir(&home).join("my-custom-tool");
@@ -944,6 +950,13 @@ fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc()
         fs::write(&primary, "export FOO=1\n").unwrap();
     }
     install_shims(&home, &fake_trogdor, None, std::slice::from_ref(&primary)).unwrap();
+    // A later PATH edit still requires repair, even though the marker exists.
+    let profile = fs::read_to_string(&primary).unwrap();
+    fs::write(
+        &primary,
+        format!("{profile}export PATH=/opt/homebrew/bin:$PATH\n"),
+    )
+    .unwrap();
     let st_shadow = inspect_status(&data, &home, Some(shadowed_path.as_os_str()));
     assert_eq!(st_shadow.master, MasterShimState::NeedsPath);
     assert!(
@@ -1007,6 +1020,87 @@ fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc()
         if targets.iter().any(|p| p.ends_with(".zprofile")) {
             assert_eq!(st_sym_zprof.reload_snippet, "source ~/.zprofile");
         }
+    }
+}
+
+#[test]
+fn repair_status_distinguishes_configured_shell_from_inherited_path_and_real_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let data = root.join("data");
+    let real = root.join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    let fake_trogdor = root.join("trogdor");
+    make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
+    for tool in ShimTool::ALL {
+        make_exec(&real.join(tool.binary_name()), "#!/bin/sh\nexit 0\n");
+    }
+    let old_path = std::env::join_paths([real.clone(), shims_dir(&home)]).unwrap();
+    let current_path = std::env::join_paths([shims_dir(&home), real]).unwrap();
+    let targets = default_rc_targets(&home);
+    install_shims(&home, &fake_trogdor, None, &[]).unwrap();
+    assert_eq!(
+        inspect_status(&data, &home, Some(&old_path)).master,
+        MasterShimState::NeedsPath
+    );
+
+    repair_shim_path(&home, &fake_trogdor, None, &targets).unwrap();
+    let configured = inspect_status(&data, &home, Some(&old_path));
+    assert_eq!(configured.master, MasterShimState::ShellConfigured);
+    assert!(
+        configured
+            .path_diagnostic
+            .unwrap()
+            .contains("inherited a different PATH")
+    );
+    assert!(
+        configured
+            .tools
+            .iter()
+            .all(|t| matches!(t.path_state, PathResolutionState::Shadowed(_)))
+    );
+    assert_eq!(
+        inspect_status(&data, &home, Some(&current_path)).master,
+        MasterShimState::Active
+    );
+
+    let original = fs::read_to_string(&targets[0]).unwrap();
+    for damaged in [
+        format!("{original}export PATH=/other/bin:$PATH\n"),
+        original.replace("*) export PATH=", "*) # export PATH="),
+        format!("{original}{RC_MARKER_START}\n"),
+    ] {
+        fs::write(&targets[0], damaged).unwrap();
+        assert_eq!(
+            inspect_status(&data, &home, Some(&old_path)).master,
+            MasterShimState::NeedsPath
+        );
+    }
+    fs::write(&targets[0], &original).unwrap();
+    // A missing script must never be excused as an old inherited PATH.
+    fs::remove_file(shims_dir(&home).join("codex")).unwrap();
+    assert_eq!(
+        inspect_status(&data, &home, Some(&old_path)).master,
+        MasterShimState::NeedsPath
+    );
+    repair_shim_path(&home, &fake_trogdor, None, &targets).unwrap();
+    assert_eq!(
+        inspect_status(&data, &home, Some(&old_path)).master,
+        MasterShimState::ShellConfigured
+    );
+
+    #[cfg(unix)]
+    {
+        let dotfile = root.join("dotfile");
+        fs::rename(&targets[0], &dotfile).unwrap();
+        std::os::unix::fs::symlink(&dotfile, &targets[0]).unwrap();
+        assert_eq!(
+            inspect_status(&data, &home, Some(&old_path)).master,
+            MasterShimState::NeedsPath
+        );
     }
 }
 

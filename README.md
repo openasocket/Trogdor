@@ -110,7 +110,7 @@ TROGDOR_BYPASS_SHIM=1 agy
 
 An explicit profile variable (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `AGY_CONFIG_DIR`, `GROK_HOME`, `GEMINI_CLI_HOME`, `GEMINI_CONFIG_DIR`) also bypasses the shim for that invocation. Absolute paths such as `/opt/homebrew/bin/agy` never see a `PATH` shim.
 
-Shim status checks files and the app's inherited `PATH` without executing shell profiles. Finder launches can inherit a different `PATH` from terminal tabs. Run `trogdor shims status` in a new terminal to verify shell routing after installation or repair.
+Shim status checks files and the app's inherited `PATH` without executing shell profiles. Finder launches can inherit a different `PATH` from terminal tabs. When every shim is installed and the current Trogdor PATH block is last in each targeted shell profile, Settings shows **Shell configured**, even if the app still has an older PATH. It offers a reload command for existing terminals instead of repeatedly asking you to fix the same profile. **App PATH active** means the current process actually resolves the shims first. Missing scripts, edited blocks, symlinked profiles, or later profile commands still need attention. Run `trogdor shims status` in your terminal to verify its actual routing; JSON retains each tool's observed `path_state` even when the master status is `ShellConfigured`.
 
 **Maestro Shim Integration** points Maestro's provider binaries at the same shims. New Maestro turns then use Trogdor's system default. Agents that are already running stay pinned.
 

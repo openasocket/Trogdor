@@ -178,6 +178,9 @@ pub enum PathResolutionState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MasterShimState {
     Active,
+    /// The managed shell profiles are ready; the inherited process PATH is older or different.
+    /// This is configuration evidence, not proof that another shell has loaded the profiles.
+    ShellConfigured,
     NeedsPath,
     NotInstalled,
 }
@@ -1675,6 +1678,28 @@ fn diagnose_needs_path(home: &Path, tools: &[ToolShimStatus]) -> Option<String> 
     )
 }
 
+fn shell_path_configured(home: &Path) -> bool {
+    // Do not evaluate user profiles or synthesize a PATH and call it live. Recognize only
+    // our complete, current block at the end of every profile the installer targets.
+    let block = rc_marker_block();
+    let targets = default_rc_targets(home);
+    !targets.is_empty()
+        && targets.iter().all(|rc| {
+            if !fs::symlink_metadata(rc).is_ok_and(|m| !profiles::is_link(&m) && m.is_file()) {
+                return false;
+            }
+            let Some(text) = profiles::read_bounded(rc, MAX_RC_BYTES)
+                .ok()
+                .and_then(|raw| String::from_utf8(raw).ok())
+            else {
+                return false;
+            };
+            matches!(find_exact_marker_spans(&text), Ok(Some((start, end)))
+                if text[start..end].trim_end() == block.trim_end()
+                    && text[end..].trim().is_empty())
+        })
+}
+
 /// Inspect live shim installation, PATH resolution, and active defaults across all 5 tools.
 /// Only inspects files and the supplied PATH; never executes shell profiles.
 pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) -> ShimSystemStatus {
@@ -1750,13 +1775,19 @@ pub fn inspect_status(data_dir: &Path, home: &Path, path_env: Option<&OsStr>) ->
         MasterShimState::NotInstalled
     } else if all_installed && !any_shadowed {
         MasterShimState::Active
+    } else if all_installed && shell_path_configured(home) {
+        MasterShimState::ShellConfigured
     } else {
         MasterShimState::NeedsPath
     };
 
-    let path_diagnostic = (master == MasterShimState::NeedsPath)
-        .then(|| diagnose_needs_path(home, &tools))
-        .flatten();
+    let path_diagnostic = match master {
+        MasterShimState::NeedsPath => diagnose_needs_path(home, &tools),
+        MasterShimState::ShellConfigured => Some(
+            "Shell PATH is configured. This app inherited a different PATH. Reload older terminal tabs; check routing there with 'trogdor shims status'.".into(),
+        ),
+        _ => None,
+    };
 
     ShimSystemStatus {
         master,

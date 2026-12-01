@@ -1253,10 +1253,13 @@ impl App {
                 let pending_for_tool = self.pending_drains.get(&tool);
                 let is_queued = pending_for_tool.is_some_and(|d| d.target.account_key == full_key);
                 let can_mutate = !self.shim_busy && !self.args.demo;
-                let shims_active = self
-                    .shim_status
-                    .as_ref()
-                    .is_some_and(|s| s.master == trogdor::shim::MasterShimState::Active);
+                let shims_active = self.shim_status.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.master,
+                        trogdor::shim::MasterShimState::Active
+                            | trogdor::shim::MasterShimState::ShellConfigured
+                    )
+                });
                 let entry = trogdor::shim::ToolDefault {
                     account_key: full_key.clone(),
                     label: acc.label.clone(),

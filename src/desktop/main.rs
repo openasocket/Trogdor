@@ -105,6 +105,8 @@ struct Args {
     capture_shim_needs_path: bool,
     #[arg(long, requires = "capture", hide = true)]
     capture_shim_active: bool,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_shim_configured: bool,
     /// In-memory Maestro card for captures. Does not read Maestro's data directory.
     #[arg(long, value_enum, requires = "capture", hide = true)]
     capture_maestro: Option<CaptureMaestro>,
@@ -1265,6 +1267,11 @@ impl App {
         let shim_load = if app.args.capture.is_some() {
             if app.args.capture_shim_needs_path {
                 app.shim_status = Some(Self::capture_shim_needs_path_fixture());
+            } else if app.args.capture_shim_configured {
+                let mut configured = Self::capture_shim_needs_path_fixture();
+                configured.master = trogdor::shim::MasterShimState::ShellConfigured;
+                configured.path_diagnostic = Some("Shell PATH is configured. This app inherited a different PATH. Reload older terminal tabs; check routing there with 'trogdor shims status'.".into());
+                app.shim_status = Some(configured);
             } else if app.args.capture_shim_active {
                 let mut active = Self::capture_shim_needs_path_fixture();
                 active.master = trogdor::shim::MasterShimState::Active;
@@ -4582,6 +4589,9 @@ impl App {
                     let suffix = match status.master {
                         trogdor::shim::MasterShimState::Active => {
                             format!(" Older tabs opened before shim install need '{reload}' once.")
+                        }
+                        trogdor::shim::MasterShimState::ShellConfigured => {
+                            " Shell PATH is configured. Reload older terminal tabs before using the new default.".to_string()
                         }
                         trogdor::shim::MasterShimState::NeedsPath => {
                             " Click Fix PATH in Settings → System shims so new terminals use it."

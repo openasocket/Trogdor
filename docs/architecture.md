@@ -285,6 +285,13 @@ profile is skipped and printed for a manual edit. `~/.trogdor` is mode `0700`.
 `active-defaults.json` and its lock are mode `0600`. The lock is opened with
 `O_NOFOLLOW` on Unix. Shim scripts are mode `0755` inside that private directory.
 
+Shim inspection separates shell configuration from inherited process resolution.
+`ShellConfigured` requires all five scripts and the exact current managed block
+at the end of every targeted regular profile. It never synthesizes or mutates
+the process PATH, executes profiles, or claims that another terminal has reloaded.
+Per-tool `path_state` remains the observed process result. Missing scripts or
+damaged/shadowed profile blocks remain `NeedsPath`; actual resolution is `Active`.
+
 ## Maestro shim integration (`src/maestro.rs`)
 
 This module is the only writer of Maestro provider `customPath` values, in

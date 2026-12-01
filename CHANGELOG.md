@@ -22,6 +22,12 @@ No public release had been published as of December 1, 2026.
 
 ### Fixed
 
+- Stop repeating Fix PATH after a successful shim repair when the desktop still
+  has an older PATH. Show shell configuration separately from actual process
+  resolution, while retaining warnings for missing scripts or damaged profiles.
+- Preserve successful macOS packaging exit status during signing cleanup and
+  give Windows timestamp fixtures the write access required by that platform.
+
 - Recognize platform-specific lock contention when waiting for desktop relaunch,
   including Windows; keep caller pipes out of detached Windows CLI monitors so
   `trogdor start` returns when its output is captured. Make native-client test
