@@ -29,6 +29,8 @@ No public release had been published as of December 1, 2026.
   give Windows timestamp fixtures the write access required by that platform.
 - Reject unsupported POSIX shim installation on Windows before writing files;
   native Windows provider launches remain available.
+- Reject backslashes in raw update archive paths before Windows can normalize
+  them into directory separators.
 
 - Recognize platform-specific lock contention when waiting for desktop relaunch,
   including Windows; keep caller pipes out of detached Windows CLI monitors so

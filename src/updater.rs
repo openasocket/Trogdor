@@ -1521,6 +1521,12 @@ pub fn extract_release_app(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
             count <= MAX_TAR_ENTRIES,
             "Release archive has too many entries."
         );
+        // Reject archive separators before Windows Path::components can normalize them.
+        // Use the effective entry bytes so GNU/PAX long names receive the same check.
+        ensure!(
+            !entry.path_bytes().contains(&b'\\'),
+            "Release archive contains an unsafe path."
+        );
         let raw = entry
             .path()
             .context("Release archive contains an unsafe path.")?;

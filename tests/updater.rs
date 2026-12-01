@@ -518,6 +518,9 @@ fn extract_rejects_traversal_absolute_paths_and_symlink_escapes() {
         ("Trogdor.app", b'2', "/tmp/evil", b""),
         ("Trogdor.app/Other.app/x", b'0', "", &b"pwn"[..]),
         ("Trogdor.app/Contents\\evil", b'0', "", &b"pwn"[..]),
+        ("Trogdor.app\\Contents/evil", b'0', "", &b"pwn"[..]),
+        ("Trogdor.app/Contents\\..\\evil", b'0', "", &b"pwn"[..]),
+        ("C:\\Trogdor.app\\evil", b'0', "", &b"pwn"[..]),
     ] {
         let root = tempfile::tempdir().unwrap();
         let outside = root.path().join("evil");

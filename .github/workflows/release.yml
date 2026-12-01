@@ -133,7 +133,7 @@ jobs:
         run: cargo clippy --locked --all-targets --features desktop -- -D warnings
 
       - name: cargo test
-        run: cargo test --locked --all-targets --features desktop
+        run: cargo test --locked --all-targets --features desktop --no-fail-fast
 
       - name: Select Python
         run: |
