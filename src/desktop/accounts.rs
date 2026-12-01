@@ -10,7 +10,7 @@ use iced::{
         scrollable, shader, stack, text, text_input, tooltip,
     },
 };
-use monitoring::{age, amount, bars, rate, reset};
+use monitoring::{age, amount, rate, reset};
 use trogdor::{crew, openrouter};
 const TILE_HEIGHT: f32 = 158.;
 const TILE_MIN_WIDTH: f32 = 300.;
@@ -257,6 +257,29 @@ pub(super) fn compact_dual_reset(limits: &[&trogdor::usage::Limit], now: i64) ->
     ))
 }
 
+/// Reset timing is independent of local activity and observation freshness.
+/// When several windows are exhausted, the last blocking reset matters; an earlier
+/// non-exhausted window must never imply that the account will be usable sooner.
+fn quota_reset_summary(a: &crew::Account, now: i64) -> String {
+    let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+    if limits.is_empty() {
+        return "Open limits for quota details".into();
+    }
+    let exhausted: Vec<_> = limits.iter().filter(|l| l.used_pct == 100.0).collect();
+    if !exhausted.is_empty() {
+        let resets: Option<Vec<_>> = exhausted
+            .iter()
+            .map(|l| l.reset_at.filter(|r| *r > 0))
+            .collect();
+        return reset(resets.and_then(|r| r.into_iter().max()), now);
+    }
+    // Do not conceal an elapsed window behind another window's future reset.
+    if trogdor::quota::has_elapsed_reset(&a.limits, now) {
+        return "Reset due · awaiting refresh".into();
+    }
+    compact_dual_reset(&limits, now).unwrap_or_else(|| reset(earliest_reset_at(&limits), now))
+}
+
 fn effective_reset_credits(
     rc: &trogdor::quota::ResetCredits,
     now: i64,
@@ -494,6 +517,13 @@ fn quota_cards<'a>(
                         reset(l.reset_at, now),
                         age(l.observed_at, now)
                     );
+                    if let Some(at) = l.reset_at.and_then(chrono::DateTime::from_timestamp_millis) {
+                        foot.push_str(&format!(
+                            " · {}",
+                            at.with_timezone(&chrono::Local)
+                                .format("%b %-d, %-I:%M %p %Z")
+                        ));
+                    }
                     if standby && let Some(next) = &next_due {
                         foot.push_str(" · ");
                         foot.push_str(next);
@@ -501,8 +531,7 @@ fn quota_cards<'a>(
                     (
                         valid_pct,
                         match valid_pct {
-                            Some(v) if fresh || standby => format!("{:.1}% remaining", 100. - v),
-                            Some(_) => "Refresh needed".into(),
+                            Some(v) => format!("{:.1}% remaining", 100. - v),
                             None => "Not available".into(),
                         },
                         standby.then_some("Standby"),
@@ -1401,15 +1430,16 @@ impl App {
             Account::Local(_, acc) => Some(classify_quota(acc, now)),
             Account::Cloud => None,
         };
-        let (badge_label, badge_color) = match local_quota_state {
-            Some(QuotaDisplayState::Fresh(p)) if p >= 90.0 => {
-                (format!("{p:.0}% limit"), c.negative)
-            }
-            Some(QuotaDisplayState::Fresh(p)) if p >= 70.0 => (format!("{p:.0}% used"), c.warning),
-            Some(QuotaDisplayState::Fresh(p)) => (format!("{p:.0}%"), c.positive),
-            Some(QuotaDisplayState::Standby(p)) => (format!("Standby · {p:.0}%"), c.muted),
-            Some(QuotaDisplayState::Stale(_)) => ("Stale".into(), c.warning),
-            Some(QuotaDisplayState::Unconfirmed) => ("Unconfirmed".into(), c.muted),
+        let (badge_label, badge_color): (String, Color) = match local_quota_state {
+            Some(QuotaDisplayState::Fresh(p)) if p >= 90.0 => (
+                if p == 100.0 { "Exhausted" } else { "Low quota" }.into(),
+                c.negative,
+            ),
+            Some(QuotaDisplayState::Fresh(p)) if p >= 70.0 => ("Low quota".into(), c.warning),
+            Some(QuotaDisplayState::Fresh(_)) => ("Current".into(), c.positive),
+            Some(QuotaDisplayState::Standby(_)) => ("Standby".into(), c.muted),
+            Some(QuotaDisplayState::Stale(_)) => ("Last known".into(), c.warning),
+            Some(QuotaDisplayState::Unconfirmed) => ("Unavailable".into(), c.muted),
             None => {
                 if self.openrouter.fresh(now) {
                     ("Connected".into(), c.positive)
@@ -1575,100 +1605,53 @@ impl App {
         ]
         .spacing(4);
         match a {
-            Account::Local(owner, a) => {
-                let fresh = if owner {
-                    &self.crew_inventory
-                } else {
-                    &self.private_inventory
-                }
-                .as_ref()
-                .is_some_and(|s| s.fresh(now))
-                    && a.metrics.fresh(now);
-                let observed = a.metrics.last_activity.is_some();
-                content = content
-                    .push(row![
-                        text(if observed {
-                            format!("{} / 24h", amount(a.metrics.tokens_24h))
-                        } else {
-                            "No 24h usage".into()
-                        })
-                        .size(13)
-                        .font(iced::Font::MONOSPACE)
-                        .width(Fill),
-                        text(if observed && fresh {
-                            format!("{} /min", rate(a.metrics.velocity))
-                        } else {
-                            "—".into()
-                        })
-                        .size(12)
-                        .font(appearance::font_mono_bold())
-                        .color(pc.accent)
-                    ])
-                    .push(bars(&a.metrics.daily_burn, 15., pc, "days"));
+            Account::Local(_, a) => {
                 let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
-                let earliest_reset = earliest_reset_at(&limits);
-                let dual_reset = compact_dual_reset(&limits, now);
                 let newest_obs = newest_observed_at(&limits);
-                let (gauge_label, val_text, ratio, bar_col, val_col) = match local_quota_state
-                    .unwrap_or(QuotaDisplayState::Unconfirmed)
-                {
-                    QuotaDisplayState::Fresh(p) => {
-                        let col = appearance::semantic_quota_color(p as f32, pc.accent, pc);
-                        let lbl = dual_reset.unwrap_or_else(|| {
-                            earliest_reset
-                                .map_or_else(|| "Quota · current".into(), |r| reset(Some(r), now))
-                        });
-                        (
-                            lbl,
-                            format!("{p:.0}% peak"),
-                            Some((p / 100.0) as f32),
-                            col,
-                            col,
-                        )
-                    }
-                    QuotaDisplayState::Standby(p) => {
-                        let semantic = appearance::semantic_quota_color(p as f32, pc.accent, pc);
-                        let soft = appearance::mix(semantic, pc.muted, 0.35);
-                        let lbl = if let Some(dual) = dual_reset {
-                            dual
-                        } else {
-                            match earliest_reset {
-                                Some(r) => {
-                                    format!("{} · {}", reset(Some(r), now), age(newest_obs, now))
-                                }
-                                None => format!("Standby · {}", age(newest_obs, now)),
-                            }
-                        };
-                        (
-                            lbl,
-                            format!("{p:.0}% peak"),
-                            Some((p / 100.0) as f32),
-                            soft,
-                            pc.muted,
-                        )
-                    }
-                    QuotaDisplayState::Stale(p) => (
-                        format!("Stale · {}", age(newest_obs, now)),
-                        format!("{p:.0}% last"),
-                        Some((p / 100.0) as f32),
-                        pc.muted,
-                        pc.muted,
-                    ),
-                    QuotaDisplayState::Unconfirmed => (
-                        "Provider quota".into(),
-                        "Not reported".into(),
-                        None,
-                        pc.muted,
-                        pc.muted,
-                    ),
+                // Subscription capacity is independent of the local usage time window.
+                // A quiet account can still have quota left, or be waiting on a reset.
+                content = content.push(
+                    text(quota_summary(a, now))
+                        .size(13)
+                        .font(appearance::font_mono_bold()),
+                );
+                let activity = if a.metrics.last_activity.is_some() {
+                    format!("{} tokens / 24h", amount(a.metrics.tokens_24h))
+                } else {
+                    "No recorded usage".into()
                 };
-                content = content.push(appearance::quota_gauge(
-                    &gauge_label,
-                    val_text,
-                    ratio,
-                    val_col,
+                content = content.push(
+                    text(format!("{activity} · quota {}", age(newest_obs, now)))
+                        .size(10)
+                        .color(pc.muted),
+                );
+                let (used, bar_col) =
+                    match local_quota_state.unwrap_or(QuotaDisplayState::Unconfirmed) {
+                        QuotaDisplayState::Fresh(p) => (
+                            Some(p),
+                            appearance::semantic_quota_color(p as f32, pc.accent, pc),
+                        ),
+                        QuotaDisplayState::Standby(p) | QuotaDisplayState::Stale(p) => {
+                            (Some(p), pc.muted)
+                        }
+                        QuotaDisplayState::Unconfirmed => (None, pc.muted),
+                    };
+                let gauge = appearance::quota_gauge(
+                    quota_reset_summary(a, now),
+                    String::new(),
+                    used.map(|p| ((100.0 - p) / 100.0) as f32),
+                    bar_col,
                     bar_col,
                     pc,
+                );
+                let explanation = quota_state(a, self.standby_quota_secs, now)
+                    .unwrap_or_else(|| "Remaining share of the tightest provider allowance. Open limits for each window.".into());
+                content = content.push(tooltip(
+                    gauge,
+                    container(text(explanation).size(12))
+                        .padding(8)
+                        .max_width(350),
+                    tooltip::Position::Top,
                 ));
             }
             Account::Cloud => {
@@ -4071,14 +4054,11 @@ fn quota_state(a: &crew::Account, standby_quota_secs: u64, now: i64) -> Option<S
 }
 
 pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
-    let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
-    let newest = newest_observed_at(&limits);
     match classify_quota(a, now) {
-        QuotaDisplayState::Fresh(peak) => format!("Quota {peak:.0}% peak · current"),
-        QuotaDisplayState::Standby(peak) => {
-            format!("Standby {peak:.0}% used · {}", age(newest, now))
+        QuotaDisplayState::Fresh(peak) => format!("{:.1}% remaining", 100.0 - peak),
+        QuotaDisplayState::Standby(peak) | QuotaDisplayState::Stale(peak) => {
+            format!("{:.1}% remaining · last known", 100.0 - peak)
         }
-        QuotaDisplayState::Stale(peak) => format!("Quota {peak:.0}% peak · last known"),
         QuotaDisplayState::Unconfirmed => "Provider quota unavailable".into(),
     }
 }
@@ -4520,6 +4500,116 @@ mod tests {
             Default::default(),
         ));
         assert_eq!(app.private_inventory.as_ref().unwrap().accounts.len(), 1);
+    }
+
+    #[test]
+    fn idle_accounts_show_remaining_and_resets_independently_of_usage() {
+        let now = 1_800_000_000_000;
+        let mut a = crew::Account {
+            harness: "claude".into(),
+            limits: vec![trogdor::usage::Limit {
+                label: "Weekly · All models".into(),
+                used_pct: 35.,
+                reset_at: Some(now + 3 * 86_400_000),
+                observed_at: now,
+                local_budget: false,
+                unconfirmed: false,
+            }],
+            ..Default::default()
+        };
+        // No transcript history, no recent use, and no active sessions are required.
+        for last_activity in [None, Some(now - 86_400_000), Some(now - 10 * 86_400_000)] {
+            a.metrics.last_activity = last_activity;
+            assert_eq!(quota_summary(&a, now), "65.0% remaining");
+            assert_eq!(quota_reset_summary(&a, now), "Resets in 3d");
+        }
+        a.limits[0].used_pct = 0.;
+        assert_eq!(quota_summary(&a, now), "100.0% remaining");
+        a.limits[0].used_pct = 100.;
+        assert_eq!(quota_summary(&a, now), "0.0% remaining");
+        assert_eq!(quota_reset_summary(&a, now), "Resets in 3d");
+
+        // Stale readings stay useful without being relabeled as confirmed capacity.
+        a.limits[0].observed_at = now - 4 * 86_400_000;
+        for status in ["standby_daily", "stale · credential access denied"] {
+            a.quota_status = status.into();
+            a.limits[0].unconfirmed = status.starts_with("stale");
+            assert_eq!(quota_summary(&a, now), "0.0% remaining · last known");
+            assert_eq!(quota_reset_summary(&a, now), "Resets in 3d");
+            let pool = super::super::capacity::project(&[Account::Local(true, &a)], now);
+            assert_eq!(pool.total.reported, 0);
+            assert_eq!(pool.total.remaining, 0.);
+        }
+        a.limits[0].used_pct = 35.;
+        assert_eq!(quota_summary(&a, now), "65.0% remaining · last known");
+        a.limits[0].reset_at = Some(now - 1);
+        assert_eq!(quota_reset_summary(&a, now), "Reset due · awaiting refresh");
+        assert_eq!(quota_summary(&a, now), "65.0% remaining · last known");
+    }
+
+    #[test]
+    fn exhausted_quota_uses_blocking_reset_instead_of_earliest_nonblocking_window() {
+        let now = 1_800_000_000_000;
+        let mut a = crew::Account {
+            limits: vec![
+                trogdor::usage::Limit {
+                    label: "5-hour · All models".into(),
+                    used_pct: 12.,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now,
+                    local_budget: false,
+                    unconfirmed: false,
+                },
+                trogdor::usage::Limit {
+                    label: "Weekly · All models".into(),
+                    used_pct: 100.,
+                    reset_at: Some(now + 4 * 86_400_000),
+                    observed_at: now,
+                    local_budget: false,
+                    unconfirmed: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(quota_reset_summary(&a, now), "Resets in 4d");
+        a.limits[0].used_pct = 100.;
+        assert_eq!(quota_reset_summary(&a, now), "Resets in 4d");
+        a.limits.reverse();
+        assert_eq!(quota_reset_summary(&a, now), "Resets in 4d");
+        // Unknown blocking resets cannot be replaced by a known but insufficient one.
+        a.limits[0].reset_at = None;
+        assert_eq!(quota_reset_summary(&a, now), "Reset not reported");
+        a.limits[0].reset_at = Some(0);
+        assert_eq!(quota_reset_summary(&a, now), "Reset not reported");
+        a.limits[0].reset_at = Some(now - 1);
+        a.limits[1].reset_at = Some(now - 2);
+        assert_eq!(quota_reset_summary(&a, now), "Reset due · awaiting refresh");
+    }
+
+    #[test]
+    fn missing_and_invalid_quota_never_infer_unused_capacity_from_idle_history() {
+        let now = 1_800_000_000_000;
+        let mut a = crew::Account::default();
+        assert_eq!(quota_summary(&a, now), "Provider quota unavailable");
+        for used_pct in [f64::NAN, f64::INFINITY, -1., 101.] {
+            a.limits = vec![trogdor::usage::Limit {
+                label: "Weekly".into(),
+                used_pct,
+                reset_at: None,
+                observed_at: now,
+                local_budget: false,
+                unconfirmed: false,
+            }];
+            assert_eq!(quota_summary(&a, now), "Provider quota unavailable");
+        }
+        a.limits[0].used_pct = 100.;
+        a.limits[0].local_budget = true;
+        a.limits[0].reset_at = Some(now + 86_400_000);
+        assert_eq!(quota_summary(&a, now), "Provider quota unavailable");
+        assert_eq!(
+            quota_reset_summary(&a, now),
+            "Open limits for quota details"
+        );
     }
 
     #[test]
