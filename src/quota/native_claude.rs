@@ -287,7 +287,11 @@ async fn probe_with_bin(
     kill_process_tree(&mut child).await;
 
     match outcome {
-        Ok(res) => res,
+        Ok(res) => res.map(|mut probe| {
+            // Read after shutdown so the client's final cache write is visible.
+            attach_observed_time(&mut probe, concrete, crate::now_ms());
+            probe
+        }),
         Err(_) => anyhow::bail!("Claude quota probe timed out."),
     }
 }
@@ -368,12 +372,40 @@ pub(super) fn cached(concrete: &Path, now: i64) -> Option<(Probe, i64)> {
     if observed <= 0 || observed > now {
         return None;
     }
+    let mut limits = snapshot["utilization"].clone();
+    if limits["model_scoped"].is_null() && limits["limits"].is_array() {
+        let scoped: Vec<_> = limits["limits"]
+            .as_array()?
+            .iter()
+            .filter(|row| row["kind"] == "weekly_scoped")
+            .map(|row| {
+                json!({"display_name":row["scope"]["model"]["display_name"],
+                "utilization":row["percent"], "resets_at":row["resets_at"]})
+            })
+            .collect();
+        limits["model_scoped"] = Value::Array(scoped);
+    }
     let mut probe = super::parse_claude(&json!({
-        "rate_limits_available":true, "rate_limits":snapshot["utilization"]
+        "rate_limits_available":true, "rate_limits":limits
     }))
     .ok()?;
     probe.unconfirmed = true;
+    probe.observed_at_ms = Some(observed);
     Some((probe, observed))
+}
+
+fn attach_observed_time(probe: &mut Probe, concrete: &Path, now: i64) {
+    if let Some((snapshot, observed)) = cached(concrete, now)
+        && probe.windows.iter().all(|window| {
+            snapshot.windows.iter().any(|saved| {
+                saved.label == window.label
+                    && saved.used_pct == window.used_pct
+                    && saved.resets_at_ms == window.resets_at_ms
+            })
+        })
+    {
+        probe.observed_at_ms = Some(observed);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -396,6 +428,22 @@ mod tests {
             std::fs::write(dir.path().join(".claude.json"), value.to_string()).unwrap();
             assert_eq!(cached(dir.path(), now).is_some(), valid);
         }
+    }
+
+    #[test]
+    fn native_response_uses_only_matching_account_cache_age_and_scoped_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::now_ms();
+        let observed = now - 60_000;
+        let value = json!({"oauthAccount":{"accountUuid":"fyc"},"cachedUsageUtilization":{"accountUuid":"fyc","fetchedAtMs":observed,"utilization":{"seven_day":{"utilization":82},"limits":[{"kind":"weekly_scoped","percent":37,"scope":{"model":{"display_name":"Fable"}}}]}}});
+        std::fs::write(dir.path().join(".claude.json"), value.to_string()).unwrap();
+        let mut probe = super::super::parse_claude(&json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":82},"model_scoped":[{"display_name":"Fable","utilization":37}]}})).unwrap();
+        attach_observed_time(&mut probe, dir.path(), now);
+        assert_eq!(probe.observed_at_ms, Some(observed));
+        probe.observed_at_ms = None;
+        probe.windows[0].used_pct = 12.;
+        attach_observed_time(&mut probe, dir.path(), now);
+        assert_eq!(probe.observed_at_ms, None);
     }
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -496,7 +544,7 @@ mod tests {
         match &result {
             Ok(probe) => println!(
                 "Native quota: {}",
-                json!({"windows":probe.windows,"plan":probe.plan,"unconfirmed":probe.unconfirmed})
+                json!({"windows":probe.windows,"plan":probe.plan,"unconfirmed":probe.unconfirmed,"observed_at_ms":probe.observed_at_ms})
             ),
             Err(error) => println!("Native quota: {error}"),
         }

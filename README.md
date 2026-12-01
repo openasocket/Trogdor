@@ -26,11 +26,11 @@ Screenshots below are `--demo` captures. They contain sample accounts only.
 
 ### macOS disk image
 
-A published `v0.1.0` GitHub Release includes `Trogdor-0.1.0-macos-arm64.dmg` and `Trogdor-0.1.0-macos-x86_64.dmg`. Open the disk image and move `Trogdor.app` to Applications. The updater reads the matching `trogdor-0.1.0-macos-<arch>.tar.gz` from that same release, not the DMG.
+No public release was available as of December 1, 2026; use the source build below. When a release is published, download the DMG for your architecture from [GitHub Releases](https://github.com/openasocket/Trogdor/releases), open it, and move `Trogdor.app` to Applications. Apple Silicon is the required macOS build; Intel artifacts are included only when that build succeeds. The updater reads the matching `trogdor-<version>-macos-<arch>.tar.gz` from the same release, not the DMG.
 
 ### Homebrew Cask
 
-[`packaging/homebrew/trogdor.rb`](packaging/homebrew/trogdor.rb) is the Cask template for the Apple Silicon DMG and `Trogdor.app/Contents/MacOS/trogdor`. It is not a live tap. After the draft release exists, copy the `SHA256SUMS` digest of `Trogdor-0.1.0-macos-arm64.dmg` over the placeholder, copy the file into a tap, then:
+[`packaging/homebrew/trogdor.rb`](packaging/homebrew/trogdor.rb) is the Cask template for the Apple Silicon DMG and `Trogdor.app/Contents/MacOS/trogdor`. It is not a live tap. After the release is published, copy the matching DMG's `SHA256SUMS` digest over the placeholder, update the version if needed, copy the file into a tap, then:
 
 ```sh
 brew tap <user>/trogdor
@@ -44,7 +44,7 @@ cargo build --locked --release --features desktop --bins
 python3 scripts/bundle-macos.py --binary target/release/trogdor-desktop --cli target/release/trogdor --output .local/Trogdor.app --sign - --install
 ```
 
-`--cli` copies `trogdor` into the bundle. `--install` places `Trogdor.app` in `~/Applications` and links `~/.local/bin/trogdor` at the bundled CLI. `--sign -` is the local ad-hoc signature. A public Developer ID (any `--sign` value other than `-`) adds Hardened Runtime, a secure timestamp, and `scripts/entitlements-macos.plist`.
+`--cli` copies `trogdor` into the bundle. `--install` places `Trogdor.app` in `~/Applications` and links `~/.local/bin/trogdor` at the bundled CLI. `--sign -` is a local ad-hoc signature. Any other signing identity enables Hardened Runtime, a secure timestamp, and `scripts/entitlements-macos.plist`. An Apple Development signature is suitable for local testing; public macOS distribution requires a Developer ID Application identity and notarization.
 
 Release outputs are `--archive` (`trogdor-<version>-macos-<arm64|x86_64>.tar.gz` containing only `Trogdor.app`), `--dmg` (`Trogdor-<version>-macos-<arch>.dmg`), and `--checksums SHA256SUMS` (64 hex digits, two spaces, then the asset filename the in-app updater checks). `--notarize` runs `notarytool submit --wait` and `stapler staple`. It reads `APPLE_NOTARY_KEY`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER`, or `APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_PASSWORD`, and `APPLE_NOTARY_TEAM_ID`. The app-specific password is passed as `@env:APPLE_NOTARY_PASSWORD` and is not placed on the command line.
 
@@ -60,7 +60,7 @@ python3 scripts/bundle-windows.py --binary target/release/trogdor-desktop.exe --
 
 `scripts/bundle-linux.py` installs into `--prefix` (default `~/.local`): `bin/trogdor-desktop`, optional `bin/trogdor`, `share/applications/dev.trogdor.Trogdor.desktop`, and hicolor icons. Pass `--exec-path trogdor-desktop` when the desktop entry should stay relocatable. `scripts/bundle-windows.py` fills `--output` with `trogdor-desktop.exe`, optional `trogdor.exe`, and `Trogdor.ico`.
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) is the source of published and beta binaries. It runs on `v*` tags (the tag must match `Cargo.toml`, so `v0.1.0` for version `0.1.0`) and on `workflow_dispatch`. A tag opens a draft GitHub Release after `cargo fmt`, `cargo clippy`, and `cargo test` on macOS, Linux, and Windows. The published files are Apple Silicon and Intel macOS (`.tar.gz` and `.dmg`), Linux `x86_64` `.tar.gz`, and Windows `x86_64` `.zip` plus the updater `.tar.gz`, with one `SHA256SUMS`. Running the workflow manually with `dry_run` builds those same archives with an ad-hoc macOS signature and does not open a release. Those dry-run archives are the beta binaries. A real tag signs with `APPLE_DEVELOPER_ID` and notarizes with `APPLE_NOTARY_*` (and `APPLE_CERTIFICATE_P12` on GitHub-hosted runners).
+[`.github/workflows/release.yml`](.github/workflows/release.yml) runs on `v*` tags (the tag must match `Cargo.toml`) and on `workflow_dispatch`. A tag creates a **draft** GitHub Release after the macOS, Linux, and Windows checks. Required artifacts are Apple Silicon macOS (`.tar.gz` and `.dmg`), Linux `x86_64` `.tar.gz`, Windows `x86_64` `.zip` and updater `.tar.gz`, and `SHA256SUMS`. Intel macOS packaging is best effort. A manual `dry_run` produces CI artifacts with an ad-hoc macOS signature and creates no release. A real tag signs with `APPLE_DEVELOPER_ID` and notarizes with `APPLE_NOTARY_*` (and `APPLE_CERTIFICATE_P12` on GitHub-hosted runners). Review and publish the draft to make it available to users and the updater; neither drafts nor CI artifacts appear in the update feed.
 
 The in-app updater looks up `trogdor-<version>-<os>-<arch>.tar.gz` on every platform, including Windows (`platform_asset_name` in `src/updater.rs`). `bundle-windows.py --archive` accepts that tar.gz name as well as the `.zip`. The updater does not select the `.zip`. Linux and Windows checksum lines use the same `SHA256SUMS` format as macOS.
 
@@ -113,7 +113,7 @@ trogdor shims maestro disable
 
 ## Quota and usage intelligence
 
-Quota reads use in-process HTTPS first, with at most four probes at once. Desktop Claude checks recover from locked credentials or HTTP 401/403 through a quiet native Claude control session in the exact account profile. At most two native checks run concurrently, with a ten-second deadline and process cleanup. Claude can refresh its own credentials; Trogdor sends no conversation prompt or inference request. Native readings without an observation timestamp are shown as last known and cannot authorize routing. HTTP 429 retains its cooldown; any validated native snapshot already on disk remains visible as last known without another request. See [Security](SECURITY.md).
+Quota reads use in-process HTTPS first, with at most four probes at once. Desktop Claude checks recover from locked credentials or HTTP 401/403 through a quiet native Claude control session in the exact account profile. At most two native checks run concurrently, with a ten-second deadline and process cleanup. Claude can refresh its own credentials; Trogdor sends no conversation prompt or inference request. Native readings are shown as last known and cannot authorize routing. Their original observation time is retained when the account's validated local cache matches the returned windows; otherwise age stays unknown. A newer validated local snapshot can replace older last-known values without a request. HTTP 429 retains its cooldown. See [Security](SECURITY.md).
 
 | Provider | Read |
 | --- | --- |
@@ -126,9 +126,9 @@ Quota reads use in-process HTTPS first, with at most four probes at once. Deskto
 
 Background session discovery only reads session metadata; workspace Git inspection waits until you open **Continue**.
 
-Opening **Accounts** or **Providers** checks every supported account, including inactive profiles in both Crew and private Trogdor inventories. **Refresh quotas** repeats the full check regardless of standby age or account filters. If a check is already running, requests combine into one follow-up refresh. Cached readings remain visible while checks run; failed reads retain their original age.
+Opening **Accounts** or **Providers** checks every supported account, including inactive profiles in both Crew and private Trogdor inventories. **Refresh quotas** repeats the full check regardless of standby age or account filters, while respecting provider rate-limit cooldowns. If a check is already running, requests combine into one follow-up refresh. Cached readings remain visible while checks run; failed reads retain their original age.
 
-Claude checks run silently in an isolated profile first. If native recovery cannot provide quota, **Open Claude** in **Limits & balance** opens that account's client; complete sign-in only if prompted, then check quota again. On macOS, **Allow Keychain access** remains an explicit recovery action for direct credential reads. Failed reads preserve prior values and their age.
+Claude checks run silently in an isolated profile first. For failed native recovery or a last-known native reading, **Open Claude** in **Limits & balance** opens that account's client; complete sign-in only if prompted, then check quota again. On macOS, **Allow Keychain access** remains an explicit recovery action for direct credential reads. Failed reads preserve prior values and their age. A native response with unknown observation age uses the provider retry cadence rather than waiting a full standby day.
 
 Active accounts poll on the provider cadence: 45 seconds by default, 60 seconds for OpenRouter. **Standby quota cadence** covers accounts that are idle: default 24 hours, configurable from 15 minutes to 24 hours. **Active-system-default polling** keeps the account named in `active-defaults.json` on the active cadence even when that account is otherwise idle, so the default you will launch next does not sit on the standby clock.
 
@@ -166,9 +166,11 @@ trogdor update install
 trogdor update install --yes
 ```
 
-`update check` reads the latest GitHub release for this version and platform. It does not download the app. `update install` downloads and verifies `SHA256SUMS`, then replaces a writable signed macOS `.app` only after `--yes` or a confirmation typed at a terminal. Neither command runs in a demonstration store.
+`update check` compares the latest published stable GitHub release with the running version and selects this platform's archive. It does not download the app. An empty public release feed reports **No published release** (`status: "no_published_release"` in JSON, exit 0). Connection failures, API rate limits, and malformed releases remain errors. `update install` downloads and verifies `SHA256SUMS`, then replaces a writable signed macOS `.app` only after `--yes` or a confirmation typed at a terminal. Neither command runs in a demonstration store.
 
 **Settings → About** shows the running version. A live launch with automatic checks on (the default) runs one background check and never installs by itself. **Check for updates** repeats that check. **Check automatically on launch** saves the preference. When a newer release exists, **Install & relaunch** replaces a writable macOS `.app` after the checksum and code-signature check. Otherwise **Download release** keeps the verified archive in the data directory and **Release notes** opens that release's GitHub page. `--demo` and `--capture` leave the saved preference alone and keep background checks off.
+
+The replacement waits up to 30 seconds for the previous desktop process to release its store lock before opening its window. Ordinary duplicate launches still fail immediately. Source commits do not themselves become updates: increment `Cargo.toml`/`Cargo.lock`, tag the matching version, and publish the workflow's draft with its assets and checksums.
 
 ## Crew compatibility and live usage
 
@@ -257,7 +259,7 @@ trogdor budget personal 600000
 
 Discovery checks Crew's CLI registry (`CREW_CONFIG_DIR`, otherwise the config root's `crew/ledger.db`), its desktop registry, and native/managed Codex, Claude, and Antigravity directories. `--crew-dir PATH` selects an additional explicit CLI registry path. Other detected harnesses are labeled unsupported. Imports are idempotent by canonical source profile, preserve disabled state and cached quota, and retain Crew's active preference and initial routing strategy. Cached quota cannot authorize automatic routing. Existing Trogdor policy is not overwritten by later imports.
 
-Imported Claude accounts require native sign-in confirmation and a local daily budget. Keychain-only authentication is not copied. Import retains a conservative 24-hour usage baseline. If the old history cannot be read completely, local-budget routing remains unavailable until that baseline expires. Crew and the original profiles are unchanged. Native session archives, executable settings, and exact in-memory round-robin positions are not imported.
+Imported Claude accounts need valid credentials in their private profile and a successful quota check. Keychain-only authentication is not copied; sign in to the new profile in that case. A local daily budget is optional. Import retains a conservative 24-hour usage baseline. If the old history cannot be read completely, local-budget routing remains unavailable until that baseline expires. Crew and the original profiles are unchanged. Native session archives, executable settings, and exact in-memory round-robin positions are not imported.
 
 ## Keep context across account and provider changes
 
@@ -311,7 +313,7 @@ Monitoring checks native quota about every 45 seconds by default for active acco
 
 ## Desktop workflow and themes
 
-The desktop opens at **1100 × 720** and supports **980 × 640**. Accounts, Usage, Continue, Conversation, Routing, Handoffs, and Settings are separate views in standalone mode, with fixed navigation and status controls. The Accounts grid adjusts rows and columns to its actual available space and hides pagination when all tiles fit. Discovery results and activity are paginated. There is no whole-window scroll. Only long conversation text scrolls inside its reading pane. Select an account row to inspect allowances, copy sign-in, set its budget, pause it, or choose it for the next turn. Account search covers names, providers, and statuses.
+The desktop opens at **1100 × 720** and supports **980 × 640**. Usage, Accounts, Providers, Continue, Conversation, Routing, Handoffs, and Settings have separate views, with fixed navigation and status controls. **Providers** summarizes pool capacity across providers/accounts; **Accounts** includes capacity by provider. Unknown and stale coverage stays distinct from usable capacity. The Accounts grid adjusts rows and columns to its available space and hides pagination when all tiles fit. Discovery results and activity are paginated; longer detail content scrolls inside bounded panes. Select an account row to inspect allowances, copy sign-in, set its budget, pause it, or choose it for the next turn. Account search covers names, providers, and statuses.
 
 **Setup / import** opens a three-step workspace: discover and select existing accounts, create/sign in to isolated profiles, then choose routing and context sharing. Back, Continue, and Close setup stay visible. Import and continue is one action. Setup cannot be dismissed while an import/create operation is running. Switching views preserves the conversation draft. Routing edits must be saved before changing the allowance being edited.
 

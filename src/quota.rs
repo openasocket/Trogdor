@@ -238,6 +238,8 @@ pub struct Probe {
     pub extra_usage: Option<ExtraUsage>,
     /// Native get_usage can return cached values without an observation timestamp.
     pub unconfirmed: bool,
+    /// Original timestamp from the same account's native snapshot, never the probe finish time.
+    pub observed_at_ms: Option<i64>,
 }
 fn label(s: &str) -> Result<String> {
     ensure!(
@@ -444,6 +446,7 @@ pub fn parse_antigravity(raw: &str) -> Result<Probe> {
         reset_credits: None,
         extra_usage: None,
         unconfirmed: false,
+        observed_at_ms: None,
     })
 }
 fn sanitize_error(err: &anyhow::Error) -> String {
@@ -614,7 +617,14 @@ impl Cached {
                         label: w.label,
                         used_pct: w.used_pct,
                         reset_at: w.resets_at_ms,
-                        observed_at: if probe.unconfirmed { 0 } else { now },
+                        observed_at: if probe.unconfirmed {
+                            probe
+                                .observed_at_ms
+                                .filter(|at| *at > 0 && *at <= now)
+                                .unwrap_or(0)
+                        } else {
+                            now
+                        },
                         local_budget: false,
                         unconfirmed: probe.unconfirmed,
                     })
@@ -834,6 +844,7 @@ pub fn native_claude_target(
 
 pub fn needs_native_claude(status: &str) -> bool {
     status.contains("Native Claude quota check failed:")
+        || status.starts_with("stale · Native Claude quota;")
 }
 
 fn cache_key(is_private: bool, account_key: &str) -> String {
@@ -1075,7 +1086,8 @@ impl Collector {
                     return false;
                 }
                 // Failed probes or lagging elapsed resets use base_interval instead of 24h.
-                let effective = if (cached.confirmed || native_reading)
+                let effective = if (cached.confirmed
+                    || (native_reading && cached.limits.iter().all(|l| l.observed_at > 0)))
                     && !has_elapsed_reset(&cached.limits, now)
                 {
                     interval
@@ -1149,8 +1161,7 @@ impl Collector {
             if opts.allow_native_fallback
                 && a.harness == "claude"
                 && let Some(cached) = self.cache.get_mut(&ckey)
-                && cached.limits.is_empty()
-                && cached.error.is_some()
+                && !cached.confirmed
                 && a.root.canonicalize().is_ok_and(|root| {
                     root == cached.root
                         && allowed_root(
@@ -1161,6 +1172,17 @@ impl Collector {
                         )
                 })
                 && let Some((probe, observed)) = native_claude::cached(&cached.root, proj_now)
+                && observed
+                    > cached
+                        .limits
+                        .iter()
+                        .map(|l| l.observed_at)
+                        .max()
+                        .unwrap_or(0)
+                && (cached.error.is_some()
+                    || cached.limits.is_empty()
+                    || cached.limits.iter().all(|l| l.observed_at > 0)
+                    || observed > cached.checked_at_ms)
             {
                 let snapshot = Cached::update(
                     cached.root.clone(),
@@ -1228,7 +1250,11 @@ impl Collector {
                     && cached.error.is_none()
                     && !cached.limits.is_empty()
                 {
-                    "stale · Native Claude quota; observation time not supplied. Shown as last known.".into()
+                    if cached.limits.iter().all(|l| l.observed_at > 0) {
+                        "stale · Native Claude quota; original observation time retained. Shown as last known.".into()
+                    } else {
+                        "stale · Native Claude quota; observation time not supplied. Shown as last known.".into()
+                    }
                 } else {
                     format!(
                         "{} · {}",
@@ -1363,6 +1389,70 @@ mod tests {
                 .await
         );
         assert!(snapshot.accounts[0].quota_checked_at >= now);
+    }
+
+    #[tokio::test]
+    async fn newer_native_snapshot_replaces_existing_last_known_without_renewing_age_or_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join(".claude-fyc");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".credentials.json"), "invalid").unwrap();
+        let now = crate::now_ms();
+        let mut probe = parse_claude(
+            &json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":0}}}),
+        )
+        .unwrap();
+        probe.unconfirmed = true;
+        probe.observed_at_ms = Some(now - 10_000);
+        let mut cached = Cached::update(root.clone(), None, Ok((probe, SOURCE_NATIVE_CLAUDE)), now);
+        cached.retry_at_ms = now + 60_000;
+        cached.rate_limit_attempts = 2;
+        let mut collector = Collector::default();
+        collector.cache.insert("claude:fyc".into(), cached);
+        let mut snapshot = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "claude:fyc".into(),
+                harness: "claude".into(),
+                root: root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default();
+        let options = RefreshOptions {
+            allow_native_fallback: true,
+            ..Default::default()
+        };
+        for (observed, used, expected, changed) in [
+            (now - 5_000, 82., 82., true),
+            (now - 8_000, 10., 82., false),
+        ] {
+            let local = json!({"oauthAccount":{"accountUuid":"fyc"},"cachedUsageUtilization":{"accountUuid":"fyc","fetchedAtMs":observed,"utilization":{"seven_day":{"utilization":used}}}});
+            std::fs::write(root.join(".claude.json"), local.to_string()).unwrap();
+            assert_eq!(
+                collector
+                    .refresh_with_options(&mut snapshot, &home, &settings, options)
+                    .await,
+                changed
+            );
+            let cached = &collector.cache["claude:fyc"];
+            assert_eq!(cached.limits[0].used_pct, expected);
+            assert_eq!(cached.limits[0].observed_at, now - 5_000);
+            assert_eq!(cached.retry_at_ms, now + 60_000);
+            assert_eq!(cached.rate_limit_attempts, 2);
+            assert!(!cached.confirmed && !cached.limits[0].fresh(now));
+        }
+        // An older disk snapshot cannot overwrite a newer response whose age was omitted.
+        let cached = collector.cache.get_mut("claude:fyc").unwrap();
+        cached.limits[0].observed_at = 0;
+        cached.limits[0].used_pct = 100.;
+        assert!(
+            !collector
+                .refresh_with_options(&mut snapshot, &home, &settings, options)
+                .await
+        );
+        assert_eq!(collector.cache["claude:fyc"].limits[0].used_pct, 100.);
     }
 
     #[tokio::test]

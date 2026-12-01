@@ -58,18 +58,22 @@ At most two native clients share the four-probe limit, with a ten-second deadlin
 and a bounded shutdown grace period. Unix process groups are terminated on
 completion, timeout, or cancellation. Windows uses no-window child execution.
 
-HTTP 429 never triggers a native process or bypasses its cooldown. When quota is
-missing, the desktop can read Claude's local `cachedUsageUtilization` snapshot
+HTTP 429 never triggers a native process or bypasses its cooldown. For missing or
+unconfirmed quota, the desktop can read Claude's local `cachedUsageUtilization` snapshot
 without a request. Its account UUID must match the profile, percentages must be
 valid, and its timestamp cannot be in the future. These values retain their
-original age and remain unconfirmed; the retry deadline is preserved. Failed native checks
-back off for 15 minutes unless explicitly refreshed. Native quota can come from
-the client cache without an observation timestamp; these values remain last
-known and cannot authorize routing. Empty responses never imply available quota.
+original age and remain unconfirmed; the retry deadline is preserved. A newer
+snapshot can update existing last-known values; an older snapshot cannot replace
+a newer response with unknown age. The control response itself omits age, so its
+timestamp is attached only when its window labels, percentages and reset times
+match the validated account cache. Failed native checks back off for 15 minutes
+unless explicitly refreshed. Successful native results with unknown age use the
+base cadence, not the standby day. All native readings remain last known and
+cannot authorize routing. Empty responses never imply available quota.
 Generic CLI/library probes and offline captures do not enable this fallback.
 
-**Open Claude** is an explicit selected-account recovery action when native reads
-fail; sign-in happens only if needed in the client. On macOS, **Allow Keychain
+**Open Claude** is an explicit selected-account recovery action for failed or
+last-known native reads; sign-in happens only if needed in the client. On macOS, **Allow Keychain
 access** remains an explicit direct-read authorization action. A process-wide
 lock isolates its OS dialog from silent Trogdor readers and restores the prior
 Keychain interaction setting afterwards. Trogdor never changes Keychain ACLs.
@@ -152,7 +156,11 @@ pending for review and is not replayed.
 
 ## Verified updates
 
-`trogdor update check` only reads the GitHub Releases API over HTTPS. Asset
+`trogdor update check` only reads the latest public stable GitHub Release over
+HTTPS. A 404 from this fixed feed means no public stable release is available;
+draft releases and CI artifacts cannot be installed through it. Connection,
+rate-limit, and other HTTP failures remain errors. Checks on launch never install.
+Asset
 URLs must be `https` on `github.com`, `objects.githubusercontent.com`, or
 `release-assets.githubusercontent.com`, with no userinfo and no unexpected
 path.
@@ -171,6 +179,10 @@ the path is not a symlink. Before the swap, `/usr/bin/codesign --verify --deep
 `dev.trogdor.desktop`. Any other identifier, a missing identifier, or a failed
 `codesign` aborts the install. Linux and Windows verify the archive and leave
 it in the data directory. They do not replace the running binary in place.
+
+Desktop relaunch starts a replacement that waits up to 30 seconds for the old
+desktop lock before creating a window or monitor. Ordinary duplicate launches
+still fail immediately; the lock is never stolen.
 
 Demonstration and capture stores cannot check or install. The updater does not
 open `state.sqlite3`, `active-defaults.json`, or account credentials.

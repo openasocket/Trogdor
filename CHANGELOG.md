@@ -7,11 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The release workflow attaches this whole file as the draft GitHub Release
 body (`body_path: CHANGELOG.md` in `.github/workflows/release.yml`). The
-`[0.1.0]` section below is the notes for tag `v0.1.0`.
+`[0.1.0]` section below contains the planned notes for tag `v0.1.0`.
+No public release had been published as of December 1, 2026.
 
-## [0.1.0] - 2026-11-30
+## Unreleased
 
-First public release of Trogdor, a local desktop monitor and router for AI
+### Fixed
+
+- Preserve original observation times for matching native Claude quota snapshots,
+  including scoped weekly windows. Newer local snapshots refresh existing
+  last-known readings; unknown-age responses no longer wait a full standby day.
+- Offer selected-account native recovery for last-known Claude readings while
+  preserving provider cooldowns and excluding unconfirmed quota from routing.
+- Treat an empty public release feed as **No published release**, with actionable
+  connection and rate-limit errors. Wait for the old desktop lock during update
+  relaunch so the replacement does not fail as a duplicate instance.
+- Align installation, signing, optional Intel packaging, provider capacity,
+  Claude import budgets and update documentation with the implementation.
+
+## [0.1.0] - planned
+
+Planned first public release of Trogdor, a local desktop monitor and router for AI
 command-line accounts. One Rust process draws the window, watches usage, and
 plays the bundled soundtrack. Native CLI sessions stay separate processes.
 
@@ -45,7 +61,8 @@ Release files, for each version, OS, and architecture the workflow builds:
 - In-process quota reads for Codex (including banked reset credits, displayed
   and never redeemed), Claude (including extra usage), Antigravity
   (`POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`),
-  Grok, OpenRouter, Gemini, and Copilot. At most four HTTPS probes run at once.
+  Grok and OpenRouter, plus observation-only Gemini and Copilot adapters.
+  At most four HTTPS probes run at once.
   Standby accounts use a slower cadence. The account named in
   `active-defaults.json` stays on the active cadence. A depleted-account alert
   is suppressed when that provider's system default is already a different
@@ -63,8 +80,9 @@ Release files, for each version, OS, and architecture the workflow builds:
 
 ### Security
 
-- Quota monitoring does not send inference, refresh credentials, or copy
-  secrets into logs or snapshots. See [SECURITY.md](SECURITY.md).
+- Quota monitoring does not send inference or copy secrets into logs or snapshots.
+  Direct reads do not refresh credentials; the isolated Claude fallback may let
+  Claude refresh its own credentials. See [SECURITY.md](SECURITY.md).
 - Unknown or stale quota cannot authorize automatic routing. A disabled
   Antigravity `gemini-5h` bucket counts only when the weekly Gemini window has
   at most 1% remaining.

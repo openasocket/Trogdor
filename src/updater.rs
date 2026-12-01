@@ -27,6 +27,7 @@ pub const EXPECTED_BUNDLE_ID: &str = "dev.trogdor.desktop";
 pub const DEFAULT_GITHUB_OWNER: &str = "openasocket";
 pub const DEFAULT_GITHUB_REPO: &str = "Trogdor";
 pub const SUMS_NAME: &str = "SHA256SUMS";
+pub const NO_PUBLISHED_RELEASE: &str = "No public stable release is available. Draft releases and CI builds are not offered by the updater.";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Fits the 128 MiB archive cap at about 1 Mbit/s. A stalled read still dies
@@ -388,6 +389,7 @@ pub enum UpdateCheckState {
     Idle,
     Checking,
     UpToDate,
+    NoPublishedRelease,
     Available(Box<UpdateInfo>),
     Installing,
     ReadyToRelaunch,
@@ -880,10 +882,12 @@ async fn fetch_release(config: &UpdateConfig) -> Result<UpdateCheckState> {
         .header("x-github-api-version", "2022-11-28")
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("Update check failed."))?;
+        .map_err(|_| {
+            anyhow::anyhow!("Could not reach GitHub. Check your connection and try again.")
+        })?;
     let status = response.status();
-    if !status.is_success() || status.is_redirection() {
-        bail!("Update check failed (HTTP {}).", status.as_u16());
+    if let Some(state) = release_http_state(status.as_u16(), response.headers())? {
+        return Ok(state);
     }
     let final_url = response.url().clone();
     ensure!(
@@ -892,6 +896,24 @@ async fn fetch_release(config: &UpdateConfig) -> Result<UpdateCheckState> {
     );
     let bytes = read_response(response, MAX_RELEASE_JSON_BYTES).await?;
     parse_latest_release(&bytes, config)
+}
+
+fn release_http_state(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<Option<UpdateCheckState>> {
+    match status {
+        200 => Ok(None),
+        404 => Ok(Some(UpdateCheckState::NoPublishedRelease)),
+        429 => bail!("GitHub temporarily limited update checks. Try again later."),
+        403 if headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|v| v == "0") =>
+        {
+            bail!("GitHub temporarily limited update checks. Try again later.")
+        }
+        _ => bail!("Update check failed (HTTP {status}). Try again later."),
+    }
 }
 
 pub async fn download_and_stage_update(
@@ -1988,6 +2010,32 @@ mod tests {
         assert_eq!(
             url.as_str(),
             "https://api.github.com/repos/openasocket/Trogdor/releases/latest"
+        );
+    }
+
+    #[test]
+    fn release_http_states_distinguish_no_release_rate_limits_and_failures() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(
+            release_http_state(404, &headers).unwrap(),
+            Some(UpdateCheckState::NoPublishedRelease)
+        );
+        assert!(release_http_state(200, &headers).unwrap().is_none());
+        for status in [301, 401, 403, 500, 503] {
+            assert!(release_http_state(status, &headers).is_err());
+        }
+        assert!(
+            release_http_state(429, &headers)
+                .unwrap_err()
+                .to_string()
+                .contains("temporarily limited")
+        );
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert!(
+            release_http_state(403, &headers)
+                .unwrap_err()
+                .to_string()
+                .contains("temporarily limited")
         );
     }
 

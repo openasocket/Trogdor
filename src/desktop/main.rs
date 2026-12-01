@@ -34,6 +34,9 @@ struct Args {
     command: Option<trogdor::cli::Commands>,
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    /// Update handover: wait for the previous window and monitor to shut down.
+    #[arg(long, hide = true, conflicts_with_all = ["capture", "demo"])]
+    wait_for_desktop_lock: bool,
     /// Explicitly manage private Trogdor accounts even if Crew is installed.
     #[arg(long, conflicts_with = "crew_dir")]
     standalone: bool,
@@ -108,6 +111,14 @@ struct Args {
     /// Draw Settings → About as if a newer release is available. No network.
     #[arg(long, hide = true, requires = "capture")]
     capture_update_available: bool,
+    /// Draw the empty public release feed without a network request.
+    #[arg(
+        long,
+        hide = true,
+        requires = "capture",
+        conflicts_with = "capture_update_available"
+    )]
+    capture_update_no_release: bool,
     #[arg(long, value_enum, requires = "capture", hide = true)]
     capture_limit_banner: Option<CaptureLimitBanner>,
     #[arg(long, value_enum)]
@@ -772,7 +783,7 @@ fn theme_cli_value(theme: DesktopTheme) -> &'static str {
 }
 
 fn relaunch_arg_list(args: &Args) -> Vec<std::ffi::OsString> {
-    let mut out = Vec::new();
+    let mut out = vec![std::ffi::OsString::from("--wait-for-desktop-lock")];
     if let Some(dir) = &args.data_dir {
         out.push(std::ffi::OsString::from("--data-dir"));
         out.push(dir.as_os_str().to_os_string());
@@ -816,7 +827,14 @@ fn main() -> anyhow::Result<()> {
     let _instance = if hidden {
         None
     } else {
-        Some(service::desktop_lock(&store)?)
+        Some(service::desktop_lock_with_wait(
+            &store,
+            if args.wait_for_desktop_lock {
+                Duration::from_secs(30)
+            } else {
+                Duration::ZERO
+            },
+        )?)
     };
     #[cfg(target_os = "macos")]
     if hidden {
@@ -869,7 +887,9 @@ impl App {
         }
     }
     fn new(store: Store, mut args: Args) -> (Self, Task<Message>) {
-        if args.capture_update_available && args.capture_view.is_none() {
+        if (args.capture_update_available || args.capture_update_no_release)
+            && args.capture_view.is_none()
+        {
             args.capture_view = Some(CaptureView::SettingsAbout);
         }
         let capture = args.capture.is_some();
@@ -1182,6 +1202,8 @@ impl App {
             let info = trogdor::updater::capture_available_fixture();
             app.update_offer = Some(info.clone());
             app.update_state = trogdor::updater::UpdateCheckState::Available(Box::new(info));
+        } else if app.args.capture_update_no_release {
+            app.update_state = trogdor::updater::UpdateCheckState::NoPublishedRelease;
         } else if app.args.capture.is_some() {
             app.update_state = trogdor::updater::UpdateCheckState::UpToDate;
         }
@@ -4821,6 +4843,11 @@ impl App {
             return;
         }
         match state {
+            trogdor::updater::UpdateCheckState::NoPublishedRelease => {
+                self.update_offer = None;
+                self.update_verified_path = None;
+                self.update_state = trogdor::updater::UpdateCheckState::NoPublishedRelease;
+            }
             trogdor::updater::UpdateCheckState::UpToDate => {
                 self.update_offer = None;
                 self.update_verified_path = None;
@@ -6214,6 +6241,21 @@ mod ux_tests {
         app.args.capture = None;
         app.args.demo = false;
         app.update_generation = 3;
+        app.apply_update_check(3, trogdor::updater::UpdateCheckState::NoPublishedRelease);
+        assert!(matches!(
+            app.update_state,
+            trogdor::updater::UpdateCheckState::NoPublishedRelease
+        ));
+        assert!(!app.update_badge_visible() && app.update_offer.is_none());
+        assert!(
+            relaunch_arg_list(&app.args)
+                .contains(&std::ffi::OsString::from("--wait-for-desktop-lock"))
+        );
+        assert!(
+            Args::try_parse_from(["app", "--wait-for-desktop-lock"])
+                .unwrap()
+                .wait_for_desktop_lock
+        );
         app.update_state = trogdor::updater::UpdateCheckState::Checking;
         let _ = app.update(Message::UpdateChecked(
             2,

@@ -304,12 +304,53 @@ impl Drop for Embedded {
 }
 /// Lock before creating a GUI window, so a second launch cannot create another Dock icon.
 pub fn desktop_lock(store: &Store) -> Result<File> {
-    lock_file(store, "desktop.lock").context("Trogdor is already open for this account store.")
+    desktop_lock_with_wait(store, Duration::ZERO)
+}
+
+/// Only update relaunches wait. Ordinary launches still reject a duplicate immediately.
+pub fn desktop_lock_with_wait(store: &Store, wait: Duration) -> Result<File> {
+    let deadline = std::time::Instant::now() + wait.min(Duration::from_secs(30));
+    loop {
+        match lock_file(store, "desktop.lock") {
+            Ok(file) => return Ok(file),
+            Err(error)
+                if std::time::Instant::now() < deadline
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+            {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Err(error) => {
+                return Err(error).context("Trogdor is already open for this account store.");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod refresh_tests {
     use super::*;
+    #[test]
+    fn desktop_relaunch_waits_for_old_owner_and_times_out_without_stealing_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let old = desktop_lock(&store).unwrap();
+        assert!(desktop_lock_with_wait(&store, Duration::from_millis(20)).is_err());
+        let copy = store.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let child = std::thread::spawn(move || {
+            let owner = desktop_lock_with_wait(&copy, Duration::from_secs(2)).unwrap();
+            sender.send(owner).unwrap();
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(old);
+        let new = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        child.join().unwrap();
+        assert!(desktop_lock(&store).is_err());
+        drop(new);
+        assert!(desktop_lock(&store).is_ok());
+    }
     #[tokio::test]
     async fn manual_and_background_quota_jobs_share_a_per_provider_lock() {
         let dir = tempfile::tempdir().unwrap();

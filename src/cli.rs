@@ -1033,6 +1033,19 @@ fn present_update_check(
 ) -> PresentedUpdate {
     let current = config.current().to_string();
     match state {
+        crate::updater::UpdateCheckState::NoPublishedRelease => PresentedUpdate {
+            report: UpdateCheckReport {
+                current,
+                status: "no_published_release",
+                version: None,
+                tag: None,
+                html_url: None,
+                notes: None,
+                asset: None,
+                message: Some(crate::updater::NO_PUBLISHED_RELEASE.into()),
+            },
+            info: None,
+        },
         crate::updater::UpdateCheckState::UpToDate => PresentedUpdate {
             report: UpdateCheckReport {
                 current,
@@ -1331,6 +1344,19 @@ mod update_cli_tests {
         assert_eq!(up.report.status, "up_to_date");
         assert_eq!(up.report.current, current);
         assert!(up.info.is_none());
+        let absent = present_update_check(
+            &config,
+            crate::updater::UpdateCheckState::NoPublishedRelease,
+        );
+        assert_eq!(absent.report.status, "no_published_release");
+        assert!(absent.info.is_none() && absent.report.version.is_none());
+        assert!(
+            absent
+                .report
+                .message
+                .unwrap()
+                .contains("No public stable release")
+        );
 
         let page = format!(
             "https://github.com/{}/{}/releases/tag/v9.9.9",

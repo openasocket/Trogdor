@@ -955,6 +955,9 @@ impl App {
             trogdor::updater::UpdateCheckState::Idle => ("Not checked".to_string(), c.muted),
             trogdor::updater::UpdateCheckState::Checking => ("Checking…".to_string(), c.accent),
             trogdor::updater::UpdateCheckState::UpToDate => ("Up to date".to_string(), c.positive),
+            trogdor::updater::UpdateCheckState::NoPublishedRelease => {
+                ("No published release".to_string(), c.muted)
+            }
             trogdor::updater::UpdateCheckState::Available(info) => {
                 (format!("Update v{} available", info.version), c.warning)
             }
@@ -1014,6 +1017,15 @@ impl App {
                 text(appearance::compact(message, 110))
                     .size(11)
                     .color(c.negative),
+            );
+        } else if matches!(
+            self.update_state,
+            trogdor::updater::UpdateCheckState::NoPublishedRelease
+        ) {
+            body = body.push(
+                text(trogdor::updater::NO_PUBLISHED_RELEASE)
+                    .size(11)
+                    .color(c.muted),
             );
         } else if self.update_verified_path.is_some() {
             body = body.push(

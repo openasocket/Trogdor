@@ -1,10 +1,10 @@
 # Crew compatibility and telemetry parity
 
-Trogdor now consumes the same zero-secret account telemetry returned by Crew’s UI.
-The integration is implemented and built in the registered Crew worktree
-`fix/trogdor-telemetry-export`, implemented in Crew `69498ce`, based on `0493177` (0.3.4). Activating its
-updated desktop process is required for continuous publication; an older running
-Crew process continues to provide the existing metadata/log fallback.
+Trogdor collects quota and local usage itself and can also consume Crew's
+zero-secret account telemetry. Crew publication is optional. The original export
+integration was implemented in Crew `69498ce`, based on `0493177` (0.3.4); a Crew
+process with that implementation is needed only for continuous Crew publication.
+Without it, Trogdor retains its direct quota and metadata/log paths.
 
 | Capability | Trogdor behavior | Evidence / remaining limitation |
 |---|---|---|
@@ -18,7 +18,7 @@ Crew process continues to provide the existing metadata/log fallback.
 | Analysis | 1m/1h/5h/24h previous-period comparisons; 7d totals/buckets; 5m tok/s and 15m tok/min active-span averages | Rolling-window, future-clock, cache and duplicate-stream tests |
 | Economics | Input/output/cache/reasoning, cache-hit and savings, observed models (up to 100 per exported account, paged; dashboard shows four), session/turn counts, API-equivalent estimates | Crew pricing-rule snapshot dated 2026-11-28; unpriced models reported, not billed at a fabricated rate |
 | Visualizations | Per-provider/account charts, ranked velocity bars, minute burn, daily burn, expandable tiles, limits, models, source coverage. v0.1.0 themes are Graphite, Paper, Midnight, Dre-Synth, and Pedurple, each with its own flame palette | 20-account/eight-provider native captures in Graphite, Paper and Midnight at 980×640. Later hidden captures cover updater and shim screens in Graphite and Dre-Synth |
-| Provider quota | Trogdor reads Claude, Codex, Antigravity, Gemini, Copilot, and Grok quota APIs inside its own process. Antigravity posts to `daily-cloudcode-pa.googleapis.com` `retrieveUserQuotaSummary` | Crew is optional metadata. Desktop Claude checks use an isolated native quota-only fallback after keychain lock or HTTP 401/403. Claude may refresh its own credentials; no inference or MCP work is requested. Unknown-age native readings remain last known |
+| Provider quota | Trogdor reads Claude, Codex, Antigravity, Grok, Gemini and Copilot quota APIs in-process. Gemini and Copilot support monitoring only, not managed routing. Antigravity posts to `daily-cloudcode-pa.googleapis.com` `retrieveUserQuotaSummary` | Crew is optional metadata. Desktop Claude checks use an isolated native quota-only fallback after keychain lock or HTTP 401/403. Claude may refresh its own credentials; no inference or MCP work is requested. Native readings remain last known, with original cache age when validated |
 | OpenRouter | Read existing Crew/environment credentials in process; key spend, credits, limits, catalog, minute spend differences, optional model history | Real key/credit/catalog GETs succeeded; this key received HTTP 403 for management analytics. No inference, key writes or shell subprocesses |
 | Other providers | All registered account summaries remain visible; Crew’s supported collectors publish their actual capability/status | Unsupported, pending, unavailable and sign-in-required states remain distinct |
 | Music | Both supplied MP3s compiled into the executable; enable, track and volume saved; looping Grove defaults to 20% | Full decode/loop tests plus silent real-device start/switch/stop test |
@@ -238,10 +238,15 @@ install also requires `codesign --verify --deep --strict` and bundle id
 archive. Demonstration stores cannot update. Details and the private-report
 path are in [SECURITY.md](../SECURITY.md).
 
-Platform proof for this release is local macOS: hidden Iced/wgpu captures, zero regions
-outside the viewport on the audited frames, and the locked Rust checks through
-the 2026-11-30 updater and Maestro shim regressions (281 passed, one ignored
-audio-device test). `tests/updater.rs` does not run `codesign` or swap an
+Automatic updates mean one check on launch, not unattended installation. An empty
+public stable release feed shows **No published release**; drafts and CI artifacts
+do not count. No release was public as of December 1, 2026. Desktop relaunch waits
+for the old process's store lock before creating the replacement window.
+
+Local macOS verification includes hidden Iced/wgpu captures and the locked Rust
+format, all-target desktop test, and Clippy checks documented in the README.
+Live-provider and real-audio-device tests are separate opt-in checks.
+`tests/updater.rs` does not run `codesign` or swap an
 `.app`. Maestro tests use a stand-in binary, not a live Maestro or provider
 process. CI in `.github/workflows/ci.yml` is configured for Ubuntu, macOS, and
 Windows and had not been recorded as a completed remote run from this checkout.

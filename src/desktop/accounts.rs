@@ -4123,7 +4123,11 @@ fn quota_state(a: &crew::Account, standby_quota_secs: u64, now: i64) -> Option<S
                 .into(),
         ),
         state if state.starts_with("stale · Native Claude quota; ") => Some(
-            "Claude returned quota without an observation time. Values are shown as last known; refresh time does not confirm their age.".into(),
+            if a.limits.iter().all(|l| l.observed_at > 0) {
+                "Claude quota is shown with its original observation time. Last-known readings do not authorize automatic routing."
+            } else {
+                "Claude returned quota without an observation time. Values are shown as last known; refresh time does not confirm their age."
+            }.into(),
         ),
         state if state.starts_with("stale · ") => {
             let reason = state.trim_start_matches("stale · ");

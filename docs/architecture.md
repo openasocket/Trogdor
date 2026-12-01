@@ -223,8 +223,14 @@ transport retries are off. Responses are bounded. The reader does not refresh
 tokens or send inference. Generic CLI/library probes stay on this path. Desktop
 polling, manual Refresh, and explicitly live captures can use the Claude native
 fallback on authentication failures. Offline captures cannot launch it. Claude
-can refresh its own tokens; its quota-only response omits observation age, so
-those readings remain unconfirmed across restarts. Failed native checks back off
+can refresh its own tokens; its quota-only response omits observation age. The
+collector attaches the original `cachedUsageUtilization.fetchedAtMs` only when
+the cache belongs to the same account and matches the response's windows,
+percentages and reset times. Modern scoped weekly windows are normalized through
+the existing parser. Newer local snapshots update existing last-known readings
+without resetting cooldowns. Those readings remain unconfirmed across restarts;
+missing observation age uses the base cadence instead of the standby interval.
+Failed native checks back off
 for 15 minutes unless manually refreshed. Provider HTTP 429 cooldowns apply even
 to manual refresh. Failed reads keep previous observation age. Legacy generic
 CLI-probe cache entries are still discarded on load.
@@ -282,7 +288,11 @@ where Maestro wrote them. Symlinked or corrupt config fails closed.
 
 ## Verified updates (`src/updater.rs`)
 
-`check_for_updates` only reads the GitHub Releases API. `download_and_stage_update`
+`check_for_updates` only reads the latest public stable GitHub Release. The fixed
+feed's 404 is `NoPublishedRelease`, exposed as `no_published_release` in CLI JSON
+with exit 0. Network errors, rate limits and invalid releases remain errors.
+Drafts and CI artifacts are not update offers; a published version must be newer
+than `Cargo.toml`'s running version. `download_and_stage_update`
 verifies `SHA256SUMS` (64 hex digits, two spaces, basename) against the platform
 archive `trogdor-<version>-<os>-<arch>.tar.gz`, then stages it under the data
 directory. The digest compare does not return early on the first mismatch.
@@ -299,14 +309,17 @@ keep the verified archive and do not replace the running binary.
 `Store::require_live` refuses a demonstration store before any download.
 The updater does not open `state.sqlite3`, `active-defaults.json`, or account
 credentials. `--yes` is required when install has no terminal. Automatic launch
-checks never install by themselves.
+checks never install by themselves. A desktop replacement uses the hidden
+`--wait-for-desktop-lock` flag to wait at most 30 seconds for the old owner before
+opening its window or monitor. `service::desktop_lock_with_wait` retries only
+lock contention; ordinary starts retain immediate duplicate-instance rejection.
 
 ## Platform verification status
 
-Local proof for 0.1.0 is macOS: hidden Iced/wgpu captures, layout audits with
-zero regions outside the viewport, and the locked Rust checks through the
-2026-11-30 updater and Maestro shim regressions (281 passed, one ignored
-real-audio-device test). Those
+Local verification uses macOS: hidden Iced/wgpu captures, layout audits, and
+`cargo fmt --check`, `cargo test --locked --all-targets --features desktop`, and
+`cargo clippy --locked --all-targets --features desktop -- -D warnings`.
+Ignored live-provider and real-audio-device tests are separate opt-in checks. The
 updater tests do not execute `codesign` or an in-place `.app` swap. The
 Maestro tests use a stand-in `agy`, not a live Maestro process or a live
 provider.
