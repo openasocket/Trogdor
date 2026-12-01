@@ -2395,9 +2395,9 @@ mod tests {
         swap.commit();
         assert_eq!(fs::read(dest.join("new")).unwrap(), b"new");
 
-        let link = dir.path().join("linked.app");
         #[cfg(unix)]
         {
+            let link = dir.path().join("linked.app");
             std::os::unix::fs::symlink(&dest, &link).unwrap();
             let another = dir.path().join("another.app");
             fs::create_dir(&another).unwrap();

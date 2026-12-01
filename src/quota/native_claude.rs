@@ -497,7 +497,11 @@ mod tests {
                 "size limit",
             ),
         ] {
-            let script = write_script(d.path(), name, &format!("#!/bin/sh\n{body}\n"));
+            let script = write_script(
+                d.path(),
+                name,
+                &format!("#!/bin/sh\nIFS= read -r request\n{body}\n"),
+            );
             let error = probe_with_bin(&script, &config, false, Duration::from_secs(2))
                 .await
                 .unwrap_err()
@@ -603,13 +607,12 @@ mod tests {
             for _ in 0..100 {
                 alive = unsafe { libc::kill(pid, 0) } == 0;
                 #[cfg(target_os = "linux")]
-                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                    if stat
+                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    && stat
                         .split_once(") ")
                         .is_some_and(|(_, rest)| rest.starts_with('Z'))
-                    {
-                        alive = false;
-                    }
+                {
+                    alive = false;
                 }
                 if !alive {
                     break;

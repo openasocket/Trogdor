@@ -821,7 +821,7 @@ fn write_backup(dir: &Path, existed: bool, body: Option<&str>, now_ms: i64) -> R
     Ok(path)
 }
 
-fn write_config_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+fn write_config_atomic(path: &Path, bytes: &[u8], _mode: u32) -> Result<()> {
     let parent = path
         .parent()
         .context("Maestro agent config has no parent directory.")?;
@@ -843,7 +843,7 @@ fn write_config_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
+            options.mode(_mode);
         }
         let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
@@ -867,7 +867,7 @@ fn write_config_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(_mode))?;
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
         }

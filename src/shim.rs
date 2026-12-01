@@ -716,17 +716,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -1227,7 +1224,7 @@ pub fn move_rc_block_to_end(existing: &str) -> Result<String> {
     Ok(out)
 }
 
-fn atomic_replace_rc(path: &Path, content: &str, preserve_mode: Option<u32>) -> Result<()> {
+fn atomic_replace_rc(path: &Path, content: &str, _preserve_mode: Option<u32>) -> Result<()> {
     let parent = path.parent().context("RC path has no parent directory.")?;
     let tmp = parent.join(format!(
         ".trogdor-rc.{}.{}.tmp",
@@ -1239,7 +1236,7 @@ fn atomic_replace_rc(path: &Path, content: &str, preserve_mode: Option<u32>) -> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(preserve_mode.unwrap_or(0o644));
+        opts.mode(_preserve_mode.unwrap_or(0o644));
     }
     {
         use std::io::Write;
@@ -1499,6 +1496,8 @@ pub fn uninstall_shims(home: &Path, rc_targets: &[PathBuf]) -> Result<UninstallR
     })
 }
 
+// Windows retains the shared profile selection shape but has no POSIX shell.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellKind {
     Zsh,

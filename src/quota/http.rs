@@ -251,7 +251,7 @@ fn account_credentials_with_source(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn account_credentials(provider: Provider, config: &Path, native: bool) -> Result<SecretJson> {
     account_credentials_with_source(provider, config, native, KeychainAccess::Silent)
         .map(|(c, _)| c)

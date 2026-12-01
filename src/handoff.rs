@@ -7,7 +7,7 @@ use crate::{
     store::Store,
     usage::Limit,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -949,7 +949,7 @@ pub fn exec_handoff_manifest(store: &Store, token: &str) -> Result<()> {
         "Handoff context escaped private storage."
     );
 
-    let (exe, mut cmd, dest_display) = if let Some(ref model_id) = manifest.ollama_model {
+    let (_exe, mut cmd, dest_display) = if let Some(ref model_id) = manifest.ollama_model {
         ensure!(
             crate::ollama::validate_model_id(model_id),
             "Invalid Ollama model in handoff manifest."
@@ -1018,7 +1018,7 @@ pub fn exec_handoff_manifest(store: &Store, token: &str) -> Result<()> {
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        bail!("Failed to start {}: {err}", exe.display());
+        anyhow::bail!("Failed to start {}: {err}", _exe.display());
     }
     #[cfg(not(unix))]
     {
