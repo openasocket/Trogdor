@@ -1418,6 +1418,10 @@ pub fn install_shims(
     custom_data_dir: Option<&Path>,
     rc_targets: &[PathBuf],
 ) -> Result<InstallReport> {
+    ensure!(
+        cfg!(unix),
+        "System-wide PATH shims require macOS or Linux. Windows provider launches use native executables."
+    );
     validate_trogdor_bin(trogdor_bin)?;
     let _lock = acquire_shims_lock(home)?;
     let (rc_updated, rc_skipped_symlinks) =
@@ -1441,6 +1445,10 @@ pub fn repair_shim_path(
     custom_data_dir: Option<&Path>,
     rc_targets: &[PathBuf],
 ) -> Result<InstallReport> {
+    ensure!(
+        cfg!(unix),
+        "System-wide PATH shims require macOS or Linux. Windows provider launches use native executables."
+    );
     validate_trogdor_bin(trogdor_bin)?;
     let _lock = acquire_shims_lock(home)?;
     let (rc_updated, rc_skipped_symlinks) = rewrite_rc_targets(rc_targets, true, |text| {

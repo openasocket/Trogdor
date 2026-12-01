@@ -214,7 +214,9 @@ per-client next routes. Crew's running sessions and configuration are not change
 
 ## v0.1.0 shims, updates, and platform status
 
-`src/shim.rs` is the system-wide default switch. `trogdor shims install` writes
+`src/shim.rs` is the system-wide default switch on macOS and Linux. Windows
+rejects POSIX shim installation before file mutation and uses native provider
+executables. `trogdor shims install` writes
 executables under `~/.trogdor/shims` (directory mode `0700`, scripts mode
 `0755`) and can append an idempotent `PATH` block. The hot path reads
 `active-defaults.json` and does not open SQLite, Crew files, or the OS

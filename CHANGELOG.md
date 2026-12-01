@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The release workflow attaches this whole file as the GitHub Release
-body (`body_path: CHANGELOG.md` in `.github/workflows/release.yml`). The
+body (`gh release create --notes-file CHANGELOG.md` in `.github/workflows/release.yml`). The
 `[0.1.0]` section below contains the planned notes for tag `v0.1.0`.
 No public release had been published as of December 1, 2026.
 
@@ -27,6 +27,8 @@ No public release had been published as of December 1, 2026.
   resolution, while retaining warnings for missing scripts or damaged profiles.
 - Preserve successful macOS packaging exit status during signing cleanup and
   give Windows timestamp fixtures the write access required by that platform.
+- Reject unsupported POSIX shim installation on Windows before writing files;
+  native Windows provider launches remain available.
 
 - Recognize platform-specific lock contention when waiting for desktop relaunch,
   including Windows; keep caller pipes out of detached Windows CLI monitors so

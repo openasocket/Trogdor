@@ -422,7 +422,7 @@ impl App {
         let path_snippet = status
             .map(|s| s.path_snippet.clone())
             .unwrap_or_else(trogdor::shim::path_export_snippet);
-        let can_mutate = !self.shim_busy && !self.args.demo;
+        let can_mutate = cfg!(unix) && !self.shim_busy && !self.args.demo;
         let can_refresh = !self.shim_busy && !self.shim_loading && !self.args.demo;
         let refresh_label = if self.shim_loading {
             "Checking…"
@@ -525,6 +525,10 @@ impl App {
         // 6px keeps Connect Maestro inside 980×640 when Needs PATH also shows
         // the diagnostic and the demo-mode note. 8px collapsed that button.
         .spacing(6);
+
+        if !cfg!(unix) {
+            left = left.push(text("PATH shims are available on macOS and Linux. Windows provider launches use native executables.").size(11).color(c.muted));
+        }
 
         if self.args.demo {
             left = left.push(

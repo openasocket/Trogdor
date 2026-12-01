@@ -4,16 +4,17 @@ use std::{
     path::{Path, PathBuf},
 };
 use trogdor::shim::{
-    ActiveDefaults, DrainState, DrainStep, MasterShimState, PathResolutionState, PendingDrain,
-    ProviderActivity, RC_MARKER_END, RC_MARKER_START, SCHEMA_VERSION, SHIM_MAGIC_HEADER, ShimTool,
-    ToolDefault, build_shim_command_with_env, clear_default, default_rc_targets, defaults_path,
+    DrainState, DrainStep, PendingDrain, ProviderActivity, SCHEMA_VERSION, SHIM_MAGIC_HEADER,
+    ShimTool, ToolDefault, build_shim_command_with_env, clear_default, defaults_path,
     inspect_status, install_shims, read_defaults, repair_shim_path, set_default,
-    shell_reload_snippet, shims_dir, uninstall_shims, validate_tool_default,
+    shell_reload_snippet, shims_dir, validate_tool_default,
 };
 
 #[cfg(unix)]
 use trogdor::shim::{
-    inspect_status_live, inspect_status_live_with_path, move_rc_block_to_end, resolve_real_binary,
+    ActiveDefaults, MasterShimState, PathResolutionState, RC_MARKER_END, RC_MARKER_START,
+    default_rc_targets, inspect_status_live, inspect_status_live_with_path, move_rc_block_to_end,
+    resolve_real_binary, uninstall_shims,
 };
 
 fn make_exec(path: &Path, body: &str) {
@@ -737,6 +738,7 @@ fn drain_state_machine_enforces_hysteresis_nan_safety_and_cancellation() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn shim_install_uninstall_and_rc_blocks_are_idempotent_and_safe() {
     let dir = tempfile::tempdir().unwrap();
@@ -836,6 +838,7 @@ fn shim_install_uninstall_and_rc_blocks_are_idempotent_and_safe() {
     assert!(ActiveDefaults::empty(0).tools.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn repair_shim_path_moves_block_to_end_enforces_front_precedence_and_skips_symlinks() {
     let dir = tempfile::tempdir().unwrap();
@@ -906,6 +909,7 @@ fn repair_shim_path_moves_block_to_end_enforces_front_precedence_and_skips_symli
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc() {
     let dir = tempfile::tempdir().unwrap();
@@ -1023,6 +1027,7 @@ fn inspect_status_diagnoses_missing_marker_shadowing_symlink_and_unbalanced_rc()
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn repair_status_distinguishes_configured_shell_from_inherited_path_and_real_damage() {
     let dir = tempfile::tempdir().unwrap();
@@ -1104,6 +1109,7 @@ fn repair_status_distinguishes_configured_shell_from_inherited_path_and_real_dam
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn repair_shim_path_validates_all_rc_targets_before_mutating_any() {
     let dir = tempfile::tempdir().unwrap();
@@ -1122,6 +1128,30 @@ fn repair_shim_path_validates_all_rc_targets_before_mutating_any() {
     assert!(repair_shim_path(&home, &fake_trogdor, None, &[rc_good.clone(), rc_bad]).is_err());
     // First file must remain completely untouched because Phase 1 rejected the second file.
     assert_eq!(fs::read_to_string(&rc_good).unwrap(), orig_good);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rejects_posix_shim_install_and_repair_before_writing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let rc = home.join(".bashrc");
+    fs::write(&rc, "# untouched\n").unwrap();
+    let cli = home.join("missing-trogdor.exe");
+    for result in [
+        install_shims(&home, &cli, None, std::slice::from_ref(&rc)),
+        repair_shim_path(&home, &cli, None, std::slice::from_ref(&rc)),
+    ] {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("require macOS or Linux")
+        );
+    }
+    assert_eq!(fs::read_to_string(rc).unwrap(), "# untouched\n");
+    assert!(!home.join(".trogdor").exists());
 }
 
 #[cfg(unix)]
