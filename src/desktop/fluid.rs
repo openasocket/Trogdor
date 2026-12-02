@@ -48,9 +48,15 @@ pub struct SimParams {
     pub stick_vy: f32,
     pub stick_radius: f32,
     pub stick_active: f32,
+
+    // Bytes 112..128: Interactive mouse-click "blowing on flames" air-jet envelope [0..1] & radius
+    pub blow_strength: f32,
+    pub blow_radius: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
 }
 
-/// Interactive "invisible stick" capsule parameters for one fluid substep.
+/// Interactive pointer capsule parameters (hover parting + click/hold-drag blowing) for one substep.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StickInput {
     pub x: f32,
@@ -61,6 +67,10 @@ pub struct StickInput {
     pub vy: f32,
     pub radius: f32,
     pub active: f32,
+    /// Click/hold breath-jet envelope `[0..1]` (0 = gentle hover stick, >0 = actively blowing on fire).
+    pub blow: f32,
+    /// Isotropic air-jet radius in sim-Y UV units when `blow > 0`.
+    pub blow_radius: f32,
 }
 
 /// Deterministic capture-only stick fixture mode for GPU proof renders (`--capture-stick`).
@@ -70,6 +80,8 @@ pub enum CaptureStick {
     Part,
     /// Continuous diagonal sweep through the flames (wake momentum + swirling vortex eddies).
     Sweep,
+    /// Active mouse-down "blowing on the flames" gust depressing & fanning the fire outward.
+    Blow,
 }
 
 /// Maps widget-local cursor coordinates `(local_x, local_y)` into fluid simulation UV `[0..1]x[0..1]`
@@ -151,6 +163,8 @@ pub fn capture_stick_input(
                 vy: 0.0,
                 radius,
                 active: 1.0,
+                blow: 0.0,
+                blow_radius: 0.0,
             }
         }
         CaptureStick::Sweep => {
@@ -184,6 +198,43 @@ pub fn capture_stick_input(
                 vy,
                 radius,
                 active: 1.0,
+                blow: 0.0,
+                blow_radius: 0.0,
+            }
+        }
+        CaptureStick::Blow => {
+            let active_window = 24u32.min(total_steps).max(2);
+            let start = total_steps.saturating_sub(active_window);
+            if step_idx < start {
+                return StickInput::default();
+            }
+            let local = (step_idx - start) as f32;
+            let denom = (active_window.saturating_sub(1)).max(1) as f32;
+            let t0 = ((local - 1.0).max(0.0) / denom).clamp(0.0, 1.0);
+            let t1 = (local / denom).clamp(0.0, 1.0);
+            let ((x0, y0), (x1, y1)) = if is_flamethrower {
+                ((0.46, 0.44), (0.58, 0.54))
+            } else {
+                ((0.36, 0.34), (0.60, 0.38))
+            };
+            let prev_x = x0 + (x1 - x0) * t0;
+            let prev_y = y0 + (y1 - y0) * t0;
+            let x = x0 + (x1 - x0) * t1;
+            let y = y0 + (y1 - y0) * t1;
+            let raw_vx = ((x - prev_x) * config.width as f32) / dt_safe;
+            let raw_vy = ((y - prev_y) * config.height as f32) / dt_safe;
+            let (vx, vy) = clamp_stick_vel(raw_vx, raw_vy);
+            StickInput {
+                x,
+                y,
+                prev_x,
+                prev_y,
+                vx,
+                vy,
+                radius,
+                active: 1.0,
+                blow: 1.0,
+                blow_radius: if is_flamethrower { 0.12 } else { 0.155 },
             }
         }
     }
@@ -302,6 +353,8 @@ impl StickTracker {
             vy,
             radius: radius.clamp(0.015, 0.18),
             active: weight.clamp(0.0, 1.0),
+            blow: 0.0,
+            blow_radius: 0.0,
         }
     }
 
@@ -332,12 +385,12 @@ impl SimConfig {
         height: 112,
         mode: 0,
         jacobi_iters: 12,
-        buoyancy: 135.0,
-        vorticity_eps: 30.0,
-        cooling_k: 3.4,
-        fuel_burn: 4.6,
-        vel_damping: 0.984,
-        curl_noise: 42.0,
+        buoyancy: 136.0,
+        vorticity_eps: 34.0,
+        cooling_k: 2.85,
+        fuel_burn: 3.6,
+        vel_damping: 0.993,
+        curl_noise: 34.0,
     };
 
     pub const FLAMETHROWER: Self = Self {
@@ -817,6 +870,11 @@ impl FluidSim {
         } else {
             0.0
         };
+        let blow_strength = if stick_coords_valid && s.blow.is_finite() {
+            s.blow.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         SimParams {
             width: self.config.width,
             height: self.config.height,
@@ -846,6 +904,10 @@ impl FluidSim {
             stick_vy: svy,
             stick_radius: safe(s.radius, 0.068).clamp(0.015, 0.18),
             stick_active,
+            blow_strength,
+            blow_radius: safe(s.blow_radius, 0.155).clamp(0.05, 0.30),
+            _pad0: 0.0,
+            _pad1: 0.0,
         }
     }
 
@@ -908,7 +970,7 @@ mod tests {
 
     #[test]
     fn sim_params_layout_and_grid_vram_stay_bounded() {
-        assert_eq!(std::mem::size_of::<SimParams>(), 112);
+        assert_eq!(std::mem::size_of::<SimParams>(), 128);
         let hearth_bytes = SimConfig::HEARTH.width as u64 * SimConfig::HEARTH.height as u64 * 48;
         let flame_bytes =
             SimConfig::FLAMETHROWER.width as u64 * SimConfig::FLAMETHROWER.height as u64 * 48;
@@ -1004,7 +1066,7 @@ mod tests {
 
     #[test]
     fn capture_stick_fixtures_stay_bounded_and_finite() {
-        for mode in [CaptureStick::Part, CaptureStick::Sweep] {
+        for mode in [CaptureStick::Part, CaptureStick::Sweep, CaptureStick::Blow] {
             for is_flamethrower in [false, true] {
                 let cfg = if is_flamethrower {
                     SimConfig::FLAMETHROWER

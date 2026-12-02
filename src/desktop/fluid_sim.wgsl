@@ -43,6 +43,12 @@ struct SimParams {
     stick_vy: f32,
     stick_radius: f32,
     stick_active: f32,
+
+    // Bytes 112..128: Interactive mouse-click "blowing on flames" air-jet envelope [0..1] & radius
+    blow_strength: f32,
+    blow_radius: f32,
+    _pad0: f32,
+    _pad1: f32,
 }
 
 @group(0) @binding(0) var<uniform> p: SimParams;
@@ -179,21 +185,21 @@ fn emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let dx = (uv.x - 0.5) / max(x_span, 0.08);
                 let bed_env = exp(-dx * dx * 1.65) * exp(-dy * dy * 1.60);
 
-                // Sharp turbulent ignition tongues along the hearth bed (like real wood/gas flames!).
-                let n1 = fbm2(vec2f(uv.x * 16.0 + sin(t * 2.3) * 0.7, t * 6.5 + uv.y * 4.0));
-                let n2 = fbm2(vec2f(uv.x * 32.0 - t * 4.1, t * 10.5 + 5.7));
+                // Smooth, natural rolling ignition tongues along the hearth bed (realistic wood/hearth pace).
+                let n1 = fbm2(vec2f(uv.x * 14.0 + sin(t * 1.4) * 0.65, t * 4.2 + uv.y * 3.5));
+                let n2 = fbm2(vec2f(uv.x * 26.0 - t * 2.6, t * 6.8 + 5.7));
                 let pulse = smoothstep(0.24, 0.86, n1 * 0.58 + n2 * 0.42);
 
-                let emit_fuel = bed_env * (0.28 + 0.88 * pulse) * mix(0.45, 1.15, inten);
-                let emit_temp = bed_env * (0.45 + 0.72 * pulse) * mix(0.62, 1.22, inten);
+                let emit_fuel = bed_env * (0.30 + 0.88 * pulse) * mix(0.48, 1.16, inten);
+                let emit_temp = bed_env * (0.48 + 0.72 * pulse) * mix(0.64, 1.24, inten);
                 fuel = max(fuel, emit_fuel);
                 temp = max(temp, emit_temp);
 
-                // Controlled upward jet + lateral flutter forms distinct curling flame tongues inside the card!
-                let flutter = (fbm2(vec2f(uv.x * 13.0 + 3.1, t * 8.5)) - 0.5) * 95.0;
-                let up_kick = (38.0 + 62.0 * inten) * bed_env * (0.45 + 0.85 * pulse);
-                vel.x = vel.x + flutter * bed_env * dt * 6.5;
-                vel.y = vel.y + up_kick * dt * 6.0;
+                // Controlled upward jet + gentle lateral sway forms organic curling flame tongues inside the card.
+                let flutter = (fbm2(vec2f(uv.x * 11.0 + 3.1, t * 5.2)) - 0.5) * 78.0;
+                let up_kick = (34.0 + 58.0 * inten) * bed_env * (0.45 + 0.85 * pulse);
+                vel.x = vel.x + flutter * bed_env * dt * 5.8;
+                vel.y = vel.y + up_kick * dt * 5.6;
             }
         }
     } else {
@@ -236,7 +242,8 @@ fn emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // 4. Subtle divergence-free curl-noise micro-turbulence inside hot gas keeps tongues lively.
     if (temp > 0.06 && p.curl_noise > 0.001) {
-        let np = vec2f(uv.x * aspect * 7.5, uv.y * 7.5 - t * 2.8);
+        let curl_rate = select(2.8, 1.9, p.mode == 0u);
+        let np = vec2f(uv.x * aspect * 7.5, uv.y * 7.5 - t * curl_rate);
         let eps_n = 0.04;
         let nx1 = fbm2(np + vec2f(0.0, eps_n));
         let nx0 = fbm2(np - vec2f(0.0, eps_n));
@@ -310,6 +317,68 @@ fn emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
             let whip = smoothstep(130.0, 350.0, stick_spd) * shear_ring * act;
             if (whip > 0.01 && temp > 0.14) {
                 temp = min(temp + whip * smoothstep(0.14, 0.55, temp) * 0.22, 1.40);
+            }
+        }
+    }
+
+    // 5d. Interactive mouse-click / hold-drag "blowing on the flames" air jet!
+    //     Creates a realistic outward breath cone + directional drag gust + counter-rotating
+    //     billows + oxygen-fanning ember flare on existing hot gas (zero phantom ignition).
+    if (p.blow_strength > 0.001) {
+        let a = vec2f(p.prev_stick_x * aspect, p.prev_stick_y);
+        let b = vec2f(p.stick_x * aspect, p.stick_y);
+        let q = vec2f(uv.x * aspect, uv.y);
+        let ab = b - a;
+        let ab_len2 = dot(ab, ab);
+        let h = select(0.0, clamp(dot(q - a, ab) / max(ab_len2, 1e-8), 0.0, 1.0), ab_len2 > 1e-8);
+        let diff = q - (a + ab * h);
+        let b_dist = length(diff);
+        let r_blow = clamp(p.blow_radius, 0.05, 0.30);
+
+        if (b_dist < r_blow * 2.8) {
+            let blow = clamp(p.blow_strength, 0.0, 1.0);
+            let b_norm = b_dist / r_blow;
+            let n_hat = select(vec2f(1.0, 0.0), diff / max(b_dist, 1e-5), b_dist > 1e-5);
+            let v_drag = vec2f(p.stick_vx, p.stick_vy);
+            let drag_spd = length(v_drag);
+            let drag_w = smoothstep(8.0, 110.0, drag_spd);
+            let drag_dir = select(vec2f(0.0, 1.0), v_drag / max(drag_spd, 1e-4), drag_spd > 1e-4);
+            let drag_perp = vec2f(-drag_dir.y, drag_dir.x);
+
+            // Living breath turbulence so holding the click feels like a continuous real gust.
+            let gust_noise = 0.78 + 0.42 * fbm2(vec2f(uv.x * 18.0 + t * 5.0, uv.y * 16.0 - t * 6.5));
+            let cone = exp(-(b_norm * b_norm) * 0.92);
+            let core_blow = 1.0 - smoothstep(0.0, 0.78, b_norm);
+            let stoke_ring = smoothstep(0.42, 1.05, b_norm) * (1.0 - smoothstep(1.15, 2.40, b_norm));
+
+            // Outward radial blast + gentle downward/lateral flattening bends tongues away from breath!
+            let spread_dir = normalize(vec2f(n_hat.x * 1.25, n_hat.y * 0.85 - 0.32));
+            let radial_impulse = (155.0 + 0.30 * length(vel)) * cone * blow * gust_noise;
+            vel = vel + spread_dir * (radial_impulse * dt * 11.0);
+
+            // Real-time drag wind: sweeping while holding whips the flame plume in the drag direction.
+            if (drag_w > 0.01) {
+                let drag_push = clamp(cone * (0.45 + 0.45 * drag_w) * blow, 0.0, 0.85);
+                vel = mix(vel, v_drag * 1.05, drag_push * drag_w);
+                let side = select(-1.0, 1.0, dot(diff, drag_perp) >= 0.0);
+                let billow_dir = normalize(drag_dir * 0.45 + drag_perp * (side * 0.88));
+                vel = vel + billow_dir * (min(drag_spd, 360.0) * 0.55 * stoke_ring * blow * dt * 12.0);
+            } else {
+                // Stationary blow spins twin outward rolling curls along both sides of the crater.
+                let swirl_side = select(-1.0, 1.0, diff.x >= 0.0);
+                let curl_dir = vec2f(swirl_side * 0.82, 0.57);
+                vel = vel + curl_dir * (115.0 * stoke_ring * blow * gust_noise * dt * 10.0);
+            }
+
+            // Center breath dip pushes hot flame out of the direct air-jet impact point...
+            let dip = core_blow * blow * (1.0 - 0.35 * drag_w);
+            temp = temp * (1.0 - 0.56 * dip);
+            fuel = fuel * (1.0 - 0.62 * dip);
+
+            // ...while oxygen mixing along the outer collar stokes existing flames hotter & brighter!
+            if (temp > 0.12) {
+                let oxygen_stoke = stoke_ring * blow * gust_noise * smoothstep(0.12, 0.48, temp);
+                temp = min(temp + oxygen_stoke * 0.36, 1.45);
             }
         }
     }

@@ -8,9 +8,18 @@ use iced::{Rectangle, mouse, wgpu, widget::shader};
 use trogdor::model::DesktopTheme;
 
 const FIXED_DT: f32 = 1.0 / 60.0;
-const WARMUP_STEPS: u32 = 56;
+/// Slows hearth simulation clock so tongues roll lazily like a real campfire/hearth.
+const HEARTH_TIME_SCALE: f32 = 0.56;
+const HEARTH_SIM_DT: f32 = FIXED_DT * HEARTH_TIME_SCALE;
+const WARMUP_STEPS: u32 = 84;
+const LIVE_WARMUP_STEPS: u32 = 56;
 const SURFACE_USAGE_HEARTH: u64 = 0;
 const SURFACE_SETTINGS_STRIP: u64 = 1;
+
+#[derive(Debug, Default)]
+pub struct PointerState {
+    blowing: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Flame {
@@ -27,6 +36,8 @@ pub struct Flame {
     pub surface_id: u64,
     /// Mapped cursor position in sim UV `[0..1]x[0..1]` + entry feather weight, populated in `draw()`.
     pub cursor_uv: Option<(f32, f32, f32)>,
+    /// True while the user is clicking & holding left mouse over the flames ("blowing on the fire").
+    pub blowing: bool,
     /// Optional deterministic capture-only stick fixture (`--capture-stick`).
     pub capture_stick: Option<CaptureStick>,
 }
@@ -41,6 +52,7 @@ impl Flame {
             frozen,
             surface_id: SURFACE_USAGE_HEARTH,
             cursor_uv: None,
+            blowing: false,
             capture_stick: None,
         }
     }
@@ -54,6 +66,7 @@ impl Flame {
             frozen,
             surface_id: SURFACE_SETTINGS_STRIP,
             cursor_uv: None,
+            blowing: false,
             capture_stick: None,
         }
     }
@@ -73,8 +86,22 @@ impl Flame {
             frozen,
             surface_id: SURFACE_SETTINGS_STRIP,
             cursor_uv: None,
+            blowing: false,
             capture_stick: None,
         }
+    }
+
+    fn map_live_cursor(&self, cursor: mouse::Cursor, bounds: Rectangle) -> Option<(f32, f32, f32)> {
+        if self.frozen {
+            return None;
+        }
+        let pos = cursor.position_in(bounds)?;
+        let (u, v, w) =
+            cursor_to_sim_uv(pos.x, pos.y, bounds.width, bounds.height, self.full_stage)?;
+        // Keep the right-hand `Live` pill on the 62px Settings preview strip calm on hover/click.
+        let over_settings_live_pill =
+            self.surface_id == SURFACE_SETTINGS_STRIP && u > 0.78 && v > 0.34;
+        (!over_settings_live_pill).then_some((u, v, w))
     }
 }
 
@@ -139,7 +166,7 @@ impl Flame {
             1.0
         };
         BurnUniform {
-            time: sanitize_time(self.time),
+            time: sanitize_time(self.time * HEARTH_TIME_SCALE),
             intensity: sanitize_intensity(self.intensity),
             width: phys_w,
             height: phys_h,
@@ -160,23 +187,66 @@ impl Flame {
 }
 
 impl<Message> shader::Program<Message> for Flame {
-    type State = ();
+    type State = PointerState;
     type Primitive = Self;
-    fn draw(&self, _: &(), cursor: mouse::Cursor, bounds: Rectangle) -> Self {
-        let mut out = *self;
-        if !self.frozen
-            && let Some(pos) = cursor.position_in(bounds)
-            && let Some((u, v, w)) =
-                cursor_to_sim_uv(pos.x, pos.y, bounds.width, bounds.height, self.full_stage)
-        {
-            // Keep the vertically-centered right-hand `↺ Live` pill on the 62px Settings preview strip calm on hover.
-            let over_settings_live_pill =
-                self.surface_id == SURFACE_SETTINGS_STRIP && u > 0.64 && v > 0.30;
-            if !over_settings_live_pill {
-                out.cursor_uv = Some((u, v, w));
-            }
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &iced::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<shader::Action<Message>> {
+        if self.frozen {
+            state.blowing = false;
+            return None;
         }
+        match event {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if self.map_live_cursor(cursor, bounds).is_some() {
+                    state.blowing = true;
+                    return Some(shader::Action::capture());
+                }
+            }
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | iced::Event::Mouse(mouse::Event::CursorLeft)
+            | iced::Event::Window(iced::window::Event::Unfocused) => {
+                if state.blowing {
+                    state.blowing = false;
+                    return Some(shader::Action::request_redraw());
+                }
+            }
+            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.blowing => {
+                return Some(shader::Action::request_redraw());
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn draw(&self, state: &Self::State, cursor: mouse::Cursor, bounds: Rectangle) -> Self {
+        let mut out = *self;
+        out.cursor_uv = self.map_live_cursor(cursor, bounds);
+        out.blowing = !self.frozen && state.blowing && out.cursor_uv.is_some();
         out
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if self.frozen {
+            return mouse::Interaction::default();
+        }
+        if state.blowing {
+            mouse::Interaction::Grabbing
+        } else if self.map_live_cursor(cursor, bounds).is_some() {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
     }
 }
 
@@ -191,6 +261,8 @@ pub struct Pipeline {
     last_time: Option<f32>,
     frozen_latch: Option<(u32, u32, Option<CaptureStick>)>,
     stick: StickTracker,
+    blow_env: f32,
+    last_blow_uv: Option<(f32, f32, f32)>,
 }
 
 impl shader::Pipeline for Pipeline {
@@ -301,6 +373,8 @@ impl shader::Pipeline for Pipeline {
             last_time: None,
             frozen_latch: None,
             stick: StickTracker::default(),
+            blow_env: 0.0,
+            last_blow_uv: None,
         }
     }
 }
@@ -318,6 +392,8 @@ impl shader::Primitive for Flame {
         pipeline.draw_active = self.should_draw(*bounds);
         if !pipeline.draw_active {
             pipeline.stick.reset();
+            pipeline.blow_env = 0.0;
+            pipeline.last_blow_uv = None;
             if pipeline.warmed {
                 pipeline.sim.clear(device, queue);
                 pipeline.warmed = false;
@@ -332,12 +408,14 @@ impl shader::Primitive for Flame {
         if self.frozen {
             // Deterministic headless-capture / reduced-motion pre-warm latched by (time, intensity, capture_stick).
             pipeline.stick.reset();
+            pipeline.blow_env = 0.0;
+            pipeline.last_blow_uv = None;
             let key = (u.time.to_bits(), u.intensity.to_bits(), self.capture_stick);
             if pipeline.frozen_latch != Some(key) {
                 pipeline.sim.clear(device, queue);
-                let start_t = (u.time - WARMUP_STEPS as f32 * FIXED_DT).max(0.0);
+                let start_t = (u.time - WARMUP_STEPS as f32 * HEARTH_SIM_DT).max(0.0);
                 for k in 0..WARMUP_STEPS {
-                    let st = start_t + (k as f32 + 1.0) * FIXED_DT;
+                    let st = start_t + (k as f32 + 1.0) * HEARTH_SIM_DT;
                     let stick = self
                         .capture_stick
                         .map(|mode| {
@@ -346,7 +424,7 @@ impl shader::Primitive for Flame {
                                 false,
                                 k,
                                 WARMUP_STEPS,
-                                FIXED_DT,
+                                HEARTH_SIM_DT,
                                 pipeline.sim.config,
                             )
                         })
@@ -354,7 +432,7 @@ impl shader::Primitive for Flame {
                     pipeline.sim.step(
                         device,
                         queue,
-                        StepInput::hearth_with_stick(FIXED_DT, st, u.intensity, stick),
+                        StepInput::hearth_with_stick(HEARTH_SIM_DT, st, u.intensity, stick),
                     );
                 }
                 pipeline.frozen_latch = Some(key);
@@ -368,58 +446,87 @@ impl shader::Primitive for Flame {
                 bounds.height.clamp(0.0, 16384.0).round() as u32,
             );
             pipeline.stick.sync_surface(self.surface_id, bounds_px);
-            if self.cursor_uv.is_none() {
-                pipeline.stick.reset();
-            }
             let stick_radius = if self.surface_id == SURFACE_SETTINGS_STRIP {
                 0.074
             } else {
                 0.064
             };
+            let blow_radius = if self.surface_id == SURFACE_SETTINGS_STRIP {
+                0.175
+            } else {
+                0.155
+            };
+            if self.blowing && self.cursor_uv.is_some() {
+                pipeline.last_blow_uv = self.cursor_uv;
+            }
+            let effective_cursor = if self.cursor_uv.is_some() {
+                self.cursor_uv
+            } else if pipeline.blow_env > 0.01 {
+                pipeline.last_blow_uv
+            } else {
+                pipeline.stick.reset();
+                None
+            };
             if !pipeline.warmed {
-                // First active live frame: pre-warm so flames appear fully developed immediately!
-                let start_t = (u.time - 36.0 * FIXED_DT).max(0.0);
-                for k in 0..36 {
-                    let st = start_t + (k as f32 + 1.0) * FIXED_DT;
-                    pipeline
-                        .sim
-                        .step(device, queue, StepInput::hearth(FIXED_DT, st, u.intensity));
+                // First active live frame: pre-warm so slower hearth flames appear fully developed immediately!
+                let start_t = (u.time - LIVE_WARMUP_STEPS as f32 * HEARTH_SIM_DT).max(0.0);
+                for k in 0..LIVE_WARMUP_STEPS {
+                    let st = start_t + (k as f32 + 1.0) * HEARTH_SIM_DT;
+                    pipeline.sim.step(
+                        device,
+                        queue,
+                        StepInput::hearth(HEARTH_SIM_DT, st, u.intensity),
+                    );
                 }
                 pipeline.warmed = true;
                 pipeline.last_time = Some(u.time);
-                pipeline.stick.commit(self.cursor_uv);
+                pipeline.stick.commit(effective_cursor);
             } else {
                 // Step only when simulation time actually advances (capped at 2 substeps — INV-FIRE-02).
                 let prev = pipeline.last_time.unwrap_or(u.time);
-                let raw_dt = if u.time >= prev {
+                let raw_sim_dt = if u.time >= prev {
                     u.time - prev
                 } else {
-                    FIXED_DT
+                    HEARTH_SIM_DT
                 };
-                if raw_dt > 0.002 {
-                    let steps = if raw_dt > 0.25 {
+                if raw_sim_dt > 0.0012 {
+                    let wall_dt = (raw_sim_dt / HEARTH_TIME_SCALE).clamp(0.002, 0.25);
+                    if self.blowing && self.cursor_uv.is_some() {
+                        pipeline.blow_env = (pipeline.blow_env + wall_dt / 0.055).min(1.0);
+                    } else {
+                        pipeline.blow_env = (pipeline.blow_env - wall_dt / 0.16).max(0.0);
+                        if pipeline.blow_env <= 0.001 {
+                            pipeline.last_blow_uv = None;
+                        }
+                    }
+                    let steps = if wall_dt > 0.24 {
                         1
                     } else {
-                        ((raw_dt / FIXED_DT).round() as u32).clamp(1, 2)
+                        ((raw_sim_dt / HEARTH_SIM_DT).round() as u32).clamp(1, 2)
                     };
-                    let seg = pipeline.stick.begin_frame(self.cursor_uv, raw_dt);
+                    let seg = pipeline.stick.begin_frame(effective_cursor, wall_dt);
+                    let blow_w = pipeline.blow_env;
                     for k in 0..steps {
-                        let st = prev + (k as f32 + 1.0) * FIXED_DT;
-                        let stick = StickTracker::substep_input(
+                        let st = prev + (k as f32 + 1.0) * HEARTH_SIM_DT;
+                        let mut stick = StickTracker::substep_input(
                             seg,
                             k,
                             steps,
-                            FIXED_DT,
+                            HEARTH_SIM_DT,
                             pipeline.sim.config,
                             stick_radius,
                         );
+                        if blow_w > 0.001 {
+                            stick.blow = blow_w * stick.active.clamp(0.25, 1.0);
+                            stick.blow_radius = blow_radius;
+                        }
                         pipeline.sim.step(
                             device,
                             queue,
-                            StepInput::hearth_with_stick(FIXED_DT, st, u.intensity, stick),
+                            StepInput::hearth_with_stick(HEARTH_SIM_DT, st, u.intensity, stick),
                         );
                     }
-                    pipeline.stick.commit(self.cursor_uv);
+                    pipeline.stick.commit(effective_cursor);
                     pipeline.last_time = Some(u.time);
                 }
             }
@@ -471,7 +578,7 @@ mod tests {
             2.0,
             false,
         );
-        assert!((u2.time - 5.5).abs() < 1e-4);
+        assert!((u2.time - (6005.5 * HEARTH_TIME_SCALE).rem_euclid(6000.0)).abs() < 1e-3);
         assert_eq!(u2.intensity, 1.0);
         assert_eq!(u2.width, 560.0);
         assert_eq!(u2.height, 228.0);
@@ -489,22 +596,54 @@ mod tests {
     }
 
     #[test]
-    fn flame_draw_maps_live_cursor_and_ignores_frozen_or_kpi_half() {
+    fn flame_draw_maps_live_cursor_and_tracks_click_hold_blowing() {
         let bounds = Rectangle::new(iced::Point::ORIGIN, iced::Size::new(320.0, 122.0));
         let live = Flame::hearth(2.0, 0.8, DesktopTheme::Graphite, false);
         let over_kpi = mouse::Cursor::Available(iced::Point::new(60.0, 61.0));
         let over_fire = mouse::Cursor::Available(iced::Point::new(260.0, 61.0));
-        assert_eq!(
-            <Flame as shader::Program<()>>::draw(&live, &(), over_kpi, bounds).cursor_uv,
-            None
-        );
-        let mapped = <Flame as shader::Program<()>>::draw(&live, &(), over_fire, bounds).cursor_uv;
-        assert!(mapped.is_some());
+        let mut state = PointerState::default();
 
-        let frozen = Flame::hearth(2.0, 0.8, DesktopTheme::Graphite, true);
+        // Hovering over KPI half is ignored; clicking over KPI half does not trigger blowing.
         assert_eq!(
-            <Flame as shader::Program<()>>::draw(&frozen, &(), over_fire, bounds).cursor_uv,
+            <Flame as shader::Program<()>>::draw(&live, &state, over_kpi, bounds).cursor_uv,
             None
         );
+        let press = iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        assert!(
+            <Flame as shader::Program<()>>::update(&live, &mut state, &press, bounds, over_kpi)
+                .is_none()
+        );
+        assert!(!state.blowing);
+
+        // Hovering over fire maps cursor without blowing; pressing left button enables blowing.
+        let hovered = <Flame as shader::Program<()>>::draw(&live, &state, over_fire, bounds);
+        assert!(hovered.cursor_uv.is_some());
+        assert!(!hovered.blowing);
+
+        assert!(
+            <Flame as shader::Program<()>>::update(&live, &mut state, &press, bounds, over_fire)
+                .is_some()
+        );
+        assert!(state.blowing);
+        let blown = <Flame as shader::Program<()>>::draw(&live, &state, over_fire, bounds);
+        assert!(blown.blowing);
+
+        // Dragging while held continues blowing at the new live cursor position.
+        let moved_fire = mouse::Cursor::Available(iced::Point::new(220.0, 48.0));
+        let dragged = <Flame as shader::Program<()>>::draw(&live, &state, moved_fire, bounds);
+        assert!(dragged.blowing);
+        assert_ne!(dragged.cursor_uv, blown.cursor_uv);
+
+        // Releasing left button anywhere (even outside bounds) stops blowing cleanly.
+        let _ =
+            <Flame as shader::Program<()>>::update(&live, &mut state, &release, bounds, over_kpi);
+        assert!(!state.blowing);
+
+        // Frozen frames never map cursor or blow.
+        let frozen = Flame::hearth(2.0, 0.8, DesktopTheme::Graphite, true);
+        let frozen_draw = <Flame as shader::Program<()>>::draw(&frozen, &state, over_fire, bounds);
+        assert_eq!(frozen_draw.cursor_uv, None);
+        assert!(!frozen_draw.blowing);
     }
 }
