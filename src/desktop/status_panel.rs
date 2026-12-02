@@ -1057,8 +1057,8 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     }
     for (i, (title, tag)) in [
         ("All accounts", 1),
-        ("Routing", 2),
-        ("Handoffs", 3),
+        ("Policies", 2),
+        ("Continue", 3),
         ("Settings", 4),
     ]
     .into_iter()

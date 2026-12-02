@@ -8,6 +8,16 @@ use iced::{
     },
 };
 
+/// Single shared top-level navigation definition across Trogdor mode and Crew mode.
+pub(super) const NAV_TABS: [(Page, &str); 6] = [
+    (Page::Usage, "Usage"),
+    (Page::Accounts, "Accounts"),
+    (Page::Providers, "Providers"),
+    (Page::Conversation, "Continue"),
+    (Page::Routing, "Policies"),
+    (Page::Settings, "Settings"),
+];
+
 pub(super) fn routing_signals_well<'a>(
     criteria: &trogdor::routing::ActiveRoutingCriteria,
     c: Colors,
@@ -64,16 +74,17 @@ pub(super) fn handoff_safeguard_strip<'a>(
     let thresh = threshold_pct.map_or("Quota gate".into(), |t| format!("Trigger ≥ {t:.0}%"));
     appearance::well_box(
         row![
-            appearance::kicker("Handoff criteria", c),
+            appearance::kicker("Criteria", c),
             appearance::status_pill(thresh, c.warning, c),
-            appearance::status_pill("Context fenced & redacted", c.positive, c),
+            appearance::status_pill("Fenced & redacted", c.positive, c),
             appearance::status_pill("No auto-replay", c.accent, c),
         ]
-        .spacing(7)
+        .spacing(6)
         .align_y(Alignment::Center),
         c,
     )
-    .padding([6, 10])
+    .width(iced::Length::Shrink)
+    .padding([5, 9])
     .into()
 }
 
@@ -184,15 +195,7 @@ impl App {
             );
         }
         let mut nav_items = row![].spacing(3).align_y(Alignment::Center);
-        for (page, label) in [
-            (Page::Usage, "Usage"),
-            (Page::Accounts, "Accounts"),
-            (Page::Providers, "Providers"),
-            (Page::Conversation, "Continue"),
-            (Page::Routing, "Routing"),
-            (Page::Activity, "Handoffs"),
-            (Page::Settings, "Settings"),
-        ] {
+        for (page, label) in NAV_TABS {
             let active = self.setup.is_none() && self.page == page;
             let target = if page == Page::Conversation {
                 Message::OpenChat
@@ -248,7 +251,6 @@ impl App {
                 Page::Providers => self.providers_view(c),
                 Page::Conversation => self.continue_view(c),
                 Page::Routing => self.routing_view(s, c),
-                Page::Activity => self.activity_view(s, c),
             }
         } else {
             panel(
@@ -880,7 +882,11 @@ impl App {
         .height(Fill)
         .into()
     }
-    fn activity_view<'a>(&'a self, s: &'a Snapshot, c: Colors) -> Element<'a, Message> {
+    pub(super) fn standalone_history_body<'a>(
+        &'a self,
+        s: &'a Snapshot,
+        c: Colors,
+    ) -> Element<'a, Message> {
         let tabs = appearance::segmented_track(
             row![
                 button(
@@ -892,7 +898,7 @@ impl App {
                             Font::DEFAULT
                         })
                 )
-                .padding([6, 12])
+                .padding([5, 11])
                 .on_press(Message::RoutingDecisions(false))
                 .style(appearance::segment_button(!self.routing_decisions)),
                 button(
@@ -904,7 +910,7 @@ impl App {
                             Font::DEFAULT
                         })
                 )
-                .padding([6, 12])
+                .padding([5, 11])
                 .on_press(Message::RoutingDecisions(true))
                 .style(appearance::segment_button(self.routing_decisions)),
             ]
@@ -916,23 +922,14 @@ impl App {
             let page = range.start / 3;
             let mut body = column![
                 row![
-                    column![
-                        text("Trogdor handoffs")
-                            .size(21)
-                            .font(appearance::font_semibold()),
-                        text("Account changes with a saved context checkpoint. Delivery and completion are recorded separately.")
-                            .size(12)
-                            .color(c.muted),
-                    ]
-                    .spacing(3)
-                    .width(Fill),
+                    handoff_safeguard_strip(Some(s.policy.threshold_pct), c),
+                    Space::new().width(Fill),
                     tabs,
                 ]
-                .spacing(12)
+                .spacing(10)
                 .align_y(Alignment::Center),
-                handoff_safeguard_strip(Some(s.policy.threshold_pct), c),
             ]
-            .spacing(10);
+            .spacing(8);
             for h in &s.handoffs[range] {
                 let route = format!(
                     "{} · {} → {} · {}",
@@ -1019,7 +1016,7 @@ impl App {
                         status_col,
                         c,
                     )
-                    .height(74),
+                    .height(66),
                 );
             }
             if s.handoffs.is_empty() {
@@ -1093,28 +1090,22 @@ impl App {
             if s.handoffs.len() > 3 {
                 body = body.push(pager(page, s.handoffs.len(), 3, Message::EventsPage, c));
             }
-            return panel(body, c).height(Fill).into();
+            return body.height(Fill).into();
         }
         let range = page_range(self.event_page, s.events.len(), 4);
         let page = range.start / 4;
         let mut body = column![
             row![
-                column![
-                    text("Account decisions")
-                        .size(21)
-                        .font(appearance::font_semibold()),
-                    text("Routing selections for new work. Saved context checkpoints live under Context handoffs.")
-                        .size(12)
-                        .color(c.muted),
-                ]
-                .spacing(3)
-                .width(Fill),
+                text("Routing selections for new work. Saved context checkpoints live under Context handoffs.")
+                    .size(12)
+                    .color(c.muted)
+                    .width(Fill),
                 tabs,
             ]
-            .spacing(12)
+            .spacing(10)
             .align_y(Alignment::Center),
         ]
-        .spacing(10);
+        .spacing(8);
         if !s.events.is_empty() {
             body = body.push(
                 container(
@@ -1201,7 +1192,7 @@ impl App {
         if s.events.len() > 4 {
             body = body.push(pager(page, s.events.len(), 4, Message::EventsPage, c));
         }
-        panel(body, c).height(Fill).into()
+        body.height(Fill).into()
     }
     pub(super) fn conversation_view(&self, c: Colors) -> Element<'_, Message> {
         let can_send = !self.busy

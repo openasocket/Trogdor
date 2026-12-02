@@ -168,6 +168,7 @@ enum CaptureView {
     Discover,
     SetupAccounts,
     Policy,
+    HandoffDefaults,
     Activity,
     Accounts,
     Routing,
@@ -184,7 +185,6 @@ enum Page {
     Accounts,
     Conversation,
     Routing,
-    Activity,
 }
 #[derive(Debug, Clone)]
 enum Message {
@@ -329,6 +329,7 @@ enum Message {
     ToggleHandoffPreview,
     HandoffPreviewReady(
         u64,
+        u64,
         String,
         String,
         Result<trogdor::harvest::HarvestedContext, String>,
@@ -340,7 +341,17 @@ enum Message {
         Option<(trogdor::shim::ShimTool, Result<(), String>)>,
     ),
     CopyHandoff,
-    HandoffCopyReady(u64, Result<String, String>),
+    HandoffCopyReady(u64, u64, String, String, Result<String, String>),
+    BuildSmartSummary,
+    SmartSummaryReady(
+        u64,
+        u64,
+        String,
+        String,
+        trogdor::handoff::SmartSummaryOutcome,
+    ),
+    OpenHandoffDefaults,
+    HandoffPolicy(routing::HandoffPolicyAction),
     ClearHandoffStatus,
     BannerSwitch(String, trogdor::harvest::Harness, String),
     DismissLimitBanner(String),
@@ -546,6 +557,9 @@ struct App {
     ollama_polling: bool,
     handoff_preview: Option<trogdor::harvest::HarvestedContext>,
     handoff_compacted: Option<trogdor::harvest::CompactedContext>,
+    handoff_ai_summary: Option<(String, String, trogdor::handoff::SmartSummaryOutcome)>,
+    handoff_summarizing: bool,
+    handoff_gen: u64,
     handoff_preview_expanded: bool,
     handoff_busy: bool,
     handoff_status: Option<(bool, String)>,
@@ -572,6 +586,9 @@ struct App {
     handoff_set_system_default: bool,
     account_launching: bool,
     policy: Policy,
+    policies_tab: routing::PoliciesTab,
+    handoff_draft: HandoffPolicy,
+    handoff_draft_dirty: bool,
     routing_modal: Option<routing::RoutingModal>,
     store: Store,
     snapshot: Option<Snapshot>,
@@ -977,6 +994,8 @@ impl App {
         {
             collector.load_persisted(persisted);
         }
+        let initial_policy = store.policy().unwrap_or_default();
+        let initial_handoff = initial_policy.handoff.clone();
         let mut app = Self {
             mode,
             crew_candidate,
@@ -1168,12 +1187,15 @@ impl App {
             selected_handoff_dest: args.capture_handoff_dest.clone(),
             handoff_openrouter_model: None,
             handoff_ollama_model: None,
-            handoff_compact_mode: true,
+            handoff_compact_mode: initial_handoff.context_mode == HandoffContextMode::SmartSummary,
             ollama: Default::default(),
             ollama_polling: false,
             handoff_preview: None,
             handoff_compacted: None,
-            handoff_preview_expanded: false,
+            handoff_ai_summary: None,
+            handoff_summarizing: false,
+            handoff_gen: 0,
+            handoff_preview_expanded: initial_handoff.expand_preview,
             handoff_busy: false,
             handoff_status: None,
             dismissed_limit_alerts: Default::default(),
@@ -1195,9 +1217,12 @@ impl App {
             maestro_busy: false,
             maestro_connecting: false,
             maestro_error: None,
-            handoff_set_system_default: false,
+            handoff_set_system_default: initial_handoff.update_system_default,
             account_launching: false,
-            policy: store.policy().unwrap_or_default(),
+            policy: initial_policy,
+            policies_tab: routing::PoliciesTab::Rules,
+            handoff_draft: initial_handoff,
+            handoff_draft_dirty: false,
             routing_modal: None,
             store,
             snapshot: None,
@@ -1257,6 +1282,7 @@ impl App {
                             },
                         ],
                         require_confirmation: true,
+                        fallback: ExhaustionFallback::None,
                     });
                 let mut agy = app.policy.provider_policy(RoutingProvider::Antigravity);
                 agy.handoff = HandoffScope::MultiProvider {
@@ -1393,6 +1419,35 @@ impl App {
             ]),
         )
     }
+    fn invalidate_handoff_caches(&mut self) {
+        self.handoff_gen = self.handoff_gen.wrapping_add(1);
+        self.handoff_preview = None;
+        self.handoff_compacted = None;
+        self.handoff_ai_summary = None;
+        self.handoff_summarizing = false;
+    }
+
+    fn apply_policy_update(&mut self, next: Policy, from_save: bool) -> bool {
+        let handoff_changed = next.handoff != self.policy.handoff;
+        self.policy = next.clone();
+        if from_save || !self.handoff_draft_dirty {
+            self.handoff_draft = next.handoff.clone();
+            if from_save {
+                self.handoff_draft_dirty = false;
+            }
+        }
+        if handoff_changed {
+            // Invalidate cached previews & bump generation so in-flight workers can never
+            // resurrect previously harvested layers after policy restrictions tighten.
+            self.invalidate_handoff_caches();
+            self.handoff_compact_mode =
+                next.handoff.context_mode == HandoffContextMode::SmartSummary;
+            self.handoff_set_system_default = next.handoff.update_system_default;
+            self.handoff_preview_expanded = next.handoff.expand_preview;
+        }
+        handoff_changed
+    }
+
     fn load(&mut self, force: bool) -> Task<Message> {
         if self.polling || self.routing_target.is_some() {
             return Task::none();
@@ -1490,10 +1545,11 @@ impl App {
                     | Message::AppearanceSaved(_)
                     | Message::SessionsScanned(_, _)
                     | Message::CliInstalledChecked(_, _)
-                    | Message::HandoffPreviewReady(_, _, _, _)
+                    | Message::HandoffPreviewReady(_, _, _, _, _)
                     | Message::HandoffLaunched(_, _, _)
                     | Message::AccountLaunched(_)
-                    | Message::HandoffCopyReady(_, _)
+                    | Message::HandoffCopyReady(_, _, _, _, _)
+                    | Message::SmartSummaryReady(_, _, _, _, _)
                     | Message::ShimStatusLoaded(_, _)
                     | Message::ShimActionDone(_)
                     | Message::ShimDrainCommitted(_, _)
@@ -1753,6 +1809,7 @@ impl App {
                         self.routes_polling = false;
                         self.sessions_scanning = false;
                         self.sessions_scanned_once = false;
+                        self.invalidate_handoff_caches();
                         return self.update(Message::Poll);
                     }
                     Ok(_) => {}
@@ -2189,7 +2246,14 @@ impl App {
                         if let Some(preview) = self.args.capture_view.take() {
                             self.page = match preview {
                                 CaptureView::Providers => Page::Providers,
-                                CaptureView::Policy | CaptureView::Routing => Page::Routing,
+                                CaptureView::Policy | CaptureView::Routing => {
+                                    self.policies_tab = routing::PoliciesTab::Rules;
+                                    Page::Routing
+                                }
+                                CaptureView::HandoffDefaults => {
+                                    self.policies_tab = routing::PoliciesTab::Defaults;
+                                    Page::Routing
+                                }
                                 CaptureView::Settings => Page::Settings,
                                 CaptureView::SettingsMusic => {
                                     self.settings_tab = settings::SettingsTab::Music;
@@ -2203,7 +2267,10 @@ impl App {
                                     self.settings_tab = settings::SettingsTab::About;
                                     Page::Settings
                                 }
-                                CaptureView::Activity => Page::Activity,
+                                CaptureView::Activity => {
+                                    self.policies_tab = routing::PoliciesTab::History;
+                                    Page::Routing
+                                }
                                 CaptureView::Inspector
                                 | CaptureView::BudgetEditor
                                 | CaptureView::Accounts => Page::Accounts,
@@ -2618,8 +2685,7 @@ impl App {
                     self.selected_session_idx = pos;
                 } else {
                     self.selected_session_idx = 0;
-                    self.handoff_preview = None;
-                    self.handoff_compacted = None;
+                    self.invalidate_handoff_caches();
                 }
                 return self.load_selected_handoff_preview();
             }
@@ -2628,12 +2694,13 @@ impl App {
                 self.ollama_cli_installed = ollama_ok;
             }
             Message::SelectSession(idx) => {
-                if !self.handoff_busy && idx < self.live_sessions.len() {
+                if !self.handoff_busy && !self.handoff_summarizing && idx < self.live_sessions.len()
+                {
                     self.selected_session_idx = idx;
                     self.selected_handoff_dest = None;
                     self.handoff_status = None;
-                    self.handoff_preview = None;
-                    self.handoff_compacted = None;
+                    self.invalidate_handoff_caches();
+                    self.handoff_preview_expanded = self.policy.handoff.expand_preview;
                     return self.load_selected_handoff_preview();
                 }
             }
@@ -2664,14 +2731,16 @@ impl App {
             Message::ToggleHandoffPreview => {
                 self.handoff_preview_expanded = !self.handoff_preview_expanded;
             }
-            Message::HandoffPreviewReady(epoch, acct_key, sid, result) => {
-                if epoch != self.mode_epoch {
+            Message::HandoffPreviewReady(epoch, hgen, acct_key, sid, result) => {
+                if epoch != self.mode_epoch || hgen != self.handoff_gen {
                     return Task::none();
                 }
                 if self
                     .selected_session()
                     .is_some_and(|s| s.account_key == acct_key && s.session_id == sid)
                 {
+                    // Fresh preview supersedes any prior AI summary built against older turns.
+                    self.handoff_ai_summary = None;
                     match result {
                         Ok(ctx) => {
                             self.handoff_preview = Some(ctx);
@@ -2753,8 +2822,15 @@ impl App {
             Message::CopyHandoff => {
                 return self.copy_selected_handoff();
             }
-            Message::HandoffCopyReady(epoch, result) => {
-                if epoch != self.mode_epoch {
+            Message::HandoffCopyReady(epoch, hgen, acct_key, sid, result) => {
+                if epoch != self.mode_epoch || hgen != self.handoff_gen {
+                    return Task::none();
+                }
+                self.handoff_summarizing = false;
+                if !self
+                    .selected_session()
+                    .is_some_and(|s| s.account_key == acct_key && s.session_id == sid)
+                {
                     return Task::none();
                 }
                 match result {
@@ -2774,20 +2850,67 @@ impl App {
                     }
                 }
             }
+            Message::BuildSmartSummary => {
+                return self.build_smart_summary();
+            }
+            Message::SmartSummaryReady(epoch, hgen, acct_key, sid, outcome) => {
+                if epoch != self.mode_epoch || hgen != self.handoff_gen {
+                    return Task::none();
+                }
+                self.handoff_summarizing = false;
+                if self
+                    .selected_session()
+                    .is_some_and(|s| s.account_key == acct_key && s.session_id == sid)
+                {
+                    let summary_msg = if let Some(note) = &outcome.notice {
+                        format!(
+                            "Smart brief ready ({} → {} tok). {note}",
+                            outcome.raw_tokens, outcome.final_tokens
+                        )
+                    } else {
+                        format!(
+                            "Smart brief ready via {} ({} → {} est. tok).",
+                            outcome.engine_label, outcome.raw_tokens, outcome.final_tokens
+                        )
+                    };
+                    self.handoff_ai_summary = Some((acct_key, sid, outcome));
+                    self.handoff_status = Some((true, summary_msg));
+                    self.handoff_preview_expanded = true;
+                }
+            }
+            Message::OpenHandoffDefaults => {
+                self.page = Page::Routing;
+                self.policies_tab = routing::PoliciesTab::Defaults;
+                if !self.handoff_draft_dirty {
+                    self.handoff_draft = self.policy.handoff.clone();
+                }
+            }
+            Message::HandoffPolicy(action) => {
+                return self.handle_handoff_policy_action(action);
+            }
             Message::ClearHandoffStatus => {
                 self.handoff_status = None;
             }
             Message::BannerSwitch(source_key, source_harness, dest_key) => {
-                if self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+                if self.handoff_busy
+                    || self.handoff_summarizing
+                    || self.setup.as_ref().is_some_and(setup::Setup::is_locked)
+                {
                     return Task::none();
                 }
+                let expand_for_review = self.policy.handoff.expand_preview
+                    || self.active_limit_alert().is_some_and(|a| {
+                        a.destination
+                            .as_ref()
+                            .is_some_and(|d| d.cross_harness && d.requires_confirmation)
+                    });
                 self.page = Page::Conversation;
                 self.advanced_runner = false;
                 self.setup = None;
                 self.selected_handoff_dest = Some(dest_key);
                 self.handoff_status = None;
-                self.handoff_preview = None;
-                self.handoff_compacted = None;
+                self.invalidate_handoff_caches();
+                self.handoff_preview_expanded = expand_for_review;
                 if let Some(pos) = self
                     .live_sessions
                     .iter()
@@ -3543,8 +3666,9 @@ impl App {
                             !self.setup_checked && s.accounts.is_empty() && !self.args.demo;
                         let preview = self.args.capture_view.take();
                         self.setup_checked = true;
-                        self.policy = s.policy.clone();
+                        let loaded_policy = s.policy.clone();
                         self.snapshot = Some(s);
+                        let handoff_reharvest = self.apply_policy_update(loaded_policy, false);
                         if let Some(preview) = preview {
                             match preview {
                                 CaptureView::Providers => self.page = Page::Providers,
@@ -3585,8 +3709,18 @@ impl App {
                                         return self.update(Message::EditBudget(id));
                                     }
                                 }
-                                CaptureView::Policy => self.page = Page::Routing,
-                                CaptureView::Activity => self.page = Page::Activity,
+                                CaptureView::Policy => {
+                                    self.policies_tab = routing::PoliciesTab::Rules;
+                                    self.page = Page::Routing;
+                                }
+                                CaptureView::HandoffDefaults => {
+                                    self.policies_tab = routing::PoliciesTab::Defaults;
+                                    self.page = Page::Routing;
+                                }
+                                CaptureView::Activity => {
+                                    self.policies_tab = routing::PoliciesTab::History;
+                                    self.page = Page::Routing;
+                                }
                                 CaptureView::Discover => return self.update(Message::OpenSetup),
                                 CaptureView::SetupAccounts => {
                                     let mut setup = setup::Setup::new(
@@ -3631,6 +3765,10 @@ impl App {
                         }
                         let burn_task = self.evaluate_burnination();
                         let drain_task = self.evaluate_pending_drains();
+                        if handoff_reharvest && self.page == Page::Conversation {
+                            let reharvest = self.load_selected_handoff_preview();
+                            return Task::batch([burn_task, drain_task, reharvest]);
+                        }
                         return Task::batch([burn_task, drain_task]);
                     }
                     Err(e) => {
@@ -4029,15 +4167,22 @@ impl App {
                 self.busy = false;
                 match result {
                     Ok((saved, notice)) => {
-                        self.policy = saved.clone();
                         if let Some(snap) = self.snapshot.as_mut() {
-                            snap.policy = saved;
+                            snap.policy = saved.clone();
                         }
                         self.routing_modal = None;
                         self.notice = Some(notice);
                         self.error = None;
+                        let mut tasks = Vec::new();
+                        if self.apply_policy_update(saved, true) && self.page == Page::Conversation
+                        {
+                            tasks.push(self.load_selected_handoff_preview());
+                        }
                         if self.routing_mode() == RoutingMode::Standalone {
-                            return self.load(false);
+                            tasks.push(self.load(false));
+                        }
+                        if !tasks.is_empty() {
+                            return Task::batch(tasks);
                         }
                     }
                     Err(err) => match &mut self.routing_modal {
@@ -4057,8 +4202,10 @@ impl App {
                 if !self.args.demo
                     && self.args.capture_rotation_modal.is_none()
                     && !self.args.capture_handoff_modal
+                    && self.apply_policy_update(policy, false)
+                    && self.page == Page::Conversation
                 {
-                    self.policy = policy;
+                    return self.load_selected_handoff_preview();
                 }
             }
             Message::Motion(v) => {
@@ -5647,7 +5794,7 @@ mod ux_tests {
         let mut setup = setup::Setup::new(None);
         setup.busy = true;
         app.setup = Some(setup);
-        let _ = app.update(Message::Navigate(Page::Activity));
+        let _ = app.update(Message::Navigate(Page::Routing));
         assert!(app.setup.is_some());
         assert_eq!(app.page, Page::Accounts);
         let _ = app.update(Message::Setup(setup::Message::Cancel));
@@ -6580,5 +6727,136 @@ mod ux_tests {
         let _ = app.update(Message::AutoCheckUpdates(true));
         assert!(app.auto_check_updates);
         assert!(!app.preferences_saving);
+    }
+
+    #[test]
+    fn saving_handoff_policy_invalidates_stale_preview_and_syncs_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(Store::open(dir.path()).unwrap());
+        app.handoff_preview = Some(trogdor::harvest::HarvestedContext {
+            source_harness: trogdor::harvest::Harness::Claude,
+            source_account_key: "crew:claude:work".into(),
+            session_id: "s1".into(),
+            workspace: None,
+            harvested_at_ms: 1_000,
+            total_turns_seen: 1,
+            included_turns: 1,
+            truncated: false,
+            redacted_secrets: 0,
+            has_checkpoint: false,
+            has_git_state: true,
+            files_touched: vec![],
+            tool_actions_count: 0,
+            project_docs: vec!["AGENTS.md".into()],
+            artifacts_included: vec![],
+            sentinel_nonce: "0123456789abcdef".into(),
+            markdown: "old preview with git state".into(),
+            layers: None,
+        });
+        app.handoff_ai_summary = Some((
+            "crew:claude:work".into(),
+            "s1".into(),
+            trogdor::handoff::SmartSummaryOutcome {
+                markdown: "old ai brief".into(),
+                engine_label: "test".into(),
+                ai_used: true,
+                raw_tokens: 100,
+                final_tokens: 20,
+                notice: None,
+            },
+        ));
+        let mut updated = app.policy.clone();
+        updated.handoff.include_git_state = false;
+        updated.handoff.update_system_default = true;
+        updated.handoff.expand_preview = true;
+        updated.handoff.context_mode = HandoffContextMode::FullContext;
+        let _ = app.update(Message::RoutingPolicySaved(Ok((
+            updated,
+            "Saved handoff defaults.".into(),
+        ))));
+        assert!(app.handoff_preview.is_none());
+        assert!(app.handoff_compacted.is_none());
+        assert!(app.handoff_ai_summary.is_none());
+        assert!(app.handoff_set_system_default);
+        assert!(app.handoff_preview_expanded);
+        assert!(!app.handoff_compact_mode);
+        assert!(!app.handoff_draft_dirty);
+
+        // Out-of-order completions carrying a stale handoff_gen must be discarded so
+        // pre-save harvests/summaries cannot leak restricted layers back into UI state.
+        let stale_gen = app.handoff_gen.wrapping_sub(1);
+        app.live_sessions.push(trogdor::harvest::LiveSession {
+            harness: trogdor::harvest::Harness::Claude,
+            account_key: "crew:claude:work".into(),
+            account_label: "work".into(),
+            session_id: "s1".into(),
+            workspace: None,
+            project_name: "repo".into(),
+            title: "Task".into(),
+            last_active_ms: 1_000,
+            transcript_path: dir.path().join("t.jsonl"),
+            source_config_root: dir.path().to_path_buf(),
+            file_bytes: 128,
+        });
+        app.selected_session_idx = 0;
+        let _ = app.update(Message::HandoffPreviewReady(
+            app.mode_epoch,
+            stale_gen,
+            "crew:claude:work".into(),
+            "s1".into(),
+            Ok(trogdor::harvest::HarvestedContext {
+                source_harness: trogdor::harvest::Harness::Claude,
+                source_account_key: "crew:claude:work".into(),
+                session_id: "s1".into(),
+                workspace: None,
+                harvested_at_ms: 1_000,
+                total_turns_seen: 1,
+                included_turns: 1,
+                truncated: false,
+                redacted_secrets: 0,
+                has_checkpoint: false,
+                has_git_state: true,
+                files_touched: vec![],
+                tool_actions_count: 0,
+                project_docs: vec![],
+                artifacts_included: vec![],
+                sentinel_nonce: "0123456789abcdef".into(),
+                markdown: "stale leaked git state".into(),
+                layers: None,
+            }),
+        ));
+        assert!(app.handoff_preview.is_none());
+
+        app.handoff_summarizing = true;
+        let _ = app.update(Message::SmartSummaryReady(
+            app.mode_epoch,
+            stale_gen,
+            "crew:claude:work".into(),
+            "s1".into(),
+            trogdor::handoff::SmartSummaryOutcome {
+                markdown: "stale brief".into(),
+                engine_label: "test".into(),
+                ai_used: true,
+                raw_tokens: 100,
+                final_tokens: 20,
+                notice: None,
+            },
+        ));
+        assert!(app.handoff_ai_summary.is_none());
+        assert!(
+            app.handoff_summarizing,
+            "stale gen must not unlock newer in-flight summary"
+        );
+
+        // Standalone Message::Loaded carrying an externally modified handoff policy must also
+        // invalidate cached previews and bump handoff_gen.
+        app.handoff_summarizing = false;
+        let mut snap = app.store.snapshot(1_000).unwrap();
+        snap.policy.handoff.include_project_docs = false;
+        let gen_before_load = app.handoff_gen;
+        let _ = app.update(Message::Loaded(app.mode_epoch, Ok(snap)));
+        assert_ne!(app.handoff_gen, gen_before_load);
+        assert!(app.handoff_preview.is_none());
+        assert!(!app.policy.handoff.include_project_docs);
     }
 }

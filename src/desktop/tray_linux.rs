@@ -230,11 +230,11 @@ fn item_props(id: i32, summary: &str) -> HashMap<String, OwnedValue> {
             m.insert("enabled".into(), owned_bool(true));
         }
         ID_ROUTING => {
-            m.insert("label".into(), owned_str("Routing & transfers"));
+            m.insert("label".into(), owned_str("Policies"));
             m.insert("enabled".into(), owned_bool(true));
         }
         ID_HANDOFFS => {
-            m.insert("label".into(), owned_str("Handoff activity"));
+            m.insert("label".into(), owned_str("Continue handoff"));
             m.insert("enabled".into(), owned_bool(true));
         }
         ID_SETTINGS => {

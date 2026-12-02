@@ -143,9 +143,11 @@ impl App {
             || self.monitor_starting
             || self.busy
             || self.handoff_busy
+            || self.handoff_summarizing
             || self.setup.is_some()
             || self.routing_modal.is_some()
             || self.policy_edited
+            || self.handoff_draft_dirty
             || self.budget_edit.is_some()
             || self.args.demo
     }
@@ -232,9 +234,10 @@ impl App {
             Some("Changing mode…")
         } else if self.monitor_starting {
             Some("Preparing the monitor…")
-        } else if self.busy || self.setup.is_some() {
+        } else if self.busy || self.handoff_busy || self.handoff_summarizing || self.setup.is_some()
+        {
             Some("Finish the current action before changing engines.")
-        } else if self.policy_edited || self.budget_edit.is_some() {
+        } else if self.policy_edited || self.handoff_draft_dirty || self.budget_edit.is_some() {
             Some("Save or cancel your edits before changing engines.")
         } else if self.args.demo {
             Some("Routing changes are disabled for sample accounts.")
@@ -468,8 +471,73 @@ pub(super) enum RoutingModalAction {
     ChainStageMaxToggle(usize),
     ChainStageCountDelta(usize, i8),
     ChainToggleApply(RoutingProvider),
+    ChainFallback(FallbackChoice),
     SaveChain,
     DeleteChain,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PoliciesTab {
+    #[default]
+    Rules,
+    Defaults,
+    History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FallbackChoice {
+    None,
+    Ollama,
+    OpenRouter,
+}
+
+impl FallbackChoice {
+    pub const ALL: [Self; 3] = [Self::None, Self::Ollama, Self::OpenRouter];
+
+    pub fn from_fallback(f: &ExhaustionFallback) -> Self {
+        match f {
+            ExhaustionFallback::None => Self::None,
+            ExhaustionFallback::Ollama { .. } => Self::Ollama,
+            ExhaustionFallback::OpenRouter { .. } => Self::OpenRouter,
+        }
+    }
+
+    pub fn into_fallback(self) -> ExhaustionFallback {
+        match self {
+            Self::None => ExhaustionFallback::None,
+            Self::Ollama => ExhaustionFallback::Ollama { model: None },
+            Self::OpenRouter => ExhaustionFallback::OpenRouter { model: None },
+        }
+    }
+}
+
+impl std::fmt::Display for FallbackChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "Stop & alert",
+            Self::Ollama => "Local Ollama ($0)",
+            Self::OpenRouter => "OpenRouter (Cloud API)",
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum HandoffPolicyAction {
+    SelectTab(PoliciesTab),
+    ContextMode(HandoffContextMode),
+    Summarizer(HandoffSummarizer),
+    IncludeGit(bool),
+    IncludeDocs(bool),
+    IncludeArtifacts(bool),
+    IncludeTrail(bool),
+    MaxTurns(u16),
+    Delivery(HandoffDeliveryMode),
+    UpdateSystemDefault(bool),
+    ExpandPreview(bool),
+    ShowLimitBanner(bool),
+    Fallback(FallbackChoice),
+    Reset,
+    Save,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,6 +569,7 @@ pub(super) struct HandoffChainDraft {
     pub name: String,
     pub stages: Vec<ProviderStage>,
     pub require_confirmation: bool,
+    pub fallback: ExhaustionFallback,
     pub apply_to: std::collections::BTreeSet<RoutingProvider>,
     pub error: Option<String>,
 }
@@ -699,6 +768,7 @@ impl App {
                 name: chain.name.clone(),
                 stages: chain.stages.clone(),
                 require_confirmation: chain.require_confirmation,
+                fallback: chain.fallback.clone(),
                 apply_to,
                 error: None,
             }
@@ -716,6 +786,7 @@ impl App {
                 name: "Full provider cascade".into(),
                 stages: default_stages_starting_with(start),
                 require_confirmation: true,
+                fallback: ExhaustionFallback::None,
                 apply_to,
                 error: None,
             }
@@ -879,6 +950,7 @@ impl App {
                             name: chain.name,
                             stages: chain.stages,
                             require_confirmation: chain.require_confirmation,
+                            fallback: chain.fallback,
                             apply_to,
                             error: None,
                         }));
@@ -898,6 +970,7 @@ impl App {
                     name: format!("{} cascade", start.short_name()),
                     stages: default_stages_starting_with(start),
                     require_confirmation: true,
+                    fallback: ExhaustionFallback::None,
                     apply_to,
                     error: None,
                 }));
@@ -984,6 +1057,12 @@ impl App {
                     d.error = None;
                 }
             }
+            RoutingModalAction::ChainFallback(choice) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal {
+                    d.fallback = choice.into_fallback();
+                    d.error = None;
+                }
+            }
             RoutingModalAction::SaveChain => {
                 let Some(RoutingModal::MultiProviderHandoff(draft)) = self.routing_modal.clone()
                 else {
@@ -1008,7 +1087,7 @@ impl App {
                 let applied_count = draft.apply_to.len();
                 let msg = if applied_count > 0 {
                     format!(
-                        "Saved handoff chain \"{trimmed}\" and applied it to {applied_count} {}.",
+                        "Saved failover chain \"{trimmed}\" and applied it to {applied_count} {}.",
                         if applied_count == 1 {
                             "provider"
                         } else {
@@ -1016,11 +1095,12 @@ impl App {
                         }
                     )
                 } else {
-                    format!("Saved handoff chain \"{trimmed}\".")
+                    format!("Saved failover chain \"{trimmed}\".")
                 };
                 let editing_id = draft.editing_id;
                 let stages = draft.stages;
                 let require_confirmation = draft.require_confirmation;
+                let fallback = draft.fallback;
                 let apply_to = draft.apply_to;
                 return self.spawn_policy_update(
                     move |policy| {
@@ -1032,6 +1112,7 @@ impl App {
                             name: trimmed,
                             stages,
                             require_confirmation,
+                            fallback,
                         };
                         if let Some(slot) = policy
                             .multi_provider_policies
@@ -1084,22 +1165,115 @@ impl App {
         Task::none()
     }
 
-    /// Unified, simplified Routing & Handoff screen shared across Crew mode and Trogdor mode.
-    /// Shows all 4 configured provider tools in a crisp 2×2 grid with rotation order, applied
-    /// handoff policy, live readiness, and dedicated modal triggers.
+    pub(super) fn handle_handoff_policy_action(
+        &mut self,
+        action: HandoffPolicyAction,
+    ) -> Task<Message> {
+        match action {
+            HandoffPolicyAction::SelectTab(tab) => {
+                self.policies_tab = tab;
+                if tab == PoliciesTab::Defaults && !self.handoff_draft_dirty {
+                    self.handoff_draft = self.policy.handoff.clone();
+                }
+            }
+            HandoffPolicyAction::ContextMode(mode) => {
+                self.handoff_draft.context_mode = mode;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::Summarizer(s) => {
+                self.handoff_draft.summarizer = s;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::IncludeGit(v) => {
+                self.handoff_draft.include_git_state = v;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::IncludeDocs(v) => {
+                self.handoff_draft.include_project_docs = v;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::IncludeArtifacts(v) => {
+                self.handoff_draft.include_artifacts = v;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::IncludeTrail(v) => {
+                self.handoff_draft.include_tool_trail = v;
+                self.handoff_draft.include_checkpoint = v;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::MaxTurns(turns) => {
+                self.handoff_draft.max_turns = turns.clamp(1, 64);
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::Delivery(mode) => {
+                self.handoff_draft.delivery = mode;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::UpdateSystemDefault(v) => {
+                self.handoff_draft.update_system_default = v;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::ExpandPreview(v) => {
+                self.handoff_draft.expand_preview = v;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::ShowLimitBanner(v) => {
+                self.handoff_draft.show_limit_banner = v;
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::Fallback(choice) => {
+                self.handoff_draft.fallback = choice.into_fallback();
+                self.handoff_draft_dirty = self.handoff_draft != self.policy.handoff;
+            }
+            HandoffPolicyAction::Reset => {
+                self.handoff_draft = self.policy.handoff.clone();
+                self.handoff_draft_dirty = false;
+            }
+            HandoffPolicyAction::Save => {
+                let draft = self.handoff_draft.clone();
+                return self.spawn_policy_update(
+                    move |policy| {
+                        policy.handoff = draft;
+                        Ok(())
+                    },
+                    "Saved handoff defaults.".into(),
+                );
+            }
+        }
+        Task::none()
+    }
+
+    /// Unified Policies screen shared across Crew mode and Trogdor mode.
+    /// Consolidates account rotation, multi-provider failover chains, handoff defaults, and history.
     pub(super) fn unified_routing_view(&self, c: appearance::Colors) -> Element<'_, Message> {
-        use appearance::{compact, panel, provider_colors, rail_card, secondary, status_pill};
+        use appearance::{
+            compact, panel, primary, provider_colors, rail_card, secondary, status_pill,
+        };
         use iced::{
             Alignment, Font, Length,
-            widget::{Space, container, row, tooltip},
+            widget::{Space, checkbox, container, pick_list, row, tooltip},
         };
 
         let crew_mode = self.routing_mode() == RoutingMode::Crew;
         let chain_count = self.policy.multi_provider_policies.len();
-        let subtitle = if crew_mode {
-            "Crew owns live switching · configure per-provider rotation and multi-provider handoff chains for Trogdor."
-        } else {
-            "Configure per-provider account rotation and multi-provider handoff chains."
+        let subtitle = match self.policies_tab {
+            PoliciesTab::Rules => {
+                if crew_mode {
+                    "Crew owns live switching · configure Trogdor rotation, failover chains, and handoff rules."
+                } else {
+                    "Control when accounts rotate within a provider or fail over to another provider."
+                }
+            }
+            PoliciesTab::Defaults => {
+                "A handoff packs your chat memory, git state & project rules so another account or tool can pick up where you left off."
+            }
+            PoliciesTab::History => {
+                if crew_mode {
+                    "Recorded Crew session transitions and resume outcomes — observed without replaying work."
+                } else {
+                    "Past context handoffs and account routing decisions."
+                }
+            }
         };
         let (badge_label, badge_color) = if crew_mode {
             if self.crew_availability.running == Some(true) {
@@ -1108,66 +1282,466 @@ impl App {
                 ("Crew standby", c.warning)
             }
         } else if self.policy.paused {
-            ("Routing paused", c.warning)
+            ("Paused", c.warning)
         } else {
             ("Active", c.positive)
         };
 
-        let mut top_actions = row![status_pill(badge_label, badge_color, c)]
+        let sub_tabs = appearance::segmented_track(
+            row![
+                button(text("Rotation & chains").size(12).font(
+                    if self.policies_tab == PoliciesTab::Rules {
+                        appearance::font_semibold()
+                    } else {
+                        Font::DEFAULT
+                    }
+                ))
+                .padding([5, 10])
+                .style(appearance::segment_button(
+                    self.policies_tab == PoliciesTab::Rules
+                ))
+                .on_press(Message::HandoffPolicy(HandoffPolicyAction::SelectTab(
+                    PoliciesTab::Rules
+                ))),
+                button(text("Handoff defaults").size(12).font(
+                    if self.policies_tab == PoliciesTab::Defaults {
+                        appearance::font_semibold()
+                    } else {
+                        Font::DEFAULT
+                    }
+                ))
+                .padding([5, 10])
+                .style(appearance::segment_button(
+                    self.policies_tab == PoliciesTab::Defaults
+                ))
+                .on_press(Message::HandoffPolicy(HandoffPolicyAction::SelectTab(
+                    PoliciesTab::Defaults
+                ))),
+                button(text("History").size(12).font(
+                    if self.policies_tab == PoliciesTab::History {
+                        appearance::font_semibold()
+                    } else {
+                        Font::DEFAULT
+                    }
+                ))
+                .padding([5, 10])
+                .style(appearance::segment_button(
+                    self.policies_tab == PoliciesTab::History
+                ))
+                .on_press(Message::HandoffPolicy(HandoffPolicyAction::SelectTab(
+                    PoliciesTab::History
+                ))),
+            ]
+            .spacing(2),
+            c,
+        );
+
+        let header = row![
+            column![
+                text("Policies").size(19).font(appearance::font_semibold()),
+                text(subtitle).size(11).color(c.muted),
+            ]
+            .spacing(2)
+            .width(Fill),
+            sub_tabs,
+            status_pill(badge_label, badge_color, c),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        if self.policies_tab == PoliciesTab::Defaults {
+            let d = &self.handoff_draft;
+            let smart = d.context_mode == HandoffContextMode::SmartSummary;
+
+            let mode_seg = appearance::segmented_track(
+                row![
+                    button(text("Smart summary").size(12).font(if smart {
+                        appearance::font_semibold()
+                    } else {
+                        Font::DEFAULT
+                    }))
+                    .padding([5, 12])
+                    .style(appearance::segment_button(smart))
+                    .on_press(Message::HandoffPolicy(
+                        HandoffPolicyAction::ContextMode(HandoffContextMode::SmartSummary)
+                    )),
+                    button(text("Full context").size(12).font(if !smart {
+                        appearance::font_semibold()
+                    } else {
+                        Font::DEFAULT
+                    }))
+                    .padding([5, 12])
+                    .style(appearance::segment_button(!smart))
+                    .on_press(Message::HandoffPolicy(
+                        HandoffPolicyAction::ContextMode(HandoffContextMode::FullContext)
+                    )),
+                ]
+                .spacing(2),
+                c,
+            );
+
+            let mut turns_seg_row = row![].spacing(2);
+            for preset in [12u16, 24, 48, 64] {
+                let active = d.max_turns == preset;
+                turns_seg_row = turns_seg_row.push(
+                    button(text(format!("{preset}")).size(11).font(if active {
+                        appearance::font_semibold()
+                    } else {
+                        Font::DEFAULT
+                    }))
+                    .padding([4, 9])
+                    .style(appearance::segment_button(active))
+                    .on_press(Message::HandoffPolicy(
+                        HandoffPolicyAction::MaxTurns(preset),
+                    )),
+                );
+            }
+
+            let mut left_col = column![
+                row![
+                    appearance::kicker("What gets carried over", c),
+                    Space::new().width(Fill),
+                    mode_seg,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(d.context_mode.description()).size(11).color(c.muted),
+            ]
+            .spacing(7);
+
+            if smart {
+                left_col = left_col
+                    .push(
+                        row![
+                            text("Summarizer").size(11).color(c.muted).width(78),
+                            pick_list(HandoffSummarizer::ALL, Some(d.summarizer), |s| {
+                                Message::HandoffPolicy(HandoffPolicyAction::Summarizer(s))
+                            },)
+                            .padding([5, 8])
+                            .text_size(11)
+                            .width(Fill),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .push(text(d.summarizer.description()).size(10).color(c.muted));
+            }
+
+            left_col = left_col
+                .push(appearance::kicker("Workspace memory layers", c))
+                .push(
+                    row![
+                        checkbox(d.include_git_state)
+                            .label("Git branch & diff")
+                            .size(14)
+                            .text_size(11)
+                            .width(Length::FillPortion(1))
+                            .on_toggle(|v| Message::HandoffPolicy(
+                                HandoffPolicyAction::IncludeGit(v)
+                            )),
+                        checkbox(d.include_project_docs)
+                            .label("Project rules (AGENTS/CLAUDE)")
+                            .size(14)
+                            .text_size(11)
+                            .width(Length::FillPortion(1))
+                            .on_toggle(|v| Message::HandoffPolicy(
+                                HandoffPolicyAction::IncludeDocs(v)
+                            )),
+                    ]
+                    .spacing(8),
+                )
+                .push(
+                    row![
+                        checkbox(d.include_artifacts)
+                            .label("Saved plans & artifacts")
+                            .size(14)
+                            .text_size(11)
+                            .width(Length::FillPortion(1))
+                            .on_toggle(|v| Message::HandoffPolicy(
+                                HandoffPolicyAction::IncludeArtifacts(v)
+                            )),
+                        checkbox(d.include_tool_trail && d.include_checkpoint)
+                            .label("Checkpoints & touched files")
+                            .size(14)
+                            .text_size(11)
+                            .width(Length::FillPortion(1))
+                            .on_toggle(|v| Message::HandoffPolicy(
+                                HandoffPolicyAction::IncludeTrail(v)
+                            )),
+                    ]
+                    .spacing(8),
+                )
+                .push(Space::new().height(Fill))
+                .push(
+                    row![
+                        text("Recent messages to carry").size(11).color(c.muted),
+                        Space::new().width(Fill),
+                        appearance::segmented_track(turns_seg_row, c),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+
+            let terminal_primary = d.delivery == HandoffDeliveryMode::Terminal;
+            let delivery_seg = appearance::segmented_track(
+                row![
+                    button(text("Open in Terminal").size(11).font(if terminal_primary {
+                        appearance::font_semibold()
+                    } else {
+                        Font::DEFAULT
+                    }))
+                    .padding([5, 10])
+                    .style(appearance::segment_button(terminal_primary))
+                    .on_press(Message::HandoffPolicy(
+                        HandoffPolicyAction::Delivery(HandoffDeliveryMode::Terminal)
+                    )),
+                    button(
+                        text("Copy for Desktop")
+                            .size(11)
+                            .font(if !terminal_primary {
+                                appearance::font_semibold()
+                            } else {
+                                Font::DEFAULT
+                            })
+                    )
+                    .padding([5, 10])
+                    .style(appearance::segment_button(!terminal_primary))
+                    .on_press(Message::HandoffPolicy(
+                        HandoffPolicyAction::Delivery(HandoffDeliveryMode::ClipboardOnly)
+                    )),
+                ]
+                .spacing(2),
+                c,
+            );
+
+            let fb_choice = FallbackChoice::from_fallback(&d.fallback);
+            let fb_hint = match fb_choice {
+                FallbackChoice::None => {
+                    if crew_mode {
+                        (
+                            "Applies to Trogdor Continue handoffs (Crew keeps live routing).",
+                            c.muted,
+                        )
+                    } else {
+                        (
+                            "Stops and alerts when every CLI account is exhausted.",
+                            c.muted,
+                        )
+                    }
+                }
+                FallbackChoice::Ollama => {
+                    if self.ollama.running && !self.ollama.models.is_empty() {
+                        (
+                            "Local Ollama detected — ready as $0 terminal fallback.",
+                            c.positive,
+                        )
+                    } else {
+                        (
+                            "Ollama is currently offline — will recommend once running.",
+                            c.warning,
+                        )
+                    }
+                }
+                FallbackChoice::OpenRouter => {
+                    if !self.openrouter.models.is_empty() {
+                        (
+                            "OpenRouter catalog ready — copies smart-compacted context.",
+                            c.positive,
+                        )
+                    } else {
+                        (
+                            "Link OpenRouter in Accounts to pre-load your credit & catalog.",
+                            c.warning,
+                        )
+                    }
+                }
+            };
+
+            let right_col = column![
+                row![
+                    appearance::kicker("How handoffs run", c),
+                    Space::new().width(Fill),
+                    delivery_seg,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                checkbox(d.update_system_default)
+                    .label("Also switch system default CLI account on launch")
+                    .size(14)
+                    .text_size(11)
+                    .on_toggle(|v| Message::HandoffPolicy(
+                        HandoffPolicyAction::UpdateSystemDefault(v)
+                    )),
+                text("New terminal sessions use the new account; running sessions stay untouched.")
+                    .size(10)
+                    .color(c.muted),
+                checkbox(d.expand_preview)
+                    .label("Always open context preview before switching")
+                    .size(14)
+                    .text_size(11)
+                    .on_toggle(|v| Message::HandoffPolicy(HandoffPolicyAction::ExpandPreview(v))),
+                checkbox(d.show_limit_banner)
+                    .label("Show limit-reached alert banner")
+                    .size(14)
+                    .text_size(11)
+                    .on_toggle(|v| Message::HandoffPolicy(HandoffPolicyAction::ShowLimitBanner(v))),
+                Space::new().height(Fill),
+                row![
+                    text("If all CLI accounts are full").size(11).color(c.muted),
+                    Space::new().width(Fill),
+                    pick_list(FallbackChoice::ALL, Some(fb_choice), |ch| {
+                        Message::HandoffPolicy(HandoffPolicyAction::Fallback(ch))
+                    },)
+                    .padding([5, 8])
+                    .text_size(11)
+                    .width(188),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(fb_hint.0).size(10).color(fb_hint.1),
+            ]
+            .spacing(6);
+
+            let columns = row![
+                appearance::sub_card(left_col, c)
+                    .padding([10, 12])
+                    .width(Length::FillPortion(1))
+                    .height(Fill),
+                appearance::sub_card(right_col, c)
+                    .padding([10, 12])
+                    .width(Length::FillPortion(1))
+                    .height(Fill),
+            ]
+            .spacing(10)
+            .height(Fill);
+
+            let can_save = !self.busy && !self.args.demo && self.handoff_draft_dirty;
+            let action_bar = row![
+                appearance::status_pill("Secrets redacted", c.positive, c),
+                appearance::status_pill("Nonce-fenced", c.positive, c),
+                appearance::status_pill("No auto-replay", c.accent, c),
+                Space::new().width(Fill),
+                text(if self.args.demo {
+                    "Demo mode (read-only)"
+                } else if self.handoff_draft_dirty {
+                    "Unsaved changes"
+                } else {
+                    "Saved"
+                })
+                .size(11)
+                .color(if self.handoff_draft_dirty {
+                    c.warning
+                } else {
+                    c.muted
+                }),
+                button(text("Reset").size(12))
+                    .padding([6, 11])
+                    .style(secondary)
+                    .on_press_maybe(
+                        self.handoff_draft_dirty
+                            .then_some(Message::HandoffPolicy(HandoffPolicyAction::Reset))
+                    ),
+                button(
+                    text("Save defaults")
+                        .size(12)
+                        .font(appearance::font_semibold())
+                )
+                .padding([6, 13])
+                .style(primary)
+                .on_press_maybe(
+                    can_save.then_some(Message::HandoffPolicy(HandoffPolicyAction::Save))
+                ),
+            ]
             .spacing(8)
             .align_y(Alignment::Center);
 
-        if !crew_mode {
-            top_actions = top_actions.push(
-                button(
-                    text(if self.policy.paused {
-                        "Resume"
-                    } else {
-                        "Pause"
-                    })
-                    .size(12),
-                )
-                .padding([6, 10])
-                .style(secondary)
-                .on_press_maybe((!self.busy).then_some(Message::Pause)),
-            );
-            top_actions = top_actions.push(
-                button(text("Client rules").size(12))
-                    .padding([6, 10])
-                    .style(secondary)
-                    .on_press(Message::RoutingClients(true)),
-            );
+            return panel(
+                column![header, columns, action_bar]
+                    .spacing(10)
+                    .height(Fill),
+                c,
+            )
+            .height(Fill)
+            .into();
         }
-        top_actions = top_actions.push(
+
+        if self.policies_tab == PoliciesTab::History {
+            let history_body: Element<'_, Message> = if crew_mode {
+                match self.crew_snapshot.as_ref() {
+                    Some(s) => self.crew_history_body(s, c),
+                    None => container(
+                        text("Crew handoff history is loading…")
+                            .size(13)
+                            .color(c.muted),
+                    )
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill)
+                    .into(),
+                }
+            } else {
+                match self.snapshot.as_ref() {
+                    Some(s) => self.standalone_history_body(s, c),
+                    None => container(text("Handoff history is loading…").size(13).color(c.muted))
+                        .width(Fill)
+                        .height(Fill)
+                        .center_x(Fill)
+                        .center_y(Fill)
+                        .into(),
+                }
+            };
+            return panel(column![header, history_body].spacing(10).height(Fill), c)
+                .height(Fill)
+                .into();
+        }
+
+        let mut rules_bar = row![
+            text("Choose a provider to set account order, switch threshold, or failover chain.")
+                .size(11)
+                .color(c.muted)
+                .width(Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if !crew_mode {
+            rules_bar = rules_bar
+                .push(
+                    button(
+                        text(if self.policy.paused {
+                            "Resume"
+                        } else {
+                            "Pause"
+                        })
+                        .size(11),
+                    )
+                    .padding([5, 10])
+                    .style(secondary)
+                    .on_press_maybe((!self.busy).then_some(Message::Pause)),
+                )
+                .push(
+                    button(text("Client rules").size(11))
+                        .padding([5, 10])
+                        .style(secondary)
+                        .on_press(Message::RoutingClients(true)),
+                );
+        }
+        rules_bar = rules_bar.push(
             button(
                 text(if chain_count > 0 {
-                    format!("Handoff chains ({chain_count})")
+                    format!("Failover chains ({chain_count})")
                 } else {
-                    "Handoff chains".into()
+                    "Failover chains".into()
                 })
-                .size(12)
+                .size(11)
                 .font(appearance::font_semibold()),
             )
-            .padding([6, 11])
+            .padding([5, 11])
             .style(secondary)
             .on_press(Message::RoutingModal(
                 RoutingModalAction::OpenHandoffChains(None),
             )),
         );
-
-        let header = row![
-            column![
-                text("Routing & handoff")
-                    .size(19)
-                    .font(appearance::font_semibold()),
-                text(subtitle).size(11).color(c.muted),
-            ]
-            .spacing(2)
-            .width(Fill),
-            top_actions,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
 
         let mut grid = column![].spacing(10).height(Fill);
         for pair in RoutingProvider::ALL.chunks(2) {
@@ -1270,7 +1844,7 @@ impl App {
                     Space::new().height(Fill),
                     row![
                         button(
-                            text("Rotation policy")
+                            text("Account rotation")
                                 .size(11)
                                 .font(appearance::font_semibold())
                         )
@@ -1279,7 +1853,7 @@ impl App {
                         .on_press(Message::RoutingModal(
                             RoutingModalAction::OpenRotation(provider)
                         )),
-                        button(text("Handoff policy").size(11))
+                        button(text("Failover chain").size(11))
                             .padding([6, 11])
                             .style(secondary)
                             .on_press(Message::RoutingModal(
@@ -1310,7 +1884,7 @@ impl App {
             grid = grid.push(r);
         }
 
-        panel(column![header, grid].spacing(10).height(Fill), c)
+        panel(column![header, rules_bar, grid].spacing(8).height(Fill), c)
             .height(Fill)
             .into()
     }
@@ -1425,9 +1999,13 @@ impl App {
                 )
                 .padding(8)
                 .width(Fill),
-                text("Used after pinned accounts are exhausted.")
-                    .size(10)
-                    .color(c.muted),
+                text(match draft.strategy {
+                    Strategy::FillThenSwitch => "Use #1 until its limit, then move to #2.",
+                    Strategy::LeastUsed => "Always pick the account with the most quota left.",
+                    Strategy::RoundRobin => "Spread sessions evenly across eligible accounts.",
+                })
+                .size(10)
+                .color(c.muted),
             ]
             .spacing(4)
             .width(Fill),
@@ -1806,17 +2384,13 @@ impl App {
             let pc = provider_colors(stage.provider.as_str(), c);
             let exhaustion_ctrl: Element<'a, Message> = match stage.exhaustion {
                 ExhaustionRule::AllAccounts => row![
-                    button(
-                        text("All accounts")
-                            .size(11)
-                            .font(appearance::font_semibold())
-                    )
-                    .padding([4, 8])
-                    .style(appearance::segment_button(true))
-                    .on_press(Message::RoutingModal(
-                        RoutingModalAction::ChainStageAll(idx)
-                    )),
-                    button(text("Limit N").size(11))
+                    button(text("After all").size(11).font(appearance::font_semibold()))
+                        .padding([4, 8])
+                        .style(appearance::segment_button(true))
+                        .on_press(Message::RoutingModal(RoutingModalAction::ChainStageAll(
+                            idx
+                        ))),
+                    button(text("After N").size(11))
                         .padding([4, 8])
                         .style(secondary)
                         .on_press(Message::RoutingModal(
@@ -1905,18 +2479,25 @@ impl App {
             .filter(|p| !draft.stages.iter().any(|s| s.provider == *p))
             .collect();
 
-        let flow_preview = draft
-            .stages
-            .iter()
-            .map(|s| {
-                format!(
-                    "{} ({})",
-                    s.provider.short_name(),
-                    s.exhaustion.short_label()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" → ");
+        let flow_preview = {
+            let base = draft
+                .stages
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} ({})",
+                        s.provider.short_name(),
+                        s.exhaustion.short_label()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" → ");
+            if draft.fallback.is_none() {
+                base
+            } else {
+                format!("{base} → {}", draft.fallback.short_label())
+            }
+        };
 
         let mut apply_row = row![text("Apply to:").size(11).color(c.muted)]
             .spacing(6)
@@ -1966,11 +2547,11 @@ impl App {
                 .width(Fill),
             ],
             checkbox(draft.require_confirmation)
-                .label("Require review step before cross-provider handoff")
+                .label("Expand context preview before cross-provider handoff")
                 .size(15)
                 .text_size(11)
                 .on_toggle(|v| Message::RoutingModal(RoutingModalAction::ChainConfirm(v))),
-            appearance::kicker("Provider handoff order & exhaustion limit", c),
+            appearance::kicker("Provider failover order & exhaustion limit", c),
             stage_rows,
         ]
         .spacing(7);
@@ -1990,7 +2571,22 @@ impl App {
             right_col = right_col.push(add_row);
         }
 
+        let fb_row = row![
+            text("When all stages are full:").size(11).color(c.muted),
+            iced::widget::pick_list(
+                FallbackChoice::ALL,
+                Some(FallbackChoice::from_fallback(&draft.fallback)),
+                |ch| Message::RoutingModal(RoutingModalAction::ChainFallback(ch)),
+            )
+            .padding([4, 8])
+            .text_size(11)
+            .width(188),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
         right_col = right_col
+            .push(fb_row)
             .push(appearance::well_box(
                 text(format!("Flow: {flow_preview}"))
                     .size(11)

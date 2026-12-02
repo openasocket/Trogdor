@@ -402,14 +402,16 @@ impl App {
             native::activate();
             return Task::batch([close, iced::window::gain_focus(self.main_window)]);
         }
-        let page = match action {
-            Action::Accounts | Action::Account(_) => Page::Accounts,
-            Action::Routing => Page::Routing,
-            Action::Handoffs => Page::Activity,
-            Action::Settings => Page::Settings,
+        let nav = match action {
+            Action::Accounts | Action::Account(_) => self.update(Message::Navigate(Page::Accounts)),
+            Action::Routing => {
+                self.policies_tab = routing::PoliciesTab::Rules;
+                self.update(Message::Navigate(Page::Routing))
+            }
+            Action::Handoffs => self.update(Message::OpenChat),
+            Action::Settings => self.update(Message::Navigate(Page::Settings)),
             Action::Refresh | Action::TogglePanel => unreachable!(),
         };
-        let nav = self.update(Message::Navigate(page));
         if let Action::Account(key) = action {
             self.show_removed = false;
             self.account_filter.clear();

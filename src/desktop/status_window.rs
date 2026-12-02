@@ -414,7 +414,7 @@ impl App {
                 .style(appearance::nav_button(true))
                 .on_press(Message::TrayAction(Action::Accounts)),
                 button(
-                    text("Routing")
+                    text("Policies")
                         .size(12)
                         .width(Fill)
                         .align_x(Alignment::Center)
@@ -424,7 +424,7 @@ impl App {
                 .style(appearance::nav_button(false))
                 .on_press(Message::TrayAction(Action::Routing)),
                 button(
-                    text("Handoffs")
+                    text("Continue")
                         .size(12)
                         .width(Fill)
                         .align_x(Alignment::Center)

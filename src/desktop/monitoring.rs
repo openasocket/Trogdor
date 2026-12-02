@@ -487,15 +487,7 @@ impl App {
         .align_y(Alignment::Center)
         .height(46);
         let mut nav_items = row![].spacing(3).align_y(Alignment::Center);
-        for (page, label) in [
-            (Page::Usage, "Usage"),
-            (Page::Accounts, "Accounts"),
-            (Page::Providers, "Providers"),
-            (Page::Conversation, "Continue"),
-            (Page::Routing, "Routing"),
-            (Page::Activity, "Handoffs"),
-            (Page::Settings, "Settings"),
-        ] {
+        for (page, label) in super::views::NAV_TABS {
             let active = self.page == page;
             let target = if page == Page::Conversation {
                 Message::OpenChat
@@ -509,27 +501,9 @@ impl App {
                     .on_press(target),
             );
         }
-        let mut nav = row![appearance::segmented_track(nav_items, c)]
+        let nav = row![appearance::segmented_track(nav_items, c)]
             .spacing(10)
             .align_y(Alignment::Center);
-        let mut providers = vec!["All providers".to_string()];
-        if let Some(s) = snap {
-            providers.extend(s.providers.iter().map(|p| p.harness.clone()));
-        }
-        if !matches!(
-            self.page,
-            Page::Accounts | Page::Providers | Page::Usage | Page::Settings | Page::Conversation
-        ) {
-            nav = nav.push(Space::new().width(Fill)).push(
-                pick_list(
-                    providers,
-                    Some(self.usage_provider.clone()),
-                    Message::UsageProvider,
-                )
-                .width(164)
-                .padding([8, 10]),
-            );
-        }
         let content = if self.page == Page::Settings {
             self.settings_view()
         } else if self.page == Page::Conversation {
@@ -572,7 +546,6 @@ impl App {
                     Page::Accounts => self.account_tiles(c),
                     Page::Providers => self.providers_view(c),
                     Page::Routing | Page::Conversation => self.crew_routing(Some(s), c),
-                    Page::Activity => self.crew_activity(s, c),
                 },
                 None => panel(
                     column![
@@ -584,7 +557,7 @@ impl App {
                         .size(24),
                         text("Crew mode is selected. Trogdor observes the existing setup.")
                             .color(c.muted),
-                        text("Change the routing engine in Routing or Settings.").color(c.muted)
+                        text("Change the routing engine in Policies or Settings.").color(c.muted)
                     ]
                     .spacing(12),
                     c,
@@ -2217,21 +2190,17 @@ impl App {
         .height(Fill)
         .into()
     }
-    fn crew_activity<'a>(&'a self, s: &'a crew::Snapshot, c: Colors) -> Element<'a, Message> {
+    pub(super) fn crew_history_body<'a>(
+        &'a self,
+        s: &'a crew::Snapshot,
+        c: Colors,
+    ) -> Element<'a, Message> {
         let range = page_range(self.event_page, s.handoffs.len(), 3);
         let page = range.start / 3;
         let mut list = column![
             row![
-                column![
-                    text("Crew handoffs")
-                        .size(21)
-                        .font(appearance::font_semibold()),
-                    text("Recorded account transitions, resume methods, and outcomes — observed without replaying work.")
-                        .size(12)
-                        .color(c.muted),
-                ]
-                .spacing(3)
-                .width(Fill),
+                super::views::handoff_safeguard_strip(None, c),
+                Space::new().width(Fill),
                 appearance::pill(
                     format!("{} recorded", s.handoffs.len()),
                     c.muted,
@@ -2239,10 +2208,10 @@ impl App {
                     c.border_subtle,
                 ),
             ]
+            .spacing(10)
             .align_y(Alignment::Center),
-            super::views::handoff_safeguard_strip(None, c),
         ]
-        .spacing(10);
+        .spacing(8);
         for h in s.handoffs.iter().skip(range.start).take(range.len()) {
             let status_col = if h.status.to_lowercase().contains("fail")
                 || h.status.to_lowercase().contains("error")
@@ -2286,7 +2255,7 @@ impl App {
                     status_col,
                     c,
                 )
-                .height(82),
+                .height(70),
             );
         }
         if s.handoffs.is_empty() {
@@ -2356,7 +2325,7 @@ impl App {
                 c,
             ));
         }
-        panel(list, c).height(Fill).into()
+        list.height(Fill).into()
     }
 }
 use std::collections::{BTreeMap, BTreeSet};

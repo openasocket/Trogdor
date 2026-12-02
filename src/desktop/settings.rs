@@ -1361,7 +1361,7 @@ impl App {
                         self.crew_mode_toggle(),
                         Space::new().width(Fill),
                         button(
-                            text("Routing policies →")
+                            text("Policies →")
                                 .size(12)
                                 .font(appearance::font_semibold())
                         )

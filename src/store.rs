@@ -288,10 +288,12 @@ impl Store {
         let mut policy = read_policy(&tx)?;
         edit(&mut policy)?;
         policy.validate()?;
-        tx.execute(
-            "UPDATE settings SET body=?1 WHERE id=1",
-            [serde_json::to_string(&policy)?],
-        )?;
+        let body = serde_json::to_string(&policy)?;
+        ensure!(
+            body.len() <= MAX_POLICY_BODY_BYTES,
+            "Routing policy exceeds the 64 KiB storage limit."
+        );
+        tx.execute("UPDATE settings SET body=?1 WHERE id=1", [body])?;
         tx.commit()?;
         Ok(policy)
     }
@@ -769,8 +771,18 @@ fn read_accounts(conn: &Connection) -> Result<Vec<Account>> {
     })
     .collect()
 }
+const MAX_POLICY_BODY_BYTES: usize = 65_536;
+
 fn read_policy(conn: &Connection) -> Result<Policy> {
-    let raw: String = conn.query_row("SELECT body FROM settings WHERE id=1", [], |r| r.get(0))?;
+    let raw: String = conn.query_row(
+        "SELECT substr(body, 1, 65537) FROM settings WHERE id=1",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        raw.len() <= MAX_POLICY_BODY_BYTES,
+        "Stored routing policy exceeds the 64 KiB storage limit."
+    );
     let p: Policy = serde_json::from_str(&raw)?;
     p.validate()?;
     Ok(p)

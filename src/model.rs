@@ -473,6 +473,237 @@ fn default_true() -> bool {
     true
 }
 
+/// Terminal fallback when every CLI account in a provider or multi-provider chain is exhausted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExhaustionFallback {
+    #[default]
+    None,
+    Ollama {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    OpenRouter {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+}
+
+impl ExhaustionFallback {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "Stop & alert",
+            Self::Ollama { .. } => "Local Ollama ($0)",
+            Self::OpenRouter { .. } => "OpenRouter (Cloud API)",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::None => "Stop",
+            Self::Ollama { .. } => "Ollama",
+            Self::OpenRouter { .. } => "OpenRouter",
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Ollama { model: Some(m) } => {
+                ensure!(
+                    crate::ollama::validate_model_id(m),
+                    "Ollama fallback model identifier is invalid."
+                );
+                Ok(())
+            }
+            Self::OpenRouter { model: Some(m) } => {
+                ensure!(
+                    !m.trim().is_empty() && m.len() <= 128 && !m.chars().any(char::is_control),
+                    "Fallback model identifier must be 1–128 printable characters."
+                );
+                Ok(())
+            }
+            Self::Ollama { model: None } | Self::OpenRouter { model: None } => Ok(()),
+        }
+    }
+}
+
+/// How Trogdor packages session memory when handing off work to another account or tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffContextMode {
+    /// Hybrid smart summary: AI-condensed brief (with instant deterministic fallback) paired
+    /// with verbatim Git state, project rules, touched files, and latest turns.
+    #[default]
+    SmartSummary,
+    /// Full verbatim turns plus selected workspace layers (instant, zero extra tokens).
+    FullContext,
+}
+
+impl HandoffContextMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SmartSummary => "Smart summary",
+            Self::FullContext => "Full context",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SmartSummary => {
+                "Condensed brief + exact git state, rules & latest messages. Smallest and cleanest for the next agent."
+            }
+            Self::FullContext => {
+                "Full verbatim recent turns + workspace state. Instant, zero extra tokens, nothing paraphrased."
+            }
+        }
+    }
+}
+
+/// Summarizer cascade used when `HandoffContextMode::SmartSummary` is active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffSummarizer {
+    /// Auto cascade: current harness (if spare quota) → local Ollama → destination harness → instant local.
+    #[default]
+    Auto,
+    /// Local Ollama only ($0, private, zero cloud quota; falls back to instant local if offline).
+    LocalOllama,
+    /// Instant deterministic local compaction only (0 tokens, 0 wait).
+    InstantLocal,
+}
+
+impl HandoffSummarizer {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::LocalOllama, Self::InstantLocal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Smart cascade)",
+            Self::LocalOllama => "Local Ollama ($0)",
+            Self::InstantLocal => "Instant local (0 wait)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto AI",
+            Self::LocalOllama => "Ollama AI",
+            Self::InstantLocal => "Instant",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Auto => {
+                "Uses tool-disabled Claude (if spare quota), then local Ollama ($0), then instant local fallback."
+            }
+            Self::LocalOllama => {
+                "Summarizes locally with Ollama ($0, private, zero cloud quota); falls back to instant local if offline."
+            }
+            Self::InstantLocal => {
+                "Deterministic local compaction only — zero AI calls, zero tokens, zero wait."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for HandoffSummarizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Primary handoff delivery CTA promoted on the Continue screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffDeliveryMode {
+    #[default]
+    Terminal,
+    ClipboardOnly,
+}
+
+impl HandoffDeliveryMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Terminal => "Open in Terminal",
+            Self::ClipboardOnly => "Copy for Desktop app",
+        }
+    }
+}
+
+/// Persisted handoff defaults & context-packaging rules inside `Policy`.
+/// Core security invariants (secret redaction, Tier-0 nonce fencing, fresh-quota gating,
+/// explicit user launch confirmation, and no auto-replay) are always-on and non-configurable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HandoffPolicy {
+    pub context_mode: HandoffContextMode,
+    pub summarizer: HandoffSummarizer,
+    pub include_git_state: bool,
+    pub include_project_docs: bool,
+    pub include_checkpoint: bool,
+    pub include_artifacts: bool,
+    pub include_tool_trail: bool,
+    pub max_turns: u16,
+    pub delivery: HandoffDeliveryMode,
+    pub update_system_default: bool,
+    pub expand_preview: bool,
+    pub show_limit_banner: bool,
+    #[serde(default, skip_serializing_if = "ExhaustionFallback::is_none")]
+    pub fallback: ExhaustionFallback,
+}
+
+impl Default for HandoffPolicy {
+    fn default() -> Self {
+        Self {
+            context_mode: HandoffContextMode::SmartSummary,
+            summarizer: HandoffSummarizer::Auto,
+            include_git_state: true,
+            include_project_docs: true,
+            include_checkpoint: true,
+            include_artifacts: true,
+            include_tool_trail: true,
+            max_turns: 64,
+            delivery: HandoffDeliveryMode::Terminal,
+            update_system_default: false,
+            expand_preview: false,
+            show_limit_banner: true,
+            fallback: ExhaustionFallback::None,
+        }
+    }
+}
+
+impl HandoffPolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn summary_chip(&self) -> String {
+        let mode = match self.context_mode {
+            HandoffContextMode::SmartSummary => {
+                format!("Smart · {}", self.summarizer.short_label())
+            }
+            HandoffContextMode::FullContext => "Full".into(),
+        };
+        let mut layers = Vec::new();
+        if self.include_git_state {
+            layers.push("Git");
+        }
+        if self.include_project_docs {
+            layers.push("Rules");
+        }
+        if layers.is_empty() {
+            format!("{mode} · {}t", self.max_turns)
+        } else {
+            format!("{mode} · {}t · {}", self.max_turns, layers.join("+"))
+        }
+    }
+}
+
 /// Reusable multi-provider handoff chain (2..=4 unique providers in any user-chosen order).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiProviderPolicy {
@@ -481,11 +712,14 @@ pub struct MultiProviderPolicy {
     pub stages: Vec<ProviderStage>,
     #[serde(default = "default_true")]
     pub require_confirmation: bool,
+    #[serde(default, skip_serializing_if = "ExhaustionFallback::is_none")]
+    pub fallback: ExhaustionFallback,
 }
 
 impl MultiProviderPolicy {
     pub fn flow_summary(&self) -> String {
-        self.stages
+        let base = self
+            .stages
             .iter()
             .map(|s| {
                 format!(
@@ -495,7 +729,12 @@ impl MultiProviderPolicy {
                 )
             })
             .collect::<Vec<_>>()
-            .join(" → ")
+            .join(" → ");
+        if self.fallback.is_none() {
+            base
+        } else {
+            format!("{base} → {}", self.fallback.short_label())
+        }
     }
 }
 
@@ -670,6 +909,9 @@ pub struct Policy {
     /// Named multi-provider handoff chains reusable across any configured provider tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multi_provider_policies: Vec<MultiProviderPolicy>,
+    /// Context-packaging, hybrid smart summarization, delivery, and fallback defaults for handoffs.
+    #[serde(default, skip_serializing_if = "HandoffPolicy::is_default")]
+    pub handoff: HandoffPolicy,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -685,6 +927,7 @@ impl Default for Policy {
             work_type_rules: vec![],
             provider_policies: BTreeMap::new(),
             multi_provider_policies: Vec::new(),
+            handoff: HandoffPolicy::default(),
         }
     }
 }
@@ -881,7 +1124,13 @@ impl Policy {
                     );
                 }
             }
+            chain.fallback.validate()?;
         }
+        ensure!(
+            (1..=64).contains(&self.handoff.max_turns),
+            "Handoff recent messages limit must be between 1 and 64."
+        );
+        self.handoff.fallback.validate()?;
         ensure!(
             self.provider_policies.len() <= RoutingProvider::ALL.len(),
             "Too many provider policies."

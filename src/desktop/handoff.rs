@@ -15,13 +15,14 @@ use monitoring::age;
 use std::path::Path;
 use trogdor::{
     handoff::{
-        CandidateAccount, LaunchOutcome, LimitAlert, evaluate_alerts_with_defaults,
-        recommend_destination,
+        CandidateAccount, LaunchOutcome, LimitAlert, SmartSummaryOutcome, SummarizerTarget,
+        effective_exhaustion_fallback, evaluate_alerts_with_defaults, recommend_destination,
+        summarize_handoff_context,
     },
     harvest::{
-        CompactedContext, CompactionLevel, Harness, LiveSession, ProfileSource,
-        compact_context_for_window, discover_sessions, estimate_tokens, harvest_context,
-        safe_handoff_budget,
+        CompactedContext, CompactionLevel, Harness, HarvestOptions, LiveSession, ProfileSource,
+        compact_context_for_window, discover_sessions, estimate_tokens,
+        harvest_context_with_options, safe_handoff_budget,
     },
 };
 
@@ -286,6 +287,9 @@ impl App {
                 },
             });
         }
+        if !self.policy.handoff.show_limit_banner {
+            return None;
+        }
         let candidates = self.handoff_candidates();
         let policy = self.effective_policy();
         let active_defaults = self.shim_status.as_ref().map(|s| &s.defaults);
@@ -306,9 +310,12 @@ impl App {
         let sources = self.profile_sources();
         self.live_sessions = discover_sessions(&sources, now_ms());
         self.selected_session_idx = 0;
+        let options = HarvestOptions::from(&self.policy.handoff);
         if let Some(sess) = self.selected_session().cloned() {
-            self.handoff_preview = harvest_context(&sources, &sess, now_ms()).ok();
+            self.handoff_preview =
+                harvest_context_with_options(&sources, &sess, now_ms(), &options).ok();
         }
+        self.handoff_ai_summary = None;
         self.refresh_handoff_compaction();
     }
 
@@ -339,22 +346,28 @@ impl App {
         }
         let Some(session) = self.selected_session().cloned() else {
             self.handoff_preview = None;
+            self.handoff_ai_summary = None;
             return Task::none();
         };
         let sources = self.profile_sources();
+        let options = HarvestOptions::from(&self.policy.handoff);
         let epoch = self.mode_epoch;
+        let hgen = self.handoff_gen;
         let acct_key = session.account_key.clone();
         let session_id = session.session_id.clone();
         Task::perform(
             async move {
                 let res = tokio::task::spawn_blocking(move || {
-                    harvest_context(&sources, &session, now_ms()).map_err(|e| e.to_string())
+                    harvest_context_with_options(&sources, &session, now_ms(), &options)
+                        .map_err(|e| e.to_string())
                 })
                 .await
                 .unwrap_or_else(|_| Err("Context reader stopped.".into()));
-                (epoch, acct_key, session_id, res)
+                (epoch, hgen, acct_key, session_id, res)
             },
-            |(epoch, acct, sid, res)| Message::HandoffPreviewReady(epoch, acct, sid, res),
+            |(epoch, hgen, acct, sid, res)| {
+                Message::HandoffPreviewReady(epoch, hgen, acct, sid, res)
+            },
         )
     }
 
@@ -407,15 +420,31 @@ impl App {
         self.ollama.models.first()
     }
 
+    /// Resolve the active destination key for compaction/copy/launch, honoring both explicit
+    /// destination picks and configured `ExhaustionFallback` when all CLI accounts are full.
+    fn active_dest_key_for_session(&self, sess: &LiveSession) -> Option<&str> {
+        if let Some(explicit) = self.selected_handoff_dest.as_deref() {
+            return Some(explicit);
+        }
+        let candidates = self.handoff_candidates();
+        let policy = self.effective_policy();
+        let (dest_opt, _) = self.resolve_destination(sess, &candidates, &policy, now_ms());
+        self.effective_fallback_dest_key(sess, dest_opt.is_some())
+    }
+
     /// Recompute cached smart-compacted context whenever preview, destination, or model changes.
     /// Keeps `view()` strictly O(1) with zero per-frame 256 KiB compaction work.
     pub(super) fn refresh_handoff_compaction(&mut self) {
-        let matching_ctx = self.selected_session().and_then(|sess| {
-            self.handoff_preview
-                .as_ref()
-                .filter(|ctx| preview_matches(ctx, sess))
-        });
-        self.handoff_compacted = match (self.selected_handoff_dest.as_deref(), matching_ctx) {
+        let Some(sess) = self.selected_session().cloned() else {
+            self.handoff_compacted = None;
+            return;
+        };
+        let eff_dest = self.active_dest_key_for_session(&sess).map(str::to_string);
+        let matching_ctx = self
+            .handoff_preview
+            .as_ref()
+            .filter(|ctx| preview_matches(ctx, &sess));
+        self.handoff_compacted = match (eff_dest.as_deref(), matching_ctx) {
             (Some(DEST_OPENROUTER), Some(ctx)) => self
                 .selected_openrouter_model()
                 .and_then(|m| m.context)
@@ -434,12 +463,13 @@ impl App {
     /// Returns `(model_label, reported_context_tokens, cached_compacted_result)` when OpenRouter or Ollama is selected.
     fn model_handoff_plan_cached(
         &self,
+        effective_dest_key: Option<&str>,
         has_matching_preview: bool,
     ) -> Option<(String, Option<u64>, Option<&CompactedContext>)> {
         let cached = has_matching_preview
             .then_some(self.handoff_compacted.as_ref())
             .flatten();
-        match self.selected_handoff_dest.as_deref() {
+        match effective_dest_key {
             Some(DEST_OPENROUTER) => {
                 let model = self.selected_openrouter_model();
                 let label = model.map_or_else(
@@ -465,8 +495,146 @@ impl App {
         }
     }
 
+    fn matching_ai_summary(&self, sess: &LiveSession) -> Option<&SmartSummaryOutcome> {
+        self.handoff_ai_summary
+            .as_ref()
+            .filter(|(k, sid, _)| k == &sess.account_key && sid == &sess.session_id)
+            .map(|(_, _, out)| out)
+    }
+
+    fn effective_fallback_dest_key(
+        &self,
+        sess: &LiveSession,
+        has_cli_dest: bool,
+    ) -> Option<&'static str> {
+        if self.selected_handoff_dest.is_some() || has_cli_dest {
+            return None;
+        }
+        match effective_exhaustion_fallback(sess.harness, &self.policy) {
+            ExhaustionFallback::None => None,
+            ExhaustionFallback::Ollama { .. } => Some(DEST_OLLAMA),
+            ExhaustionFallback::OpenRouter { .. } => Some(DEST_OPENROUTER),
+        }
+    }
+
+    fn smart_summary_targets(
+        &self,
+        sess: &LiveSession,
+        dest_opt: Option<&CandidateAccount>,
+        candidates: &[CandidateAccount],
+        policy: &Policy,
+        now: i64,
+    ) -> (
+        Option<SummarizerTarget>,
+        Option<SummarizerTarget>,
+        Option<String>,
+    ) {
+        let src_cand = candidates.iter().find(|cand| {
+            cand.account_key == sess.account_key || cand.config_root == sess.source_config_root
+        });
+        let source = src_cand.map(|c| {
+            let threshold = policy
+                .effective_provider_threshold(c.harness.into())
+                .min(trogdor::handoff::HARD_LIMIT_PCT);
+            let has_spare = c.is_verified_ready(policy, now)
+                && c.peak_used_pct().is_some_and(|p| p < threshold);
+            SummarizerTarget {
+                harness: c.harness,
+                label: c.label.clone(),
+                env_home: c.env_home.clone(),
+                has_spare_quota: has_spare,
+            }
+        });
+        let destination = dest_opt.map(|d| SummarizerTarget {
+            harness: d.harness,
+            label: d.label.clone(),
+            env_home: d.env_home.clone(),
+            has_spare_quota: d.is_verified_ready(policy, now),
+        });
+        let ollama_model = self
+            .ollama
+            .running
+            .then(|| self.selected_ollama_model().map(|m| m.id.clone()))
+            .flatten();
+        (source, destination, ollama_model)
+    }
+
+    /// Explicit user-triggered AI Smart Brief generation (never runs in background polling).
+    pub(super) fn build_smart_summary(&mut self) -> Task<Message> {
+        if self.handoff_summarizing || self.handoff_busy {
+            return Task::none();
+        }
+        let Some(sess) = self.selected_session().cloned() else {
+            return Task::none();
+        };
+        let Some(ctx) = self
+            .handoff_preview
+            .as_ref()
+            .filter(|ctx| preview_matches(ctx, &sess))
+            .cloned()
+        else {
+            self.handoff_status = Some((
+                false,
+                "Still loading chat context — try again in a second.".into(),
+            ));
+            return Task::none();
+        };
+        let candidates = self.handoff_candidates();
+        let policy = self.effective_policy();
+        let now = now_ms();
+        let (dest_opt, _) = self.resolve_destination(&sess, &candidates, &policy, now);
+        let (src_target, dst_target, ollama_model) =
+            self.smart_summary_targets(&sess, dest_opt, &candidates, &policy, now);
+        let handoff_policy = if self.args.demo {
+            HandoffPolicy {
+                context_mode: HandoffContextMode::SmartSummary,
+                summarizer: HandoffSummarizer::InstantLocal,
+                ..policy.handoff.clone()
+            }
+        } else {
+            HandoffPolicy {
+                context_mode: HandoffContextMode::SmartSummary,
+                ..policy.handoff.clone()
+            }
+        };
+        let eff_dest = self
+            .selected_handoff_dest
+            .as_deref()
+            .or_else(|| self.effective_fallback_dest_key(&sess, dest_opt.is_some()));
+        let target_window = match eff_dest {
+            Some(DEST_OPENROUTER) => self.selected_openrouter_model().and_then(|m| m.context),
+            Some(DEST_OLLAMA) => Some(
+                self.selected_ollama_model()
+                    .and_then(|m| m.context_length)
+                    .unwrap_or(8_192),
+            ),
+            _ => None,
+        };
+        self.handoff_summarizing = true;
+        self.handoff_status = None;
+        let epoch = self.mode_epoch;
+        let hgen = self.handoff_gen;
+        let acct_key = sess.account_key;
+        let sid = sess.session_id;
+        Task::perform(
+            async move {
+                let outcome = summarize_handoff_context(
+                    &ctx,
+                    &handoff_policy,
+                    src_target.as_ref(),
+                    dst_target.as_ref(),
+                    ollama_model.as_deref(),
+                    target_window,
+                )
+                .await;
+                (epoch, hgen, acct_key, sid, outcome)
+            },
+            |(epoch, hgen, acct, sid, out)| Message::SmartSummaryReady(epoch, hgen, acct, sid, out),
+        )
+    }
+
     pub(super) fn launch_selected_handoff(&mut self) -> Task<Message> {
-        if self.handoff_busy || self.args.demo {
+        if self.handoff_busy || self.handoff_summarizing || self.args.demo {
             return Task::none();
         }
         let Some(session) = self.selected_session().cloned() else {
@@ -485,8 +653,19 @@ impl App {
             ));
             return Task::none();
         };
+        let candidates = self.handoff_candidates();
+        let policy = self.effective_policy();
+        let now = now_ms();
+        let (dest_ref, verified) = self.resolve_destination(&session, &candidates, &policy, now);
+        let effective_dest = self
+            .selected_handoff_dest
+            .as_deref()
+            .or_else(|| self.effective_fallback_dest_key(&session, dest_ref.is_some()));
+        let existing_ai_md = self
+            .matching_ai_summary(&session)
+            .map(|s| s.markdown.clone());
         // Dedicated interactive Terminal launch path for local Ollama models.
-        if self.selected_handoff_dest.as_deref() == Some(DEST_OLLAMA) {
+        if effective_dest == Some(DEST_OLLAMA) {
             let Some(model) = self.selected_ollama_model().cloned() else {
                 self.handoff_status = Some((
                     false,
@@ -506,11 +685,8 @@ impl App {
                 return Task::none();
             };
             let target_ctx = model.context_length.unwrap_or(8_192);
-            let payload = if self.handoff_compact_mode {
-                compact_context_for_window(&reviewed_context, target_ctx).markdown
-            } else {
-                reviewed_context.markdown.clone()
-            };
+            let compact_mode = self.handoff_compact_mode;
+            let cached_compacted_md = self.handoff_compacted.as_ref().map(|c| c.markdown.clone());
             self.handoff_busy = true;
             self.handoff_status = None;
             let store = self.store.clone();
@@ -521,6 +697,19 @@ impl App {
                 async move {
                     let res =
                         tokio::task::spawn_blocking(move || -> anyhow::Result<LaunchOutcome> {
+                            // Keep 256 KiB compaction strictly off the UI thread and respect the
+                            // user's Full/Compact toggle + model context budget.
+                            let payload = if !compact_mode {
+                                reviewed_context.markdown.clone()
+                            } else if let Some(ai_md) = existing_ai_md
+                                && estimate_tokens(&ai_md) <= safe_handoff_budget(target_ctx)
+                            {
+                                ai_md
+                            } else if let Some(cached) = cached_compacted_md {
+                                cached
+                            } else {
+                                compact_context_for_window(&reviewed_context, target_ctx).markdown
+                            };
                             let prepared = trogdor::handoff::prepare_ollama_handoff(
                                 &store,
                                 &model_id,
@@ -539,11 +728,7 @@ impl App {
                 |(epoch, res)| Message::HandoffLaunched(epoch, res, None),
             );
         }
-        let candidates = self.handoff_candidates();
-        let policy = self.effective_policy();
-        let now = now_ms();
-        let (dest, verified) = self.resolve_destination(&session, &candidates, &policy, now);
-        let Some(dest) = dest.cloned() else {
+        let Some(dest) = dest_ref.cloned() else {
             self.handoff_status = Some((
                 false,
                 "No destination account available. Use Copy context for Desktop app or connect another account."
@@ -571,6 +756,9 @@ impl App {
             ));
             return Task::none();
         };
+        let (src_target, dst_target, ollama_model) =
+            self.smart_summary_targets(&session, Some(&dest), &candidates, &policy, now);
+        let handoff_policy = policy.handoff.clone();
         self.handoff_busy = true;
         self.handoff_status = None;
         let store = self.store.clone();
@@ -596,13 +784,28 @@ impl App {
             .flatten();
         Task::perform(
             async move {
+                let mut ctx_to_send = reviewed_context;
+                if let Some(ai_md) = existing_ai_md {
+                    ctx_to_send.markdown = ai_md;
+                } else if handoff_policy.context_mode == HandoffContextMode::SmartSummary {
+                    let out = summarize_handoff_context(
+                        &ctx_to_send,
+                        &handoff_policy,
+                        src_target.as_ref(),
+                        dst_target.as_ref(),
+                        ollama_model.as_deref(),
+                        None,
+                    )
+                    .await;
+                    ctx_to_send.markdown = out.markdown;
+                }
                 type ShimSwitchResult = Option<(trogdor::shim::ShimTool, Result<(), String>)>;
                 let (res, shim_res) = tokio::task::spawn_blocking(
                     move || -> (Result<LaunchOutcome, String>, ShimSwitchResult) {
                         let outcome = (|| -> anyhow::Result<LaunchOutcome> {
                             let prepared = trogdor::handoff::prepare_handoff(
                                 &store,
-                                &reviewed_context,
+                                &ctx_to_send,
                                 &dest,
                                 &workspace,
                                 now_ms(),
@@ -640,16 +843,62 @@ impl App {
     }
 
     pub(super) fn copy_selected_handoff(&mut self) -> Task<Message> {
+        if self.handoff_busy || self.handoff_summarizing {
+            return Task::none();
+        }
         let Some(session) = self.selected_session().cloned() else {
             self.handoff_status = Some((false, "Pick a recent chat first.".into()));
             return Task::none();
         };
+        let candidates = self.handoff_candidates();
+        let policy = self.effective_policy();
+        let now = now_ms();
+        let (dest_opt, _) = self.resolve_destination(&session, &candidates, &policy, now);
+        let eff_dest = self
+            .selected_handoff_dest
+            .as_deref()
+            .or_else(|| self.effective_fallback_dest_key(&session, dest_opt.is_some()));
+        let is_model_dest = matches!(eff_dest, Some(DEST_OPENROUTER | DEST_OLLAMA));
+
         if let Some(ctx) = self
             .handoff_preview
             .as_ref()
             .filter(|ctx| preview_matches(ctx, &session))
+            .cloned()
         {
-            if let Some((model_label, _, Some(compacted))) = self.model_handoff_plan_cached(true)
+            // When targeting a model destination (OpenRouter/Ollama) and the user explicitly
+            // selected "Full", honor Full verbatim markdown without overriding via compaction/AI.
+            if is_model_dest && !self.handoff_compact_mode {
+                let bytes = format_kb(ctx.markdown.len());
+                let target_hint = if eff_dest == Some(DEST_OPENROUTER) {
+                    "OpenRouter"
+                } else {
+                    "Ollama"
+                };
+                self.handoff_status = Some((
+                    true,
+                    format!("Copied full context ({bytes}) — paste into {target_hint}."),
+                ));
+                self.notice = Some(format!("Full handoff context copied ({bytes})."));
+                return iced::clipboard::write(ctx.markdown);
+            }
+            if let Some(ai) = self.matching_ai_summary(&session)
+                && (!is_model_dest || self.handoff_compact_mode)
+            {
+                let bytes = format_kb(ai.markdown.len());
+                let md = ai.markdown.clone();
+                let msg = format!(
+                    "Copied smart brief ({} · {} → {} est. tok · {bytes}).",
+                    ai.engine_label,
+                    format_tok_k(ai.raw_tokens),
+                    format_tok_k(ai.final_tokens),
+                );
+                self.handoff_status = Some((true, msg.clone()));
+                self.notice = Some(msg);
+                return iced::clipboard::write(md);
+            }
+            if let Some((model_label, _, Some(compacted))) =
+                self.model_handoff_plan_cached(eff_dest, true)
                 && self.handoff_compact_mode
                 && compacted.level != CompactionLevel::None
             {
@@ -665,8 +914,49 @@ impl App {
                 self.notice = Some(msg);
                 return iced::clipboard::write(md);
             }
+            if !self.args.demo
+                && self.policy.handoff.context_mode == HandoffContextMode::SmartSummary
+                && self.policy.handoff.summarizer != HandoffSummarizer::InstantLocal
+            {
+                let (src_target, dst_target, ollama_model) =
+                    self.smart_summary_targets(&session, dest_opt, &candidates, &policy, now);
+                let handoff_policy = policy.handoff.clone();
+                let target_window = match eff_dest {
+                    Some(DEST_OPENROUTER) => {
+                        self.selected_openrouter_model().and_then(|m| m.context)
+                    }
+                    Some(DEST_OLLAMA) => Some(
+                        self.selected_ollama_model()
+                            .and_then(|m| m.context_length)
+                            .unwrap_or(8_192),
+                    ),
+                    _ => None,
+                };
+                let epoch = self.mode_epoch;
+                let hgen = self.handoff_gen;
+                let acct = session.account_key;
+                let sid = session.session_id;
+                self.handoff_summarizing = true;
+                return Task::perform(
+                    async move {
+                        let out = summarize_handoff_context(
+                            &ctx,
+                            &handoff_policy,
+                            src_target.as_ref(),
+                            dst_target.as_ref(),
+                            ollama_model.as_deref(),
+                            target_window,
+                        )
+                        .await;
+                        (epoch, hgen, acct, sid, Ok(out.markdown))
+                    },
+                    |(epoch, hgen, acct, sid, res)| {
+                        Message::HandoffCopyReady(epoch, hgen, acct, sid, res)
+                    },
+                );
+            }
             let bytes = format_kb(ctx.markdown.len());
-            let target_hint = match self.selected_handoff_dest.as_deref() {
+            let target_hint = match eff_dest {
                 Some(DEST_OPENROUTER) => "OpenRouter",
                 Some(DEST_OLLAMA) => "Ollama",
                 _ => "Claude Desktop, Codex, Antigravity, or Maestro",
@@ -678,19 +968,23 @@ impl App {
         }
         // Off-thread harvest fallback so the UI thread never blocks on disk I/O.
         let sources = self.profile_sources();
+        let options = HarvestOptions::from(&self.policy.handoff);
         let epoch = self.mode_epoch;
+        let hgen = self.handoff_gen;
+        let acct = session.account_key.clone();
+        let sid = session.session_id.clone();
         Task::perform(
             async move {
                 let res = tokio::task::spawn_blocking(move || {
-                    harvest_context(&sources, &session, now_ms())
+                    harvest_context_with_options(&sources, &session, now_ms(), &options)
                         .map(|ctx| ctx.markdown)
                         .map_err(|e| e.to_string())
                 })
                 .await
                 .unwrap_or_else(|_| Err("Context reader stopped.".into()));
-                (epoch, res)
+                (epoch, hgen, acct, sid, res)
             },
-            |(epoch, res)| Message::HandoffCopyReady(epoch, res),
+            |(epoch, hgen, acct, sid, res)| Message::HandoffCopyReady(epoch, hgen, acct, sid, res),
         )
     }
 
@@ -1078,17 +1372,22 @@ impl App {
 
         // --- RIGHT COLUMN: One-Click Handoff (Fill) ---
         let has_drain_strip = !self.pending_drains.is_empty();
-        let mode_badge = if self.routing_mode() == RoutingMode::Crew {
-            "Read-only · Crew keeps routing"
-        } else {
-            "Trogdor handoff"
-        };
+        let policy_chip = compact(&self.policy.handoff.summary_chip(), 34);
         let mut right_col = column![
             row![
                 text("One-click handoff").size(18),
                 Space::new().width(Fill),
-                text(mode_badge).size(11).color(c.muted),
+                appearance::pill(policy_chip, c.accent, c.well, c.border_subtle),
+                button(
+                    text("Policies →")
+                        .size(11)
+                        .font(appearance::font_semibold())
+                )
+                .padding([3, 8])
+                .style(secondary)
+                .on_press(Message::OpenHandoffDefaults),
             ]
+            .spacing(6)
             .align_y(Alignment::Center),
         ]
         .spacing(if has_drain_strip { 8 } else { 10 });
@@ -1178,12 +1477,14 @@ impl App {
                 label: ollama_label,
             });
 
-            let is_openrouter_dest = self.selected_handoff_dest.as_deref() == Some(DEST_OPENROUTER);
-            let is_ollama_dest = self.selected_handoff_dest.as_deref() == Some(DEST_OLLAMA);
+            let fallback_dest_key = self.effective_fallback_dest_key(sess, dest_opt.is_some());
+            let effective_dest_key = self.selected_handoff_dest.as_deref().or(fallback_dest_key);
+            let is_openrouter_dest = effective_dest_key == Some(DEST_OPENROUTER);
+            let is_ollama_dest = effective_dest_key == Some(DEST_OLLAMA);
             let is_model_dest = is_openrouter_dest || is_ollama_dest;
 
-            let selected_dest_choice = if let Some(explicit) = &self.selected_handoff_dest {
-                dest_choices.iter().find(|ch| &ch.key == explicit).cloned()
+            let selected_dest_choice = if let Some(explicit) = effective_dest_key {
+                dest_choices.iter().find(|ch| ch.key == explicit).cloned()
             } else {
                 dest_opt.and_then(|d| {
                     dest_choices
@@ -1333,7 +1634,8 @@ impl App {
                 .handoff_preview
                 .as_ref()
                 .filter(|ctx| preview_matches(ctx, sess));
-            let model_plan = self.model_handoff_plan_cached(matching_preview.is_some());
+            let model_plan =
+                self.model_handoff_plan_cached(effective_dest_key, matching_preview.is_some());
 
             // Progressive-disclosure Model Picker + Context Fit Meter when OpenRouter or Ollama is selected.
             if is_model_dest {
@@ -1655,28 +1957,67 @@ impl App {
                 ));
             }
 
-            let mut ctx_card_col = column![
-                row![
-                    text(ctx_headline)
-                        .size(12)
-                        .font(appearance::font_mono_bold())
-                        .color(c.ink)
-                        .width(Fill),
+            let active_ai_summary = self
+                .matching_ai_summary(sess)
+                .filter(|_| !is_model_dest || self.handoff_compact_mode);
+            let mut ctx_header_row = row![
+                text(if let Some(ai) = active_ai_summary {
+                    format!(
+                        "Smart brief ({}) · {} → {} tok",
+                        compact(&ai.engine_label, 22),
+                        format_tok_k(ai.raw_tokens),
+                        format_tok_k(ai.final_tokens)
+                    )
+                } else {
+                    ctx_headline
+                })
+                .size(12)
+                .font(appearance::font_mono_bold())
+                .color(c.ink)
+                .width(Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if matching_preview.is_some()
+                && self.policy.handoff.context_mode == HandoffContextMode::SmartSummary
+            {
+                ctx_header_row = ctx_header_row.push(
                     button(
-                        text(if self.handoff_preview_expanded {
-                            "Hide preview ▾"
+                        text(if self.handoff_summarizing {
+                            "Summarizing…"
+                        } else if active_ai_summary.is_some() {
+                            "Rebuild brief"
                         } else {
-                            "Preview ▸"
+                            "Build smart brief"
                         })
-                        .size(12)
-                        .font(appearance::font_semibold())
+                        .size(11)
+                        .font(appearance::font_semibold()),
                     )
                     .padding([3, 8])
                     .style(secondary)
-                    .on_press(Message::ToggleHandoffPreview),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+                    .on_press_maybe(
+                        (!self.handoff_summarizing && !self.handoff_busy)
+                            .then_some(Message::BuildSmartSummary),
+                    ),
+                );
+            }
+            ctx_header_row = ctx_header_row.push(
+                button(
+                    text(if self.handoff_preview_expanded {
+                        "Hide preview ▾"
+                    } else {
+                        "Preview ▸"
+                    })
+                    .size(12)
+                    .font(appearance::font_semibold()),
+                )
+                .padding([3, 8])
+                .style(secondary)
+                .on_press(Message::ToggleHandoffPreview),
+            );
+
+            let mut ctx_card_col = column![
+                ctx_header_row,
                 chip_row,
                 hint(
                     compact(&cross_note, 64),
@@ -1687,8 +2028,9 @@ impl App {
             .spacing(6);
 
             if self.handoff_preview_expanded {
-                let preview_text: String = active_compacted
+                let preview_text: String = active_ai_summary
                     .map(|p| p.markdown.clone())
+                    .or_else(|| active_compacted.map(|p| p.markdown.clone()))
                     .or_else(|| matching_preview.map(|p| p.markdown.clone()))
                     .unwrap_or_else(|| "Loading chat context preview…".into());
                 ctx_card_col = ctx_card_col.push(
@@ -1824,8 +2166,12 @@ impl App {
                         );
                     }
                 }
-                let launch_label = if self.handoff_busy {
-                    "Launching Terminal…".to_string()
+                let launch_label = if self.handoff_busy || self.handoff_summarizing {
+                    if self.handoff_summarizing {
+                        "Summarizing & launching…".to_string()
+                    } else {
+                        "Launching Terminal…".to_string()
+                    }
                 } else if is_ollama_dest {
                     format!(
                         "Launch `ollama run {}` in Terminal",
@@ -1838,21 +2184,51 @@ impl App {
                 } else {
                     "Launch & continue in Terminal".to_string()
                 };
-                right_col = right_col
-                    .push(
-                        button(text(launch_label).width(Fill).align_x(Alignment::Center))
-                            .padding([10, 14])
-                            .width(Fill)
-                            .style(primary)
-                            .on_press(Message::LaunchHandoff),
-                    )
-                    .push(
-                        button(text(copy_label).width(Fill).align_x(Alignment::Center))
-                            .padding([8, 14])
-                            .width(Fill)
-                            .style(secondary)
-                            .on_press_maybe((!self.handoff_busy).then_some(Message::CopyHandoff)),
-                    );
+                if self.policy.handoff.delivery == HandoffDeliveryMode::ClipboardOnly {
+                    right_col = right_col
+                        .push(
+                            button(text(copy_label).width(Fill).align_x(Alignment::Center))
+                                .padding([10, 14])
+                                .width(Fill)
+                                .style(primary)
+                                .on_press_maybe(
+                                    (!self.handoff_busy && !self.handoff_summarizing)
+                                        .then_some(Message::CopyHandoff),
+                                ),
+                        )
+                        .push(
+                            button(text(launch_label).width(Fill).align_x(Alignment::Center))
+                                .padding([8, 14])
+                                .width(Fill)
+                                .style(secondary)
+                                .on_press_maybe(
+                                    (!self.handoff_busy && !self.handoff_summarizing)
+                                        .then_some(Message::LaunchHandoff),
+                                ),
+                        );
+                } else {
+                    right_col = right_col
+                        .push(
+                            button(text(launch_label).width(Fill).align_x(Alignment::Center))
+                                .padding([10, 14])
+                                .width(Fill)
+                                .style(primary)
+                                .on_press_maybe(
+                                    (!self.handoff_busy && !self.handoff_summarizing)
+                                        .then_some(Message::LaunchHandoff),
+                                ),
+                        )
+                        .push(
+                            button(text(copy_label).width(Fill).align_x(Alignment::Center))
+                                .padding([8, 14])
+                                .width(Fill)
+                                .style(secondary)
+                                .on_press_maybe(
+                                    (!self.handoff_busy && !self.handoff_summarizing)
+                                        .then_some(Message::CopyHandoff),
+                                ),
+                        );
+                }
             } else {
                 // Explain cleanly why Terminal launch isn't available and promote Copy to Primary.
                 let reason = if self.args.demo {
@@ -1881,7 +2257,10 @@ impl App {
                             .padding([10, 14])
                             .width(Fill)
                             .style(primary)
-                            .on_press_maybe((!self.handoff_busy).then_some(Message::CopyHandoff)),
+                            .on_press_maybe(
+                                (!self.handoff_busy && !self.handoff_summarizing)
+                                    .then_some(Message::CopyHandoff),
+                            ),
                     )
                     .push(
                         button(
