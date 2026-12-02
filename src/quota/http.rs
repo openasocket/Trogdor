@@ -70,19 +70,22 @@ impl std::ops::Deref for SecretJson {
         &self.0
     }
 }
-fn document(bytes: &[u8]) -> Result<SecretJson> {
-    ensure!(
-        bytes.len() <= MAX_BYTES,
-        "Credential exceeds its size limit."
-    );
+fn document_bounded(bytes: &[u8], limit: usize) -> Result<SecretJson> {
+    ensure!(bytes.len() <= limit, "Credential exceeds its size limit.");
     // Do not return serde errors: malformed credential text can contain secrets.
     serde_json::from_slice(bytes)
         .map(SecretJson)
         .map_err(|_| anyhow::anyhow!("Saved credential is invalid."))
 }
+fn document(bytes: &[u8]) -> Result<SecretJson> {
+    document_bounded(bytes, MAX_BYTES)
+}
 pub(super) fn file(path: &Path) -> Result<SecretJson> {
-    let bytes = Zeroizing::new(profiles::read_bounded(path, MAX_BYTES)?);
-    document(&bytes)
+    file_bounded(path, MAX_BYTES)
+}
+pub(super) fn file_bounded(path: &Path, limit: usize) -> Result<SecretJson> {
+    let bytes = Zeroizing::new(profiles::read_bounded(path, limit)?);
+    document_bounded(&bytes, limit)
 }
 fn saved(service: &str, account: &str, access: KeychainAccess) -> Result<Option<SecretJson>> {
     crate::credentials::keychain_with_access(service, account, access)
@@ -349,8 +352,13 @@ pub(super) async fn probe(
             let (usage_res, credits_res) = tokio::join!(usage_req, credits_req);
             let data = usage_res?;
             let mut probe = parse_codex(&data)?;
+            let now = crate::now_ms();
             if let Ok(rc_data) = credits_res
-                && let Ok(credits) = parse_codex_reset_credits(&rc_data, crate::now_ms())
+                && let Ok(credits) = parse_codex_reset_credits(&rc_data, now)
+            {
+                probe.reset_credits = Some(credits);
+            } else if let Some(embedded) = data.get("rate_limit_reset_credits")
+                && let Ok(credits) = parse_codex_reset_credits(embedded, now)
             {
                 probe.reset_credits = Some(credits);
             }

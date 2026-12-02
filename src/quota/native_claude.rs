@@ -289,7 +289,7 @@ async fn probe_with_bin(
     match outcome {
         Ok(res) => res.map(|mut probe| {
             // Read after shutdown so the client's final cache write is visible.
-            attach_observed_time(&mut probe, concrete, crate::now_ms());
+            attach_observed_time(&mut probe, concrete, native, crate::now_ms());
             probe
         }),
         Err(_) => anyhow::bail!("Claude quota probe timed out."),
@@ -359,10 +359,28 @@ pub(super) async fn probe(concrete: &Path, native: bool) -> Result<Probe> {
     result.map_err(|error: anyhow::Error| NativeQuotaError(super::sanitize_error(&error)).into())
 }
 
+const MAX_STATE_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// Native Claude Code stores `.claude.json` at `$HOME/.claude.json` (sibling of `$HOME/.claude`),
+/// while isolated profiles with `CLAUDE_CONFIG_DIR` store it inside `concrete/.claude.json`.
+fn claude_state_path(concrete: &Path, native: bool) -> PathBuf {
+    if native
+        && concrete.file_name().and_then(|s| s.to_str()) == Some(".claude")
+        && let Some(parent) = concrete.parent()
+    {
+        let home_json = parent.join(".claude.json");
+        if std::fs::symlink_metadata(&home_json).is_ok() {
+            return home_json;
+        }
+    }
+    concrete.join(".claude.json")
+}
+
 /// Recover display-only values without a process or request while the provider is unavailable.
 /// Claude binds this snapshot to its account UUID; reject stale identity bindings and future ages.
-pub(super) fn cached(concrete: &Path, now: i64) -> Option<(Probe, i64)> {
-    let document = super::http::file(&concrete.join(".claude.json")).ok()?;
+pub(super) fn cached(concrete: &Path, native: bool, now: i64) -> Option<(Probe, i64)> {
+    let path = claude_state_path(concrete, native);
+    let document = super::http::file_bounded(&path, MAX_STATE_JSON_BYTES).ok()?;
     let account = document["oauthAccount"]["accountUuid"].as_str()?;
     let snapshot = &document["cachedUsageUtilization"];
     if account.is_empty() || snapshot["accountUuid"].as_str()? != account {
@@ -394,8 +412,8 @@ pub(super) fn cached(concrete: &Path, now: i64) -> Option<(Probe, i64)> {
     Some((probe, observed))
 }
 
-fn attach_observed_time(probe: &mut Probe, concrete: &Path, now: i64) {
-    if let Some((snapshot, observed)) = cached(concrete, now)
+fn attach_observed_time(probe: &mut Probe, concrete: &Path, native: bool, now: i64) {
+    if let Some((snapshot, observed)) = cached(concrete, native, now)
         && probe.windows.iter().all(|window| {
             snapshot.windows.iter().any(|saved| {
                 saved.label == window.label
@@ -426,8 +444,34 @@ mod tests {
         ] {
             let value = json!({"oauthAccount":{"accountUuid":"account"},"cachedUsageUtilization":{"accountUuid":account,"fetchedAtMs":observed,"utilization":{"seven_day":{"utilization":used}}}});
             std::fs::write(dir.path().join(".claude.json"), value.to_string()).unwrap();
-            assert_eq!(cached(dir.path(), now).is_some(), valid);
+            assert_eq!(cached(dir.path(), false, now).is_some(), valid);
         }
+    }
+
+    #[test]
+    fn native_claude_reads_home_dot_claude_json_and_isolated_never_crosses_to_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let dot_claude = home.path().join(".claude");
+        std::fs::create_dir(&dot_claude).unwrap();
+        let now = crate::now_ms();
+        let observed = now - 30_000;
+        let native_val = json!({
+            "oauthAccount": {"accountUuid": "native-uuid"},
+            "cachedUsageUtilization": {
+                "accountUuid": "native-uuid",
+                "fetchedAtMs": observed,
+                "utilization": {"seven_day": {"utilization": 16, "resets_at": "2026-12-07T14:00:00Z"}}
+            }
+        });
+        // Real native Claude writes $HOME/.claude.json while $HOME/.claude/.claude.json may be an empty stub.
+        std::fs::write(home.path().join(".claude.json"), native_val.to_string()).unwrap();
+        std::fs::write(dot_claude.join(".claude.json"), "{}").unwrap();
+
+        let (probe, at) = cached(&dot_claude, true, now).expect("native ~/.claude.json must load");
+        assert_eq!(at, observed);
+        assert_eq!(probe.windows[0].used_pct, 16.0);
+        // Non-native profile must never read parent $HOME/.claude.json.
+        assert!(cached(&dot_claude, false, now).is_none());
     }
 
     #[test]
@@ -438,11 +482,11 @@ mod tests {
         let value = json!({"oauthAccount":{"accountUuid":"fyc"},"cachedUsageUtilization":{"accountUuid":"fyc","fetchedAtMs":observed,"utilization":{"seven_day":{"utilization":82},"limits":[{"kind":"weekly_scoped","percent":37,"scope":{"model":{"display_name":"Fable"}}}]}}});
         std::fs::write(dir.path().join(".claude.json"), value.to_string()).unwrap();
         let mut probe = super::super::parse_claude(&json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":82},"model_scoped":[{"display_name":"Fable","utilization":37}]}})).unwrap();
-        attach_observed_time(&mut probe, dir.path(), now);
+        attach_observed_time(&mut probe, dir.path(), false, now);
         assert_eq!(probe.observed_at_ms, Some(observed));
         probe.observed_at_ms = None;
         probe.windows[0].used_pct = 12.;
-        attach_observed_time(&mut probe, dir.path(), now);
+        attach_observed_time(&mut probe, dir.path(), false, now);
         assert_eq!(probe.observed_at_ms, None);
     }
 

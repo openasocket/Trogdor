@@ -255,6 +255,18 @@ pub(crate) fn valid_timestamp_ms(ms: i64) -> Option<i64> {
 }
 
 pub(super) fn parse_timestamp_ms(v: &Value) -> Option<i64> {
+    let parse_int = |raw: i64| -> Option<i64> {
+        let ms = if raw <= 0 {
+            return None;
+        } else if raw >= 100_000_000_000 {
+            raw
+        } else if raw >= 1_000_000_000 {
+            raw.checked_mul(1_000)?
+        } else {
+            return None;
+        };
+        valid_timestamp_ms(ms)
+    };
     match v {
         Value::Number(n) => {
             let raw = n.as_i64().or_else(|| {
@@ -262,23 +274,40 @@ pub(super) fn parse_timestamp_ms(v: &Value) -> Option<i64> {
                 (f.is_finite() && f >= 0.0 && f <= MAX_REASONABLE_TIMESTAMP_MS as f64)
                     .then_some(f as i64)
             })?;
-            let ms = if raw <= 0 {
-                return None;
-            } else if raw >= 100_000_000_000 {
-                raw
-            } else if raw >= 1_000_000_000 {
-                raw.checked_mul(1_000)?
-            } else {
-                return None;
-            };
-            valid_timestamp_ms(ms)
+            parse_int(raw)
         }
-        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s.trim())
-            .ok()
-            .map(|dt| dt.timestamp_millis())
-            .and_then(valid_timestamp_ms),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return trimmed.parse::<i64>().ok().and_then(parse_int);
+            }
+            chrono::DateTime::parse_from_rfc3339(trimmed)
+                .ok()
+                .map(|dt| dt.timestamp_millis())
+                .and_then(valid_timestamp_ms)
+        }
         _ => None,
     }
+}
+
+pub fn parse_antigravity_api(data: &Value) -> Result<Probe> {
+    http::parse_antigravity(data)
+}
+
+pub fn parse_codex_api(data: &Value) -> Result<Probe> {
+    http::parse_codex(data)
+}
+
+pub fn parse_codex_reset_credits(data: &Value, now_ms: i64) -> Result<ResetCredits> {
+    http::parse_codex_reset_credits(data, now_ms)
+}
+
+pub fn parse_grok(data: &Value) -> Result<Probe> {
+    other::parse_grok(data)
+}
+
+pub fn parse_grok_cursor(data: &Value) -> Result<Probe> {
+    other::parse_grok_cursor(data)
 }
 
 fn reset(s: Option<&str>) -> Option<i64> {
@@ -1207,7 +1236,13 @@ impl Collector {
                             &root,
                         )
                 })
-                && let Some((probe, observed)) = native_claude::cached(&cached.root, proj_now)
+                && let Some((probe, observed)) = native_claude::cached(
+                    &cached.root,
+                    !is_private
+                        && (a.id == "local" || a.id == "claude-local")
+                        && cached.root == home_canon.join(".claude"),
+                    proj_now,
+                )
                 && observed
                     > cached
                         .limits

@@ -169,27 +169,192 @@ pub(super) fn parse_grok(data: &Value) -> Result<Probe> {
         ..Default::default()
     })
 }
+
+/// Parser for Grok 2.0+ unified Cursor-backed `DashboardService/GetCurrentPeriodUsage`.
+pub(super) fn parse_grok_cursor(data: &Value) -> Result<Probe> {
+    ensure!(data.is_object(), "Grok allowance unavailable.");
+    let plan_usage = data
+        .get("planUsage")
+        .filter(|v| v.is_object())
+        .context("Grok allowance unavailable.")?;
+    let start_ms = data
+        .get("billingCycleStart")
+        .and_then(super::parse_timestamp_ms);
+    let reset_ms = data
+        .get("billingCycleEnd")
+        .and_then(super::parse_timestamp_ms);
+    let used = match plan_usage
+        .get("totalPercentUsed")
+        .or_else(|| plan_usage.get("autoPercentUsed"))
+    {
+        Some(v) => v.as_f64().context("Grok allowance unavailable.")?,
+        // Proto3 JSON omits default-zero float fields when 0% of an active cycle is used.
+        None if data["enabled"] == true && reset_ms.is_some() => 0.0,
+        None => anyhow::bail!("Grok allowance unavailable."),
+    };
+    let (key, name) = match (start_ms, reset_ms) {
+        (Some(start), Some(end)) if end > start => {
+            let days = (end - start) as f64 / 86_400_000.0;
+            if (5.5..=8.5).contains(&days) {
+                ("weekly", "Grok · Weekly allowance")
+            } else if (27.0..=33.0).contains(&days) {
+                ("monthly", "Grok · Monthly allowance")
+            } else {
+                ("plan-allowance", "Grok · Plan allowance")
+            }
+        }
+        _ => ("plan-allowance", "Grok · Plan allowance"),
+    };
+    let mut windows = Vec::new();
+    push(&mut windows, key.into(), name.into(), used, reset_ms)?;
+    Ok(Probe {
+        windows,
+        plan: data["plan"].as_str().map(label).transpose()?,
+        ..Default::default()
+    })
+}
+
+enum GrokAuth<'a> {
+    Cursor(&'a Value),
+    Xai(&'a Value),
+}
+
+fn select_grok_auth<'a>(
+    entries: &'a serde_json::Map<String, Value>,
+    now_ms: i64,
+) -> Result<GrokAuth<'a>> {
+    let is_unexpired = |entry: &Value| match entry.get("expires_at") {
+        None | Some(Value::Null) => true,
+        Some(v) => super::parse_timestamp_ms(v).is_some_and(|exp| exp > now_ms),
+    };
+    let cursor = entries
+        .get("cursor::session")
+        .filter(|v| v.is_object() && http::token(&v["key"]).is_ok());
+    if let Some(c) = cursor
+        && is_unexpired(c)
+    {
+        return Ok(GrokAuth::Cursor(c));
+    }
+    // Never guess between two signed-in xAI principals or trust a credential-supplied host.
+    let mut supported = entries
+        .iter()
+        .filter(|(key, _)| key.starts_with("https://auth.x.ai::"));
+    if let Some((_, first)) = supported.next() {
+        let multiple = supported.next().is_some();
+        if !multiple && (cursor.is_none() || is_unexpired(first)) {
+            return Ok(GrokAuth::Xai(first));
+        }
+        if cursor.is_none() {
+            anyhow::bail!("Multiple Grok identities need an explicit profile.");
+        }
+    }
+    if let Some(c) = cursor {
+        return Ok(GrokAuth::Cursor(c));
+    }
+    anyhow::bail!("Grok sign-in is unavailable.")
+}
+
 async fn grok(config: &Path) -> Result<Probe> {
     let path = config.join("auth.json");
     let auth = tokio::task::spawn_blocking(move || http::file(&path)).await??;
     let entries = auth.as_object().context("Grok sign-in is unavailable.")?;
-    // Never guess between two signed-in principals or trust a credential-supplied host.
-    let mut supported = entries
-        .iter()
-        .filter(|(key, _)| key.starts_with("https://auth.x.ai::"));
-    let (_, credential) = supported.next().context("Grok sign-in is unavailable.")?;
-    ensure!(
-        supported.next().is_none(),
-        "Multiple Grok identities need an explicit profile."
-    );
-    let access = http::token(&credential["key"])?;
-    let data = http::response(
-        http::client()?
-            .get("https://cli-chat-proxy.grok.com/v1/billing?format=credits")
-            .bearer_auth(&*access)
-            .header("x-grok-client-mode", "cli")
-            .header("x-grok-client-version", "1.0.92"),
-    )
-    .await?;
-    parse_grok(&data)
+    match select_grok_auth(entries, crate::now_ms())? {
+        GrokAuth::Cursor(credential) => {
+            let access = http::token(&credential["key"])?;
+            let data = http::response(
+                http::client()?
+                    .post(
+                        "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+                    )
+                    .bearer_auth(&*access)
+                    .header("Content-Type", "application/json")
+                    .header("Connect-Protocol-Version", "1")
+                    .body("{}"),
+            )
+            .await?;
+            parse_grok_cursor(&data)
+        }
+        GrokAuth::Xai(credential) => {
+            let access = http::token(&credential["key"])?;
+            let data = http::response(
+                http::client()?
+                    .get("https://cli-chat-proxy.grok.com/v1/billing?format=credits")
+                    .bearer_auth(&*access)
+                    .header("x-grok-client-mode", "cli")
+                    .header("x-grok-client-version", "1.0.92"),
+            )
+            .await?;
+            parse_grok(&data)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_grok_auth_prefers_unexpired_cursor_and_rejects_ambiguous_legacy() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T07:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+
+        // Live Grok 2.0.7 upgraded state: valid cursor::session + expired xAI entry.
+        let both = json!({
+            "cursor::session": {"key": "cursor-tok", "expires_at": "2027-01-29T17:42:29Z"},
+            "https://auth.x.ai::id-1": {"key": "old-xai-tok", "expires_at": "2026-11-30T21:36:38Z"}
+        });
+        assert!(matches!(
+            select_grok_auth(both.as_object().unwrap(), now).unwrap(),
+            GrokAuth::Cursor(_)
+        ));
+
+        // Expired cursor::session + unexpired legacy xAI entry falls back to xAI.
+        let legacy_fresh = json!({
+            "cursor::session": {"key": "expired-cursor", "expires_at": "2026-11-01T00:00:00Z"},
+            "https://auth.x.ai::id-1": {"key": "fresh-xai-tok", "expires_at": "2027-01-01T00:00:00Z"}
+        });
+        assert!(matches!(
+            select_grok_auth(legacy_fresh.as_object().unwrap(), now).unwrap(),
+            GrokAuth::Xai(_)
+        ));
+
+        // Pure legacy single xAI identity works as before.
+        let single_legacy = json!({
+            "https://auth.x.ai::id-1": {"key": "xai-tok"}
+        });
+        assert!(matches!(
+            select_grok_auth(single_legacy.as_object().unwrap(), now).unwrap(),
+            GrokAuth::Xai(_)
+        ));
+
+        // Multiple legacy identities without cursor::session must fail closed.
+        let ambiguous = json!({
+            "https://auth.x.ai::id-1": {"key": "xai-tok-1"},
+            "https://auth.x.ai::id-2": {"key": "xai-tok-2"}
+        });
+        assert!(select_grok_auth(ambiguous.as_object().unwrap(), now).is_err());
+
+        // Epoch-0 or corrupt expires_at on cursor::session must NOT beat a fresh legacy xAI entry.
+        for bad_exp in [json!(0), json!("1970-01-01T00:00:00Z"), json!("corrupt")] {
+            let bad_cursor = json!({
+                "cursor::session": {"key": "revoked-tok", "expires_at": bad_exp},
+                "https://auth.x.ai::id-1": {"key": "fresh-xai-tok", "expires_at": "2027-01-01T00:00:00Z"}
+            });
+            assert!(matches!(
+                select_grok_auth(bad_cursor.as_object().unwrap(), now).unwrap(),
+                GrokAuth::Xai(_)
+            ));
+        }
+
+        // Untrusted host key must be ignored (never matched as https://auth.x.ai::).
+        let evil_host = json!({
+            "https://auth.x.ai.evil.com::id-1": {"key": "evil-tok"}
+        });
+        assert!(select_grok_auth(evil_host.as_object().unwrap(), now).is_err());
+
+        // Empty auth.json fails closed.
+        let empty = json!({});
+        assert!(select_grok_auth(empty.as_object().unwrap(), now).is_err());
+    }
 }

@@ -492,19 +492,22 @@ fn root(home: &Path, h: &str, id: &str) -> PathBuf {
         standard
     }
 }
-fn log_name(h: &str) -> &str {
+fn log_names(h: &str) -> &'static [&'static str] {
     match h {
-        "claude" => "projects",
-        "codex" | "grok" | "pi" => "sessions",
-        "antigravity" => "brain",
-        "gemini" => "tmp",
-        _ => "sessions",
+        "claude" => &["projects"],
+        "codex" | "pi" => &["sessions"],
+        // Grok 1.x stores updates.jsonl under `sessions/`; Grok 2.0+ unified stores
+        // per-session usage.json under `agent-host/sessions/`.
+        "grok" => &["sessions", "agent-host/sessions"],
+        "antigravity" => &["brain"],
+        "gemini" => &["tmp"],
+        _ => &["sessions"],
     }
 }
 /// Resolve only known native/profile/shared locations; never a path obtained from a transcript.
-/// Returns `(canonical_path, shared_alias)`.
-fn source_root(l: &Locations, a: &Account) -> Result<(PathBuf, bool)> {
-    let requested = a.root.join(log_name(&a.harness));
+/// Returns `(canonical_path, shared_alias)` for one validated relative log directory.
+fn source_root_rel(l: &Locations, a: &Account, rel: &str) -> Result<(PathBuf, bool)> {
+    let requested = a.root.join(rel);
     let canonical = requested.canonicalize()?;
     let home = l.home.canonicalize()?;
     let native_root = home.join(native(&a.harness));
@@ -520,18 +523,15 @@ fn source_root(l: &Locations, a: &Account) -> Result<(PathBuf, bool)> {
         native_target_valid,
         "Profile alias left the expected provider directories."
     );
-    let own = profile.join(log_name(&a.harness));
-    let native_logs = native_root.join(log_name(&a.harness));
+    let own = profile.join(rel);
+    let native_logs = native_root.join(rel);
     let allowed = [
         own.clone(),
         native_logs.clone(),
-        l.config
-            .join("shared-state")
-            .join(&a.harness)
-            .join(log_name(&a.harness)),
+        l.config.join("shared-state").join(&a.harness).join(rel),
         home.join(".config/crew/shared-state")
             .join(&a.harness)
-            .join(log_name(&a.harness)),
+            .join(rel),
     ];
     ensure!(
         allowed.iter().any(|p| p == &canonical),
@@ -540,6 +540,17 @@ fn source_root(l: &Locations, a: &Account) -> Result<(PathBuf, bool)> {
     no_links(&canonical)?;
     let shared = canonical != own;
     Ok((canonical, shared))
+}
+fn source_roots(l: &Locations, a: &Account) -> Vec<(PathBuf, bool)> {
+    let mut out = Vec::new();
+    for rel in log_names(&a.harness) {
+        if let Ok(resolved) = source_root_rel(l, a, rel)
+            && !out.iter().any(|(p, _)| p == &resolved.0)
+        {
+            out.push(resolved);
+        }
+    }
+    out
 }
 #[derive(Default)]
 pub struct Observer {
@@ -568,13 +579,15 @@ impl Observer {
             let h = a.provider.to_string();
             let key = format!("{h}:{}", a.id);
             let root = profiles::config_dir(&store.root.join("profiles").join(&a.id), a.provider);
-            let logs = root.join(log_name(&h));
-            if logs.is_dir() {
-                sources.push(Source {
-                    root: logs,
-                    harness: h.clone(),
-                    accounts: vec![key.clone()],
-                });
+            for rel in log_names(&h) {
+                let logs = root.join(rel);
+                if logs.is_dir() {
+                    sources.push(Source {
+                        root: logs,
+                        harness: h.clone(),
+                        accounts: vec![key.clone()],
+                    });
+                }
             }
             let observation = view.observation.as_ref();
             let limits = observation
@@ -847,21 +860,25 @@ impl Observer {
             ) {
                 continue;
             }
-            match source_root(l, a) {
-                Ok((r, shared_alias)) => {
+            let resolved = source_roots(l, a);
+            if resolved.is_empty() {
+                a.coverage = "Usage source unavailable".into();
+            } else {
+                let mut any_shared = false;
+                for (r, shared_alias) in resolved {
                     let entry = roots.entry((a.harness.clone(), r.clone())).or_default();
                     if shared_alias {
+                        any_shared = true;
                         shared_roots.insert((a.harness.clone(), r));
-                    } else {
+                    } else if !entry.contains(&a.key) {
                         entry.push(a.key.clone());
                     }
-                    a.coverage = if shared_alias {
-                        "Shared local logs".into()
-                    } else {
-                        "Local logs".into()
-                    };
                 }
-                Err(_) => a.coverage = "Usage source unavailable".into(),
+                a.coverage = if any_shared {
+                    "Shared local logs".into()
+                } else {
+                    "Local logs".into()
+                };
             }
             // Private Claude history is the account attribution evidence used by Crew.
             if a.harness == "claude"
@@ -894,7 +911,7 @@ impl Observer {
                 root: l.home.join(native(h)),
                 ..Default::default()
             };
-            if let Ok((path, _)) = source_root(l, &native_account) {
+            for (path, _) in source_roots(l, &native_account) {
                 roots.entry((h.into(), path)).or_default();
             }
         }

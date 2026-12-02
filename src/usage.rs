@@ -166,12 +166,12 @@ fn timestamp(v: &Value) -> Option<i64> {
 }
 fn number(v: &Value, k: &str) -> Option<u64> {
     match v.get(k) {
-        None => Some(0),
+        None | Some(Value::Null) => Some(0),
         Some(x) => x.as_u64().filter(|n| *n <= 1_000_000_000_000),
     }
 }
 fn numbers(v: &Value, keys: [&str; 5]) -> Option<[u64; 5]> {
-    if !v.is_object() || !keys.iter().any(|k| v.get(*k).is_some()) {
+    if !v.is_object() || !keys.iter().any(|k| v.get(*k).is_some_and(|x| !x.is_null())) {
         return None;
     }
     Some([
@@ -181,6 +181,36 @@ fn numbers(v: &Value, keys: [&str; 5]) -> Option<[u64; 5]> {
         number(v, keys[3])?,
         number(v, keys[4])?,
     ])
+}
+
+fn grok_model_from_usage(usage: &Value) -> Option<&str> {
+    usage
+        .get("primaryModelId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            usage
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            usage
+                .get("modelUsage")
+                .and_then(Value::as_object)
+                .and_then(|map| {
+                    map.iter()
+                        .max_by_key(|(_, entry)| {
+                            entry
+                                .get("totalTokens")
+                                .and_then(Value::as_u64)
+                                .or_else(|| entry.get("inputTokens").and_then(Value::as_u64))
+                                .unwrap_or(0)
+                        })
+                        .map(|(name, _)| name.as_str())
+                })
+                .filter(|s| !s.is_empty())
+        })
 }
 fn tokens(n: [u64; 5], includes_cache: bool) -> Tokens {
     Tokens {
@@ -393,7 +423,10 @@ impl Parsed {
             if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
                 self.session = clean(s, 160);
             }
-            if usage.get("cache_creation_input_tokens").is_none() {
+            if usage
+                .get("cache_creation_input_tokens")
+                .is_none_or(Value::is_null)
+            {
                 n[3] = usage
                     .pointer("/cache_creation/ephemeral_5m_input_tokens")
                     .and_then(Value::as_u64)
@@ -410,22 +443,7 @@ impl Parsed {
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
         }
-        let fallback_model = (h == "grok").then(|| {
-            usage
-                .get("modelUsage")
-                .and_then(Value::as_object)
-                .and_then(|map| {
-                    map.iter()
-                        .max_by_key(|(_, entry)| {
-                            entry
-                                .get("totalTokens")
-                                .or_else(|| entry.get("inputTokens"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0)
-                        })
-                        .map(|(name, _)| name.as_str())
-                })
-        });
+        let fallback_model = (h == "grok").then(|| grok_model_from_usage(usage));
         self.model = model
             .and_then(Value::as_str)
             .or(fallback_model.flatten())
@@ -433,6 +451,84 @@ impl Parsed {
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "Unreported model".into());
         self.insert(id, at, tokens(n, inclusive), now, h == "claude");
+    }
+    fn grok_usage_json(&mut self, v: &Value, now: i64) {
+        const GROK_KEYS: [&str; 5] = [
+            "inputTokens",
+            "outputTokens",
+            "cachedReadTokens",
+            "cacheCreationTokens",
+            "reasoningTokens",
+        ];
+        if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
+            let cleaned = clean(s, 160);
+            if !cleaned.is_empty() {
+                self.session = cleaned;
+            }
+        }
+        let session_model = v.get("session").and_then(grok_model_from_usage);
+        let top_ts = v.get("updatedAt");
+        if let Some(turns) = v.get("turns").and_then(Value::as_array)
+            && !turns.is_empty()
+        {
+            for (i, turn) in turns.iter().take(MAX_SAMPLES).enumerate() {
+                let Some(at) = turn
+                    .get("endedAt")
+                    .or_else(|| turn.get("updatedAt"))
+                    .or(top_ts)
+                    .and_then(timestamp)
+                else {
+                    self.bad = true;
+                    continue;
+                };
+                if at > now.saturating_add(5_000) {
+                    self.bad = true;
+                    continue;
+                }
+                let Some(n) = numbers(turn, GROK_KEYS) else {
+                    self.bad = true;
+                    continue;
+                };
+                self.model = grok_model_from_usage(turn)
+                    .or(session_model)
+                    .map(|m| clean(m, 64))
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| "Unreported model".into());
+                let key = turn
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .map(|s| clean(s, 160))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("turn-{i}"));
+                self.insert(key, at, tokens(n, true), now, false);
+            }
+            if turns.len() > MAX_SAMPLES {
+                self.bad = true;
+            }
+            return;
+        }
+        if let Some(session) = v.get("session").filter(|s| s.is_object()) {
+            let Some(at) = top_ts
+                .or_else(|| session.get("updatedAt"))
+                .and_then(timestamp)
+            else {
+                self.bad = true;
+                return;
+            };
+            if at > now.saturating_add(5_000) {
+                self.bad = true;
+                return;
+            }
+            let Some(n) = numbers(session, GROK_KEYS) else {
+                self.bad = true;
+                return;
+            };
+            self.model = grok_model_from_usage(session)
+                .map(|m| clean(m, 64))
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "Unreported model".into());
+            self.insert("session".into(), at, tokens(n, true), now, false);
+        }
     }
     fn fold_into_rollup(&mut self, s: &Sample, now: i64) {
         let min_bucket = now
@@ -562,6 +658,40 @@ fn water_fill_caps(counts: &BTreeMap<String, usize>, budget: usize) -> BTreeMap<
     caps
 }
 
+/// Round-robin interleave a provider's files across distinct account-owner buckets (each sorted
+/// newest-first) so a busy account with hundreds of logs cannot evict or starve sibling accounts.
+fn interleave_by_owner(mut list: Inventory) -> Inventory {
+    let mut buckets: BTreeMap<BTreeSet<String>, Inventory> = BTreeMap::new();
+    for entry in list.drain(..) {
+        buckets.entry(entry.1.1.clone()).or_default().push(entry);
+    }
+    if buckets.len() <= 1 {
+        let mut only = buckets.into_values().next().unwrap_or_default();
+        only.sort_by(|a, b| b.1.2.cmp(&a.1.2).then_with(|| a.0.cmp(&b.0)));
+        return only;
+    }
+    let mut queues: Vec<(SystemTime, BTreeSet<String>, std::collections::VecDeque<_>)> = buckets
+        .into_iter()
+        .map(|(owners, mut items)| {
+            items.sort_by(|a, b| b.1.2.cmp(&a.1.2).then_with(|| a.0.cmp(&b.0)));
+            let newest = items.first().map_or(SystemTime::UNIX_EPOCH, |e| e.1.2);
+            (newest, owners, std::collections::VecDeque::from(items))
+        })
+        .collect();
+    queues.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total: usize = queues.iter().map(|(_, _, q)| q.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    while !queues.is_empty() {
+        for (_, _, q) in &mut queues {
+            if let Some(entry) = q.pop_front() {
+                out.push(entry);
+            }
+        }
+        queues.retain(|(_, _, q)| !q.is_empty());
+    }
+    out
+}
+
 struct SliceCtx<'a> {
     now: i64,
     sample_cap: usize,
@@ -653,7 +783,9 @@ impl Scanner {
         p.rolled_sessions.retain(|&(b, _)| b >= min_bucket);
 
         let start_offset = p.offset;
-        if h == "gemini" && p.offset < len {
+        let whole_json = h == "gemini"
+            || (h == "grok" && path.file_name().and_then(|s| s.to_str()) == Some("usage.json"));
+        if whole_json && p.offset < len {
             if len > 8 * 1024 * 1024 {
                 p.bad = true;
                 return Ok((FileSlice::SkippedOversized, 0));
@@ -666,19 +798,24 @@ impl Scanner {
             *slice_budget -= len;
             out.bytes_read += len;
             let v: Value = serde_json::from_slice(&raw)?;
+            p.bad = false;
             p.samples.clear();
             p.daily_rollups.clear();
             p.rolled_sessions.clear();
             p.cold_dedup.clear();
-            if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
-                p.session = clean(s, 160);
-            }
-            if let Some(messages) = v.get("messages").and_then(Value::as_array) {
-                for (i, m) in messages.iter().take(MAX_SAMPLES).enumerate() {
-                    p.line(h, m, i.to_string(), now);
+            if h == "grok" {
+                p.grok_usage_json(&v, now);
+            } else {
+                if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
+                    p.session = clean(s, 160);
                 }
-                if messages.len() > MAX_SAMPLES {
-                    p.bad = true;
+                if let Some(messages) = v.get("messages").and_then(Value::as_array) {
+                    for (i, m) in messages.iter().take(MAX_SAMPLES).enumerate() {
+                        p.line(h, m, i.to_string(), now);
+                    }
+                    if messages.len() > MAX_SAMPLES {
+                        p.bad = true;
+                    }
                 }
             }
             p.offset = len;
@@ -864,7 +1001,7 @@ impl Scanner {
                         let name = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
                         let relevant = match source.harness.as_str() {
                             "gemini" => name.starts_with("session-") && name.ends_with(".json"),
-                            "grok" => name == "updates.jsonl",
+                            "grok" => name == "updates.jsonl" || name == "usage.json",
                             "antigravity" => name == "transcript.jsonl",
                             _ => name.ends_with(".jsonl"),
                         };
@@ -903,8 +1040,8 @@ impl Scanner {
                     .push(entry);
             }
             let mut flat: Inventory = Vec::new();
-            for (h, mut list) in by_provider {
-                list.sort_by(|a, b| b.1.2.cmp(&a.1.2).then_with(|| a.0.cmp(&b.0)));
+            for (h, list) in by_provider {
+                let mut list = interleave_by_owner(list);
                 if list.len() > MAX_FILES_PER_PROVIDER {
                     out.partial.insert(h);
                     list.truncate(MAX_FILES_PER_PROVIDER);
