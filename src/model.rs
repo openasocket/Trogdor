@@ -315,6 +315,275 @@ impl FromStr for Provider {
     }
 }
 
+/// Typed 4-provider routing & handoff scope covering all supported CLI harnesses
+/// (Antigravity, Claude, Codex, and Grok) without breaking 3-variant managed `Provider`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingProvider {
+    Antigravity,
+    Claude,
+    Codex,
+    Grok,
+}
+
+impl RoutingProvider {
+    pub const ALL: [Self; 4] = [Self::Antigravity, Self::Claude, Self::Codex, Self::Grok];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Grok => "grok",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Grok => "Grok",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "AGY",
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Grok => "Grok",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "grok" => Some(Self::Grok),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RoutingProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+impl FromStr for RoutingProvider {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s).ok_or_else(|| anyhow::anyhow!("Choose antigravity, claude, codex or grok."))
+    }
+}
+
+impl From<Provider> for RoutingProvider {
+    fn from(p: Provider) -> Self {
+        match p {
+            Provider::Codex => Self::Codex,
+            Provider::Claude => Self::Claude,
+            Provider::Antigravity => Self::Antigravity,
+        }
+    }
+}
+
+impl TryFrom<RoutingProvider> for Provider {
+    type Error = ();
+    fn try_from(p: RoutingProvider) -> std::result::Result<Self, Self::Error> {
+        match p {
+            RoutingProvider::Codex => Ok(Self::Codex),
+            RoutingProvider::Claude => Ok(Self::Claude),
+            RoutingProvider::Antigravity => Ok(Self::Antigravity),
+            RoutingProvider::Grok => Err(()),
+        }
+    }
+}
+
+impl From<crate::harvest::Harness> for RoutingProvider {
+    fn from(h: crate::harvest::Harness) -> Self {
+        match h {
+            crate::harvest::Harness::Antigravity => Self::Antigravity,
+            crate::harvest::Harness::Claude => Self::Claude,
+            crate::harvest::Harness::Codex => Self::Codex,
+            crate::harvest::Harness::Grok => Self::Grok,
+        }
+    }
+}
+
+impl From<RoutingProvider> for crate::harvest::Harness {
+    fn from(p: RoutingProvider) -> Self {
+        match p {
+            RoutingProvider::Antigravity => Self::Antigravity,
+            RoutingProvider::Claude => Self::Claude,
+            RoutingProvider::Codex => Self::Codex,
+            RoutingProvider::Grok => Self::Grok,
+        }
+    }
+}
+
+/// How many accounts of a provider stage must be exhausted before handing off to the next provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "count", rename_all = "snake_case")]
+pub enum ExhaustionRule {
+    #[default]
+    AllAccounts,
+    MaxAccounts(u8),
+}
+
+impl ExhaustionRule {
+    pub fn short_label(self) -> String {
+        match self {
+            Self::AllAccounts => "all".into(),
+            Self::MaxAccounts(n) => format!("{n}"),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::AllAccounts => "All accounts".into(),
+            Self::MaxAccounts(1) => "1 account".into(),
+            Self::MaxAccounts(n) => format!("{n} accounts"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStage {
+    pub provider: RoutingProvider,
+    #[serde(default)]
+    pub exhaustion: ExhaustionRule,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Reusable multi-provider handoff chain (2..=4 unique providers in any user-chosen order).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiProviderPolicy {
+    pub id: String,
+    pub name: String,
+    pub stages: Vec<ProviderStage>,
+    #[serde(default = "default_true")]
+    pub require_confirmation: bool,
+}
+
+impl MultiProviderPolicy {
+    pub fn flow_summary(&self) -> String {
+        self.stages
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} ({})",
+                    s.provider.short_name(),
+                    s.exhaustion.short_label()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" → ")
+    }
+}
+
+/// Whether a provider stays within its own accounts or hands off across a multi-provider chain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum HandoffScope {
+    #[default]
+    SingleProviderOnly,
+    MultiProvider {
+        policy_id: String,
+    },
+}
+
+fn default_provider_threshold() -> f64 {
+    90.0
+}
+
+fn default_provider_strategy() -> Strategy {
+    Strategy::FillThenSwitch
+}
+
+/// Per-provider account rotation order, fallback strategy, switch threshold, and handoff scope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderRotationPolicy {
+    #[serde(default)]
+    pub account_order: Vec<String>,
+    #[serde(default = "default_provider_strategy")]
+    pub strategy: Strategy,
+    #[serde(default = "default_provider_threshold")]
+    pub threshold_pct: f64,
+    #[serde(default)]
+    pub handoff: HandoffScope,
+}
+
+impl Default for ProviderRotationPolicy {
+    fn default() -> Self {
+        Self {
+            account_order: Vec::new(),
+            strategy: Strategy::FillThenSwitch,
+            threshold_pct: 90.0,
+            handoff: HandoffScope::SingleProviderOnly,
+        }
+    }
+}
+
+impl ProviderRotationPolicy {
+    /// Rank a full inventory account key (`crew:<provider>:<id>` or `private:<provider>:<id>`)
+    /// against `account_order` (matching exact full keys or bare account IDs).
+    pub fn rank_full_key(&self, account_key: &str) -> Option<usize> {
+        let bare = account_key.rsplit(':').next().unwrap_or(account_key);
+        self.account_order
+            .iter()
+            .position(|entry| entry == account_key || entry == bare)
+    }
+
+    /// Rank a standalone private account (`Store::select_inner`) against `account_order`.
+    pub fn rank_standalone(&self, provider: Provider, account_id: &str) -> Option<usize> {
+        let full = format!("private:{}:{account_id}", provider.as_str());
+        self.account_order
+            .iter()
+            .position(|entry| entry == &full || entry == account_id)
+    }
+}
+
+fn valid_account_order_entry(provider: RoutingProvider, entry: &str) -> bool {
+    if entry.is_empty() || entry.len() > 128 || entry.chars().any(char::is_control) {
+        return false;
+    }
+    if let Some((prefix, rest)) = entry.split_once(':') {
+        if !matches!(prefix, "crew" | "private") {
+            return false;
+        }
+        let Some((prov, id)) = rest.split_once(':') else {
+            return false;
+        };
+        prov == provider.as_str()
+            && !id.is_empty()
+            && id.len() <= 64
+            && id.as_bytes()[0].is_ascii_alphanumeric()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    } else {
+        validate_id(entry).is_ok()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Strategy {
@@ -395,6 +664,12 @@ pub struct Policy {
     /// Reserved for future Crew work-type routing rules (zero SQLite DDL changes required).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work_type_rules: Vec<WorkTypeRule>,
+    /// Per-provider account rotation order, threshold, fallback strategy, and handoff scope.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_policies: BTreeMap<RoutingProvider, ProviderRotationPolicy>,
+    /// Named multi-provider handoff chains reusable across any configured provider tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_provider_policies: Vec<MultiProviderPolicy>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -408,6 +683,8 @@ impl Default for Policy {
             strategy: Strategy::FillThenSwitch,
             paused: false,
             work_type_rules: vec![],
+            provider_policies: BTreeMap::new(),
+            multi_provider_policies: Vec::new(),
         }
     }
 }
@@ -415,6 +692,57 @@ impl Policy {
     pub fn permits(&self, provider: Provider) -> bool {
         !self.excluded_providers.contains(&provider)
             && (self.provider_order.is_empty() || self.provider_order.contains(&provider))
+    }
+    pub fn is_globally_excluded(&self, provider: RoutingProvider) -> bool {
+        Provider::try_from(provider)
+            .ok()
+            .is_some_and(|p| self.excluded_providers.contains(&p))
+    }
+    pub fn provider_policy(&self, provider: RoutingProvider) -> ProviderRotationPolicy {
+        self.provider_policies
+            .get(&provider)
+            .cloned()
+            .unwrap_or_else(|| ProviderRotationPolicy {
+                account_order: Vec::new(),
+                strategy: self.strategy,
+                threshold_pct: self.threshold_pct,
+                handoff: HandoffScope::SingleProviderOnly,
+            })
+    }
+    pub fn effective_provider_threshold(&self, provider: RoutingProvider) -> f64 {
+        self.provider_policies
+            .get(&provider)
+            .map_or(self.threshold_pct, |p| p.threshold_pct)
+    }
+    pub fn effective_threshold(&self, provider: RoutingProvider, window_key: &str) -> f64 {
+        self.window_thresholds
+            .get(window_key)
+            .copied()
+            .unwrap_or_else(|| self.effective_provider_threshold(provider))
+    }
+    pub fn effective_strategy(&self, provider: RoutingProvider) -> Strategy {
+        self.provider_policies
+            .get(&provider)
+            .map_or(self.strategy, |p| p.strategy)
+    }
+    pub fn multi_provider_policy(&self, id: &str) -> Option<&MultiProviderPolicy> {
+        self.multi_provider_policies.iter().find(|p| p.id == id)
+    }
+    /// Atomically remove a multi-provider chain and reset any providers bound to it back to
+    /// `SingleProviderOnly` so validation invariants are always preserved.
+    pub fn delete_multi_provider_policy(&mut self, id: &str) -> bool {
+        let before = self.multi_provider_policies.len();
+        self.multi_provider_policies.retain(|p| p.id != id);
+        let removed = self.multi_provider_policies.len() != before;
+        if removed {
+            for cfg in self.provider_policies.values_mut() {
+                if matches!(&cfg.handoff, HandoffScope::MultiProvider { policy_id } if policy_id == id)
+                {
+                    cfg.handoff = HandoffScope::SingleProviderOnly;
+                }
+            }
+        }
+        removed
     }
     pub fn client_rule(&self, client: ClientKind, source: Provider) -> ClientRule {
         self.clients
@@ -514,6 +842,71 @@ impl Policy {
                         && !t.chars().any(char::is_control)
                         && seen_targets.insert(t.as_str()),
                     "Invalid or duplicate work-type target identifier."
+                );
+            }
+        }
+        ensure!(
+            self.multi_provider_policies.len() <= 16,
+            "At most 16 multi-provider handoff chains are supported."
+        );
+        let mut seen_chain_ids = std::collections::BTreeSet::new();
+        for chain in &self.multi_provider_policies {
+            validate_id(&chain.id)?;
+            ensure!(
+                seen_chain_ids.insert(chain.id.as_str()),
+                "Each multi-provider handoff chain must have a unique ID."
+            );
+            let trimmed_name = chain.name.trim();
+            ensure!(
+                !trimmed_name.is_empty()
+                    && chain.name.chars().count() <= 48
+                    && chain.name.len() <= 192
+                    && !chain.name.chars().any(char::is_control),
+                "Handoff chain names must be 1–48 printable characters."
+            );
+            ensure!(
+                (2..=RoutingProvider::ALL.len()).contains(&chain.stages.len()),
+                "A multi-provider handoff chain must contain 2 to 4 unique providers."
+            );
+            let mut seen_stage_providers = std::collections::BTreeSet::new();
+            for stage in &chain.stages {
+                ensure!(
+                    seen_stage_providers.insert(stage.provider),
+                    "Choose each provider at most once in a handoff chain."
+                );
+                if let ExhaustionRule::MaxAccounts(count) = stage.exhaustion {
+                    ensure!(
+                        (1..=20).contains(&count),
+                        "Accounts to exhaust before handoff must be between 1 and 20."
+                    );
+                }
+            }
+        }
+        ensure!(
+            self.provider_policies.len() <= RoutingProvider::ALL.len(),
+            "Too many provider policies."
+        );
+        for (&provider, cfg) in &self.provider_policies {
+            ensure!(
+                valid_pct(cfg.threshold_pct) && cfg.threshold_pct >= 1.0,
+                "Provider switch threshold must be between 1 and 100 percent."
+            );
+            ensure!(
+                cfg.account_order.len() <= 20,
+                "At most 20 accounts can be ordered per provider."
+            );
+            let mut seen_accts = std::collections::BTreeSet::new();
+            for acct in &cfg.account_order {
+                ensure!(
+                    valid_account_order_entry(provider, acct) && seen_accts.insert(acct.as_str()),
+                    "Invalid or duplicate account in provider rotation order."
+                );
+            }
+            if let HandoffScope::MultiProvider { policy_id } = &cfg.handoff {
+                validate_id(policy_id)?;
+                ensure!(
+                    seen_chain_ids.contains(policy_id.as_str()),
+                    "Selected multi-provider handoff chain does not exist."
                 );
             }
         }
@@ -711,9 +1104,10 @@ pub fn readiness(
         return Readiness::Unknown;
     }
     // A manual launch cannot bypass a last-known limit merely because it aged out.
+    let provider = RoutingProvider::from(account.provider);
     if o.windows
         .iter()
-        .any(|w| w.used_pct >= policy.threshold(&w.key))
+        .any(|w| w.used_pct >= policy.effective_threshold(provider, &w.key))
     {
         return Readiness::Limited;
     }
@@ -733,7 +1127,7 @@ pub fn readiness(
     }
     if o.windows
         .iter()
-        .any(|w| w.used_pct >= policy.threshold(&w.key))
+        .any(|w| w.used_pct >= policy.effective_threshold(provider, &w.key))
     {
         Readiness::Limited
     } else {

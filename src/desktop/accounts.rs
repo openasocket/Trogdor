@@ -1706,7 +1706,7 @@ impl App {
         let mut content = column![
             row![
                 text(compact(&a.label(), 24))
-                    .size(15)
+                    .size(14)
                     .font(appearance::font_semibold())
                     .width(Fill),
                 appearance::status_pill(badge_label, badge_color, pc),
@@ -1715,7 +1715,7 @@ impl App {
             .align_y(Alignment::Center),
             row2,
         ]
-        .spacing(4);
+        .spacing(3);
         match a {
             Account::Local(_, a) => {
                 let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
@@ -1724,7 +1724,7 @@ impl App {
                 // A quiet account can still have quota left, or be waiting on a reset.
                 content = content.push(
                     text(quota_summary(a, now))
-                        .size(13)
+                        .size(12)
                         .font(appearance::font_mono_bold()),
                 );
                 let activity = if a.metrics.last_activity.is_some() {
@@ -1819,6 +1819,142 @@ impl App {
                     pc,
                 ));
             }
+        }
+        if let Account::Local(_, acc) = a
+            && let Some(tool) = trogdor::shim::ShimTool::parse(&acc.harness)
+        {
+            let can_launch =
+                !self.account_launching && !self.args.demo && self.args.capture.is_none();
+            let desktop_reason = trogdor::account_launch::desktop_unavailable_reason(tool);
+            let account_key = a.key();
+            let inspect_area = button(container(content).padding([8, 12]).width(Fill).height(Fill))
+                .padding(0)
+                .width(Fill)
+                .height(Fill)
+                .style(move |_, status| {
+                    let bg = match status {
+                        button::Status::Hovered => appearance::mix(pc.surface, pc.accent, 0.08),
+                        button::Status::Pressed => appearance::mix(pc.surface, pc.accent, 0.14),
+                        _ => Color::TRANSPARENT,
+                    };
+                    button::Style {
+                        background: Some(bg.into()),
+                        text_color: pc.ink,
+                        border: iced::Border::default(),
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::Inspect(account_key.clone()));
+
+            let cli_btn = tooltip(
+                button(
+                    text(if self.account_launching {
+                        "Opening…"
+                    } else {
+                        "Launch CLI"
+                    })
+                    .size(11)
+                    .font(appearance::font_semibold()),
+                )
+                .padding([4, 9])
+                .style(secondary)
+                .on_press_maybe(can_launch.then(|| {
+                    Message::AccountLaunch(
+                        account_key.clone(),
+                        trogdor::account_launch::LaunchKind::Cli,
+                    )
+                })),
+                container(
+                    text("Open this account in a new terminal. System default stays unchanged.")
+                        .size(11),
+                )
+                .padding([6, 8])
+                .style(move |_| container::Style {
+                    background: Some(c.raised.into()),
+                    border: iced::Border {
+                        width: 1.0,
+                        color: c.line,
+                        radius: 6.into(),
+                    },
+                    ..Default::default()
+                }),
+                tooltip::Position::Top,
+            );
+            let desktop_btn = tooltip(
+                button(text("Desktop").size(11))
+                    .padding([4, 9])
+                    .style(secondary)
+                    .on_press_maybe((can_launch && desktop_reason.is_none()).then(|| {
+                        Message::AccountLaunch(
+                            account_key.clone(),
+                            trogdor::account_launch::LaunchKind::Desktop,
+                        )
+                    })),
+                container(
+                    text(
+                        desktop_reason.unwrap_or(
+                            "Open a separate desktop profile for this account. First use may require desktop sign-in.",
+                        ),
+                    )
+                    .size(11),
+                )
+                .padding([6, 8])
+                .max_width(300)
+                .style(move |_| container::Style {
+                    background: Some(c.raised.into()),
+                    border: iced::Border {
+                        width: 1.0,
+                        color: c.line,
+                        radius: 6.into(),
+                    },
+                    ..Default::default()
+                }),
+                tooltip::Position::Top,
+            );
+            let launch_strip = container(
+                row![
+                    cli_btn,
+                    desktop_btn,
+                    Space::new().width(Fill),
+                    button(text("Details →").size(10).color(pc.muted))
+                        .padding([3, 4])
+                        .style(button::text)
+                        .on_press(Message::Inspect(account_key)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 12])
+            .width(Fill);
+
+            let card_body = column![inspect_area, appearance::divider(pc), launch_strip]
+                .width(Fill)
+                .height(Fill);
+
+            let inner = row![
+                container(Space::new().width(3).height(Fill)).style(move |_| container::Style {
+                    background: Some(pc.accent.into()),
+                    ..Default::default()
+                }),
+                card_body,
+            ]
+            .width(Fill)
+            .height(Fill);
+
+            return container(inner)
+                .clip(true)
+                .width(Length::FillPortion(1))
+                .height(Fill)
+                .style(move |_| container::Style {
+                    background: Some(pc.surface.into()),
+                    border: iced::Border {
+                        width: 1.0,
+                        color: pc.line,
+                        radius: 12.into(),
+                    },
+                    ..Default::default()
+                })
+                .into();
         }
         let inner = row![
             container(Space::new().width(3).height(Fill)).style(move |_| container::Style {

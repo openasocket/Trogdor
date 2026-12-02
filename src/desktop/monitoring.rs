@@ -2052,6 +2052,14 @@ impl App {
     }
     fn crew_routing<'a>(
         &'a self,
+        _s: Option<&'a crew::Snapshot>,
+        c: Colors,
+    ) -> Element<'a, Message> {
+        self.unified_routing_view(c)
+    }
+    #[allow(dead_code)]
+    fn legacy_crew_routing<'a>(
+        &'a self,
         s: Option<&'a crew::Snapshot>,
         c: Colors,
     ) -> Element<'a, Message> {

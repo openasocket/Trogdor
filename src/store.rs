@@ -594,10 +594,20 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        let rp = RoutingProvider::from(provider);
+        let eff_strategy = policy.effective_strategy(rp);
+        let rotation = policy.provider_policies.get(&rp);
         candidates.sort_by(|a, b| {
+            let rank_a = rotation
+                .and_then(|r| r.rank_standalone(provider, &a.0.id))
+                .unwrap_or(usize::MAX);
+            let rank_b = rotation
+                .and_then(|r| r.rank_standalone(provider, &b.0.id))
+                .unwrap_or(usize::MAX);
             (Some(&b.0.id) == pending.as_ref())
                 .cmp(&(Some(&a.0.id) == pending.as_ref()))
-                .then_with(|| match policy.strategy {
+                .then_with(|| rank_a.cmp(&rank_b))
+                .then_with(|| match eff_strategy {
                     Strategy::LeastUsed => a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)),
                     Strategy::FillThenSwitch => (Some(&b.0.id) == current.as_ref())
                         .cmp(&(Some(&a.0.id) == current.as_ref()))

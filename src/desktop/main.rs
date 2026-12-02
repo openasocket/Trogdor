@@ -123,6 +123,10 @@ struct Args {
     capture_update_no_release: bool,
     #[arg(long, value_enum, requires = "capture", hide = true)]
     capture_limit_banner: Option<CaptureLimitBanner>,
+    #[arg(long, value_enum, requires = "capture", hide = true)]
+    capture_rotation_modal: Option<RoutingProvider>,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_handoff_modal: bool,
     #[arg(long, value_enum)]
     theme: Option<DesktopTheme>,
     #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(980..=3840))]
@@ -417,6 +421,9 @@ enum Message {
     Launch(String),
     AccountLaunch(String, trogdor::account_launch::LaunchKind),
     AccountLaunched(Result<trogdor::account_launch::LaunchOutcome, String>),
+    RoutingModal(routing::RoutingModalAction),
+    RoutingPolicySaved(Result<(Policy, String), String>),
+    PolicyRefreshed(Policy),
     Motion(bool),
     Event(iced::window::Id, iced::Event),
     Capture,
@@ -564,6 +571,8 @@ struct App {
     maestro_error: Option<String>,
     handoff_set_system_default: bool,
     account_launching: bool,
+    policy: Policy,
+    routing_modal: Option<routing::RoutingModal>,
     store: Store,
     snapshot: Option<Snapshot>,
     error: Option<String>,
@@ -1188,6 +1197,8 @@ impl App {
             maestro_error: None,
             handoff_set_system_default: false,
             account_launching: false,
+            policy: store.policy().unwrap_or_default(),
+            routing_modal: None,
             store,
             snapshot: None,
             error: preference_error,
@@ -1218,6 +1229,48 @@ impl App {
         }
         if let Some(provider) = app.args.capture_refresh_provider.clone() {
             app.edit_refresh_provider(provider);
+        }
+        if app.args.capture_rotation_modal.is_some() || app.args.capture_handoff_modal {
+            app.page = Page::Routing;
+            if app.policy.multi_provider_policies.is_empty() {
+                app.policy
+                    .multi_provider_policies
+                    .push(MultiProviderPolicy {
+                        id: "full-cascade".into(),
+                        name: "AGY → Claude → Codex → Grok".into(),
+                        stages: vec![
+                            ProviderStage {
+                                provider: RoutingProvider::Antigravity,
+                                exhaustion: ExhaustionRule::AllAccounts,
+                            },
+                            ProviderStage {
+                                provider: RoutingProvider::Claude,
+                                exhaustion: ExhaustionRule::MaxAccounts(2),
+                            },
+                            ProviderStage {
+                                provider: RoutingProvider::Codex,
+                                exhaustion: ExhaustionRule::AllAccounts,
+                            },
+                            ProviderStage {
+                                provider: RoutingProvider::Grok,
+                                exhaustion: ExhaustionRule::AllAccounts,
+                            },
+                        ],
+                        require_confirmation: true,
+                    });
+                let mut agy = app.policy.provider_policy(RoutingProvider::Antigravity);
+                agy.handoff = HandoffScope::MultiProvider {
+                    policy_id: "full-cascade".into(),
+                };
+                app.policy
+                    .provider_policies
+                    .insert(RoutingProvider::Antigravity, agy);
+            }
+            if let Some(provider) = app.args.capture_rotation_modal {
+                app.open_rotation_modal(provider);
+            } else if app.args.capture_handoff_modal {
+                app.open_handoff_chain_modal(Some(RoutingProvider::Antigravity));
+            }
         }
         app.openrouter_models.refresh(&app.openrouter.models);
         app.select_capture_model();
@@ -1352,10 +1405,30 @@ impl App {
             };
             let observer = self.crew_observer.clone();
             let settings = self.refresh.clone();
-            return Task::perform(
+            let crew_task = Task::perform(
                 accounts::read_observed(observer, locations, settings, force),
                 move |result| Message::CrewLoaded(epoch, result),
             );
+            if !self.args.demo
+                && self.args.capture_rotation_modal.is_none()
+                && !self.args.capture_handoff_modal
+            {
+                let store = self.store.clone();
+                let policy_task = Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || store.policy().ok())
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    |p| match p {
+                        Some(policy) => Message::PolicyRefreshed(policy),
+                        None => Message::Frame,
+                    },
+                );
+                return Task::batch([crew_task, policy_task]);
+            }
+            return crew_task;
         }
 
         let store = self.store.clone();
@@ -1398,6 +1471,8 @@ impl App {
                     | Message::PoolQuotasLoaded(_)
                     | Message::OpenRouterLoaded(_)
                     | Message::RoutingChanged(_)
+                    | Message::RoutingPolicySaved(_)
+                    | Message::PolicyRefreshed(_)
                     | Message::CrewAvailability(_)
                     | Message::CrewLoaded(_, _)
                     | Message::Loaded(_, _)
@@ -3468,6 +3543,7 @@ impl App {
                             !self.setup_checked && s.accounts.is_empty() && !self.args.demo;
                         let preview = self.args.capture_view.take();
                         self.setup_checked = true;
+                        self.policy = s.policy.clone();
                         self.snapshot = Some(s);
                         if let Some(preview) = preview {
                             match preview {
@@ -3946,6 +4022,45 @@ impl App {
                 }
                 _ => self.error = Some("Build the CLI alongside the desktop first.".into()),
             },
+            Message::RoutingModal(action) => {
+                return self.handle_routing_modal_action(action);
+            }
+            Message::RoutingPolicySaved(result) => {
+                self.busy = false;
+                match result {
+                    Ok((saved, notice)) => {
+                        self.policy = saved.clone();
+                        if let Some(snap) = self.snapshot.as_mut() {
+                            snap.policy = saved;
+                        }
+                        self.routing_modal = None;
+                        self.notice = Some(notice);
+                        self.error = None;
+                        if self.routing_mode() == RoutingMode::Standalone {
+                            return self.load(false);
+                        }
+                    }
+                    Err(err) => match &mut self.routing_modal {
+                        Some(routing::RoutingModal::ProviderRotation(d)) => {
+                            d.error = Some(err);
+                        }
+                        Some(routing::RoutingModal::MultiProviderHandoff(d)) => {
+                            d.error = Some(err);
+                        }
+                        None => {
+                            self.error = Some(err);
+                        }
+                    },
+                }
+            }
+            Message::PolicyRefreshed(policy) => {
+                if !self.args.demo
+                    && self.args.capture_rotation_modal.is_none()
+                    && !self.args.capture_handoff_modal
+                {
+                    self.policy = policy;
+                }
+            }
             Message::Motion(v) => {
                 self.motion = v;
                 self.burnination.on_motion_changed(v);
@@ -3963,6 +4078,10 @@ impl App {
                 }
                 if id == self.main_window && self.burnination.is_active() {
                     self.burnination.dismiss(Instant::now());
+                    return Task::none();
+                }
+                if id == self.main_window && self.routing_modal.is_some() {
+                    self.routing_modal = None;
                     return Task::none();
                 }
                 if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
@@ -4872,6 +4991,7 @@ impl App {
         base: Element<'a, Message>,
         c: appearance::Colors,
     ) -> Element<'a, Message> {
+        let base = self.with_routing_modal_overlay(base, c);
         if let Some(splash) = self.burnination.active() {
             let elapsed = self.burnination.elapsed_secs(Instant::now());
             let overlay =

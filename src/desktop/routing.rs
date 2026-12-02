@@ -144,6 +144,7 @@ impl App {
             || self.busy
             || self.handoff_busy
             || self.setup.is_some()
+            || self.routing_modal.is_some()
             || self.policy_edited
             || self.budget_edit.is_some()
             || self.args.demo
@@ -424,7 +425,7 @@ impl App {
                 .on_press_maybe((!self.busy).then_some(Message::OpenChat)),
         );
         column![
-            button("← Limits & strategy")
+            button("← Routing & handoff")
                 .padding(10)
                 .style(secondary)
                 .on_press(Message::RoutingClients(false)),
@@ -438,6 +439,1637 @@ impl App {
         .spacing(10)
         .height(Fill)
         .into()
+    }
+}
+
+/// Action messages for the unified Routing screen's two distinct configuration sub-modals.
+#[derive(Debug, Clone)]
+pub(super) enum RoutingModalAction {
+    OpenRotation(RoutingProvider),
+    OpenHandoffChains(Option<RoutingProvider>),
+    Close,
+    RotationThreshold(String),
+    RotationStrategy(Strategy),
+    RotationPin(String),
+    RotationUnpin(String),
+    RotationMove(usize, i8),
+    RotationResetOrder,
+    RotationScope(HandoffScopeChoice),
+    RotationEditChains,
+    SaveRotation,
+    ChainSelect(String),
+    ChainNew,
+    ChainName(String),
+    ChainConfirm(bool),
+    ChainAddStage(RoutingProvider),
+    ChainRemoveStage(usize),
+    ChainMoveStage(usize, i8),
+    ChainStageAll(usize),
+    ChainStageMaxToggle(usize),
+    ChainStageCountDelta(usize, i8),
+    ChainToggleApply(RoutingProvider),
+    SaveChain,
+    DeleteChain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HandoffScopeChoice {
+    pub policy_id: Option<String>,
+    pub label: String,
+}
+
+impl std::fmt::Display for HandoffScopeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RotationDraft {
+    pub provider: RoutingProvider,
+    pub threshold_text: String,
+    pub strategy: Strategy,
+    pub account_order: Vec<String>,
+    pub handoff: HandoffScope,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct HandoffChainDraft {
+    pub editing_id: Option<String>,
+    pub for_provider: Option<RoutingProvider>,
+    pub name: String,
+    pub stages: Vec<ProviderStage>,
+    pub require_confirmation: bool,
+    pub apply_to: std::collections::BTreeSet<RoutingProvider>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum RoutingModal {
+    ProviderRotation(RotationDraft),
+    MultiProviderHandoff(HandoffChainDraft),
+}
+
+struct ProviderAccountItem {
+    full_key: String,
+    label: String,
+    owner: &'static str,
+    status_label: String,
+    ready: bool,
+    exhausted: bool,
+}
+
+fn slugify_chain_id(name: &str, existing: &[MultiProviderPolicy]) -> String {
+    let mut base: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    while base.contains("--") {
+        base = base.replace("--", "-");
+    }
+    let trimmed = base.trim_matches('-');
+    let seed = if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_alphanumeric() {
+        "handoff-chain".to_string()
+    } else {
+        trimmed.chars().take(40).collect()
+    };
+    if !existing.iter().any(|p| p.id == seed) && trogdor::model::validate_id(&seed).is_ok() {
+        return seed;
+    }
+    for n in 2..=99 {
+        let candidate = format!("{}-{n}", seed.chars().take(42).collect::<String>());
+        if !existing.iter().any(|p| p.id == candidate)
+            && trogdor::model::validate_id(&candidate).is_ok()
+        {
+            return candidate;
+        }
+    }
+    format!("chain-{}", (crate::now_ms().unsigned_abs() % 100_000) + 1)
+}
+
+fn default_stages_starting_with(first: RoutingProvider) -> Vec<ProviderStage> {
+    let mut stages = vec![ProviderStage {
+        provider: first,
+        exhaustion: ExhaustionRule::AllAccounts,
+    }];
+    for p in RoutingProvider::ALL {
+        if p != first {
+            stages.push(ProviderStage {
+                provider: p,
+                exhaustion: ExhaustionRule::AllAccounts,
+            });
+        }
+    }
+    stages
+}
+
+impl App {
+    fn provider_accounts_for_routing(&self, provider: RoutingProvider) -> Vec<ProviderAccountItem> {
+        let now = now_ms();
+        let threshold = self
+            .policy
+            .effective_provider_threshold(provider)
+            .min(trogdor::handoff::HARD_LIMIT_PCT);
+        let standalone_views = self.snapshot.as_ref().map(|s| s.accounts.as_slice());
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (prefix, owner, snap) in [
+            ("private", "Trogdor", self.private_inventory.as_ref()),
+            ("crew", "Crew", self.crew_inventory.as_ref()),
+        ] {
+            let Some(snap) = snap else { continue };
+            for a in &snap.accounts {
+                if RoutingProvider::parse(&a.harness) != Some(provider) {
+                    continue;
+                }
+                let full_key = format!("{prefix}:{}", a.key);
+                if self.removed_accounts.contains(&full_key) || !seen.insert(full_key.clone()) {
+                    continue;
+                }
+                let standalone_view = if prefix == "private" {
+                    standalone_views.and_then(|vs| vs.iter().find(|v| v.account.id == a.id))
+                } else {
+                    None
+                };
+                let max_age_ms = i64::try_from(self.policy.stale_after_secs)
+                    .unwrap_or(120)
+                    .saturating_mul(1_000);
+                let non_local: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+                let fresh = !non_local.is_empty()
+                    && non_local.iter().all(|l| {
+                        l.used_pct.is_finite()
+                            && (0.0..=100.0).contains(&l.used_pct)
+                            && l.fresh(now)
+                            && now.saturating_sub(l.observed_at) <= max_age_ms
+                    });
+                let mut peak: Option<f64> = None;
+                for l in &non_local {
+                    if !l.used_pct.is_finite() || !(0.0..=100.0).contains(&l.used_pct) {
+                        peak = None;
+                        break;
+                    }
+                    peak = Some(peak.map_or(l.used_pct, |m| m.max(l.used_pct)));
+                }
+                let unhealthy = matches!(
+                    a.health.to_ascii_lowercase().as_str(),
+                    "quota_exhausted" | "auth_required" | "unhealthy" | "error"
+                );
+                let enabled = standalone_view.is_none_or(|v| v.account.enabled);
+                let exhausted = standalone_view.is_some_and(|v| v.readiness == Readiness::Limited)
+                    || a.health.eq_ignore_ascii_case("quota_exhausted")
+                    || (fresh && peak.is_some_and(|p| p >= threshold));
+                let ready = !exhausted
+                    && !unhealthy
+                    && enabled
+                    && fresh
+                    && peak.is_some()
+                    && standalone_view.is_none_or(|v| v.readiness == Readiness::Ready);
+                let status_label = if exhausted {
+                    match peak {
+                        Some(p) => format!("{p:.0}% limit"),
+                        None => "At limit".into(),
+                    }
+                } else if !enabled {
+                    "Disabled".into()
+                } else if unhealthy {
+                    "Unhealthy".into()
+                } else if ready {
+                    match peak {
+                        Some(p) => format!("{p:.0}% used"),
+                        None => "Ready".into(),
+                    }
+                } else if peak.is_some() {
+                    "Stale".into()
+                } else {
+                    "Unconfirmed".into()
+                };
+                out.push(ProviderAccountItem {
+                    full_key,
+                    label: a.label.clone(),
+                    owner,
+                    status_label,
+                    ready,
+                    exhausted,
+                });
+            }
+        }
+        out
+    }
+
+    pub(super) fn open_rotation_modal(&mut self, provider: RoutingProvider) {
+        let cfg = self.policy.provider_policy(provider);
+        self.routing_modal = Some(RoutingModal::ProviderRotation(RotationDraft {
+            provider,
+            threshold_text: format!("{:.0}", cfg.threshold_pct),
+            strategy: cfg.strategy,
+            account_order: cfg.account_order,
+            handoff: cfg.handoff,
+            error: None,
+        }));
+    }
+
+    pub(super) fn open_handoff_chain_modal(&mut self, for_provider: Option<RoutingProvider>) {
+        let selected_id =
+            for_provider.and_then(|p| match &self.policy.provider_policy(p).handoff {
+                HandoffScope::MultiProvider { policy_id } => Some(policy_id.clone()),
+                HandoffScope::SingleProviderOnly => None,
+            });
+        let existing = selected_id
+            .as_deref()
+            .and_then(|id| self.policy.multi_provider_policy(id))
+            .or_else(|| self.policy.multi_provider_policies.first());
+        let draft = if let Some(chain) = existing {
+            let mut apply_to: std::collections::BTreeSet<RoutingProvider> = self
+                .policy
+                .provider_policies
+                .iter()
+                .filter_map(|(&p, cfg)| {
+                    matches!(&cfg.handoff, HandoffScope::MultiProvider { policy_id } if policy_id == &chain.id)
+                        .then_some(p)
+                })
+                .collect();
+            if let Some(p) = for_provider {
+                apply_to.insert(p);
+            }
+            HandoffChainDraft {
+                editing_id: Some(chain.id.clone()),
+                for_provider,
+                name: chain.name.clone(),
+                stages: chain.stages.clone(),
+                require_confirmation: chain.require_confirmation,
+                apply_to,
+                error: None,
+            }
+        } else {
+            let start = for_provider.unwrap_or(RoutingProvider::Antigravity);
+            let mut apply_to = std::collections::BTreeSet::new();
+            if let Some(p) = for_provider {
+                apply_to.insert(p);
+            } else {
+                apply_to.insert(start);
+            }
+            HandoffChainDraft {
+                editing_id: None,
+                for_provider,
+                name: "Full provider cascade".into(),
+                stages: default_stages_starting_with(start),
+                require_confirmation: true,
+                apply_to,
+                error: None,
+            }
+        };
+        self.routing_modal = Some(RoutingModal::MultiProviderHandoff(draft));
+    }
+
+    /// Spawn an async, field-scoped SQLite policy transaction off the UI thread so concurrent
+    /// CLI/external edits to unrelated fields are never clobbered and UI frames never block.
+    fn spawn_policy_update<F>(&mut self, edit: F, success_notice: String) -> Task<Message>
+    where
+        F: FnOnce(&mut Policy) -> anyhow::Result<()> + Send + 'static,
+    {
+        if self.args.demo {
+            self.error = Some("Policy changes are disabled for sample accounts.".into());
+            return Task::none();
+        }
+        self.busy = true;
+        self.error = None;
+        let store = self.store.clone();
+        let standalone = self.routing_mode() == RoutingMode::Standalone;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || -> Result<(Policy, String), String> {
+                    let saved = store.update_policy(edit).map_err(|e| e.to_string())?;
+                    if standalone {
+                        store.reconcile(now_ms()).map_err(|e| e.to_string())?;
+                    }
+                    Ok((saved, success_notice))
+                })
+                .await
+                .map_err(|_| "Policy save worker stopped unexpectedly.".to_string())?
+            },
+            Message::RoutingPolicySaved,
+        )
+    }
+
+    pub(super) fn handle_routing_modal_action(
+        &mut self,
+        action: RoutingModalAction,
+    ) -> Task<Message> {
+        match action {
+            RoutingModalAction::OpenRotation(provider) => {
+                self.open_rotation_modal(provider);
+            }
+            RoutingModalAction::OpenHandoffChains(for_provider) => {
+                self.open_handoff_chain_modal(for_provider);
+            }
+            RoutingModalAction::Close => {
+                self.routing_modal = None;
+            }
+            RoutingModalAction::RotationThreshold(v) => {
+                if let Some(RoutingModal::ProviderRotation(d)) = &mut self.routing_modal {
+                    d.threshold_text = v;
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::RotationStrategy(s) => {
+                if let Some(RoutingModal::ProviderRotation(d)) = &mut self.routing_modal {
+                    d.strategy = s;
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::RotationPin(key) => {
+                if let Some(RoutingModal::ProviderRotation(d)) = &mut self.routing_modal
+                    && !d.account_order.contains(&key)
+                    && d.account_order.len() < 20
+                {
+                    d.account_order.push(key);
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::RotationUnpin(key) => {
+                if let Some(RoutingModal::ProviderRotation(d)) = &mut self.routing_modal {
+                    d.account_order.retain(|k| k != &key);
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::RotationMove(idx, delta) => {
+                if let Some(RoutingModal::ProviderRotation(d)) = &mut self.routing_modal {
+                    let target = idx as isize + delta as isize;
+                    if target >= 0 && (target as usize) < d.account_order.len() {
+                        d.account_order.swap(idx, target as usize);
+                        d.error = None;
+                    }
+                }
+            }
+            RoutingModalAction::RotationResetOrder => {
+                if let Some(RoutingModal::ProviderRotation(d)) = &mut self.routing_modal {
+                    d.account_order.clear();
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::RotationScope(choice) => {
+                if let Some(RoutingModal::ProviderRotation(d)) = &mut self.routing_modal {
+                    d.handoff = match choice.policy_id {
+                        Some(policy_id) => HandoffScope::MultiProvider { policy_id },
+                        None => HandoffScope::SingleProviderOnly,
+                    };
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::RotationEditChains => {
+                let provider = match &self.routing_modal {
+                    Some(RoutingModal::ProviderRotation(d)) => Some(d.provider),
+                    _ => None,
+                };
+                self.open_handoff_chain_modal(provider);
+            }
+            RoutingModalAction::SaveRotation => {
+                let Some(RoutingModal::ProviderRotation(draft)) = self.routing_modal.clone() else {
+                    return Task::none();
+                };
+                let parsed = draft
+                    .threshold_text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (1.0..=100.0).contains(n));
+                let Some(threshold_pct) = parsed else {
+                    if let Some(RoutingModal::ProviderRotation(d)) = &mut self.routing_modal {
+                        d.error = Some("Switch threshold must be between 1 and 100%.".into());
+                    }
+                    return Task::none();
+                };
+                let provider = draft.provider;
+                let new_cfg = ProviderRotationPolicy {
+                    account_order: draft.account_order,
+                    strategy: draft.strategy,
+                    threshold_pct,
+                    handoff: draft.handoff,
+                };
+                let msg = format!("Saved {} rotation policy.", provider.display_name());
+                return self.spawn_policy_update(
+                    move |p| {
+                        p.provider_policies.insert(provider, new_cfg);
+                        Ok(())
+                    },
+                    msg,
+                );
+            }
+            RoutingModalAction::ChainSelect(id) => {
+                let for_provider = match &self.routing_modal {
+                    Some(RoutingModal::MultiProviderHandoff(d)) => d.for_provider,
+                    _ => None,
+                };
+                if let Some(chain) = self.policy.multi_provider_policy(&id).cloned() {
+                    let apply_to = self
+                        .policy
+                        .provider_policies
+                        .iter()
+                        .filter_map(|(&p, cfg)| {
+                            matches!(&cfg.handoff, HandoffScope::MultiProvider { policy_id } if policy_id == &chain.id)
+                                .then_some(p)
+                        })
+                        .collect();
+                    self.routing_modal =
+                        Some(RoutingModal::MultiProviderHandoff(HandoffChainDraft {
+                            editing_id: Some(chain.id),
+                            for_provider,
+                            name: chain.name,
+                            stages: chain.stages,
+                            require_confirmation: chain.require_confirmation,
+                            apply_to,
+                            error: None,
+                        }));
+                }
+            }
+            RoutingModalAction::ChainNew => {
+                let for_provider = match &self.routing_modal {
+                    Some(RoutingModal::MultiProviderHandoff(d)) => d.for_provider,
+                    _ => None,
+                };
+                let start = for_provider.unwrap_or(RoutingProvider::Antigravity);
+                let mut apply_to = std::collections::BTreeSet::new();
+                apply_to.insert(start);
+                self.routing_modal = Some(RoutingModal::MultiProviderHandoff(HandoffChainDraft {
+                    editing_id: None,
+                    for_provider,
+                    name: format!("{} cascade", start.short_name()),
+                    stages: default_stages_starting_with(start),
+                    require_confirmation: true,
+                    apply_to,
+                    error: None,
+                }));
+            }
+            RoutingModalAction::ChainName(name) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal {
+                    d.name = name;
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::ChainConfirm(v) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal {
+                    d.require_confirmation = v;
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::ChainAddStage(p) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal
+                    && !d.stages.iter().any(|s| s.provider == p)
+                    && d.stages.len() < RoutingProvider::ALL.len()
+                {
+                    d.stages.push(ProviderStage {
+                        provider: p,
+                        exhaustion: ExhaustionRule::AllAccounts,
+                    });
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::ChainRemoveStage(idx) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal
+                    && d.stages.len() > 2
+                    && idx < d.stages.len()
+                {
+                    d.stages.remove(idx);
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::ChainMoveStage(idx, delta) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal {
+                    let target = idx as isize + delta as isize;
+                    if target >= 0 && (target as usize) < d.stages.len() {
+                        d.stages.swap(idx, target as usize);
+                        d.error = None;
+                    }
+                }
+            }
+            RoutingModalAction::ChainStageAll(idx) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal
+                    && let Some(stage) = d.stages.get_mut(idx)
+                {
+                    stage.exhaustion = ExhaustionRule::AllAccounts;
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::ChainStageMaxToggle(idx) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal
+                    && let Some(stage) = d.stages.get_mut(idx)
+                {
+                    stage.exhaustion = match stage.exhaustion {
+                        ExhaustionRule::AllAccounts => ExhaustionRule::MaxAccounts(1),
+                        ExhaustionRule::MaxAccounts(_) => ExhaustionRule::AllAccounts,
+                    };
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::ChainStageCountDelta(idx, delta) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal
+                    && let Some(stage) = d.stages.get_mut(idx)
+                {
+                    let cur = match stage.exhaustion {
+                        ExhaustionRule::AllAccounts => 1i16,
+                        ExhaustionRule::MaxAccounts(n) => i16::from(n),
+                    };
+                    let next = (cur + i16::from(delta)).clamp(1, 20) as u8;
+                    stage.exhaustion = ExhaustionRule::MaxAccounts(next);
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::ChainToggleApply(p) => {
+                if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal {
+                    if !d.apply_to.remove(&p) {
+                        d.apply_to.insert(p);
+                    }
+                    d.error = None;
+                }
+            }
+            RoutingModalAction::SaveChain => {
+                let Some(RoutingModal::MultiProviderHandoff(draft)) = self.routing_modal.clone()
+                else {
+                    return Task::none();
+                };
+                let trimmed = draft.name.trim().to_string();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > 48
+                    || trimmed.chars().any(char::is_control)
+                {
+                    if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal {
+                        d.error = Some("Chain name must be 1–48 printable characters.".into());
+                    }
+                    return Task::none();
+                }
+                if draft.stages.len() < 2 {
+                    if let Some(RoutingModal::MultiProviderHandoff(d)) = &mut self.routing_modal {
+                        d.error = Some("Add at least 2 providers to form a handoff chain.".into());
+                    }
+                    return Task::none();
+                }
+                let applied_count = draft.apply_to.len();
+                let msg = if applied_count > 0 {
+                    format!(
+                        "Saved handoff chain \"{trimmed}\" and applied it to {applied_count} {}.",
+                        if applied_count == 1 {
+                            "provider"
+                        } else {
+                            "providers"
+                        }
+                    )
+                } else {
+                    format!("Saved handoff chain \"{trimmed}\".")
+                };
+                let editing_id = draft.editing_id;
+                let stages = draft.stages;
+                let require_confirmation = draft.require_confirmation;
+                let apply_to = draft.apply_to;
+                return self.spawn_policy_update(
+                    move |policy| {
+                        let id = editing_id.unwrap_or_else(|| {
+                            slugify_chain_id(&trimmed, &policy.multi_provider_policies)
+                        });
+                        let chain = MultiProviderPolicy {
+                            id: id.clone(),
+                            name: trimmed,
+                            stages,
+                            require_confirmation,
+                        };
+                        if let Some(slot) = policy
+                            .multi_provider_policies
+                            .iter_mut()
+                            .find(|p| p.id == id)
+                        {
+                            *slot = chain;
+                        } else {
+                            policy.multi_provider_policies.push(chain);
+                        }
+                        for p in RoutingProvider::ALL {
+                            if apply_to.contains(&p) {
+                                let mut cfg = policy.provider_policy(p);
+                                cfg.handoff = HandoffScope::MultiProvider {
+                                    policy_id: id.clone(),
+                                };
+                                policy.provider_policies.insert(p, cfg);
+                            } else if let Some(cfg) = policy.provider_policies.get_mut(&p)
+                                && matches!(&cfg.handoff, HandoffScope::MultiProvider { policy_id } if policy_id == &id)
+                            {
+                                cfg.handoff = HandoffScope::SingleProviderOnly;
+                            }
+                        }
+                        Ok(())
+                    },
+                    msg,
+                );
+            }
+            RoutingModalAction::DeleteChain => {
+                let Some(RoutingModal::MultiProviderHandoff(draft)) = self.routing_modal.clone()
+                else {
+                    return Task::none();
+                };
+                let Some(id) = draft.editing_id else {
+                    return Task::none();
+                };
+                let msg = format!(
+                    "Deleted handoff chain \"{}\". Bound providers reverted to single-provider.",
+                    draft.name.trim()
+                );
+                return self.spawn_policy_update(
+                    move |policy| {
+                        policy.delete_multi_provider_policy(&id);
+                        Ok(())
+                    },
+                    msg,
+                );
+            }
+        }
+        Task::none()
+    }
+
+    /// Unified, simplified Routing & Handoff screen shared across Crew mode and Trogdor mode.
+    /// Shows all 4 configured provider tools in a crisp 2×2 grid with rotation order, applied
+    /// handoff policy, live readiness, and dedicated modal triggers.
+    pub(super) fn unified_routing_view(&self, c: appearance::Colors) -> Element<'_, Message> {
+        use appearance::{compact, panel, provider_colors, rail_card, secondary, status_pill};
+        use iced::{
+            Alignment, Font, Length,
+            widget::{Space, container, row, tooltip},
+        };
+
+        let crew_mode = self.routing_mode() == RoutingMode::Crew;
+        let chain_count = self.policy.multi_provider_policies.len();
+        let subtitle = if crew_mode {
+            "Crew owns live switching · configure per-provider rotation and multi-provider handoff chains for Trogdor."
+        } else {
+            "Configure per-provider account rotation and multi-provider handoff chains."
+        };
+        let (badge_label, badge_color) = if crew_mode {
+            if self.crew_availability.running == Some(true) {
+                ("Crew active", c.positive)
+            } else {
+                ("Crew standby", c.warning)
+            }
+        } else if self.policy.paused {
+            ("Routing paused", c.warning)
+        } else {
+            ("Active", c.positive)
+        };
+
+        let mut top_actions = row![status_pill(badge_label, badge_color, c)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        if !crew_mode {
+            top_actions = top_actions.push(
+                button(
+                    text(if self.policy.paused {
+                        "Resume"
+                    } else {
+                        "Pause"
+                    })
+                    .size(12),
+                )
+                .padding([6, 10])
+                .style(secondary)
+                .on_press_maybe((!self.busy).then_some(Message::Pause)),
+            );
+            top_actions = top_actions.push(
+                button(text("Client rules").size(12))
+                    .padding([6, 10])
+                    .style(secondary)
+                    .on_press(Message::RoutingClients(true)),
+            );
+        }
+        top_actions = top_actions.push(
+            button(
+                text(if chain_count > 0 {
+                    format!("Handoff chains ({chain_count})")
+                } else {
+                    "Handoff chains".into()
+                })
+                .size(12)
+                .font(appearance::font_semibold()),
+            )
+            .padding([6, 11])
+            .style(secondary)
+            .on_press(Message::RoutingModal(
+                RoutingModalAction::OpenHandoffChains(None),
+            )),
+        );
+
+        let header = row![
+            column![
+                text("Routing & handoff")
+                    .size(19)
+                    .font(appearance::font_semibold()),
+                text(subtitle).size(11).color(c.muted),
+            ]
+            .spacing(2)
+            .width(Fill),
+            top_actions,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let mut grid = column![].spacing(10).height(Fill);
+        for pair in RoutingProvider::ALL.chunks(2) {
+            let mut r = row![].spacing(10).height(Length::FillPortion(1));
+            for &provider in pair {
+                let pc = provider_colors(provider.as_str(), c);
+                let summary = trogdor::routing::provider_policy_summary(&self.policy, provider);
+                let items = self.provider_accounts_for_routing(provider);
+                let total = items.len();
+                let ready = items.iter().filter(|a| a.ready).count();
+                let (readiness_label, readiness_col) = if total == 0 {
+                    ("0 accounts".into(), c.muted)
+                } else if ready > 0 {
+                    (format!("{ready} / {total} ready"), c.positive)
+                } else {
+                    (format!("0 / {total} ready"), c.warning)
+                };
+
+                let order_full = if summary.account_order.is_empty() {
+                    format!("Auto order · {}", summary.strategy)
+                } else {
+                    let labels: Vec<String> = summary
+                        .account_order
+                        .iter()
+                        .enumerate()
+                        .map(|(i, key)| {
+                            let lbl = items
+                                .iter()
+                                .find(|a| a.full_key == *key)
+                                .map(|a| a.label.as_str())
+                                .unwrap_or_else(|| key.rsplit(':').next().unwrap_or(key));
+                            format!("#{} {}", i + 1, compact(lbl, 16))
+                        })
+                        .collect();
+                    format!("{} · fallback: {}", labels.join(" → "), summary.strategy)
+                };
+
+                let handoff_badge: Element<'_, Message> = if summary.is_multi_provider {
+                    let name = summary.applied_chain_name.as_deref().unwrap_or("Chain");
+                    let full_flow = format!("{name}: {}", summary.handoff_flow);
+                    tooltip(
+                        appearance::pill(
+                            compact(&full_flow, 50),
+                            pc.accent,
+                            appearance::mix(c.surface, pc.accent, 0.14),
+                            pc.accent,
+                        ),
+                        container(text(full_flow).size(11))
+                            .padding([6, 8])
+                            .style(move |_| container::Style {
+                                background: Some(c.raised.into()),
+                                border: iced::Border {
+                                    width: 1.0,
+                                    color: c.line,
+                                    radius: 6.into(),
+                                },
+                                ..Default::default()
+                            }),
+                        tooltip::Position::Top,
+                    )
+                    .into()
+                } else {
+                    appearance::pill("Single provider only", c.muted, c.surface, c.border_subtle)
+                };
+
+                let card_body = column![
+                    row![
+                        text(provider.display_name())
+                            .size(14)
+                            .font(appearance::font_semibold())
+                            .color(pc.accent)
+                            .width(Fill),
+                        status_pill(readiness_label, readiness_col, c),
+                        appearance::pill(
+                            format!("≥ {:.0}%", summary.threshold_pct),
+                            c.ink,
+                            c.surface,
+                            c.line,
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    tooltip(
+                        text(compact(&order_full, 58)).size(12).color(c.ink),
+                        container(text(order_full).size(11))
+                            .padding([6, 8])
+                            .max_width(380)
+                            .style(move |_| container::Style {
+                                background: Some(c.raised.into()),
+                                border: iced::Border {
+                                    width: 1.0,
+                                    color: c.line,
+                                    radius: 6.into(),
+                                },
+                                ..Default::default()
+                            }),
+                        tooltip::Position::Top,
+                    ),
+                    handoff_badge,
+                    Space::new().height(Fill),
+                    row![
+                        button(
+                            text("Rotation policy")
+                                .size(11)
+                                .font(appearance::font_semibold())
+                        )
+                        .padding([6, 11])
+                        .style(secondary)
+                        .on_press(Message::RoutingModal(
+                            RoutingModalAction::OpenRotation(provider)
+                        )),
+                        button(text("Handoff policy").size(11))
+                            .padding([6, 11])
+                            .style(secondary)
+                            .on_press(Message::RoutingModal(
+                                RoutingModalAction::OpenHandoffChains(Some(provider))
+                            )),
+                        Space::new().width(Fill),
+                        text(if self.policy.is_globally_excluded(provider) {
+                            "Excluded"
+                        } else {
+                            ""
+                        })
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(c.negative),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6)
+                .height(Fill);
+
+                let card = rail_card(card_body, pc.accent, pc)
+                    .padding([10, 12])
+                    .width(Length::FillPortion(1))
+                    .height(Fill);
+                r = r.push(card);
+            }
+            grid = grid.push(r);
+        }
+
+        panel(column![header, grid].spacing(10).height(Fill), c)
+            .height(Fill)
+            .into()
+    }
+
+    /// Overlay shell rendering either sub-modal on top of the active workspace with click-outside
+    /// dismissal and pinned header/footer bounds so controls never clip at 980×640.
+    pub(super) fn with_routing_modal_overlay<'a>(
+        &'a self,
+        base: Element<'a, Message>,
+        c: appearance::Colors,
+    ) -> Element<'a, Message> {
+        let Some(modal) = &self.routing_modal else {
+            return base;
+        };
+        let card: Element<'a, Message> = match modal {
+            RoutingModal::ProviderRotation(draft) => self.rotation_modal_card(draft, c),
+            RoutingModal::MultiProviderHandoff(draft) => self.handoff_chain_modal_card(draft, c),
+        };
+        let scrim = iced::widget::opaque(
+            iced::widget::mouse_area(
+                iced::widget::container(iced::widget::opaque(card))
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill)
+                    .padding(16)
+                    .style(move |_| iced::widget::container::Style {
+                        background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.62).into()),
+                        ..Default::default()
+                    }),
+            )
+            .on_press(Message::RoutingModal(RoutingModalAction::Close)),
+        );
+        iced::widget::stack![base, scrim]
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    fn rotation_modal_card<'a>(
+        &'a self,
+        draft: &'a RotationDraft,
+        c: appearance::Colors,
+    ) -> Element<'a, Message> {
+        use appearance::{compact, primary, provider_colors, secondary, status_pill};
+        use iced::{
+            Alignment,
+            widget::{Space, container, pick_list, row, scrollable, text_input},
+        };
+
+        let pc = provider_colors(draft.provider.as_str(), c);
+        let items = self.provider_accounts_for_routing(draft.provider);
+        let parsed_threshold = draft
+            .threshold_text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && (1.0..=100.0).contains(n));
+
+        let header = row![
+            container(Space::new().width(4).height(26)).style(move |_| container::Style {
+                background: Some(pc.accent.into()),
+                border: iced::Border {
+                    radius: 2.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            column![
+                text(format!(
+                    "{} — Rotation policy",
+                    draft.provider.display_name()
+                ))
+                .size(16)
+                .font(appearance::font_semibold()),
+                text("Declare the exact account transition order when quota hits your threshold.")
+                    .size(11)
+                    .color(c.muted),
+            ]
+            .spacing(2)
+            .width(Fill),
+            button(text("Close").size(12))
+                .padding([5, 10])
+                .style(secondary)
+                .on_press(Message::RoutingModal(RoutingModalAction::Close)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let top_controls = row![
+            column![
+                appearance::kicker("Switch threshold (%)", c),
+                text_input("1–100", &draft.threshold_text)
+                    .on_input(|v| Message::RoutingModal(RoutingModalAction::RotationThreshold(v)))
+                    .padding(8),
+                text("Hard limit alerts trigger ≤ 95%")
+                    .size(10)
+                    .color(c.muted),
+            ]
+            .spacing(4)
+            .width(176),
+            column![
+                appearance::kicker("Fallback for unpinned accounts", c),
+                pick_list(
+                    [
+                        Strategy::FillThenSwitch,
+                        Strategy::LeastUsed,
+                        Strategy::RoundRobin,
+                    ],
+                    Some(draft.strategy),
+                    |s| Message::RoutingModal(RoutingModalAction::RotationStrategy(s)),
+                )
+                .padding(8)
+                .width(Fill),
+                text("Used after pinned accounts are exhausted.")
+                    .size(10)
+                    .color(c.muted),
+            ]
+            .spacing(4)
+            .width(Fill),
+        ]
+        .spacing(12);
+
+        let mut acct_rows = column![].spacing(6);
+        let pinned_len = draft.account_order.len();
+        for (idx, pinned_key) in draft.account_order.iter().enumerate() {
+            let found = items.iter().find(|a| a.full_key == *pinned_key);
+            let label = found
+                .map(|a| a.label.as_str())
+                .unwrap_or_else(|| pinned_key.rsplit(':').next().unwrap_or(pinned_key));
+            let owner = found.map_or("Missing", |a| a.owner);
+            let status_lbl = found
+                .map(|a| a.status_label.clone())
+                .unwrap_or_else(|| "Not present".into());
+            let status_col = found.map_or(c.muted, |a| {
+                if a.exhausted {
+                    c.negative
+                } else if a.ready {
+                    c.positive
+                } else {
+                    c.warning
+                }
+            });
+            acct_rows = acct_rows.push(
+                container(
+                    row![
+                        appearance::pill(format!("#{}", idx + 1), pc.accent, c.surface, pc.accent),
+                        text(compact(label, 24))
+                            .size(12)
+                            .font(appearance::font_semibold())
+                            .width(Fill),
+                        appearance::pill(owner, c.muted, c.surface, c.border_subtle),
+                        status_pill(status_lbl, status_col, c),
+                        button(text("↑").size(11))
+                            .padding([4, 7])
+                            .style(secondary)
+                            .on_press_maybe((idx > 0).then_some(Message::RoutingModal(
+                                RoutingModalAction::RotationMove(idx, -1)
+                            ))),
+                        button(text("↓").size(11))
+                            .padding([4, 7])
+                            .style(secondary)
+                            .on_press_maybe((idx + 1 < pinned_len).then_some(
+                                Message::RoutingModal(RoutingModalAction::RotationMove(idx, 1))
+                            )),
+                        button(text("Unpin").size(11))
+                            .padding([4, 8])
+                            .style(secondary)
+                            .on_press(Message::RoutingModal(RoutingModalAction::RotationUnpin(
+                                pinned_key.clone(),
+                            ))),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 8])
+                .style(move |_| container::Style {
+                    background: Some(c.well.into()),
+                    border: iced::Border {
+                        width: 1.0,
+                        color: c.border_subtle,
+                        radius: 8.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+        for item in &items {
+            if draft.account_order.contains(&item.full_key) {
+                continue;
+            }
+            let status_col = if item.exhausted {
+                c.negative
+            } else if item.ready {
+                c.positive
+            } else {
+                c.warning
+            };
+            acct_rows = acct_rows.push(
+                container(
+                    row![
+                        appearance::pill("Auto", c.muted, c.surface, c.border_subtle),
+                        text(compact(&item.label, 24)).size(12).width(Fill),
+                        appearance::pill(item.owner, c.muted, c.surface, c.border_subtle),
+                        status_pill(item.status_label.clone(), status_col, c),
+                        button(text("Pin").size(11))
+                            .padding([4, 9])
+                            .style(secondary)
+                            .on_press_maybe((draft.account_order.len() < 20).then(|| {
+                                Message::RoutingModal(RoutingModalAction::RotationPin(
+                                    item.full_key.clone(),
+                                ))
+                            })),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 8])
+                .style(move |_| container::Style {
+                    background: Some(c.surface.into()),
+                    border: iced::Border {
+                        width: 1.0,
+                        color: c.border_subtle,
+                        radius: 8.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+        if items.is_empty() && draft.account_order.is_empty() {
+            acct_rows = acct_rows.push(appearance::well_box(
+                text(format!(
+                    "No {} accounts detected yet. Threshold and handoff scope will apply automatically once accounts are added.",
+                    draft.provider.display_name()
+                ))
+                .size(11)
+                .color(c.muted),
+                c,
+            ));
+        }
+
+        let mut scope_choices = vec![HandoffScopeChoice {
+            policy_id: None,
+            label: "Single provider only (stay in this provider)".into(),
+        }];
+        for chain in &self.policy.multi_provider_policies {
+            scope_choices.push(HandoffScopeChoice {
+                policy_id: Some(chain.id.clone()),
+                label: compact(&chain.name, 40),
+            });
+        }
+        let selected_scope = match &draft.handoff {
+            HandoffScope::SingleProviderOnly => scope_choices[0].clone(),
+            HandoffScope::MultiProvider { policy_id } => scope_choices
+                .iter()
+                .find(|ch| ch.policy_id.as_deref() == Some(policy_id.as_str()))
+                .cloned()
+                .unwrap_or_else(|| scope_choices[0].clone()),
+        };
+        let selected_chain_flow = match &draft.handoff {
+            HandoffScope::MultiProvider { policy_id } => self
+                .policy
+                .multi_provider_policy(policy_id)
+                .map(|ch| format!("Flow: {}", ch.flow_summary())),
+            HandoffScope::SingleProviderOnly => None,
+        };
+
+        let mut handoff_col = column![
+            appearance::kicker("When this provider is exhausted", c),
+            row![
+                pick_list(scope_choices, Some(selected_scope), |ch| {
+                    Message::RoutingModal(RoutingModalAction::RotationScope(ch))
+                })
+                .padding(8)
+                .width(Fill),
+                button(text("Manage chains →").size(11))
+                    .padding([8, 11])
+                    .style(secondary)
+                    .on_press(Message::RoutingModal(
+                        RoutingModalAction::RotationEditChains
+                    )),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(4);
+        if let Some(flow) = selected_chain_flow {
+            handoff_col = handoff_col.push(
+                text(flow)
+                    .size(10)
+                    .font(iced::Font::MONOSPACE)
+                    .color(pc.accent),
+            );
+        }
+        let handoff_row = handoff_col;
+
+        let mut card_col = column![
+            header,
+            appearance::divider(c),
+            top_controls,
+            row![
+                appearance::kicker("Account transition order", c),
+                Space::new().width(Fill),
+                button(text("Reset order").size(11))
+                    .padding([2, 6])
+                    .style(button::text)
+                    .on_press_maybe((!draft.account_order.is_empty()).then_some(
+                        Message::RoutingModal(RoutingModalAction::RotationResetOrder)
+                    )),
+            ]
+            .align_y(Alignment::Center),
+            scrollable(acct_rows).height(190),
+            handoff_row,
+        ]
+        .spacing(10);
+
+        if let Some(err) = &draft.error {
+            card_col = card_col.push(text(err.clone()).size(11).color(c.negative));
+        }
+
+        let footer = row![
+            text(if self.args.demo {
+                "Policy changes are disabled in demo mode."
+            } else if parsed_threshold.is_some() {
+                "Unknown or stale quota never authorizes automatic switching."
+            } else {
+                "Enter a threshold between 1 and 100."
+            })
+            .size(11)
+            .color(if self.args.demo || parsed_threshold.is_some() {
+                c.muted
+            } else {
+                c.negative
+            })
+            .width(Fill),
+            button(text("Cancel").size(12))
+                .padding([7, 12])
+                .style(secondary)
+                .on_press(Message::RoutingModal(RoutingModalAction::Close)),
+            button(
+                text("Save rotation")
+                    .size(12)
+                    .font(appearance::font_semibold())
+            )
+            .padding([7, 14])
+            .style(primary)
+            .on_press_maybe(
+                (!self.busy && !self.args.demo && parsed_threshold.is_some())
+                    .then_some(Message::RoutingModal(RoutingModalAction::SaveRotation))
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        card_col = card_col.push(appearance::divider(c)).push(footer);
+
+        container(card_col)
+            .width(620)
+            .padding(16)
+            .style(move |_| container::Style {
+                background: Some(c.raised.into()),
+                border: iced::Border {
+                    width: 1.0,
+                    color: c.line,
+                    radius: 14.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn handoff_chain_modal_card<'a>(
+        &'a self,
+        draft: &'a HandoffChainDraft,
+        c: appearance::Colors,
+    ) -> Element<'a, Message> {
+        use appearance::{compact, primary, provider_colors, secondary};
+        use iced::{
+            Alignment, Font,
+            widget::{Space, checkbox, container, row, scrollable, text_input},
+        };
+
+        let mut header_row = row![
+            column![
+                text("Multi-provider handoff policies")
+                    .size(16)
+                    .font(appearance::font_semibold()),
+                text("Exhaust one, several, or all accounts of a provider, then hand off to the next provider.")
+                    .size(11)
+                    .color(c.muted),
+            ]
+            .spacing(2)
+            .width(Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some(p) = draft.for_provider {
+            let pc = provider_colors(p.as_str(), c);
+            header_row = header_row.push(appearance::pill(
+                format!("For {}", p.display_name()),
+                pc.accent,
+                c.surface,
+                pc.accent,
+            ));
+        }
+        header_row = header_row.push(
+            button(text("Close").size(12))
+                .padding([5, 10])
+                .style(secondary)
+                .on_press(Message::RoutingModal(RoutingModalAction::Close)),
+        );
+
+        let mut left_list = column![
+            button(
+                text("+ New chain")
+                    .size(12)
+                    .font(appearance::font_semibold())
+            )
+            .padding([7, 10])
+            .width(Fill)
+            .style(secondary)
+            .on_press(Message::RoutingModal(RoutingModalAction::ChainNew)),
+        ]
+        .spacing(6);
+
+        if self.policy.multi_provider_policies.is_empty() {
+            left_list = left_list.push(appearance::well_box(
+                text("No saved chains yet. Configure one on the right and click Save & apply.")
+                    .size(11)
+                    .color(c.muted),
+                c,
+            ));
+        } else {
+            let mut items_col = column![].spacing(5);
+            for chain in &self.policy.multi_provider_policies {
+                let selected = draft.editing_id.as_deref() == Some(chain.id.as_str());
+                let applied_count = self
+                    .policy
+                    .provider_policies
+                    .values()
+                    .filter(|cfg| {
+                        matches!(&cfg.handoff, HandoffScope::MultiProvider { policy_id } if policy_id == &chain.id)
+                    })
+                    .count();
+                items_col = items_col.push(
+                    button(
+                        column![
+                            text(compact(&chain.name, 22))
+                                .size(12)
+                                .font(appearance::font_semibold()),
+                            text(format!(
+                                "{} stages · {} bound",
+                                chain.stages.len(),
+                                applied_count
+                            ))
+                            .size(10)
+                            .color(c.muted),
+                        ]
+                        .spacing(2),
+                    )
+                    .padding([7, 9])
+                    .width(Fill)
+                    .style(move |_, status| {
+                        let bg = if selected {
+                            appearance::mix(c.surface, c.accent, 0.16)
+                        } else if matches!(status, button::Status::Hovered) {
+                            c.well
+                        } else {
+                            c.surface
+                        };
+                        button::Style {
+                            background: Some(bg.into()),
+                            text_color: c.ink,
+                            border: iced::Border {
+                                width: 1.0,
+                                color: if selected { c.accent } else { c.border_subtle },
+                                radius: 8.into(),
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::RoutingModal(
+                        RoutingModalAction::ChainSelect(chain.id.clone()),
+                    )),
+                );
+            }
+            left_list = left_list.push(scrollable(items_col).height(290));
+        }
+
+        let mut stage_rows = column![].spacing(6);
+        let stage_len = draft.stages.len();
+        for (idx, stage) in draft.stages.iter().enumerate() {
+            let pc = provider_colors(stage.provider.as_str(), c);
+            let exhaustion_ctrl: Element<'a, Message> = match stage.exhaustion {
+                ExhaustionRule::AllAccounts => row![
+                    button(
+                        text("All accounts")
+                            .size(11)
+                            .font(appearance::font_semibold())
+                    )
+                    .padding([4, 8])
+                    .style(appearance::segment_button(true))
+                    .on_press(Message::RoutingModal(
+                        RoutingModalAction::ChainStageAll(idx)
+                    )),
+                    button(text("Limit N").size(11))
+                        .padding([4, 8])
+                        .style(secondary)
+                        .on_press(Message::RoutingModal(
+                            RoutingModalAction::ChainStageMaxToggle(idx)
+                        )),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .into(),
+                ExhaustionRule::MaxAccounts(n) => row![
+                    button(text("All").size(11))
+                        .padding([4, 7])
+                        .style(secondary)
+                        .on_press(Message::RoutingModal(RoutingModalAction::ChainStageAll(
+                            idx
+                        ))),
+                    button(text("−").size(11))
+                        .padding([4, 7])
+                        .style(secondary)
+                        .on_press_maybe((n > 1).then_some(Message::RoutingModal(
+                            RoutingModalAction::ChainStageCountDelta(idx, -1)
+                        ))),
+                    text(format!("{n} {}", if n == 1 { "acct" } else { "accts" }))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(c.ink),
+                    button(text("+").size(11))
+                        .padding([4, 7])
+                        .style(secondary)
+                        .on_press_maybe((n < 20).then_some(Message::RoutingModal(
+                            RoutingModalAction::ChainStageCountDelta(idx, 1)
+                        ))),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .into(),
+            };
+            stage_rows = stage_rows.push(
+                container(
+                    row![
+                        appearance::pill(format!("#{}", idx + 1), pc.accent, c.surface, pc.accent),
+                        text(stage.provider.display_name())
+                            .size(12)
+                            .font(appearance::font_semibold())
+                            .color(pc.accent)
+                            .width(86),
+                        exhaustion_ctrl,
+                        Space::new().width(Fill),
+                        button(text("↑").size(11))
+                            .padding([4, 6])
+                            .style(secondary)
+                            .on_press_maybe((idx > 0).then_some(Message::RoutingModal(
+                                RoutingModalAction::ChainMoveStage(idx, -1)
+                            ))),
+                        button(text("↓").size(11))
+                            .padding([4, 6])
+                            .style(secondary)
+                            .on_press_maybe((idx + 1 < stage_len).then_some(
+                                Message::RoutingModal(RoutingModalAction::ChainMoveStage(idx, 1))
+                            )),
+                        button(text("×").size(11))
+                            .padding([4, 7])
+                            .style(secondary)
+                            .on_press_maybe((stage_len > 2).then_some(Message::RoutingModal(
+                                RoutingModalAction::ChainRemoveStage(idx)
+                            ))),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 8])
+                .style(move |_| container::Style {
+                    background: Some(c.well.into()),
+                    border: iced::Border {
+                        width: 1.0,
+                        color: c.border_subtle,
+                        radius: 8.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        let unused: Vec<RoutingProvider> = RoutingProvider::ALL
+            .into_iter()
+            .filter(|p| !draft.stages.iter().any(|s| s.provider == *p))
+            .collect();
+
+        let flow_preview = draft
+            .stages
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} ({})",
+                    s.provider.short_name(),
+                    s.exhaustion.short_label()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" → ");
+
+        let mut apply_row = row![text("Apply to:").size(11).color(c.muted)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        for p in RoutingProvider::ALL {
+            let active = draft.apply_to.contains(&p);
+            let pc = provider_colors(p.as_str(), c);
+            apply_row = apply_row.push(
+                button(
+                    text(p.short_name())
+                        .size(11)
+                        .font(appearance::font_semibold()),
+                )
+                .padding([5, 10])
+                .style(move |_, _| button::Style {
+                    background: Some(
+                        if active {
+                            appearance::mix(c.surface, pc.accent, 0.22)
+                        } else {
+                            c.surface
+                        }
+                        .into(),
+                    ),
+                    text_color: if active { pc.accent } else { c.muted },
+                    border: iced::Border {
+                        width: 1.0,
+                        color: if active { pc.accent } else { c.border_subtle },
+                        radius: 8.into(),
+                    },
+                    ..Default::default()
+                })
+                .on_press(Message::RoutingModal(
+                    RoutingModalAction::ChainToggleApply(p),
+                )),
+            );
+        }
+
+        let mut right_col = column![
+            row![
+                column![
+                    appearance::kicker("Chain name", c),
+                    text_input("e.g. AGY → Claude → Codex → Grok", &draft.name)
+                        .on_input(|v| Message::RoutingModal(RoutingModalAction::ChainName(v)))
+                        .padding(7),
+                ]
+                .spacing(4)
+                .width(Fill),
+            ],
+            checkbox(draft.require_confirmation)
+                .label("Require review step before cross-provider handoff")
+                .size(15)
+                .text_size(11)
+                .on_toggle(|v| Message::RoutingModal(RoutingModalAction::ChainConfirm(v))),
+            appearance::kicker("Provider handoff order & exhaustion limit", c),
+            stage_rows,
+        ]
+        .spacing(7);
+
+        if !unused.is_empty() {
+            let mut add_row = row![text("Add provider:").size(11).color(c.muted)]
+                .spacing(6)
+                .align_y(Alignment::Center);
+            for p in unused {
+                add_row = add_row.push(
+                    button(text(format!("+ {}", p.display_name())).size(11))
+                        .padding([4, 8])
+                        .style(secondary)
+                        .on_press(Message::RoutingModal(RoutingModalAction::ChainAddStage(p))),
+                );
+            }
+            right_col = right_col.push(add_row);
+        }
+
+        right_col = right_col
+            .push(appearance::well_box(
+                text(format!("Flow: {flow_preview}"))
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(c.accent),
+                c,
+            ))
+            .push(apply_row);
+
+        let body = row![
+            container(left_list).width(204),
+            container(right_col).width(Fill),
+        ]
+        .spacing(12);
+
+        let mut card_col = column![header_row, appearance::divider(c), body].spacing(10);
+        if let Some(err) = &draft.error {
+            card_col = card_col.push(text(err.clone()).size(11).color(c.negative));
+        }
+
+        let can_save = !self.busy
+            && !self.args.demo
+            && !draft.name.trim().is_empty()
+            && draft.stages.len() >= 2;
+        let mut footer = row![].spacing(8).align_y(Alignment::Center);
+        if draft.editing_id.is_some() {
+            footer = footer.push(
+                button(text("Delete chain").size(12).color(c.negative))
+                    .padding([7, 11])
+                    .style(secondary)
+                    .on_press_maybe(
+                        (!self.busy && !self.args.demo)
+                            .then_some(Message::RoutingModal(RoutingModalAction::DeleteChain)),
+                    ),
+            );
+        }
+        if self.args.demo {
+            footer = footer.push(
+                text("Policy changes are disabled in demo mode.")
+                    .size(11)
+                    .color(c.muted),
+            );
+        }
+        footer = footer
+            .push(Space::new().width(Fill))
+            .push(
+                button(text("Cancel").size(12))
+                    .padding([7, 12])
+                    .style(secondary)
+                    .on_press(Message::RoutingModal(RoutingModalAction::Close)),
+            )
+            .push(
+                button(
+                    text("Save & apply")
+                        .size(12)
+                        .font(appearance::font_semibold()),
+                )
+                .padding([7, 14])
+                .style(primary)
+                .on_press_maybe(
+                    can_save.then_some(Message::RoutingModal(RoutingModalAction::SaveChain)),
+                ),
+            );
+
+        card_col = card_col.push(appearance::divider(c)).push(footer);
+
+        container(card_col)
+            .width(720)
+            .padding(16)
+            .style(move |_| container::Style {
+                background: Some(c.raised.into()),
+                border: iced::Border {
+                    width: 1.0,
+                    color: c.line,
+                    radius: 14.into(),
+                },
+                ..Default::default()
+            })
+            .into()
     }
 }
 

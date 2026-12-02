@@ -34,6 +34,52 @@ pub struct ActiveRoutingCriteria {
     pub planned_work_types: Vec<WorkType>,
 }
 
+/// Shared summary of a single provider tool's configured rotation & handoff policy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderPolicySummary {
+    pub provider: RoutingProvider,
+    pub threshold_pct: f64,
+    pub strategy: Strategy,
+    pub account_order: Vec<String>,
+    pub applied_chain_id: Option<String>,
+    pub applied_chain_name: Option<String>,
+    pub handoff_flow: String,
+    pub is_multi_provider: bool,
+}
+
+pub fn provider_policy_summary(
+    policy: &Policy,
+    provider: RoutingProvider,
+) -> ProviderPolicySummary {
+    let cfg = policy.provider_policy(provider);
+    let (applied_chain_id, applied_chain_name, handoff_flow, is_multi_provider) = match &cfg.handoff
+    {
+        HandoffScope::SingleProviderOnly => (None, None, "Single provider only".to_string(), false),
+        HandoffScope::MultiProvider { policy_id } => {
+            if let Some(chain) = policy.multi_provider_policy(policy_id) {
+                (
+                    Some(chain.id.clone()),
+                    Some(chain.name.clone()),
+                    chain.flow_summary(),
+                    true,
+                )
+            } else {
+                (None, None, "Single provider only".to_string(), false)
+            }
+        }
+    };
+    ProviderPolicySummary {
+        provider,
+        threshold_pct: cfg.threshold_pct,
+        strategy: cfg.strategy,
+        account_order: cfg.account_order,
+        applied_chain_id,
+        applied_chain_name,
+        handoff_flow,
+        is_multi_provider,
+    }
+}
+
 pub fn active_criteria(policy: &Policy, crew_owned: bool) -> ActiveRoutingCriteria {
     let active_signals = vec![
         RoutingSignal {

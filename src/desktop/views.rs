@@ -518,6 +518,10 @@ impl App {
         if self.client_controls {
             return self.client_policy_view(s, c);
         }
+        self.unified_routing_view(c)
+    }
+    #[allow(dead_code)]
+    fn legacy_routing_view<'a>(&'a self, s: &'a Snapshot, c: Colors) -> Element<'a, Message> {
         let parsed_threshold = self
             .threshold
             .trim()

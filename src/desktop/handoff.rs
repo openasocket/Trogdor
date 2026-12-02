@@ -248,10 +248,7 @@ impl App {
     }
 
     pub(super) fn effective_policy(&self) -> Policy {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.policy.clone())
-            .unwrap_or_default()
+        self.policy.clone()
     }
 
     /// Top active non-dismissed limit-reached alert, fail-closed on fresh quota only.

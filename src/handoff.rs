@@ -2,7 +2,7 @@
 //! storage, and zero-shell-interpolation interactive terminal handoff launcher.
 use crate::{
     harvest::{Harness, HarvestedContext, clean_inline},
-    model::{Policy, Provider, Readiness},
+    model::{ExhaustionRule, HandoffScope, Policy, Provider, Readiness, RoutingProvider, Strategy},
     profiles, service,
     store::Store,
     usage::Limit,
@@ -91,9 +91,24 @@ impl CandidateAccount {
     }
 
     pub fn policy_permits_harness(&self, policy: &Policy) -> bool {
+        let rp = RoutingProvider::from(self.harness);
+        if policy.is_globally_excluded(rp) {
+            return false;
+        }
+        // Only bypass legacy `provider_order` for a provider explicitly governed by
+        // `provider_policies` or referenced by an active bound multi-provider handoff chain.
+        let explicitly_governed = policy.provider_policies.contains_key(&rp)
+            || policy.provider_policies.values().any(|cfg| {
+                matches!(&cfg.handoff, HandoffScope::MultiProvider { policy_id }
+                    if policy.multi_provider_policy(policy_id)
+                        .is_some_and(|ch| ch.stages.iter().any(|s| s.provider == rp)))
+            });
+        if explicitly_governed {
+            return true;
+        }
         match self.harness.as_str().parse::<Provider>() {
             Ok(provider) => policy.permits(provider),
-            // Non-managed harnesses (Grok) cannot bypass an explicit provider_order allowlist.
+            // Non-managed harnesses (Grok) cannot bypass an explicit legacy provider_order allowlist.
             Err(_) => policy.provider_order.is_empty(),
         }
     }
@@ -122,7 +137,10 @@ impl CandidateAccount {
         let Some(peak) = self.peak_used_pct() else {
             return false;
         };
-        peak < policy.threshold_pct.min(HARD_LIMIT_PCT)
+        let threshold = policy
+            .effective_provider_threshold(self.harness.into())
+            .min(HARD_LIMIT_PCT);
+        peak < threshold
     }
 }
 
@@ -306,7 +324,6 @@ pub fn evaluate_alerts_with_defaults(
     if policy.paused {
         return vec![];
     }
-    let threshold = policy.threshold_pct.min(HARD_LIMIT_PCT);
     let mut alerts = Vec::new();
     for source in candidates {
         if !source.enabled || source.removed || !source.active {
@@ -315,6 +332,9 @@ pub fn evaluate_alerts_with_defaults(
         if !source.has_fresh_quota(policy, now_ms) {
             continue;
         }
+        let threshold = policy
+            .effective_provider_threshold(source.harness.into())
+            .min(HARD_LIMIT_PCT);
         let limited = if let Some(readiness) = &source.standalone_readiness {
             *readiness == Readiness::Limited
         } else {
@@ -367,8 +387,85 @@ pub fn evaluate_alerts_with_defaults(
     alerts
 }
 
+/// Canonical identity key for deduplicating Crew + private aliases pointing to the same profile.
+fn canonical_root_key(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Count distinct canonical profile roots for `provider` that are confirmed exhausted.
+/// Stale, unknown, or healthy accounts (including an unconfirmed source) are NEVER counted.
+fn confirmed_exhausted_count(
+    provider: RoutingProvider,
+    candidates: &[CandidateAccount],
+    policy: &Policy,
+    now_ms: i64,
+) -> usize {
+    let target_harness = Harness::from(provider);
+    let threshold = policy
+        .effective_provider_threshold(provider)
+        .min(HARD_LIMIT_PCT);
+    let mut roots = std::collections::BTreeSet::new();
+    for c in candidates {
+        if c.harness != target_harness || !c.enabled || c.removed {
+            continue;
+        }
+        let exhausted = c.standalone_readiness == Some(Readiness::Limited)
+            || c.health.eq_ignore_ascii_case("quota_exhausted")
+            || (c.has_fresh_quota(policy, now_ms)
+                && c.peak_used_pct().is_some_and(|p| p >= threshold));
+        if exhausted {
+            roots.insert(canonical_root_key(&c.config_root));
+        }
+    }
+    roots.len()
+}
+
+fn pick_stage_candidate<'a>(
+    provider: RoutingProvider,
+    eligible: &[&'a CandidateAccount],
+    policy: &Policy,
+) -> Option<&'a CandidateAccount> {
+    if policy.is_globally_excluded(provider) {
+        return None;
+    }
+    let harness = Harness::from(provider);
+    let rotation = policy.provider_policies.get(&provider);
+    let strategy = policy.effective_strategy(provider);
+    let mut stage: Vec<&CandidateAccount> = eligible
+        .iter()
+        .copied()
+        .filter(|c| c.harness == harness)
+        .collect();
+    if stage.is_empty() {
+        return None;
+    }
+    stage.sort_by(|a, b| {
+        let rank_a = rotation
+            .and_then(|r| r.rank_full_key(&a.account_key))
+            .unwrap_or(usize::MAX);
+        let rank_b = rotation
+            .and_then(|r| r.rank_full_key(&b.account_key))
+            .unwrap_or(usize::MAX);
+        rank_a
+            .cmp(&rank_b)
+            .then_with(|| match strategy {
+                Strategy::FillThenSwitch => b
+                    .peak_used_pct()
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.peak_used_pct().unwrap_or(0.0)),
+                Strategy::LeastUsed | Strategy::RoundRobin => a
+                    .peak_used_pct()
+                    .unwrap_or(100.0)
+                    .total_cmp(&b.peak_used_pct().unwrap_or(100.0)),
+            })
+            .then_with(|| a.account_key.cmp(&b.account_key))
+    });
+    Some(stage[0])
+}
+
 /// Fail-closed destination recommender: never recommends stale, unknown, disabled, removed,
-/// exhausted, or same-profile-root accounts.
+/// exhausted, or same-profile-root accounts. Honors per-provider rotation policies and
+/// forward-only multi-provider handoff chains when configured.
 pub fn recommend_destination(
     source_key: &str,
     source_config_root: Option<&Path>,
@@ -392,6 +489,95 @@ pub fn recommend_destination(
             true
         })
         .collect();
+
+    let source_rp = RoutingProvider::from(source_harness);
+    if let Some(source_cfg) = policy.provider_policies.get(&source_rp) {
+        let to_dest = |best: &CandidateAccount, require_confirm: bool| RecommendedDestination {
+            account_key: best.account_key.clone(),
+            account_id: best.account_id.clone(),
+            harness: best.harness,
+            label: best.label.clone(),
+            max_used_pct: best.peak_used_pct().unwrap_or(0.0),
+            cross_harness: best.harness != source_harness,
+            requires_confirmation: if best.harness != source_harness {
+                require_confirm
+            } else {
+                true
+            },
+        };
+        match &source_cfg.handoff {
+            HandoffScope::SingleProviderOnly => {
+                if let Some(best) = pick_stage_candidate(source_rp, &eligible, policy) {
+                    return Ok(to_dest(best, true));
+                }
+                return Err(format!(
+                    "Single-provider policy active for {} — no other verified {} account has remaining capacity right now.",
+                    source_harness.display_name(),
+                    source_harness.display_name(),
+                ));
+            }
+            HandoffScope::MultiProvider { policy_id } => {
+                let Some(chain) = policy.multi_provider_policy(policy_id) else {
+                    // Fail closed to single-provider when a referenced chain is missing.
+                    if let Some(best) = pick_stage_candidate(source_rp, &eligible, policy) {
+                        return Ok(to_dest(best, true));
+                    }
+                    return Err(
+                        "No other account has fresh, verified remaining capacity right now.".into(),
+                    );
+                };
+                if let Some(idx) = chain.stages.iter().position(|s| s.provider == source_rp) {
+                    let stage = &chain.stages[idx];
+                    let exhausted =
+                        confirmed_exhausted_count(source_rp, candidates, policy, now_ms);
+                    let skip_same_provider = matches!(
+                        stage.exhaustion,
+                        ExhaustionRule::MaxAccounts(limit) if exhausted >= limit as usize
+                    );
+                    if !skip_same_provider
+                        && let Some(best) = pick_stage_candidate(source_rp, &eligible, policy)
+                    {
+                        return Ok(to_dest(best, chain.require_confirmation));
+                    }
+                    // Forward-only traversal prevents cycling back to earlier stages.
+                    for next_stage in &chain.stages[idx + 1..] {
+                        if let Some(best) =
+                            pick_stage_candidate(next_stage.provider, &eligible, policy)
+                        {
+                            return Ok(to_dest(best, chain.require_confirmation));
+                        }
+                    }
+                } else {
+                    if let Some(best) = pick_stage_candidate(source_rp, &eligible, policy) {
+                        return Ok(to_dest(best, chain.require_confirmation));
+                    }
+                    for next_stage in &chain.stages {
+                        if next_stage.provider == source_rp {
+                            continue;
+                        }
+                        if let Some(best) =
+                            pick_stage_candidate(next_stage.provider, &eligible, policy)
+                        {
+                            return Ok(to_dest(best, chain.require_confirmation));
+                        }
+                    }
+                }
+                return Err(format!(
+                    "No verified capacity left in handoff chain \"{}\" ({}).",
+                    chain.name,
+                    chain.flow_summary(),
+                ));
+            }
+        }
+    }
+
+    // Legacy fallback path when `source_rp` has no explicit `provider_policies` entry:
+    // strictly enforce legacy `provider_order` / `excluded_providers` so unrelated provider
+    // policies can never leak disallowed providers into legacy recommendations.
+    eligible.retain(|c| match c.harness.as_str().parse::<Provider>() {
+        Ok(provider) => policy.permits(provider),
+        Err(_) => policy.provider_order.is_empty(),
+    });
     if eligible.is_empty() {
         return Err("No other account has fresh, verified remaining capacity right now.".into());
     }
