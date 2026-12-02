@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::UNIX_EPOCH,
 };
 
@@ -665,11 +665,6 @@ pub fn prepare_ollama_handoff(
     })
 }
 
-#[cfg(target_os = "macos")]
-fn posix_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// Launch an interactive OS terminal running ONLY `<trogdor> --data-dir <store> handoff-exec <uuid>`.
 /// Zero untrusted workspace paths or prompt strings ever enter shell/AppleScript arguments.
 pub fn launch_terminal(store: &Store, prepared: &PreparedHandoff) -> Result<LaunchOutcome> {
@@ -686,140 +681,22 @@ pub fn launch_terminal(store: &Store, prepared: &PreparedHandoff) -> Result<Laun
         }
     };
 
-    #[cfg(target_os = "macos")]
-    {
-        let dir = handoffs_dir(store)?;
-        let cmd_path = dir.join(format!("{}.command", prepared.token));
-        let script = format!(
-            "#!/bin/sh\nrm -f -- {}\nexec {} --data-dir {} handoff-exec {}\n",
-            posix_quote(&cmd_path.to_string_lossy()),
-            posix_quote(&binary.to_string_lossy()),
-            posix_quote(&store.root.to_string_lossy()),
-            prepared.token,
-        );
-        profiles::write_private_new_exec(&cmd_path, script.as_bytes())?;
-        match Command::new("/usr/bin/open")
-            .arg("-a")
-            .arg("Terminal")
-            .arg(&cmd_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                Ok(LaunchOutcome::TerminalLaunched {
-                    terminal: "Terminal".into(),
-                    handoff: prepared.clone(),
-                })
-            }
-            Err(_) => {
-                let _ = fs::remove_file(&cmd_path);
-                Ok(LaunchOutcome::ClipboardOnly {
-                    reason: "Could not open Terminal.app; handoff context copied to clipboard."
-                        .into(),
-                    handoff: prepared.clone(),
-                })
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let args = [
-            "--data-dir",
-            &store.root.to_string_lossy(),
-            "handoff-exec",
-            &prepared.token,
-        ];
-        for (term, sep) in [
-            ("gnome-terminal", "--"),
-            ("konsole", "-e"),
-            ("xfce4-terminal", "-x"),
-            ("kitty", "--"),
-            ("alacritty", "-e"),
-            ("x-terminal-emulator", "-e"),
-        ] {
-            if let Ok(term_bin) = profiles::executable_named(term)
-                && let Ok(mut child) = Command::new(term_bin)
-                    .arg(sep)
-                    .arg(&binary)
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Ok(LaunchOutcome::TerminalLaunched {
-                    terminal: term.into(),
-                    handoff: prepared.clone(),
-                });
-            }
-        }
-        Ok(LaunchOutcome::ClipboardOnly {
-            reason:
-                "No supported Linux terminal emulator found; handoff context copied to clipboard."
-                    .into(),
+    let args = [
+        "--data-dir",
+        &store.root.to_string_lossy(),
+        "handoff-exec",
+        &prepared.token,
+    ]
+    .map(std::ffi::OsString::from);
+    match crate::onboarding::open_terminal_command(store, &binary, &args) {
+        Ok(terminal) => Ok(LaunchOutcome::TerminalLaunched {
+            terminal,
             handoff: prepared.clone(),
-        })
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        let wt_safe =
-            !binary.to_string_lossy().contains(';') && !store.root.to_string_lossy().contains(';');
-        if wt_safe
-            && let Ok(wt) = profiles::executable_named("wt")
-            && let Ok(mut child) = Command::new(wt)
-                .arg("new-tab")
-                .arg("--")
-                .arg(&binary)
-                .arg("--data-dir")
-                .arg(&store.root)
-                .arg("handoff-exec")
-                .arg(&prepared.token)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-        {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            return Ok(LaunchOutcome::TerminalLaunched {
-                terminal: "Windows Terminal".into(),
-                handoff: prepared.clone(),
-            });
-        }
-        // Direct Win32 CREATE_NEW_CONSOLE spawn — zero cmd.exe shell interpolation!
-        if let Ok(mut child) = Command::new(&binary)
-            .arg("--data-dir")
-            .arg(&store.root)
-            .arg("handoff-exec")
-            .arg(&prepared.token)
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-        {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            return Ok(LaunchOutcome::TerminalLaunched {
-                terminal: "Console".into(),
-                handoff: prepared.clone(),
-            });
-        }
-        Ok(LaunchOutcome::ClipboardOnly {
-            reason: "Could not open terminal window; handoff context copied to clipboard.".into(),
+        }),
+        Err(error) => Ok(LaunchOutcome::ClipboardOnly {
+            reason: format!("{error} Handoff context copied to clipboard."),
             handoff: prepared.clone(),
-        })
+        }),
     }
 }
 

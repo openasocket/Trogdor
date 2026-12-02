@@ -12,6 +12,9 @@ No public release had been published as of December 1, 2026.
 
 ## Unreleased
 
+- Accounts: launch a selected CLI account directly in a terminal without changing the system default, including observed Crew profiles. Reuse shared profile and terminal isolation; preserve concurrent sessions across default switches.
+- Accounts: separate macOS desktop profiles for installed Claude, Codex, and Antigravity, with first-use sign-in guidance and unsupported/missing-app recovery.
+
 ### Added
 
 - Opt-in RC update channel in Settings → About and CLI `update --channel rc`,

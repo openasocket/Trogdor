@@ -415,6 +415,8 @@ enum Message {
     AuthVerified(Result<trogdor::onboarding::AuthVerification, String>),
     Login(String),
     Launch(String),
+    AccountLaunch(String, trogdor::account_launch::LaunchKind),
+    AccountLaunched(Result<trogdor::account_launch::LaunchOutcome, String>),
     Motion(bool),
     Event(iced::window::Id, iced::Event),
     Capture,
@@ -561,6 +563,7 @@ struct App {
     maestro_connecting: bool,
     maestro_error: Option<String>,
     handoff_set_system_default: bool,
+    account_launching: bool,
     store: Store,
     snapshot: Option<Snapshot>,
     error: Option<String>,
@@ -1184,6 +1187,7 @@ impl App {
             maestro_connecting: false,
             maestro_error: None,
             handoff_set_system_default: false,
+            account_launching: false,
             store,
             snapshot: None,
             error: preference_error,
@@ -1413,6 +1417,7 @@ impl App {
                     | Message::CliInstalledChecked(_, _)
                     | Message::HandoffPreviewReady(_, _, _, _)
                     | Message::HandoffLaunched(_, _, _)
+                    | Message::AccountLaunched(_)
                     | Message::HandoffCopyReady(_, _)
                     | Message::ShimStatusLoaded(_, _)
                     | Message::ShimActionDone(_)
@@ -3864,6 +3869,71 @@ impl App {
                 }
                 Err(e) => self.error = Some(e.to_string()),
             },
+            Message::AccountLaunch(key, kind) => {
+                if self.account_launching || self.args.demo || self.args.capture.is_some() {
+                    return Task::none();
+                }
+                let target = self.all_accounts().into_iter().find_map(|account| {
+                    if account.key() != key {
+                        return None;
+                    }
+                    let accounts::Account::Local(_, acc) = account else {
+                        return None;
+                    };
+                    let tool = trogdor::shim::ShimTool::parse(&acc.harness)?;
+                    Some((
+                        tool,
+                        trogdor::shim::ToolDefault {
+                            account_key: key.clone(),
+                            label: acc.label.clone(),
+                            env_home: tool.env_home_from_config_root(&acc.root),
+                            config_root: acc.root.clone(),
+                            set_at_ms: now_ms(),
+                        },
+                    ))
+                });
+                let Some((tool, target)) = target else {
+                    self.error = Some(
+                        "This account is unavailable for launch. Refresh Accounts and try again."
+                            .into(),
+                    );
+                    return Task::none();
+                };
+                self.account_launching = true;
+                self.error = None;
+                let store = self.store.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            trogdor::account_launch::launch(&store, tool, &target, kind)
+                        })
+                        .await
+                        .map_err(|_| "Account launcher stopped.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::AccountLaunched,
+                );
+            }
+            Message::AccountLaunched(result) => {
+                self.account_launching = false;
+                match result {
+                    Ok(trogdor::account_launch::LaunchOutcome::Opened { label, kind }) => {
+                        self.notice = Some(match kind {
+                            trogdor::account_launch::LaunchKind::Cli => format!(
+                                "Opened CLI for {label}. System default unchanged; existing sessions stay on their accounts."
+                            ),
+                            trogdor::account_launch::LaunchKind::Desktop => format!(
+                                "Opened a separate desktop profile for {label}. If prompted, sign in to this account. System default unchanged."
+                            ),
+                        });
+                    }
+                    Ok(trogdor::account_launch::LaunchOutcome::CopyCommand { command, reason }) => {
+                        self.notice = Some(reason);
+                        return iced::clipboard::write(command);
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
             Message::Launch(id) => match (service::cli_binary(), self.store.account(&id)) {
                 (Ok(binary), Ok(a)) => {
                     let command = profiles::cli_command(

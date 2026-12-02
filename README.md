@@ -77,6 +77,15 @@ The in-app updater looks up `trogdor-<version>-<os>-<arch>.tar.gz` on every plat
 
 Until a release exists, use the build-from-source commands above.
 
+
+## Launch a particular account
+
+In **Accounts**, select an account and click **Launch CLI** to open its native tool in a new terminal. Claude, Codex, Antigravity, Grok, and Gemini launches use that account's concrete profile. You can run several accounts for the same provider concurrently. These explicit launches are available in both Crew and standalone mode; they do not change routing policy, `active-defaults.json`, or existing sessions. They are manual native sessions, not managed routing reservations, and use the account you explicitly chose even when quota is unknown or stale. Automatic routing still requires fresh quota. No inference is submitted by the launcher.
+
+**Launch desktop** opens an installed Claude, Codex, or Antigravity macOS application directly with a separate persistent desktop profile for the selected account. Claude and Antigravity desktop authentication is separate from CLI authentication: sign in to the intended account on first use. Trogdor does not copy browser tokens or change the normal desktop app's login. Codex receives the selected `CODEX_HOME`. Apps must already be installed in `/Applications` or `~/Applications`; other providers and platforms explain that isolated desktop launch is unavailable. Live desktop sign-in remains a separate platform check; fake-provider tests verify launch paths and environment isolation.
+
+**Set as system default** is the provider-default feature. It changes what future ordinary `claude`, `codex`, `agy`, `grok`, or `gemini` commands use through the installed Trogdor shims. Existing processes remain pinned. Each provider has its own default. Shims must be first on the terminal's PATH; older terminal tabs need the reload command shown in **Settings → System shims** after installation. An explicit caller profile or shim bypass still takes precedence. Neither account launch button changes this default.
+
 ## System-wide CLI shims
 
 Shims send new `agy`, `claude`, `codex`, `grok`, and `gemini` launches through the account saved in `active-defaults.json`. Already-running CLI processes stay pinned to the profile they started with. The hot path never opens SQLite and never writes Crew files or the OS keychain.

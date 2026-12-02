@@ -1149,6 +1149,29 @@ impl App {
         });
         if let Some(a) = selected {
             let c = provider_colors(&a.provider(), c);
+            let launch_actions: Element<'_, Message> = match a {
+                Account::Local(_, acc) => {
+                    if let Some(tool) = trogdor::shim::ShimTool::parse(&acc.harness) {
+                        let can_launch = !self.account_launching
+                            && !self.args.demo
+                            && self.args.capture.is_none();
+                        let desktop_reason =
+                            trogdor::account_launch::desktop_unavailable_reason(tool);
+                        row![
+                            tooltip(button(text(if self.account_launching { "Opening…" } else { "Launch CLI" }).size(12))
+                                .padding([8, 11]).style(primary)
+                                .on_press_maybe(can_launch.then(|| Message::AccountLaunch(a.key(), trogdor::account_launch::LaunchKind::Cli))),
+                                "Open this account in a new terminal. System default stays unchanged.", tooltip::Position::Bottom),
+                            tooltip(button(text("Launch desktop").size(12)).padding([8, 11]).style(secondary)
+                                .on_press_maybe((can_launch && desktop_reason.is_none()).then(|| Message::AccountLaunch(a.key(), trogdor::account_launch::LaunchKind::Desktop))),
+                                desktop_reason.unwrap_or("Open a separate desktop profile for this account. First use may require desktop sign-in."), tooltip::Position::Bottom),
+                        ].spacing(6).into()
+                    } else {
+                        Space::new().width(0).into()
+                    }
+                }
+                Account::Cloud => Space::new().width(0).into(),
+            };
             let title = row![
                 container(Space::new().width(3).height(34)).style(move |_| container::Style {
                     background: Some(c.accent.into()),
@@ -1169,6 +1192,7 @@ impl App {
                 ]
                 .spacing(2)
                 .width(Fill),
+                launch_actions,
                 button(text("Remove").size(12))
                     .padding([8, 12])
                     .style(secondary)
@@ -4056,9 +4080,9 @@ impl App {
 
         if !compact_split {
             let gov_note = if owner {
-                "Managed by Crew — Trogdor observes telemetry and quota without modifying credentials, routing, or running sessions."
+                "Managed by Crew. Launch buttons open separate account sessions; System default chooses the account for future terminal commands."
             } else {
-                "Switch Crew mode off in Settings to edit credentials, pause/enable routing, or launch sessions for this private profile."
+                "Launch this account without changing defaults. Switch Crew mode off in Settings to edit credentials or routing."
             };
             stack_col = stack_col.push(appearance::well_box(
                 row![

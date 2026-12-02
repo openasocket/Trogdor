@@ -992,30 +992,48 @@ where
         }
     };
 
+    configure_profile_environment(&mut cmd, tool, &env_canon, &real_home_canon, &get_env);
+
+    cmd.env("TROGDOR_SHIM_PINNED_TOOL", tool.provider_key());
+    cmd.env("TROGDOR_SHIM_ACCOUNT", &entry.account_key);
+    (cmd, None)
+}
+
+/// Apply a validated concrete profile to a child without changing provider defaults.
+/// Shared by PATH shims and explicit account launches.
+pub(crate) fn configure_profile_environment<F>(
+    cmd: &mut Command,
+    tool: ShimTool,
+    env_canon: &Path,
+    real_home_canon: &Path,
+    get_env: &F,
+) where
+    F: Fn(&str) -> Option<OsString>,
+{
     match tool {
         ShimTool::Claude => {
             // Preserve macOS Keychain default namespace ("Claude Code-credentials") for native ~/.claude.
             if env_canon == real_home_canon.join(ShimTool::Claude.native_rel()) {
                 cmd.env_remove("CLAUDE_CONFIG_DIR");
             } else {
-                cmd.env("CLAUDE_CONFIG_DIR", &env_canon);
+                cmd.env("CLAUDE_CONFIG_DIR", env_canon);
             }
         }
         ShimTool::Codex => {
-            cmd.env("CODEX_HOME", &env_canon);
+            cmd.env("CODEX_HOME", env_canon);
         }
         ShimTool::Antigravity => {
             let is_isolated = env_canon != real_home_canon;
             if is_isolated {
-                cmd.env("HOME", &env_canon).env("USERPROFILE", &env_canon);
-                maybe_inherit_gitconfig(&mut cmd, &real_home_canon, &get_env);
+                cmd.env("HOME", env_canon).env("USERPROFILE", env_canon);
+                maybe_inherit_gitconfig(cmd, real_home_canon, get_env);
             }
             cmd.env("AGY_CONFIG_DIR", env_canon.join(".gemini/config"));
             cmd.env(
                 "ANTIGRAVITY_APP_DATA_DIR",
                 env_canon.join(".gemini/antigravity-cli"),
             );
-            if antigravity_uses_file_token_storage(&env_canon, Some(&real_home_canon)) {
+            if antigravity_uses_file_token_storage(env_canon, Some(real_home_canon)) {
                 cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
             } else {
                 cmd.env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
@@ -1023,15 +1041,11 @@ where
         }
         ShimTool::Grok | ShimTool::Gemini => {
             if env_canon != real_home_canon {
-                cmd.env("HOME", &env_canon).env("USERPROFILE", &env_canon);
-                maybe_inherit_gitconfig(&mut cmd, &real_home_canon, &get_env);
+                cmd.env("HOME", env_canon).env("USERPROFILE", env_canon);
+                maybe_inherit_gitconfig(cmd, real_home_canon, get_env);
             }
         }
     }
-
-    cmd.env("TROGDOR_SHIM_PINNED_TOOL", tool.provider_key());
-    cmd.env("TROGDOR_SHIM_ACCOUNT", &entry.account_key);
-    (cmd, None)
 }
 
 fn maybe_inherit_gitconfig<F>(cmd: &mut Command, real_home_canon: &Path, get_env: &F)

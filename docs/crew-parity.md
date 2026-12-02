@@ -258,3 +258,9 @@ on Ubuntu, macOS, and Windows. These checks cover native process lifecycle and
 isolated fixtures, not live provider sessions or Windows/Linux GPU rendering.
 Notarized distribution, launch-at-login, and live provider continuity remain
 separate verification steps.
+
+## Account launch controls
+
+Accounts now exposes explicit Launch CLI and Launch desktop controls independently of routing ownership. Launch CLI supports the five shim providers with an immutable selected profile and shared terminal-launch code. Concurrent account processes remain pinned when the system default changes. These manual native sessions do not create managed routing reservations. Launch desktop supports separate per-account macOS app profiles for installed Claude, Codex, and Antigravity; Claude/Antigravity may require their own initial desktop sign-in. Other desktop providers/platforms remain unavailable with an explanation. No provider login or inference is exercised by automated checks.
+
+The provider-default feature remains named **Set as system default**. It writes only the selected provider's shim default. It does not replace native provider credentials, change account launch targets, or repoint existing processes.

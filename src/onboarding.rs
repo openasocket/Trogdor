@@ -55,7 +55,7 @@ struct LoginManifest {
     expires_at_ms: i64,
 }
 
-fn validate_token(token: &str) -> Result<()> {
+pub(crate) fn validate_token(token: &str) -> Result<()> {
     ensure!(
         token.len() == 36
             && token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
@@ -71,7 +71,7 @@ fn login_dir(store: &Store) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn prune_login_files(dir: &Path, now_ms: i64) {
+pub(crate) fn prune_login_files(dir: &Path, now_ms: i64) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -80,7 +80,7 @@ fn prune_login_files(dir: &Path, now_ms: i64) {
         .filter_map(|e| {
             let p = e.path();
             let name = p.file_name()?.to_str()?;
-            if !name.starts_with("login-") {
+            if !name.starts_with("login-") && !name.starts_with("launch-") {
                 return None;
             }
             let m = fs::symlink_metadata(&p).ok()?;
@@ -355,48 +355,70 @@ pub fn launch_login_terminal(store: &Store, account_id: &str) -> Result<LoginLau
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     profiles::write_private_new(&manifest_path, &manifest_bytes)?;
 
+    let args = [
+        "--standalone",
+        "--data-dir",
+        &store.root.to_string_lossy(),
+        "login-exec",
+        &token,
+    ]
+    .map(std::ffi::OsString::from);
+    match open_terminal_command(store, &binary, &args) {
+        Ok(terminal) => Ok(LoginLaunchOutcome::TerminalLaunched {
+            terminal,
+            account_id: account.id,
+            fallback_command,
+            env_preview,
+        }),
+        Err(error) => {
+            let _ = fs::remove_file(&manifest_path);
+            Ok(LoginLaunchOutcome::ClipboardOnly {
+                reason: format!("{error} Sign-in command copied to clipboard."),
+                account_id: account.id,
+                fallback_command,
+                env_preview,
+            })
+        }
+    }
+}
+
+/// Open a terminal with argument-vector execution (or a privately quoted macOS script).
+/// Callers provide a single-use trampoline; no credentials or provider prompts enter the shell.
+pub(crate) fn open_terminal_command(
+    store: &Store,
+    binary: &Path,
+    args: &[std::ffi::OsString],
+) -> Result<String> {
+    store.require_live()?;
     #[cfg(target_os = "macos")]
     {
-        // Write a private 0700 .command script atomically at creation time (no path chmod TOCTOU)
-        // invoking ONLY `trogdor login-exec <uuid>`.
-        let script_path = dir.join(format!("login-{token}.command"));
+        let dir = login_dir(store)?;
+        prune_login_files(&dir, crate::now_ms());
+        let script_path = dir.join(format!("login-{}.command", uuid::Uuid::new_v4()));
+        let words = std::iter::once(binary.as_os_str())
+            .chain(args.iter().map(|a| a.as_os_str()))
+            .map(|s| shell_quote(&s.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ");
         let script = format!(
-            "#!/bin/sh\nrm -f -- {}\nexec {} --standalone --data-dir {} login-exec {}\n",
-            shell_quote(&script_path.to_string_lossy()),
-            shell_quote(&binary.to_string_lossy()),
-            shell_quote(&store.root.to_string_lossy()),
-            shell_quote(&token),
+            "#!/bin/sh\nrm -f -- {}\nexec {words}\n",
+            shell_quote(&script_path.to_string_lossy())
         );
         profiles::write_private_new_exec(&script_path, script.as_bytes())?;
-        let open_status = Command::new("/usr/bin/open")
-            .arg("-a")
-            .arg("Terminal")
+        if Command::new("/usr/bin/open")
+            .args(["-a", "Terminal"])
             .arg(&script_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        match open_status {
-            Ok(st) if st.success() => Ok(LoginLaunchOutcome::TerminalLaunched {
-                terminal: "Terminal.app".into(),
-                account_id: account.id,
-                fallback_command,
-                env_preview,
-            }),
-            _ => {
-                let _ = fs::remove_file(&script_path);
-                let _ = fs::remove_file(&manifest_path);
-                Ok(LoginLaunchOutcome::ClipboardOnly {
-                    reason: "Could not open Terminal.app; sign-in command copied to clipboard."
-                        .into(),
-                    account_id: account.id,
-                    fallback_command,
-                    env_preview,
-                })
-            }
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok("Terminal.app".into());
         }
+        let _ = fs::remove_file(script_path);
+        anyhow::bail!("Could not open Terminal.app.");
     }
-
     #[cfg(target_os = "linux")]
     {
         for (term, sep) in [
@@ -410,12 +432,8 @@ pub fn launch_login_terminal(store: &Store, account_id: &str) -> Result<LoginLau
             if let Ok(term_bin) = profiles::executable_named(term)
                 && let Ok(mut child) = Command::new(term_bin)
                     .arg(sep)
-                    .arg(&binary)
-                    .arg("--standalone")
-                    .arg("--data-dir")
-                    .arg(&store.root)
-                    .arg("login-exec")
-                    .arg(&token)
+                    .arg(binary)
+                    .args(args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -424,42 +442,22 @@ pub fn launch_login_terminal(store: &Store, account_id: &str) -> Result<LoginLau
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                return Ok(LoginLaunchOutcome::TerminalLaunched {
-                    terminal: term.into(),
-                    account_id: account.id,
-                    fallback_command,
-                    env_preview,
-                });
+                return Ok(term.into());
             }
         }
-        let _ = fs::remove_file(&manifest_path);
-        Ok(LoginLaunchOutcome::ClipboardOnly {
-            reason:
-                "No supported Linux terminal emulator found; sign-in command copied to clipboard."
-                    .into(),
-            account_id: account.id,
-            fallback_command,
-            env_preview,
-        })
+        anyhow::bail!("No supported terminal emulator was found.");
     }
-
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        let wt_safe =
-            !binary.to_string_lossy().contains(';') && !store.root.to_string_lossy().contains(';');
+        let wt_safe = !binary.to_string_lossy().contains(';')
+            && args.iter().all(|a| !a.to_string_lossy().contains(';'));
         if wt_safe
             && let Ok(wt) = profiles::executable_named("wt")
             && let Ok(mut child) = Command::new(wt)
-                .arg("new-tab")
-                .arg("--")
-                .arg(&binary)
-                .arg("--standalone")
-                .arg("--data-dir")
-                .arg(&store.root)
-                .arg("login-exec")
-                .arg(&token)
+                .args(["new-tab", "--"])
+                .arg(binary)
+                .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -468,39 +466,17 @@ pub fn launch_login_terminal(store: &Store, account_id: &str) -> Result<LoginLau
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
-            return Ok(LoginLaunchOutcome::TerminalLaunched {
-                terminal: "Windows Terminal".into(),
-                account_id: account.id,
-                fallback_command,
-                env_preview,
-            });
+            return Ok("Windows Terminal".into());
         }
-        if let Ok(mut child) = Command::new(&binary)
-            .arg("--standalone")
-            .arg("--data-dir")
-            .arg(&store.root)
-            .arg("login-exec")
-            .arg(&token)
-            .creation_flags(CREATE_NEW_CONSOLE)
+        let mut child = Command::new(binary)
+            .args(args)
+            .creation_flags(0x0000_0010)
             .spawn()
-        {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            return Ok(LoginLaunchOutcome::TerminalLaunched {
-                terminal: "Console".into(),
-                account_id: account.id,
-                fallback_command,
-                env_preview,
-            });
-        }
-        let _ = fs::remove_file(&manifest_path);
-        Ok(LoginLaunchOutcome::ClipboardOnly {
-            reason: "Could not open terminal window; sign-in command copied to clipboard.".into(),
-            account_id: account.id,
-            fallback_command,
-            env_preview,
-        })
+            .context("Could not open a console window.")?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok("Console".into())
     }
 }
 

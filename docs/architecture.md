@@ -164,8 +164,9 @@ account changes can require it too. Previews do not mutate selection or reserve 
 
 Execution locks the conversation and rechecks the exact source, turn count and target
 approval. The reservation transaction then checks the policy version by value and
-the chosen account again. Global exclusions also apply to explicit launches and
-background reconciliation. Existing process profile paths and failed-turn recovery
+the chosen account again. Global exclusions also apply to managed `run --account` launches and
+background reconciliation. The Accounts native launch buttons are manual provider
+invocations, like a pinned shim, and do not reserve or automatically route work. Existing process profile paths and failed-turn recovery
 remain unchanged. `run --client` identifies a launcher; `chat --client` identifies a
 managed context flow. This is an integration contract, not automatic interception
 of external Maestro/native sessions.
@@ -366,3 +367,11 @@ design: process inspection does not launch a helper. Notarized distribution,
 launch-at-login, OS mouse/keyboard/accessibility, and live provider continuity
 remain outside the proof. [SECURITY.md](../SECURITY.md) states the same limits
 for the update and file boundaries.
+
+## Explicit account launches
+
+`account_launch` validates the selected `ToolDefault` through the existing shim path validator and captures canonical paths in a bounded, private, five-minute manifest. `account-exec` atomically claims it once, validates it again, resolves the actual provider executable while skipping shims, scrubs inherited provider credentials, and applies the shared profile environment. It never reads a mutable default to choose an account. Unix replaces the trampoline with the provider via `exec`; Windows waits for the native executable. No monitor or second Trogdor window is started. Login, handoff, and account launch share the same terminal-opening helper.
+
+The Accounts UI resolves a current visible account by stable key, prevents duplicate in-flight button actions, and permits explicit launches in either routing mode. Demo and offline capture paths cannot launch providers. Missing executables produce actionable errors. If a terminal cannot be opened, the UI copies a one-use command that expires after five minutes; it does not replay failed provider work.
+
+The macOS desktop path invokes the app executable directly rather than using an application opener that could target a running default instance. A digest of provider and canonical profile path names private per-account desktop storage. Desktop HOME and Chromium user data are isolated. Claude gets a separate desktop-side Claude Code directory; Antigravity gets its own desktop HOME; their initial desktop sign-in is independent of CLI credentials. Codex receives the selected CODEX_HOME. No credential copies, global defaults, or native app profile changes are made by Trogdor. Actual provider authentication and macOS desktop startup remain live validation work, distinct from fake-process regression tests and native Trogdor rendering proof.

@@ -175,6 +175,9 @@ pub enum Commands {
     /// Internal single-use trampoline invoked inside a freshly launched terminal for handoff.
     #[command(hide = true)]
     HandoffExec { token: String },
+    /// Internal single-use trampoline for an explicitly selected observed account.
+    #[command(hide = true)]
+    AccountExec { token: String },
     /// Internal single-use trampoline invoked inside a freshly launched terminal for account login.
     #[command(hide = true)]
     LoginExec { token: String },
@@ -491,6 +494,16 @@ async fn execute(cli: Cli) -> Result<u8> {
             }
         }
     }
+    if let Commands::AccountExec { token } = &cli.command {
+        let root = cli
+            .data_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(profiles::default_data_dir)?;
+        let store = Store::open(root)?;
+        crate::account_launch::exec_cli(&store, token)?;
+        return Ok(0);
+    }
     if let Commands::HandoffExec { token } = &cli.command {
         let root = cli
             .data_dir
@@ -580,7 +593,10 @@ async fn execute(cli: Cli) -> Result<u8> {
             store.restore_account(&key)?;
             println!("Account restored; managed profiles remain disabled.");
         }
-        Commands::CrewStatus { .. } | Commands::OpenrouterStatus | Commands::HandoffExec { .. } => {
+        Commands::CrewStatus { .. }
+        | Commands::OpenrouterStatus
+        | Commands::HandoffExec { .. }
+        | Commands::AccountExec { .. } => {
             unreachable!()
         }
         Commands::Budget { account, tokens } => {
