@@ -251,6 +251,8 @@ enum Message {
     MusicResetPosition,
     MusicTick,
     UsageTimeframe(trogdor::analytics::Timeframe),
+    AccountTimeframe(trogdor::analytics::Timeframe),
+    ViewProviderUsage(String),
     OllamaDiscovered(trogdor::ollama::OllamaCatalog),
     OllamaContextLoaded(String, Option<u64>),
     SelectHandoffOpenRouterModel(accounts::ModelChoice),
@@ -522,6 +524,8 @@ struct App {
     usage_account: String,
     usage_detail: monitoring::Detail,
     usage_timeframe: trogdor::analytics::Timeframe,
+    account_timeframe: trogdor::analytics::Timeframe,
+    account_timeframe_manual: bool,
     charts: trogdor::model::ChartPreferences,
     dock_heat: Option<(u8, DesktopTheme)>,
     main_window: iced::window::Id,
@@ -1123,6 +1127,15 @@ impl App {
                 Some("1y") => trogdor::analytics::Timeframe::Year1,
                 _ => trogdor::analytics::Timeframe::Hour1,
             },
+            account_timeframe: match args.capture_timeframe.as_deref() {
+                Some("24h") => trogdor::analytics::Timeframe::Hours24,
+                Some("7d") => trogdor::analytics::Timeframe::Days7,
+                Some("30d") => trogdor::analytics::Timeframe::Days30,
+                Some("90d") => trogdor::analytics::Timeframe::Days90,
+                Some("1y") => trogdor::analytics::Timeframe::Year1,
+                _ => trogdor::analytics::Timeframe::Hour1,
+            },
+            account_timeframe_manual: args.capture_timeframe.is_some(),
             charts: {
                 let mut ch = preferences.charts;
                 if let Some(v) = args.capture_viz.as_deref() {
@@ -1556,6 +1569,55 @@ impl App {
             move |result| Message::Loaded(epoch, result),
         )
     }
+    fn inspected_local_metrics(&self, key: &str) -> Option<&trogdor::analytics::Metrics> {
+        if let Some(k) = key.strip_prefix("crew:") {
+            self.crew_inventory
+                .as_ref()
+                .or(self.crew_snapshot.as_ref())
+                .and_then(|s| s.accounts.iter().find(|a| a.key == k))
+                .map(|a| &a.metrics)
+        } else if let Some(k) = key.strip_prefix("private:") {
+            self.private_inventory
+                .as_ref()
+                .and_then(|s| s.accounts.iter().find(|a| a.key == k || a.id == k))
+                .map(|a| &a.metrics)
+        } else {
+            self.private_inventory
+                .as_ref()
+                .and_then(|s| s.accounts.iter().find(|a| a.id == key || a.key == key))
+                .or_else(|| {
+                    self.crew_inventory
+                        .as_ref()
+                        .or(self.crew_snapshot.as_ref())
+                        .and_then(|s| s.accounts.iter().find(|a| a.key == key || a.id == key))
+                })
+                .map(|a| &a.metrics)
+        }
+    }
+    fn sync_account_timeframe(&mut self) {
+        if self.account_timeframe_manual {
+            return;
+        }
+        let Some(key) = self.inspected.clone() else {
+            return;
+        };
+        let Some(m) = self.inspected_local_metrics(&key) else {
+            return;
+        };
+        let preferred = self.usage_timeframe;
+        if m.window(preferred).tokens > 0 {
+            self.account_timeframe = preferred;
+            return;
+        }
+        if let Some(nonempty) = trogdor::analytics::Timeframe::ALL
+            .into_iter()
+            .find(|&tf| m.window(tf).tokens > 0)
+        {
+            self.account_timeframe = nonempty;
+        } else {
+            self.account_timeframe = preferred;
+        }
+    }
     fn action(
         &mut self,
         f: impl FnOnce(Store) -> anyhow::Result<String> + Send + 'static,
@@ -1659,10 +1721,11 @@ impl App {
             self.error=Some("Crew owns account routing. Manage accounts in Crew; Trogdor observes this setup without changing it.".into());
             return Task::none();
         }
-        if let Some(account) = &self.args.capture_account {
+        if let Some(account) = self.args.capture_account.clone() {
             self.inspected = Some(account.clone());
+            self.sync_account_timeframe();
             if self.args.capture_removal {
-                self.removal = Some(account.clone());
+                self.removal = Some(account);
             }
             self.page = Page::Accounts;
         }
@@ -1680,6 +1743,7 @@ impl App {
                                 accounts::merge_quotas(&mut s, quotas);
                             }
                             self.crew_inventory = Some(s);
+                            self.sync_account_timeframe();
                             let burn_task = self.evaluate_burnination();
                             let drain_task = self.evaluate_pending_drains();
                             let quotas = self.load_quotas(false);
@@ -1699,6 +1763,7 @@ impl App {
                             }
                             self.private_inventory = Some(s);
                             self.apply_capture_reset_credits_fixture();
+                            self.sync_account_timeframe();
                             let burn_task = self.evaluate_burnination();
                             let drain_task = self.evaluate_pending_drains();
                             let quotas = self.load_quotas(false);
@@ -1819,6 +1884,9 @@ impl App {
             Message::AccountTab(tab) => {
                 self.account_tab = tab;
                 self.model_page = 0;
+                if matches!(tab, accounts::Detail::Usage | accounts::Detail::Models) {
+                    self.sync_account_timeframe();
+                }
             }
             Message::ModelFilter(value) => {
                 self.model_filter = value;
@@ -1992,6 +2060,17 @@ impl App {
             }
             Message::UsageTimeframe(tf) => {
                 self.usage_timeframe = tf;
+            }
+            Message::AccountTimeframe(tf) => {
+                self.account_timeframe = tf;
+                self.account_timeframe_manual = true;
+            }
+            Message::ViewProviderUsage(provider) => {
+                self.usage_provider = provider;
+                self.usage_account = "All accounts".into();
+                self.inspected = None;
+                self.account_timeframe_manual = false;
+                self.page = Page::Usage;
             }
             Message::UsageBurnViz(v) => {
                 self.charts.usage_burn = v;
@@ -2281,6 +2360,7 @@ impl App {
                         self.private_inventory = Some(s.clone());
                         self.crew_snapshot = Some(s);
                         self.apply_capture_reset_credits_fixture();
+                        self.sync_account_timeframe();
                         let burn_task = self.evaluate_burnination();
                         let drain_task = self.evaluate_pending_drains();
                         let quotas = self.load_quotas(false);
@@ -2308,6 +2388,7 @@ impl App {
                         }
                         self.crew_inventory = Some(s.clone());
                         self.crew_snapshot = Some(s);
+                        self.sync_account_timeframe();
                         if let Some(preview) = self.args.capture_view.take() {
                             self.page = match preview {
                                 CaptureView::Providers => Page::Providers,
@@ -2487,11 +2568,14 @@ impl App {
                 };
                 self.model_page = 0;
                 self.model_filter.clear();
+                self.account_timeframe_manual = false;
+                self.account_timeframe = self.usage_timeframe;
                 self.inspected = if self.inspected.as_deref() == Some(id.as_str()) {
                     None
                 } else {
                     Some(id)
                 };
+                self.sync_account_timeframe();
                 self.budget_edit = None;
                 self.shim_confirm_account = None;
             }

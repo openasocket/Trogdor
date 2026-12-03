@@ -637,7 +637,14 @@ impl Observer {
             observed_at: now,
             ..Default::default()
         };
-        aggregate(&mut result, accounts, &scan, &BTreeMap::new(), now);
+        aggregate(
+            &mut result,
+            accounts,
+            &scan,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now,
+        );
         result.scan_ms = started.elapsed().as_millis() as u64;
         if !scan.partial.is_empty() {
             result
@@ -853,6 +860,7 @@ impl Observer {
         let mut sources = vec![];
         let mut roots: BTreeMap<(String, PathBuf), Vec<String>> = BTreeMap::new();
         let mut shared_roots: BTreeSet<(String, PathBuf)> = BTreeSet::new();
+        let mut uuid_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for a in accounts.values_mut() {
             if !matches!(
                 a.harness.as_str(),
@@ -880,25 +888,31 @@ impl Observer {
                     "Local logs".into()
                 };
             }
-            // Private Claude history is the account attribution evidence used by Crew.
-            if a.harness == "claude"
-                && let Ok(bytes) =
+            // Private Claude history, active sessions/*.json, and oauthAccount.accountUuid
+            // provide zero-secret per-account attribution even when projects/ is shared.
+            if a.harness == "claude" {
+                if let Some(uuid) = claude_account_uuid(&l.home, &a.root) {
+                    uuid_owners.entry(uuid).or_default().insert(a.id.clone());
+                }
+                collect_claude_session_files(&a.root, &a.id, &mut assignments);
+                if let Ok(bytes) =
                     profiles::read_bounded(&a.root.join("history.jsonl"), 8 * 1024 * 1024)
-            {
-                for line in bytes.split(|b| *b == b'\n') {
-                    if line.len() > 256 * 1024 {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(line)
-                        && let Some(id) = v
-                            .get("sessionId")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| s.len() <= 160)
-                    {
-                        assignments
-                            .entry(id.into())
-                            .or_default()
-                            .insert(a.id.clone());
+                {
+                    for line in bytes.split(|b| *b == b'\n') {
+                        if line.len() > 256 * 1024 {
+                            continue;
+                        }
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(line)
+                            && let Some(id) = v
+                                .get("sessionId")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| s.len() <= 160)
+                        {
+                            assignments
+                                .entry(id.into())
+                                .or_default()
+                                .insert(a.id.clone());
+                        }
                     }
                 }
             }
@@ -929,7 +943,14 @@ impl Observer {
         let scan = self
             .scanner
             .scan_scheduled(&sources, now, settings, force)?;
-        aggregate(&mut result, accounts, &scan, &assignments, now);
+        aggregate(
+            &mut result,
+            accounts,
+            &scan,
+            &assignments,
+            &uuid_owners,
+            now,
+        );
         result.handoffs = handoffs.into_values().collect();
         result.handoffs.sort_by_key(|h| std::cmp::Reverse(h.at));
         result.handoffs.truncate(100);
@@ -967,11 +988,84 @@ impl Observer {
     }
 }
 
+fn read_claude_account_uuid(path: &Path) -> Option<String> {
+    let bytes = profiles::read_bounded(path, 4 * 1024 * 1024).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let uuid = v.pointer("/oauthAccount/accountUuid")?.as_str()?;
+    let cleaned: String = uuid.chars().filter(|c| !c.is_control()).take(80).collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn claude_account_uuid(home: &Path, account_root: &Path) -> Option<String> {
+    if let Some(uuid) = read_claude_account_uuid(&account_root.join(".claude.json")) {
+        return Some(uuid);
+    }
+    let native_root = home.join(".claude");
+    let is_native = account_root == native_root
+        || fs::canonicalize(account_root)
+            .ok()
+            .zip(fs::canonicalize(&native_root).ok())
+            .is_some_and(|(a, b)| a == b);
+    if is_native {
+        return read_claude_account_uuid(&home.join(".claude.json"));
+    }
+    None
+}
+
+fn collect_claude_session_files(
+    account_root: &Path,
+    account_id: &str,
+    assignments: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let sessions_dir = account_root.join("sessions");
+    let Ok(meta) = fs::symlink_metadata(&sessions_dir) else {
+        return;
+    };
+    if profiles::is_link(&meta) || !meta.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(&sessions_dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in rd.take(512).flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(m) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if profiles::is_link(&m) || !m.is_file() {
+            continue;
+        }
+        let modified = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((modified, path));
+    }
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in entries.into_iter().take(256) {
+        if let Ok(bytes) = profiles::read_bounded(&path, 16 * 1024)
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(id) = v
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && s.len() <= 160)
+        {
+            assignments
+                .entry(id.into())
+                .or_default()
+                .insert(account_id.to_string());
+        }
+    }
+}
+
 fn aggregate(
     result: &mut Snapshot,
     mut accounts: BTreeMap<String, Account>,
     scan: &crate::usage::Scan,
     assignments: &BTreeMap<String, BTreeSet<String>>,
+    uuid_owners: &BTreeMap<String, BTreeSet<String>>,
     now: i64,
 ) {
     result.source_files = scan.files;
@@ -991,7 +1085,18 @@ fn aggregate(
             .and_then(|set| if set.len() == 1 { set.first() } else { None })
             .map(|id| format!("{h}:{id}"))
             .filter(|key| accounts.contains_key(key));
-        let owner = explicit.or_else(|| {
+        let by_uuid = if explicit.is_none() && h == "claude" {
+            scan.session_account_uuids
+                .get(&s.session)
+                .and_then(|set| if set.len() == 1 { set.first() } else { None })
+                .and_then(|uuid| uuid_owners.get(uuid))
+                .and_then(|set| if set.len() == 1 { set.first() } else { None })
+                .map(|id| format!("{h}:{id}"))
+                .filter(|key| accounts.contains_key(key))
+        } else {
+            None
+        };
+        let owner = explicit.or(by_uuid).or_else(|| {
             (!assignments.contains_key(&s.session) && owners.len() == 1).then(|| owners[0].clone())
         });
         if let Some(owner) = owner {
@@ -1010,6 +1115,21 @@ fn aggregate(
                 .entry(owners[0].clone())
                 .or_default()
                 .push((*day_bucket, rollup));
+        }
+    }
+    for (h, uuid, day_bucket, rollup) in &scan.daily_rollups_by_account_uuid {
+        if h == "claude"
+            && let Some(set) = uuid_owners.get(uuid)
+            && set.len() == 1
+            && let Some(id) = set.first()
+        {
+            let key = format!("{h}:{id}");
+            if accounts.contains_key(&key) {
+                rollups_by_account
+                    .entry(key)
+                    .or_default()
+                    .push((*day_bucket, rollup));
+            }
         }
     }
     for a in accounts.values_mut() {

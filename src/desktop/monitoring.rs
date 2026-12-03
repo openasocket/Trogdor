@@ -233,6 +233,14 @@ pub(super) fn timeframe_selector<'a>(
     active: trogdor::analytics::Timeframe,
     c: Colors,
 ) -> Element<'a, Message> {
+    timeframe_selector_with(active, Message::UsageTimeframe, c)
+}
+
+pub(super) fn timeframe_selector_with<'a>(
+    active: trogdor::analytics::Timeframe,
+    on_select: impl Fn(trogdor::analytics::Timeframe) -> Message + 'a,
+    c: Colors,
+) -> Element<'a, Message> {
     let mut tabs = row![].spacing(2);
     for tf in trogdor::analytics::Timeframe::ALL {
         let is_active = tf == active;
@@ -244,7 +252,7 @@ pub(super) fn timeframe_selector<'a>(
             }))
             .padding([4, 9])
             .style(appearance::segment_button(is_active))
-            .on_press(Message::UsageTimeframe(tf)),
+            .on_press(on_select(tf)),
         );
     }
     appearance::segmented_track(tabs, c).into()

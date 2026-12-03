@@ -2540,22 +2540,28 @@ impl App {
                         .padding(8),
                 );
                 let known = m.last_activity.is_some();
-                let tf = self.usage_timeframe;
+                let tf = self.account_timeframe;
+                let series_mode = self.charts.usage_series_mode;
+                let avg_win = trogdor::analytics::rolling_avg_window(tf);
                 let now = now_ms();
                 let win = m.window(tf);
-                let series = m.series(tf);
+                let raw_series = m.series(tf);
                 let (labels, raw_unobs, x_l, x_m, x_r, unit_short) =
-                    monitoring::timeframe_chart_meta(
-                        tf,
-                        m,
-                        now,
-                        trogdor::model::UsageSeriesMode::Actual,
-                    );
-                let first_data = series.iter().position(|&v| v > 0).unwrap_or(series.len());
+                    monitoring::timeframe_chart_meta(tf, m, now, series_mode);
+                let first_data = raw_series
+                    .iter()
+                    .position(|&v| v > 0)
+                    .unwrap_or(raw_series.len());
                 let unobs = raw_unobs.min(first_data);
-                let peak = series.iter().copied().max().unwrap_or(0);
-                let obs_buckets = series.len().saturating_sub(unobs).max(1) as u64;
-                let avg = series.iter().copied().fold(0u64, u64::saturating_add) / obs_buckets;
+                let plot_series = match series_mode {
+                    trogdor::model::UsageSeriesMode::Actual => raw_series.clone(),
+                    trogdor::model::UsageSeriesMode::RollingAvg => {
+                        trogdor::analytics::rolling_average_series(&raw_series, unobs, avg_win)
+                    }
+                };
+                let peak = plot_series.iter().copied().max().unwrap_or(0);
+                let obs_buckets = plot_series.len().saturating_sub(unobs).max(1) as u64;
+                let avg = plot_series.iter().copied().fold(0u64, u64::saturating_add) / obs_buckets;
                 let value = |n| {
                     if known {
                         amount(n)
@@ -2573,6 +2579,25 @@ impl App {
                     Message::AccountUsageViz,
                     c,
                 );
+                let mode_switcher = appearance::chart_switcher(
+                    &[
+                        (trogdor::model::UsageSeriesMode::Actual, "Actual"),
+                        (trogdor::model::UsageSeriesMode::RollingAvg, "Rolling avg"),
+                    ],
+                    series_mode,
+                    Message::UsageSeriesMode,
+                    c,
+                );
+                let mode_tag = match series_mode {
+                    trogdor::model::UsageSeriesMode::Actual => match tf {
+                        trogdor::analytics::Timeframe::Hour1
+                        | trogdor::analytics::Timeframe::Hours24 => "1M ACTUAL".to_string(),
+                        _ => format!("1{} ACTUAL", unit_short.to_uppercase()),
+                    },
+                    trogdor::model::UsageSeriesMode::RollingAvg => {
+                        format!("{avg_win}{} ROLLING AVG", unit_short.to_uppercase())
+                    }
+                };
                 let mut tf_bar = row![
                     text(format!("{} token burn", tf.title()))
                         .size(14)
@@ -2584,16 +2609,31 @@ impl App {
                 if let Some(badge) = monitoring::coverage_badge(tf, m, now, c) {
                     tf_bar = tf_bar.push(badge);
                 }
-                tf_bar = tf_bar
-                    .push(usage_switcher)
-                    .push(monitoring::timeframe_selector(tf, c));
+                tf_bar = tf_bar.push(monitoring::timeframe_selector_with(
+                    tf,
+                    Message::AccountTimeframe,
+                    c,
+                ));
 
+                let chart_controls = row![
+                    text(mode_tag)
+                        .size(10)
+                        .font(appearance::font_semibold())
+                        .color(c.muted),
+                    Space::new().width(Fill),
+                    mode_switcher,
+                    usage_switcher,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                let chart_height = 124.0;
                 let chart_widget: Element<'_, Message> = charts::time_series_chart(
                     self.charts.account_usage,
-                    &series,
+                    &plot_series,
                     &labels,
                     unobs,
-                    Length::Fixed(124.0),
+                    Length::Fixed(chart_height),
                     self.theme,
                     c,
                 );
@@ -2610,6 +2650,46 @@ impl App {
                             },
                             ..Default::default()
                         });
+                let (y_top, y_mid) = if peak >= 2 {
+                    (amount(peak), amount(peak / 2))
+                } else if peak == 1 {
+                    (amount(1), String::new())
+                } else {
+                    ("—".into(), String::new())
+                };
+                let y_axis = container(
+                    column![
+                        Space::new().height(Length::FillPortion(8)),
+                        text(y_top)
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(c.muted)
+                            .width(Fill)
+                            .align_x(Alignment::End),
+                        Space::new().height(Length::FillPortion(42)),
+                        text(y_mid)
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(c.muted)
+                            .width(Fill)
+                            .align_x(Alignment::End),
+                        Space::new().height(Length::FillPortion(42)),
+                        text("0")
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(c.muted)
+                            .width(Fill)
+                            .align_x(Alignment::End),
+                        Space::new().height(Length::FillPortion(8)),
+                    ]
+                    .height(Length::Fixed(chart_height + 16.0)),
+                )
+                .padding([6, 0])
+                .width(44);
+                let chart_row = row![y_axis, chart_well]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Fill);
                 let comp = &win.composition;
                 let out_col = charts::model_slot_color(2, c);
                 let comp_total = comp
@@ -2649,14 +2729,87 @@ impl App {
                         ]
                         .spacing(10),
                     )
-                    .push(chart_well)
+                    .push(chart_controls)
+                    .push(chart_row)
                     .push(row![
+                        Space::new().width(50),
                         text(x_l).size(10).color(c.muted),
                         Space::new().width(Fill),
                         text(x_m).size(10).color(c.muted),
                         Space::new().width(Fill),
                         text(x_r).size(10).color(c.muted),
-                    ])
+                    ]);
+                if win.tokens == 0 {
+                    let other_window = trogdor::analytics::Timeframe::ALL
+                        .into_iter()
+                        .filter(|&cand| cand != tf)
+                        .find_map(|cand| {
+                            let t = m.window(cand).tokens;
+                            (t > 0).then_some((cand, t))
+                        });
+                    if let Some((other_tf, other_tok)) = other_window {
+                        body = body.push(appearance::sub_card(
+                            row![
+                                text(format!(
+                                    "No usage in {} · {} recorded in {}",
+                                    tf.short_label(),
+                                    amount(other_tok),
+                                    other_tf.title().to_lowercase()
+                                ))
+                                .size(12)
+                                .color(c.muted)
+                                .width(Fill),
+                                button(
+                                    text(format!("View {}", other_tf.short_label()))
+                                        .size(11)
+                                        .font(appearance::font_semibold())
+                                )
+                                .padding([5, 10])
+                                .style(secondary)
+                                .on_press(Message::AccountTimeframe(other_tf)),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                            c,
+                        ));
+                    } else {
+                        let provider_unassigned_24h = self
+                            .usage_snapshot()
+                            .and_then(|snap| {
+                                snap.providers
+                                    .into_iter()
+                                    .find(|p| p.harness == a.harness)
+                                    .map(|p| p.unassigned_tokens_24h)
+                            })
+                            .unwrap_or(0);
+                        if provider_unassigned_24h > 0 {
+                            let pname = provider_name(&a.harness);
+                            body = body.push(appearance::sub_card(
+                                row![
+                                    text(format!(
+                                        "{} in shared {pname} logs without single-account attribution.",
+                                        amount(provider_unassigned_24h)
+                                    ))
+                                    .size(12)
+                                    .color(c.muted)
+                                    .width(Fill),
+                                    button(
+                                        text(format!("View all {pname} usage"))
+                                            .size(11)
+                                            .font(appearance::font_semibold())
+                                    )
+                                    .padding([5, 10])
+                                    .style(secondary)
+                                    .on_press(Message::ViewProviderUsage(a.harness.clone())),
+                                ]
+                                .spacing(10)
+                                .align_y(Alignment::Center),
+                                c,
+                            ));
+                        }
+                    }
+                }
+                body = body
                     .push(charts::stacked_bar_titled(
                         &[
                             (
@@ -2993,7 +3146,7 @@ impl App {
                 }
             }
             Detail::Models => {
-                let tf = self.usage_timeframe;
+                let tf = self.account_timeframe;
                 // Gate the 1h -> 5h fallback strictly to Crew-only snapshots so local logs never
                 // mislabel 5h models as 1h; instead surface the nearest non-empty wider timeframe.
                 let source_models = {
@@ -3057,7 +3210,7 @@ impl App {
                                 .font(appearance::font_semibold())
                                 .width(Fill),
                             models_switcher,
-                            monitoring::timeframe_selector(tf, c),
+                            monitoring::timeframe_selector_with(tf, Message::AccountTimeframe, c,),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
@@ -3124,7 +3277,7 @@ impl App {
                                 )
                                 .padding([7, 14])
                                 .style(secondary)
-                                .on_press(Message::UsageTimeframe(next_tf)),
+                                .on_press(Message::AccountTimeframe(next_tf)),
                             );
                     } else if a.coverage.contains("Partial") && m.last_activity.is_none() {
                         empty_col = empty_col
@@ -5444,5 +5597,88 @@ mod tests {
         let crew_usage = crew_app.usage_snapshot().expect("crew usage snapshot");
         assert_eq!(crew_usage.metrics.tokens_1m, 5_700);
         assert_eq!(crew_usage.metrics.tokens_24h, 5_700);
+    }
+
+    #[test]
+    fn inspect_account_auto_selects_nearest_nonempty_timeframe_without_mutating_usage_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = quota_refresh_app(dir.path());
+        app.usage_timeframe = trogdor::analytics::Timeframe::Hour1;
+
+        let now = now_ms();
+        let make_account =
+            |harness: &str, id: &str, samples: Vec<trogdor::analytics::Sample>| crew::Account {
+                key: format!("{harness}:{id}"),
+                id: id.into(),
+                label: id.into(),
+                harness: harness.into(),
+                metrics: trogdor::analytics::Metrics::from_samples(samples.iter(), now),
+                ..Default::default()
+            };
+        let sample = |at: i64, tok: u64, model: &str| trogdor::analytics::Sample {
+            at,
+            model: model.into(),
+            session: format!("s-{at}"),
+            tokens: trogdor::analytics::Tokens {
+                input: tok,
+                ..Default::default()
+            },
+        };
+
+        let snapshot = crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                make_account(
+                    "codex",
+                    "codex-local",
+                    vec![sample(now - 5 * 60_000, 12_000, "gpt-6-astra")],
+                ),
+                make_account(
+                    "claude",
+                    "claude-local",
+                    vec![sample(now - 10 * 60_000, 9_500, "claude-opus-5-5")],
+                ),
+                make_account(
+                    "grok",
+                    "grok-local",
+                    vec![sample(now - 3 * 3_600_000, 170_000_000, "grok-4.7")],
+                ),
+                make_account(
+                    "antigravity",
+                    "antigravity-tablet",
+                    vec![sample(now - 4 * 86_400_000, 156_000, "gemini-4-neon-high")],
+                ),
+            ],
+            ..Default::default()
+        };
+        let _ = app.update(Message::InventoryLoaded(true, Ok(snapshot), None));
+
+        // Grok has 0 in 1h and 170M in 24h -> auto-selects 24h without touching Usage tab's 1h.
+        let _ = app.update(Message::Inspect("crew:grok:grok-local".into()));
+        assert_eq!(
+            app.account_timeframe,
+            trogdor::analytics::Timeframe::Hours24
+        );
+        assert_eq!(app.usage_timeframe, trogdor::analytics::Timeframe::Hour1);
+
+        // Antigravity tablet has 0 in 1h/24h and 156k in 7d -> auto-selects 7d.
+        let _ = app.update(Message::Inspect(
+            "crew:antigravity:antigravity-tablet".into(),
+        ));
+        assert_eq!(app.account_timeframe, trogdor::analytics::Timeframe::Days7);
+        assert_eq!(app.usage_timeframe, trogdor::analytics::Timeframe::Hour1);
+
+        // Explicit account timeframe click sticks for the current account, without touching Usage tab.
+        let _ = app.update(Message::AccountTimeframe(
+            trogdor::analytics::Timeframe::Days30,
+        ));
+        assert_eq!(app.account_timeframe, trogdor::analytics::Timeframe::Days30);
+        assert!(app.account_timeframe_manual);
+        assert_eq!(app.usage_timeframe, trogdor::analytics::Timeframe::Hour1);
+
+        // Inspecting Codex (active in 1h) resets manual override and returns to 1h.
+        let _ = app.update(Message::Inspect("crew:codex:codex-local".into()));
+        assert_eq!(app.account_timeframe, trogdor::analytics::Timeframe::Hour1);
+        assert!(!app.account_timeframe_manual);
     }
 }

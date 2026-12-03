@@ -1480,3 +1480,171 @@ fn grok_dual_usage_json_and_updates_jsonl_in_same_dir_counts_once() {
     assert_eq!(grok.metrics.tokens_1h, 932_181 + 10_500);
     assert_eq!(grok.metrics.tokens_24h, 932_181 + 10_500);
 }
+
+#[cfg(unix)]
+#[test]
+fn claude_shared_projects_attributes_sessions_via_account_uuid_and_sessions_dir() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let config = home.join(".config/crew");
+    fs::create_dir_all(&config).unwrap();
+    let now = 1_796_317_200_000_i64; // 2026-12-03 UTC
+
+    let native_root = home.join(".claude");
+    let shared_projects = native_root.join("projects/p1");
+    fs::create_dir_all(&shared_projects).unwrap();
+    // Native Claude stores oauthAccount in $HOME/.claude.json while ~/.claude/.claude.json may lack it.
+    fs::write(native_root.join(".claude.json"), "{}").unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        serde_json::to_vec(&json!({
+            "oauthAccount": { "accountUuid": "uuid-local" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let work_root = home.join(".claude-work");
+    fs::create_dir_all(work_root.join("sessions")).unwrap();
+    symlink(native_root.join("projects"), work_root.join("projects")).unwrap();
+    fs::write(
+        work_root.join(".claude.json"),
+        serde_json::to_vec(&json!({
+            "oauthAccount": { "accountUuid": "uuid-work" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        work_root.join("sessions/42.json"),
+        serde_json::to_vec(&json!({ "pid": 42, "sessionId": "s-by-sessions-dir" })).unwrap(),
+    )
+    .unwrap();
+
+    // Two slots sharing the exact same oauthAccount.accountUuid MUST remain unattributed (fail-closed).
+    let shared_a = home.join(".claude-shared-a");
+    let shared_b = home.join(".claude-shared-b");
+    for root in [&shared_a, &shared_b] {
+        fs::create_dir_all(root).unwrap();
+        symlink(native_root.join("projects"), root.join("projects")).unwrap();
+        fs::write(
+            root.join(".claude.json"),
+            serde_json::to_vec(&json!({
+                "oauthAccount": { "accountUuid": "uuid-shared" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let ledger_path = config.join("ledger.db");
+    let db = rusqlite::Connection::open(&ledger_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE account_profiles(
+            profile_id TEXT, harness_type TEXT, slot_label TEXT, health_status TEXT,
+            routing_strategy TEXT, quota_used_pct REAL, reset_at_ms INTEGER,
+            total_tokens_consumed INTEGER, consumption_velocity_per_min REAL,
+            est_api_value_usd REAL, total_vv_produced REAL, updated_at_ms INTEGER
+        );",
+    )
+    .unwrap();
+    for (id, label) in [
+        ("claude-local", "Claude Native"),
+        ("work", "Claude Work"),
+        ("shared-a", "Claude Shared A"),
+        ("shared-b", "Claude Shared B"),
+    ] {
+        db.execute(
+            "INSERT INTO account_profiles VALUES (?1,'claude',?2,'healthy','least_used',10.0,?3,0,0.0,0.0,0.0,?4)",
+            rusqlite::params![id, label, now + 5 * HOUR, now],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let recent = iso_ms(now - 5 * MINUTE);
+    let cold = iso_ms(now - 15 * DAY);
+
+    // 1. Header carries accountUuid (no usage field), followed by hot + cold usage lines.
+    fs::write(
+        shared_projects.join("s-local.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"type":"system","sessionId":"s-local","accountUuid":"uuid-local"}),
+            json!({"timestamp":recent,"sessionId":"s-local","message":{"id":"m-hot","model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":300,"cache_creation_input_tokens":0}}}),
+            json!({"timestamp":cold,"sessionId":"s-local","message":{"id":"m-cold","model":"claude-opus-5-5","usage":{"input_tokens":3000,"output_tokens":500,"cache_read_input_tokens":500,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    // 2. Work session attributed via unique accountUuid.
+    fs::write(
+        shared_projects.join("s-work.jsonl"),
+        format!(
+            "{}\n",
+            json!({"timestamp":recent,"sessionId":"s-work","accountUuid":"uuid-work","message":{"id":"m-work","model":"claude-sonnet-5-5","usage":{"input_tokens":2000,"output_tokens":500,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    // 3. Work session without accountUuid or history.jsonl, attributed via sessions/42.json.
+    fs::write(
+        shared_projects.join("s-by-sessions-dir.jsonl"),
+        format!(
+            "{}\n",
+            json!({"timestamp":recent,"sessionId":"s-by-sessions-dir","message":{"id":"m-sess","model":"claude-sonnet-5-5","usage":{"input_tokens":700,"output_tokens":200,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    // 4. Shared UUID session — must never be guessed onto either shared-a or shared-b.
+    fs::write(
+        shared_projects.join("s-shared.jsonl"),
+        format!(
+            "{}\n",
+            json!({"timestamp":recent,"sessionId":"s-shared","accountUuid":"uuid-shared","message":{"id":"m-shared","model":"claude-opus-5-5","usage":{"input_tokens":2500,"output_tokens":500,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    let locs = Locations::new(home, config);
+    let snap = Observer::default().read_independent(&locs, now).unwrap();
+
+    let acct = |key: &str| {
+        snap.accounts
+            .iter()
+            .find(|a| a.key == key)
+            .unwrap_or_else(|| panic!("missing account {key}"))
+    };
+
+    assert_eq!(acct("claude:claude-local").metrics.tokens_24h, 1_500);
+    assert_eq!(
+        acct("claude:claude-local")
+            .metrics
+            .window(trogdor::analytics::Timeframe::Days30)
+            .tokens,
+        5_500
+    );
+    assert!(
+        acct("claude:claude-local")
+            .metrics
+            .minute_burn_24h
+            .iter()
+            .any(|&v| v > 0),
+        "claude-local should populate 24h minute burn series"
+    );
+
+    assert_eq!(acct("claude:work").metrics.tokens_24h, 3_400);
+    assert_eq!(acct("claude:shared-a").metrics.tokens_24h, 0);
+    assert_eq!(acct("claude:shared-b").metrics.tokens_24h, 0);
+
+    let claude = snap
+        .providers
+        .iter()
+        .find(|p| p.harness == "claude")
+        .expect("claude provider");
+    assert_eq!(claude.metrics.tokens_24h, 1_500 + 2_500 + 900 + 3_000);
+    assert_eq!(claude.unassigned_tokens_24h, 3_000);
+}

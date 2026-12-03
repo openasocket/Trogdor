@@ -52,7 +52,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 #[inline]
 fn line_relevant_for_provider(harness: &str, line: &[u8]) -> bool {
     match harness {
-        "claude" => contains_bytes(line, b"usage"),
+        "claude" => contains_bytes(line, b"usage") || contains_bytes(line, b"accountUuid"),
         "codex" => {
             contains_bytes(line, b"token_count")
                 || contains_bytes(line, b"turn_context")
@@ -113,6 +113,7 @@ struct Parsed {
     prior: [u64; 5],
     model: String,
     session: String,
+    account_uuid: Option<String>,
     samples: BTreeMap<String, Sample>,
     daily_rollups: BTreeMap<i64, DailyRollup>,
     rolled_sessions: BTreeSet<(i64, String)>,
@@ -141,6 +142,8 @@ pub struct Scan {
     pub refreshed_at: BTreeMap<String, i64>,
     pub samples: Vec<(String, std::sync::Arc<Vec<String>>, Sample)>,
     pub daily_rollups: Vec<(String, std::sync::Arc<Vec<String>>, i64, DailyRollup)>,
+    pub session_account_uuids: BTreeMap<String, BTreeSet<String>>,
+    pub daily_rollups_by_account_uuid: Vec<(String, String, i64, DailyRollup)>,
     pub limits: BTreeMap<String, Vec<Limit>>,
     pub partial: BTreeSet<String>,
     pub files: usize,
@@ -329,6 +332,18 @@ impl Parsed {
         }
         let (ts, model, usage, names, inclusive, id) = match h {
             "claude" => {
+                if let Some(s) = v.get("sessionId").and_then(Value::as_str) {
+                    let cleaned = clean(s, 160);
+                    if !cleaned.is_empty() {
+                        self.session = cleaned;
+                    }
+                }
+                if let Some(au) = v.get("accountUuid").and_then(Value::as_str) {
+                    let cleaned = clean(au, 80);
+                    if !cleaned.is_empty() {
+                        self.account_uuid = Some(cleaned);
+                    }
+                }
                 let Some(u) = v.pointer("/message/usage") else {
                     return;
                 };
@@ -924,6 +939,8 @@ impl Scanner {
             refreshed_at: self.checked.clone(),
             samples: vec![],
             daily_rollups: vec![],
+            session_account_uuids: BTreeMap::new(),
+            daily_rollups_by_account_uuid: vec![],
             limits: BTreeMap::new(),
             partial: BTreeSet::new(),
             files: 0,
@@ -1228,6 +1245,7 @@ impl Scanner {
         let provider_caps = water_fill_caps(&provider_sample_counts, sample_budget);
 
         let mut merged_rollups: BTreeMap<(String, Vec<String>, i64), DailyRollup> = BTreeMap::new();
+        let mut merged_uuid_rollups: BTreeMap<(String, String, i64), DailyRollup> = BTreeMap::new();
         for (h, list) in by_provider {
             let mut rem_samples = provider_caps.get(&h).copied().unwrap_or(0);
             for (path, (_, owners, _)) in list {
@@ -1244,6 +1262,30 @@ impl Scanner {
                 let owners_vec: Vec<String> = owners.into_iter().collect();
                 let owners = std::sync::Arc::new(owners_vec.clone());
                 rem_samples = rem_samples.saturating_sub(p.samples.len());
+                if let Some(au) = &p.account_uuid {
+                    if !p.session.is_empty() {
+                        out.session_account_uuids
+                            .entry(p.session.clone())
+                            .or_default()
+                            .insert(au.clone());
+                    }
+                    for s in p.samples.values() {
+                        if !s.session.is_empty() {
+                            out.session_account_uuids
+                                .entry(s.session.clone())
+                                .or_default()
+                                .insert(au.clone());
+                        }
+                    }
+                    if owners_vec.is_empty() {
+                        for (&day_bucket, rollup) in &p.daily_rollups {
+                            merged_uuid_rollups
+                                .entry((h.clone(), au.clone(), day_bucket))
+                                .or_default()
+                                .merge(rollup);
+                        }
+                    }
+                }
                 for s in p.samples.values() {
                     out.samples.push((h.clone(), owners.clone(), s.clone()));
                 }
@@ -1273,6 +1315,10 @@ impl Scanner {
                 .or_insert_with(|| std::sync::Arc::new(owners_vec))
                 .clone();
             out.daily_rollups.push((h, owners, day_bucket, rollup));
+        }
+        for ((h, au, day_bucket), rollup) in merged_uuid_rollups {
+            out.daily_rollups_by_account_uuid
+                .push((h, au, day_bucket, rollup));
         }
         ensure!(
             out.samples.len() <= sample_budget,
