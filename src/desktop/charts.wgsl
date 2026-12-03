@@ -114,19 +114,19 @@ struct AreaUniform {
     width: f32,
     height: f32,
     unobs_count: u32,
-    _pad1: u32,
+    viz_style: u32,
     cool_color: vec4f,
     mid_color: vec4f,
     hot_color: vec4f,
     line_color: vec4f,
-    // 60 normalized samples in [0.0, 1.0] packed into 15 vec4f.
-    samples: array<vec4f, 15>,
+    // Up to 1,440 normalized samples in [0.0, 1.0] (24h x 60 1-minute buckets) packed into 360 vec4f.
+    samples: array<vec4f, 360>,
 }
 
 @group(0) @binding(0) var<uniform> area: AreaUniform;
 
 fn sample_at(idx_in: i32) -> f32 {
-    let n = i32(clamp(area.count, 1u, 60u));
+    let n = i32(clamp(area.count, 1u, 1440u));
     let idx = clamp(idx_in, 0, n - 1);
     let v = area.samples[idx / 4];
     let lane = idx % 4;
@@ -152,9 +152,27 @@ fn mono_slope(ym: f32, y0: f32, yp: f32) -> f32 {
 }
 
 fn eval_curve(x_norm: f32) -> f32 {
-    let n = i32(area.count);
+    let n = i32(clamp(area.count, 1u, 1440u));
     if (n <= 1) {
         return sample_at(0);
+    }
+    if (n > 60) {
+        // Dense per-minute timeline (e.g. 1,440 1m buckets across 24h):
+        // use pixel-span max so no real 1-minute peak is ever aliased away.
+        let half_px = 0.55 / max(area.width, 1.0);
+        let lo_f = clamp(x_norm - half_px, 0.0, 1.0) * f32(n - 1);
+        let hi_f = clamp(x_norm + half_px, 0.0, 1.0) * f32(n - 1);
+        let lo = clamp(i32(floor(lo_f)), 0, n - 1);
+        let hi = clamp(i32(ceil(hi_f)), lo, n - 1);
+        var best = sample_at(lo);
+        let span = min(hi - lo, 16);
+        for (var k = 1; k <= 16; k = k + 1) {
+            if (k > span) {
+                break;
+            }
+            best = max(best, sample_at(lo + k));
+        }
+        return best;
     }
     let pos = clamp(x_norm, 0.0, 1.0) * f32(n - 1);
     let i1 = min(i32(floor(pos)), max(n - 2, 0));
@@ -215,9 +233,41 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
         return vec4f(area.line_color.rgb, clamp(alpha, 0.0, 1.0));
     }
 
-    // Map smooth spline into symmetric [0.08, 0.92] vertical band matching Y-axis labels at any height.
+    // Map values into symmetric [0.08, 0.92] vertical band matching Y-axis labels at any height.
     let curve_val = eval_curve(uv.x);
     let curve_y = 0.08 + curve_val * 0.84;
+
+    if (area.viz_style == 1u || area.viz_style == 2u) {
+        // High-density GPU Bars (1u) or Lollipop (2u) for 1,440 1-minute increments.
+        let above_base = smoothstep(0.072, 0.082, y);
+        let below_top = 1.0 - smoothstep(curve_y - px_y * 0.8, curve_y + px_y * 0.8, y);
+        let in_bar = above_base * below_top * select(0.0, 1.0, curve_val > 0.001);
+        let abs_heat = clamp((y - 0.08) / 0.84, 0.0, 1.0);
+        let bar_col = thermal_color(clamp(abs_heat * 0.72 + curve_val * 0.35, 0.0, 1.0), is_paper);
+        let cap = (1.0 - smoothstep(0.0, px_y * select(1.8, 3.2, area.viz_style == 2u), abs(y - curve_y)))
+            * select(0.0, 1.0, curve_val > 0.002);
+        let cap_col = mix(thermal_color(curve_val, is_paper), vec3f(1.0, 0.97, 0.90), select(0.28, 0.04, is_paper));
+        let bar_alpha = in_bar * select(select(0.86, 0.78, is_paper), select(0.42, 0.36, is_paper), area.viz_style == 2u);
+
+        var col = area.line_color.rgb;
+        var alpha = max(grid_alpha, base_line * 0.50);
+        col = mix(col, bar_col, smoothstep(0.0, 0.12, bar_alpha));
+        alpha = max(alpha, bar_alpha);
+        col = mix(col, cap_col, cap);
+        alpha = max(alpha, cap);
+
+        let n_f = f32(clamp(area.count, 1u, 1440u));
+        let peak_x = select(0.5, f32(area.peak_idx) / max(n_f - 1.0, 1.0), area.count > 1u);
+        let peak_y = 0.08 + sample_at(i32(area.peak_idx)) * 0.84;
+        let pd = length(vec2f((uv.x - peak_x) * w, (y - peak_y) * h));
+        let dot_core = 1.0 - smoothstep(2.2, 3.8, pd);
+        let dot_ring = (1.0 - smoothstep(3.4, 7.0, pd)) * (1.0 - dot_core) * 0.48;
+        let dot_col = mix(thermal_color(1.0, is_paper), vec3f(1.0), select(0.52, 0.08, is_paper));
+        let dot_a = clamp(dot_core + dot_ring, 0.0, 1.0);
+        col = mix(col, dot_col, dot_a);
+        alpha = max(alpha, dot_a);
+        return vec4f(clamp(col, vec3f(0.0), vec3f(1.0)), clamp(alpha, 0.0, 1.0));
+    }
 
     // Pure under-curve thermal fill — strictly bounded beneath the spline (ZERO bars or 90-deg boxes).
     let under = (1.0 - smoothstep(curve_y - px_y * 1.1, curve_y + px_y * 0.6, y))
@@ -238,7 +288,7 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
     let clamped_slope = clamp(slope, -4.5, 4.5);
     let dist_px = abs(y - curve_y) * h / sqrt(1.0 + clamped_slope * clamped_slope);
 
-    let stroke = 1.0 - smoothstep(0.75, 2.05, dist_px);
+    let stroke = (1.0 - smoothstep(0.75, 2.05, dist_px)) * smoothstep(0.072, 0.082, y);
     // Smooth flame-flare glow hugged tightly to the plotted curve (clamped slope + upper
     // bound prevents any vertical flare streak above sharp cliffs).
     let halo_slope = clamp(slope, -1.6, 1.6);
@@ -258,7 +308,7 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
     );
 
     // Peak beacon dot aligned exactly with eval_curve's i / (n - 1) domain.
-    let n_f = f32(clamp(area.count, 1u, 60u));
+    let n_f = f32(clamp(area.count, 1u, 1440u));
     let peak_x = select(0.5, f32(area.peak_idx) / max(n_f - 1.0, 1.0), area.count > 1u);
     let peak_y = 0.08 + sample_at(i32(area.peak_idx)) * 0.84;
     let pd = length(vec2f((uv.x - peak_x) * w, (y - peak_y) * h));

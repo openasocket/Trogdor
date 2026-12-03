@@ -300,6 +300,9 @@ fn thermal_palette(theme: DesktopTheme) -> (Color, Color, Color) {
     }
 }
 
+const AREA_SAMPLE_VECS: usize = 360;
+const MAX_AREA_SAMPLES: usize = AREA_SAMPLE_VECS * 4;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct AreaUniform {
@@ -310,25 +313,26 @@ struct AreaUniform {
     width: f32,
     height: f32,
     unobs_count: u32,
-    _pad1: u32,
+    viz_style: u32,
     cool_color: [f32; 4],
     mid_color: [f32; 4],
     hot_color: [f32; 4],
     line_color: [f32; 4],
-    samples: [[f32; 4]; 15],
+    samples: [[f32; 4]; AREA_SAMPLE_VECS],
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct AreaChart {
     pub values: Vec<u64>,
     pub unobs: usize,
+    pub style: u32,
     pub theme: DesktopTheme,
     pub colors: Colors,
 }
 
 impl AreaChart {
     fn uniform(&self, bounds: Rectangle, is_srgb: bool) -> AreaUniform {
-        let skipped = self.values.len().saturating_sub(60);
+        let skipped = self.values.len().saturating_sub(MAX_AREA_SAMPLES);
         let slice: &[u64] = &self.values[skipped..];
         let max_val = slice.iter().copied().max().unwrap_or(0);
         let mut peak_idx = 0usize;
@@ -339,7 +343,7 @@ impl AreaChart {
                 }
             }
         }
-        let mut packed = [[0.0f32; 4]; 15];
+        let mut packed = [[0.0f32; 4]; AREA_SAMPLE_VECS];
         if max_val > 0 {
             for (i, &v) in slice.iter().enumerate() {
                 packed[i / 4][i % 4] = (v as f64 / max_val as f64).clamp(0.0, 1.0) as f32;
@@ -371,7 +375,7 @@ impl AreaChart {
                 1.0
             },
             unobs_count,
-            _pad1: 0,
+            viz_style: self.style,
             cool_color: color_vec(cool, is_srgb),
             mid_color: color_vec(mid, is_srgb),
             hot_color: color_vec(hot, is_srgb),
@@ -1092,6 +1096,54 @@ pub(crate) fn lollipop_columns<'a, M: 'a>(
     stack![avg_overlay, cols].width(Fill).height(height).into()
 }
 
+/// Transparent hover hit-strip over dense GPU charts (e.g. 1,440 1-minute 24h buckets)
+/// showing the exact peak 1-minute increment inside each hovered slice.
+fn dense_hover_overlay<'a, M: 'a>(
+    values: &[u64],
+    labels: &[String],
+    height: Length,
+) -> Element<'a, M> {
+    let len = values.len();
+    let slices = 96usize.min(len).max(1);
+    let mut cols = row![].width(Fill).height(height);
+    for s in 0..slices {
+        let start = s * len / slices;
+        let end = ((s + 1) * len / slices).max(start + 1).min(len);
+        let mut peak_idx = start;
+        let mut peak_val = 0u64;
+        let mut sum: u128 = 0;
+        for (idx, &v) in values[start..end].iter().enumerate() {
+            let abs = start + idx;
+            sum = sum.saturating_add(u128::from(v));
+            if v >= peak_val {
+                peak_val = v;
+                peak_idx = abs;
+            }
+        }
+        let span_count = (end - start).max(1) as u128;
+        let slice_avg = (sum / span_count) as u64;
+        let peak_label = labels
+            .get(peak_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("Minute {}", peak_idx + 1));
+        let tip = if peak_val == 0 {
+            let first = labels.get(start).map(String::as_str).unwrap_or("Window");
+            format!("{first} · 0 tok/m")
+        } else {
+            format!(
+                "{peak_label} · Peak {}/m (window avg {}/m)",
+                crate::monitoring::amount(peak_val),
+                crate::monitoring::amount(slice_avg)
+            )
+        };
+        let hit = container(Space::new().width(Fill).height(Fill))
+            .width(Length::FillPortion(1))
+            .height(Fill);
+        cols = cols.push(tooltip(hit, text(tip).size(12), tooltip::Position::Top));
+    }
+    cols.into()
+}
+
 /// Unified time-series dispatcher across Bars, GPU Area, and Lollipop visualizations.
 pub(crate) fn time_series_chart<'a, M: 'a>(
     viz: TimeSeriesViz,
@@ -1102,11 +1154,30 @@ pub(crate) fn time_series_chart<'a, M: 'a>(
     theme: DesktopTheme,
     c: Colors,
 ) -> Element<'a, M> {
+    if values.len() > 60 {
+        let style = match viz {
+            TimeSeriesViz::Area => 0,
+            TimeSeriesViz::Bars => 1,
+            TimeSeriesViz::Lollipop => 2,
+        };
+        let gpu = shader(AreaChart {
+            values: values.to_vec(),
+            unobs: unobserved_prefix,
+            style,
+            theme,
+            colors: c,
+        })
+        .width(Fill)
+        .height(height);
+        let overlay = dense_hover_overlay(values, labels, height);
+        return stack![gpu, overlay].width(Fill).height(height).into();
+    }
     match viz {
         TimeSeriesViz::Bars => bucket_columns(values, labels, unobserved_prefix, height, c),
         TimeSeriesViz::Area => shader(AreaChart {
             values: values.to_vec(),
             unobs: unobserved_prefix,
+            style: 0,
             theme,
             colors: c,
         })
@@ -1147,6 +1218,7 @@ pub(crate) fn usd_series_chart<'a, M: 'a>(
         return shader(AreaChart {
             values: scaled,
             unobs: 0,
+            style: 0,
             theme,
             colors: c,
         })
@@ -1345,6 +1417,7 @@ mod tests {
         let area = AreaChart {
             values: vec![0, 10, 50, 25],
             unobs: 99,
+            style: 0,
             theme: DesktopTheme::Paper,
             colors: colors(DesktopTheme::Paper),
         };
@@ -1357,6 +1430,29 @@ mod tests {
         assert_eq!(au.theme_mode, 2);
         assert_eq!(au.unobs_count, 4, "unobs_count must clamp to count");
         assert!((au.samples[0][2] - 1.0).abs() < 1e-5);
+
+        // Full 24h per-minute timeline (1,440 samples) must pack without truncation.
+        let mut day_mins = vec![0u64; 1440];
+        day_mins[0] = 250;
+        day_mins[720] = 1_000;
+        day_mins[1439] = 500;
+        let dense = AreaChart {
+            values: day_mins,
+            unobs: 0,
+            style: 1,
+            theme: DesktopTheme::DreSynth,
+            colors: colors(DesktopTheme::DreSynth),
+        };
+        let du24 = dense.uniform(
+            Rectangle::new(iced::Point::ORIGIN, iced::Size::new(600.0, 140.0)),
+            true,
+        );
+        assert_eq!(du24.count, 1440);
+        assert_eq!(du24.peak_idx, 720);
+        assert_eq!(du24.viz_style, 1);
+        assert!((du24.samples[0][0] - 0.25).abs() < 1e-5);
+        assert!((du24.samples[180][0] - 1.0).abs() < 1e-5);
+        assert!((du24.samples[359][3] - 0.5).abs() < 1e-5);
 
         // Model slot colors stay visually separable even on Grok's neutral slate palette.
         for theme in DesktopTheme::ALL {

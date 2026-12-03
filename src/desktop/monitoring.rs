@@ -360,14 +360,15 @@ pub(super) fn timeframe_chart_meta(
             )
         }
         trogdor::analytics::Timeframe::Hours24 => {
-            let cur_hr_ms = anchor.div_euclid(trogdor::analytics::HOUR) * trogdor::analytics::HOUR;
-            let labels = (0..24)
+            let cur_min_ms =
+                anchor.div_euclid(trogdor::analytics::MINUTE) * trogdor::analytics::MINUTE;
+            let labels = (0..1440)
                 .map(|i| {
-                    let start = cur_hr_ms - (23 - i as i64) * trogdor::analytics::HOUR;
-                    let end = start + trogdor::analytics::HOUR;
+                    let start = cur_min_ms - (1439 - i as i64) * trogdor::analytics::MINUTE;
+                    let end = start + trogdor::analytics::MINUTE;
                     if rolling {
-                        format!("{} ({avg_win}h avg)", fmt_local_hm(start))
-                    } else if i == 23 {
+                        format!("{} ({avg_win}m avg)", fmt_local_hm(start))
+                    } else if i == 1439 {
                         format!("{}–{} (live)", fmt_local_hm(start), fmt_local_hm(end))
                     } else {
                         format!("{}–{}", fmt_local_hm(start), fmt_local_hm(end))
@@ -377,10 +378,10 @@ pub(super) fn timeframe_chart_meta(
             (
                 labels,
                 0,
-                fmt_local_hm(cur_hr_ms - 23 * trogdor::analytics::HOUR),
-                fmt_local_hm(cur_hr_ms - 12 * trogdor::analytics::HOUR),
-                fmt_local_hm(cur_hr_ms),
-                "h",
+                fmt_local_hm(cur_min_ms - 1439 * trogdor::analytics::MINUTE),
+                fmt_local_hm(cur_min_ms - 720 * trogdor::analytics::MINUTE),
+                fmt_local_hm(cur_min_ms),
+                "m",
             )
         }
         trogdor::analytics::Timeframe::Days7 => {
@@ -1017,9 +1018,9 @@ impl App {
                         metric("Last hour", amount(m.tokens_1h), d1h, c1h, c),
                         metric("Last 24 hours", amount(m.tokens_24h), d24h, c24h, c),
                         metric(
-                            "Hourly avg",
-                            format!("{}/h", amount(avg_series)),
-                            format!("Peak {}/h", amount(peak_series)),
+                            "Peak minute",
+                            format!("{}/m", amount(peak_series)),
+                            format!("Avg {}/m", amount(avg_series)),
                             c.muted,
                             c
                         )
@@ -1068,9 +1069,11 @@ impl App {
             {
                 container(
                     column![
-                        text("Hourly 24h series is not included in this Crew telemetry snapshot.")
-                            .size(12)
-                            .color(c.muted),
+                        text(
+                            "24h per-minute series is not included in this Crew telemetry snapshot."
+                        )
+                        .size(12)
+                        .color(c.muted),
                         text("Use 1h for minute-by-minute pace or 7d for daily totals.")
                             .size(11)
                             .color(c.muted),
@@ -1150,7 +1153,11 @@ impl App {
                 .width(Fill);
 
             let mode_tag = match series_mode {
-                trogdor::model::UsageSeriesMode::Actual => "ACTUAL".to_string(),
+                trogdor::model::UsageSeriesMode::Actual => match tf {
+                    trogdor::analytics::Timeframe::Hour1
+                    | trogdor::analytics::Timeframe::Hours24 => "1M ACTUAL".to_string(),
+                    _ => format!("1{} ACTUAL", unit_short.to_uppercase()),
+                },
                 trogdor::model::UsageSeriesMode::RollingAvg => {
                     format!("{avg_win}{} ROLLING AVG", unit_short.to_uppercase())
                 }
@@ -1166,7 +1173,7 @@ impl App {
             );
             let series_summary = match series_mode {
                 trogdor::model::UsageSeriesMode::Actual => format!(
-                    "Peak {} · Total {}",
+                    "Peak {}/{unit_short} · Total {}",
                     amount(peak_series),
                     amount(total_raw_series)
                 ),

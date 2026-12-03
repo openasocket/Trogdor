@@ -444,9 +444,12 @@ pub struct Metrics {
     /// Earliest activity timestamp (ms) observed across local logs/rollups.
     #[serde(default)]
     pub earliest_activity: Option<i64>,
-    /// 24 hourly buckets (oldest -> newest) for the Daily (24h) chart.
+    /// 24 hourly buckets (oldest -> newest) retained for backward compatibility.
     #[serde(default)]
     pub hourly_burn_24h: Vec<u64>,
+    /// 1,440 fixed wall-clock 1-minute buckets (oldest -> newest) for the 24h view.
+    #[serde(default)]
+    pub minute_burn_24h: Vec<u64>,
     /// 365 daily buckets (oldest -> newest) for 7d, 30d, 90d, and 1y charts.
     #[serde(default)]
     pub daily_burn_365d: Vec<u64>,
@@ -470,6 +473,7 @@ impl Metrics {
             minute_burn: vec![0; 60],
             daily_burn: vec![0; 7],
             hourly_burn_24h: vec![0; 24],
+            minute_burn_24h: vec![0; 1440],
             daily_burn_365d: vec![0; MAX_HISTORY_DAYS],
             max_horizon_days: MAX_HISTORY_DAYS as u16,
             ..Self::default()
@@ -534,6 +538,10 @@ impl Metrics {
             if min_bucket_age < 60 {
                 let mi = 59 - min_bucket_age;
                 m.minute_burn[mi] = m.minute_burn[mi].saturating_add(n);
+            }
+            if min_bucket_age < 1440 {
+                let mi24 = 1439 - min_bucket_age;
+                m.minute_burn_24h[mi24] = m.minute_burn_24h[mi24].saturating_add(n);
             }
 
             w_1y.add_sample(s, n, cost, saved, priced);
@@ -707,10 +715,15 @@ impl Metrics {
                 }
             }
             Timeframe::Hours24 => {
-                if self.hourly_burn_24h.len() == 24 {
-                    self.hourly_burn_24h.clone()
+                if self.minute_burn_24h.len() == 1440 {
+                    self.minute_burn_24h.clone()
                 } else {
-                    vec![0; 24]
+                    let mut out = vec![0; 1440];
+                    let off = 1440usize.saturating_sub(self.minute_burn_24h.len());
+                    for (dst, src) in out[off..].iter_mut().zip(&self.minute_burn_24h) {
+                        *dst = *src;
+                    }
+                    out
                 }
             }
             Timeframe::Days7 => {
@@ -850,6 +863,7 @@ impl Metrics {
                 (&mut total.minute_burn, &m.minute_burn),
                 (&mut total.daily_burn, &m.daily_burn),
                 (&mut total.hourly_burn_24h, &m.hourly_burn_24h),
+                (&mut total.minute_burn_24h, &m.minute_burn_24h),
                 (&mut total.daily_burn_365d, &m.daily_burn_365d),
             ] {
                 if from.len() > to.len() {
@@ -897,7 +911,7 @@ fn tail_padded(src: &[u64], len: usize) -> Vec<u64> {
 pub fn rolling_avg_window(tf: Timeframe) -> usize {
     match tf {
         Timeframe::Hour1 => 5,
-        Timeframe::Hours24 => 3,
+        Timeframe::Hours24 => 15,
         Timeframe::Days7 => 3,
         Timeframe::Days30 => 7,
         Timeframe::Days90 => 3,
@@ -978,7 +992,7 @@ mod tests {
         assert_eq!(m.window(Timeframe::Year1).previous_tokens, None);
         // Series lengths match chart contracts.
         assert_eq!(m.series(Timeframe::Hour1).len(), 60);
-        assert_eq!(m.series(Timeframe::Hours24).len(), 24);
+        assert_eq!(m.series(Timeframe::Hours24).len(), 1440);
         assert_eq!(m.series(Timeframe::Days7).len(), 7);
         assert_eq!(m.series(Timeframe::Days30).len(), 30);
         assert_eq!(m.series(Timeframe::Days90).len(), 13);
@@ -1085,5 +1099,22 @@ mod tests {
         let raw = vec![0, 0, 100, 200, 300, 600, 0];
         let avg = rolling_average_series(&raw, 2, 3);
         assert_eq!(avg, vec![0, 0, 100, 150, 200, 366, 300]);
+    }
+
+    #[test]
+    fn hours24_series_plots_1440_one_minute_increments_never_hourly_rollup_sums() {
+        let now = (1_800_000_000_000_i64 / MINUTE) * MINUTE + 30_000;
+        // 60 consecutive minutes each burning exactly 1,000,000 tokens (60M in one hour).
+        let samples: Vec<Sample> = (0..60)
+            .map(|k| sample(now - (k + 120) * MINUTE, "gpt-6-astra", 800_000, 200_000))
+            .collect();
+        let m = Metrics::from_samples(samples.iter(), now);
+        let s24 = m.series(Timeframe::Hours24);
+        assert_eq!(s24.len(), 1440);
+        // Peak per-minute increment MUST be 1,000,000 (not 60,000,000 hourly rollup!).
+        assert_eq!(s24.iter().copied().max(), Some(1_000_000));
+        assert_eq!(s24.iter().copied().sum::<u64>(), 60_000_000);
+        // Last 60 entries of minute_burn_24h must match minute_burn 1:1.
+        assert_eq!(&s24[1380..], m.minute_burn.as_slice());
     }
 }
