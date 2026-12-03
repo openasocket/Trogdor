@@ -1380,3 +1380,103 @@ fn stale_crew_ledger_cannot_zero_out_live_local_usage_for_all_four_providers() {
         }
     }
 }
+
+#[test]
+fn grok_dual_usage_json_and_updates_jsonl_in_same_dir_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let config = home.join(".config/crew");
+    fs::create_dir_all(&config).unwrap();
+    let now = 1_796_317_200_000_i64;
+    let recent = now - 30_000;
+
+    // Session 1: dual-file Grok session containing BOTH usage.json AND updates.jsonl with identical turn counts.
+    let dual_dir = home.join(".grok/sessions/proj/s-dual");
+    fs::create_dir_all(&dual_dir).unwrap();
+    fs::write(
+        dual_dir.join("usage.json"),
+        serde_json::to_vec(&json!({
+            "sessionId": "s-dual",
+            "updatedAt": iso_ms(recent),
+            "turns": [{
+                "turnId": "t1",
+                "endedAt": iso_ms(recent),
+                "inputTokens": 919_894,
+                "outputTokens": 12_287,
+                "cachedReadTokens": 855_552,
+                "cacheCreationTokens": 0,
+                "reasoningTokens": 0,
+                "primaryModelId": "grok-4.7"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dual_dir.join("updates.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "timestamp": recent / 1000,
+                "timestamp_us": recent * 1000,
+                "method": "_x.ai/session/update",
+                "params": {
+                    "sessionId": "s-dual",
+                    "update": {
+                        "sessionUpdate": "turn_completed",
+                        "model": "grok-4.7",
+                        "usage": {
+                            "inputTokens": 919_894,
+                            "outputTokens": 12_287,
+                            "cachedReadTokens": 855_552,
+                            "cacheCreationTokens": 0,
+                            "reasoningTokens": 0
+                        }
+                    }
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    // Session 2: legacy Grok 1.x session with ONLY updates.jsonl (no sibling usage.json).
+    let legacy_dir = home.join(".grok/sessions/proj/s-legacy");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(
+        legacy_dir.join("updates.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "timestamp": recent / 1000,
+                "timestamp_us": recent * 1000,
+                "method": "_x.ai/session/update",
+                "params": {
+                    "sessionId": "s-legacy",
+                    "update": {
+                        "sessionUpdate": "turn_completed",
+                        "model": "grok-4.7",
+                        "usage": {
+                            "inputTokens": 10_000,
+                            "outputTokens": 500,
+                            "cachedReadTokens": 4_000,
+                            "cacheCreationTokens": 0,
+                            "reasoningTokens": 0
+                        }
+                    }
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let locs = Locations::new(home, config);
+    let snap = Observer::default().read_independent(&locs, now).unwrap();
+    let grok = snap
+        .providers
+        .iter()
+        .find(|p| p.harness == "grok")
+        .expect("grok provider");
+    // Expected: s-dual counted ONCE (919,894 + 12,287 = 932,181) + s-legacy (10,000 + 500 = 10,500) = 942,681.
+    assert_eq!(grok.metrics.tokens_1h, 932_181 + 10_500);
+    assert_eq!(grok.metrics.tokens_24h, 932_181 + 10_500);
+}

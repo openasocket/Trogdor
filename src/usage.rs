@@ -1031,6 +1031,24 @@ impl Scanner {
                     }
                 }
             }
+            // Grok sessions under `~/.grok/sessions/` can contain both canonical `usage.json`
+            // and streaming `updates.jsonl` with identical turn counts; prefer `usage.json`
+            // per session directory so turns are never 2x double-counted, while preserving
+            // `updates.jsonl` fallback for legacy sessions without `usage.json`.
+            let grok_usage_dirs: BTreeSet<PathBuf> = files
+                .iter()
+                .filter(|(p, (h, _, _))| {
+                    h == "grok" && p.file_name().and_then(|x| x.to_str()) == Some("usage.json")
+                })
+                .filter_map(|(p, _)| p.parent().map(PathBuf::from))
+                .collect();
+            if !grok_usage_dirs.is_empty() {
+                files.retain(|p, (h, _, _)| {
+                    !(h == "grok"
+                        && p.file_name().and_then(|x| x.to_str()) == Some("updates.jsonl")
+                        && p.parent().is_some_and(|dir| grok_usage_dirs.contains(dir)))
+                });
+            }
             // Enforce per-provider file caps independently so giant providers never evict smaller ones.
             let mut by_provider: BTreeMap<String, Inventory> = BTreeMap::new();
             for entry in files {
