@@ -487,6 +487,8 @@ impl Metrics {
         let mut oldest_15 = now;
         let mut oldest_5 = now;
         let today_bucket = now.div_euclid(DAY);
+        let cur_hour = now.div_euclid(HOUR);
+        let cur_minute = now.div_euclid(MINUTE);
 
         for s in samples {
             if s.at > now.saturating_add(5_000) {
@@ -512,11 +514,28 @@ impl Metrics {
             m.last_activity = Some(m.last_activity.unwrap_or(0).max(s.at));
             m.earliest_activity = Some(m.earliest_activity.map_or(s.at, |e| e.min(s.at)));
 
-            let day_idx_age = (age / DAY) as usize;
-            if day_idx_age < MAX_HISTORY_DAYS {
-                let idx = MAX_HISTORY_DAYS - 1 - day_idx_age;
+            // Wall-clock aligned buckets: once a minute/hour/day closes, its token count
+            // never splits, merges, or replots as `now` advances within the next period.
+            let day_bucket_age = today_bucket.saturating_sub(s.at.div_euclid(DAY)).max(0) as usize;
+            if day_bucket_age < MAX_HISTORY_DAYS {
+                let idx = MAX_HISTORY_DAYS - 1 - day_bucket_age;
                 m.daily_burn_365d[idx] = m.daily_burn_365d[idx].saturating_add(n);
             }
+            if day_bucket_age < 7 {
+                let day = 6 - day_bucket_age;
+                m.daily_burn[day] = m.daily_burn[day].saturating_add(n);
+            }
+            let hour_bucket_age = cur_hour.saturating_sub(s.at.div_euclid(HOUR)).max(0) as usize;
+            if hour_bucket_age < 24 {
+                let hi = 23 - hour_bucket_age;
+                m.hourly_burn_24h[hi] = m.hourly_burn_24h[hi].saturating_add(n);
+            }
+            let min_bucket_age = cur_minute.saturating_sub(s.at.div_euclid(MINUTE)).max(0) as usize;
+            if min_bucket_age < 60 {
+                let mi = 59 - min_bucket_age;
+                m.minute_burn[mi] = m.minute_burn[mi].saturating_add(n);
+            }
+
             w_1y.add_sample(s, n, cost, saved, priced);
             if age < 90 * DAY {
                 w_90d.add_sample(s, n, cost, saved, priced);
@@ -536,8 +555,6 @@ impl Metrics {
                 if priced {
                     m.priced_tokens_7d = m.priced_tokens_7d.saturating_add(n);
                 }
-                let day = 6 - (age / DAY) as usize;
-                m.daily_burn[day] = m.daily_burn[day].saturating_add(n);
                 w_7d.add_sample(s, n, cost, saved, priced);
             } else if age < 14 * DAY {
                 w_7d.previous_tokens = w_7d.previous_tokens.saturating_add(n);
@@ -550,8 +567,6 @@ impl Metrics {
             }
             if age < 60 * MINUTE {
                 m.tokens_1h = m.tokens_1h.saturating_add(n);
-                let i = 59 - (age / MINUTE) as usize;
-                m.minute_burn[i] = m.minute_burn[i].saturating_add(n);
                 w_1h.add_sample(s, n, cost, saved, priced);
             } else if age < 120 * MINUTE {
                 m.previous_1h = m.previous_1h.saturating_add(n);
@@ -582,8 +597,6 @@ impl Metrics {
             }
             if age < DAY {
                 m.tokens_24h = m.tokens_24h.saturating_add(n);
-                let hi = 23 - (age / HOUR) as usize;
-                m.hourly_burn_24h[hi] = m.hourly_burn_24h[hi].saturating_add(n);
                 w_24h.add_sample(s, n, cost, saved, priced);
             } else if age < 2 * DAY {
                 m.previous_24h = m.previous_24h.saturating_add(n);
@@ -879,6 +892,37 @@ fn tail_padded(src: &[u64], len: usize) -> Vec<u64> {
     }
 }
 
+/// Moving-average window length (in buckets) for each timeframe when the user toggles
+/// the Usage chart to Rolling Average mode.
+pub fn rolling_avg_window(tf: Timeframe) -> usize {
+    match tf {
+        Timeframe::Hour1 => 5,
+        Timeframe::Hours24 => 3,
+        Timeframe::Days7 => 3,
+        Timeframe::Days30 => 7,
+        Timeframe::Days90 => 3,
+        Timeframe::Year1 => 3,
+    }
+}
+
+/// Compute a trailing rolling moving average over `series`, keeping leading `unobs_prefix`
+/// unobserved buckets at `0` so pre-history zeros never dilute early observed buckets.
+pub fn rolling_average_series(series: &[u64], unobs_prefix: usize, window: usize) -> Vec<u64> {
+    let w = window.max(1);
+    let obs_start = unobs_prefix.min(series.len());
+    let mut out = vec![0u64; series.len()];
+    let mut running: u128 = 0;
+    for i in obs_start..series.len() {
+        running = running.saturating_add(u128::from(series[i]));
+        if i >= obs_start + w {
+            running = running.saturating_sub(u128::from(series[i - w]));
+        }
+        let count = (i - obs_start + 1).min(w) as u128;
+        out[i] = (running / count).min(u128::from(u64::MAX)) as u64;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,5 +1056,34 @@ mod tests {
 
         let empty = Metrics::default();
         assert_eq!(empty.nearest_nonempty_models_window(Timeframe::Hour1), None);
+    }
+
+    #[test]
+    fn fixed_clock_buckets_never_replot_completed_minutes_as_seconds_advance() {
+        // Base minute boundary: 13:25:00.000
+        let min_1325 = (1_800_000_000_000_i64 / MINUTE) * MINUTE;
+        // Two turns inside the same fixed wall-clock minute 13:25 (at :05 and :55).
+        let samples = [
+            sample(min_1325 + 5_000, "gpt-6-astra", 1_000, 200),
+            sample(min_1325 + 55_000, "gpt-6-astra", 2_000, 300),
+        ];
+        // Evaluate at 13:30:10 vs 13:30:50 (same wall-clock minute 13:30): bucket 54 must stay identical.
+        let m_early = Metrics::from_samples(samples.iter(), min_1325 + 5 * MINUTE + 10_000);
+        let m_late = Metrics::from_samples(samples.iter(), min_1325 + 5 * MINUTE + 50_000);
+        assert_eq!(m_early.minute_burn[54], 3_500);
+        assert_eq!(m_late.minute_burn[54], 3_500);
+        assert_eq!(m_early.minute_burn, m_late.minute_burn);
+
+        // At 13:31:05 (next minute), the exact immutable value shifts left by 1 slot to index 53.
+        let m_next = Metrics::from_samples(samples.iter(), min_1325 + 6 * MINUTE + 5_000);
+        assert_eq!(m_next.minute_burn[53], 3_500);
+        assert_eq!(m_next.minute_burn[54], 0);
+    }
+
+    #[test]
+    fn rolling_average_series_smooths_observed_buckets_without_bleeding_unobserved_zeros() {
+        let raw = vec![0, 0, 100, 200, 300, 600, 0];
+        let avg = rolling_average_series(&raw, 2, 3);
+        assert_eq!(avg, vec![0, 0, 100, 150, 200, 366, 300]);
     }
 }

@@ -75,10 +75,21 @@ pub enum AccountDetailsViz {
     Breakdown,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UsageSeriesMode {
+    /// Fixed wall-clock point-in-time bucket totals (default; immutable once closed).
+    #[default]
+    Actual,
+    /// Rolling moving average across the selected time window.
+    RollingAvg,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChartPreferences {
     pub usage_burn: TimeSeriesViz,
+    pub usage_series_mode: UsageSeriesMode,
     pub usage_models: ModelMixViz,
     pub account_usage: TimeSeriesViz,
     pub account_models: ModelMixViz,
@@ -90,6 +101,7 @@ impl Default for ChartPreferences {
     fn default() -> Self {
         Self {
             usage_burn: TimeSeriesViz::Bars,
+            usage_series_mode: UsageSeriesMode::Actual,
             usage_models: ModelMixViz::Donut,
             account_usage: TimeSeriesViz::Bars,
             account_models: ModelMixViz::Bars,

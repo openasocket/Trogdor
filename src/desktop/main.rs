@@ -94,6 +94,8 @@ struct Args {
     #[arg(long, requires = "capture", hide = true)]
     capture_viz: Option<String>,
     #[arg(long, requires = "capture", hide = true)]
+    capture_series_mode: Option<String>,
+    #[arg(long, requires = "capture", hide = true)]
     capture_fire_stage: Option<usize>,
     #[arg(long, value_enum, requires = "capture", hide = true)]
     capture_stick: Option<fluid::CaptureStick>,
@@ -276,6 +278,7 @@ enum Message {
     UsageAccount(String),
     UsageDetail(monitoring::Detail),
     UsageBurnViz(trogdor::model::TimeSeriesViz),
+    UsageSeriesMode(trogdor::model::UsageSeriesMode),
     UsageModelsViz(trogdor::model::ModelMixViz),
     AccountUsageViz(trogdor::model::TimeSeriesViz),
     AccountModelsViz(trogdor::model::ModelMixViz),
@@ -1159,6 +1162,17 @@ impl App {
                         _ => {}
                     }
                 }
+                if let Some(mode) = args.capture_series_mode.as_deref() {
+                    match mode.to_ascii_lowercase().as_str() {
+                        "actual" => {
+                            ch.usage_series_mode = trogdor::model::UsageSeriesMode::Actual;
+                        }
+                        "rolling" | "rolling-avg" => {
+                            ch.usage_series_mode = trogdor::model::UsageSeriesMode::RollingAvg;
+                        }
+                        _ => {}
+                    }
+                }
                 ch
             },
             dock_heat: None,
@@ -1981,6 +1995,10 @@ impl App {
             }
             Message::UsageBurnViz(v) => {
                 self.charts.usage_burn = v;
+                return self.persist_preferences();
+            }
+            Message::UsageSeriesMode(mode) => {
+                self.charts.usage_series_mode = mode;
                 return self.persist_preferences();
             }
             Message::UsageModelsViz(v) => {

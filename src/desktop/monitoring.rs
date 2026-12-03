@@ -303,127 +303,184 @@ pub(super) fn coverage_badge<'a>(
     None
 }
 
+fn fmt_local_hm(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map_or_else(|| "—".into(), |dt| dt.format("%H:%M").to_string())
+}
+
+fn fmt_local_md(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map_or_else(|| "—".into(), |dt| dt.format("%b %-d").to_string())
+}
+
 pub(super) fn timeframe_chart_meta(
     tf: trogdor::analytics::Timeframe,
     m: &Metrics,
     now: i64,
-) -> (
-    Vec<String>,
-    usize,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-) {
+    mode: trogdor::model::UsageSeriesMode,
+) -> (Vec<String>, usize, String, String, String, &'static str) {
     let observed_days = m.observed_days(now).unwrap_or(0) as usize;
+    let anchor = if m.observed_at > 0 {
+        m.observed_at
+    } else {
+        now
+    };
+    let rolling = mode == trogdor::model::UsageSeriesMode::RollingAvg;
+    let avg_win = trogdor::analytics::rolling_avg_window(tf);
     match tf {
-        trogdor::analytics::Timeframe::Hour1 => (
-            (0..60)
+        trogdor::analytics::Timeframe::Hour1 => {
+            let cur_min_ms =
+                anchor.div_euclid(trogdor::analytics::MINUTE) * trogdor::analytics::MINUTE;
+            let labels = (0..60)
                 .map(|i| {
-                    if i == 59 {
-                        "Last minute".into()
+                    let start = cur_min_ms - (59 - i as i64) * trogdor::analytics::MINUTE;
+                    let end = start + trogdor::analytics::MINUTE;
+                    if rolling {
+                        format!("{} ({avg_win}m avg)", fmt_local_hm(start))
+                    } else if i == 59 {
+                        format!("{}–{} (live)", fmt_local_hm(start), fmt_local_hm(end))
                     } else {
-                        format!("{}m ago", 59 - i)
+                        format!("{}–{}", fmt_local_hm(start), fmt_local_hm(end))
                     }
                 })
-                .collect(),
-            0,
-            "60m ago",
-            "30m",
-            "Now",
-            "m",
-        ),
-        trogdor::analytics::Timeframe::Hours24 => (
-            (0..24)
+                .collect();
+            (
+                labels,
+                0,
+                fmt_local_hm(cur_min_ms - 59 * trogdor::analytics::MINUTE),
+                fmt_local_hm(cur_min_ms - 30 * trogdor::analytics::MINUTE),
+                fmt_local_hm(cur_min_ms),
+                "m",
+            )
+        }
+        trogdor::analytics::Timeframe::Hours24 => {
+            let cur_hr_ms = anchor.div_euclid(trogdor::analytics::HOUR) * trogdor::analytics::HOUR;
+            let labels = (0..24)
                 .map(|i| {
-                    if i == 23 {
-                        "Last hour".into()
+                    let start = cur_hr_ms - (23 - i as i64) * trogdor::analytics::HOUR;
+                    let end = start + trogdor::analytics::HOUR;
+                    if rolling {
+                        format!("{} ({avg_win}h avg)", fmt_local_hm(start))
+                    } else if i == 23 {
+                        format!("{}–{} (live)", fmt_local_hm(start), fmt_local_hm(end))
                     } else {
-                        format!("{}h ago", 23 - i)
+                        format!("{}–{}", fmt_local_hm(start), fmt_local_hm(end))
                     }
                 })
-                .collect(),
-            0,
-            "24h ago",
-            "12h",
-            "Now",
-            "h",
-        ),
+                .collect();
+            (
+                labels,
+                0,
+                fmt_local_hm(cur_hr_ms - 23 * trogdor::analytics::HOUR),
+                fmt_local_hm(cur_hr_ms - 12 * trogdor::analytics::HOUR),
+                fmt_local_hm(cur_hr_ms),
+                "h",
+            )
+        }
         trogdor::analytics::Timeframe::Days7 => {
             let unobs = 7usize.saturating_sub(observed_days.max(1));
+            let today_ms = anchor.div_euclid(trogdor::analytics::DAY) * trogdor::analytics::DAY;
+            let labels = (0..7)
+                .map(|i| {
+                    let day_ms = today_ms - (6 - i as i64) * trogdor::analytics::DAY;
+                    let md = fmt_local_md(day_ms);
+                    if rolling {
+                        format!("{md} ({avg_win}d avg)")
+                    } else if i == 6 {
+                        format!("{md} (Today)")
+                    } else {
+                        md
+                    }
+                })
+                .collect();
             (
-                (0..7)
-                    .map(|i| {
-                        if i == 6 {
-                            "Last 24h".into()
-                        } else {
-                            format!("{} days ago", 6 - i)
-                        }
-                    })
-                    .collect(),
+                labels,
                 if observed_days == 0 { 7 } else { unobs },
-                "6d ago",
-                "3d",
-                "Today",
+                fmt_local_md(today_ms - 6 * trogdor::analytics::DAY),
+                fmt_local_md(today_ms - 3 * trogdor::analytics::DAY),
+                fmt_local_md(today_ms),
                 "d",
             )
         }
         trogdor::analytics::Timeframe::Days30 => {
             let unobs = 30usize.saturating_sub(observed_days.max(1));
+            let today_ms = anchor.div_euclid(trogdor::analytics::DAY) * trogdor::analytics::DAY;
+            let labels = (0..30)
+                .map(|i| {
+                    let day_ms = today_ms - (29 - i as i64) * trogdor::analytics::DAY;
+                    let md = fmt_local_md(day_ms);
+                    if rolling {
+                        format!("{md} ({avg_win}d avg)")
+                    } else if i == 29 {
+                        format!("{md} (Today)")
+                    } else {
+                        md
+                    }
+                })
+                .collect();
             (
-                (0..30)
-                    .map(|i| {
-                        if i == 29 {
-                            "Today".into()
-                        } else {
-                            format!("{}d ago", 29 - i)
-                        }
-                    })
-                    .collect(),
+                labels,
                 if observed_days == 0 { 30 } else { unobs },
-                "30d ago",
-                "15d",
-                "Today",
+                fmt_local_md(today_ms - 29 * trogdor::analytics::DAY),
+                fmt_local_md(today_ms - 15 * trogdor::analytics::DAY),
+                fmt_local_md(today_ms),
                 "d",
             )
         }
         trogdor::analytics::Timeframe::Days90 => {
             let obs_weeks = observed_days.div_ceil(7);
             let unobs = 13usize.saturating_sub(obs_weeks.max(1));
+            let today_ms = anchor.div_euclid(trogdor::analytics::DAY) * trogdor::analytics::DAY;
+            let labels = (0..13)
+                .map(|i| {
+                    let end_ms = today_ms - (12 - i as i64) * 7 * trogdor::analytics::DAY;
+                    let start_ms = end_ms - 6 * trogdor::analytics::DAY;
+                    let span = format!("{}–{}", fmt_local_md(start_ms), fmt_local_md(end_ms));
+                    if rolling {
+                        format!("{span} ({avg_win}w avg)")
+                    } else {
+                        span
+                    }
+                })
+                .collect();
             (
-                (0..13)
-                    .map(|i| {
-                        if i == 12 {
-                            "This week".into()
-                        } else {
-                            format!("{}w ago", 12 - i)
-                        }
-                    })
-                    .collect(),
+                labels,
                 if observed_days == 0 { 13 } else { unobs },
-                "90d ago",
-                "45d",
-                "This wk",
+                fmt_local_md(today_ms - 90 * trogdor::analytics::DAY),
+                fmt_local_md(today_ms - 45 * trogdor::analytics::DAY),
+                fmt_local_md(today_ms),
                 "wk",
             )
         }
         trogdor::analytics::Timeframe::Year1 => {
             let obs_months = observed_days.div_ceil(30);
             let unobs = 12usize.saturating_sub(obs_months.max(1));
+            let labels = (0..12)
+                .map(|i| {
+                    let base = if i == 11 {
+                        "This month".into()
+                    } else {
+                        format!("{}mo ago", 11 - i)
+                    };
+                    if rolling {
+                        format!("{base} ({avg_win}mo avg)")
+                    } else {
+                        base
+                    }
+                })
+                .collect();
             (
-                (0..12)
-                    .map(|i| {
-                        if i == 11 {
-                            "This month".into()
-                        } else {
-                            format!("{}mo ago", 11 - i)
-                        }
-                    })
-                    .collect(),
+                labels,
                 if observed_days == 0 { 12 } else { unobs },
-                "12m ago",
-                "6m",
-                "This mo",
+                "12m ago".into(),
+                "6m".into(),
+                "This mo".into(),
                 "mo",
             )
         }
@@ -891,32 +948,53 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let mut tf_row = row![timeframe_selector(tf, c)]
+        let series_mode = self.charts.usage_series_mode;
+        let mode_switcher = appearance::chart_switcher(
+            &[
+                (trogdor::model::UsageSeriesMode::Actual, "Actual"),
+                (trogdor::model::UsageSeriesMode::RollingAvg, "Rolling avg"),
+            ],
+            series_mode,
+            Message::UsageSeriesMode,
+            c,
+        );
+        let mut tf_row = row![timeframe_selector(tf, c), mode_switcher]
             .spacing(8)
             .align_y(Alignment::Center);
         if let Some(badge) = coverage_badge(tf, m, now, c) {
             tf_row = tf_row.push(badge);
         }
         tf_row = tf_row.push(Space::new().width(Fill)).push(hint(
-            compact(&coverage_line, 56),
+            compact(&coverage_line, 40),
             coverage_line.clone(),
             Colors { ink: c.muted, ..c },
         ));
 
         let win = m.window(tf);
-        let series = m.series(tf);
+        let raw_series = m.series(tf);
         let (bucket_labels, raw_unobs_prefix, x_left, x_mid, x_right, unit_short) =
-            timeframe_chart_meta(tf, m, now);
+            timeframe_chart_meta(tf, m, now, series_mode);
         // Never mark buckets with real data as unobserved, and keep observed denominator truthful
         // so Daily/Weekly/Monthly avg can never exceed Peak.
-        let first_data = series.iter().position(|&v| v > 0).unwrap_or(series.len());
+        let first_data = raw_series
+            .iter()
+            .position(|&v| v > 0)
+            .unwrap_or(raw_series.len());
         let unobs_prefix = raw_unobs_prefix.min(first_data);
+        let avg_win = trogdor::analytics::rolling_avg_window(tf);
+        let series = match series_mode {
+            trogdor::model::UsageSeriesMode::Actual => raw_series.clone(),
+            trogdor::model::UsageSeriesMode::RollingAvg => {
+                trogdor::analytics::rolling_average_series(&raw_series, unobs_prefix, avg_win)
+            }
+        };
+        let total_raw_series = raw_series.iter().copied().fold(0u64, u64::saturating_add);
         let peak_series = series.iter().copied().max().unwrap_or(0);
-        let avg_series = if series.is_empty() {
+        let avg_series = if raw_series.is_empty() {
             0
         } else {
-            let observed_buckets = series.len().saturating_sub(unobs_prefix).max(1) as u64;
-            series.iter().copied().fold(0u64, u64::saturating_add) / observed_buckets
+            let observed_buckets = raw_series.len().saturating_sub(unobs_prefix).max(1) as u64;
+            total_raw_series / observed_buckets
         };
 
         let main = if self.usage_detail != Detail::Routing {
@@ -1071,16 +1149,33 @@ impl App {
                 .height(Length::FillPortion(2))
                 .width(Fill);
 
+            let mode_tag = match series_mode {
+                trogdor::model::UsageSeriesMode::Actual => "ACTUAL".to_string(),
+                trogdor::model::UsageSeriesMode::RollingAvg => {
+                    format!("{avg_win}{} ROLLING AVG", unit_short.to_uppercase())
+                }
+            };
             let chart_heading = format!(
-                "TOKEN BURN · {} (TOK/{}){}",
+                "TOKEN BURN · {} · {mode_tag}{}",
                 tf.title().to_uppercase(),
-                unit_short.to_uppercase(),
                 if s.notices.is_empty() {
                     ""
                 } else {
                     " · PARTIAL"
                 }
             );
+            let series_summary = match series_mode {
+                trogdor::model::UsageSeriesMode::Actual => format!(
+                    "Peak {} · Total {}",
+                    amount(peak_series),
+                    amount(total_raw_series)
+                ),
+                trogdor::model::UsageSeriesMode::RollingAvg => format!(
+                    "Peak {}/{unit_short} · Avg {}/{unit_short}",
+                    amount(peak_series),
+                    amount(avg_series)
+                ),
+            };
 
             let bottom_strip: Element<'_, Message> = if tf.is_realtime() {
                 column![
@@ -1179,14 +1274,10 @@ impl App {
                     row![
                         text(chart_heading).size(10).color(c.muted),
                         Space::new().width(Fill),
-                        text(format!(
-                            "Peak {}/{unit_short} · Avg {}/{unit_short}",
-                            amount(peak_series),
-                            amount(avg_series)
-                        ))
-                        .size(10)
-                        .font(Font::MONOSPACE)
-                        .color(c.muted),
+                        text(series_summary)
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(c.muted),
                         burn_viz_switcher,
                     ]
                     .spacing(10)

@@ -327,7 +327,9 @@ fn burnination_splash_migrates_default_true_persists_false_and_sanitizes_snapsho
 
 #[test]
 fn chart_preferences_migrate_persist_per_screen_and_reject_hostile_fields() {
-    use trogdor::model::{AccountDetailsViz, ChartPreferences, ModelMixViz, TimeSeriesViz};
+    use trogdor::model::{
+        AccountDetailsViz, ChartPreferences, ModelMixViz, TimeSeriesViz, UsageSeriesMode,
+    };
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let policy = store.policy().unwrap();
@@ -348,6 +350,7 @@ fn chart_preferences_migrate_persist_per_screen_and_reject_hostile_fields() {
     // Customize all 6 per-screen visualization choices independently.
     prefs.charts = ChartPreferences {
         usage_burn: TimeSeriesViz::Lollipop,
+        usage_series_mode: UsageSeriesMode::RollingAvg,
         usage_models: ModelMixViz::Share,
         account_usage: TimeSeriesViz::Area,
         account_models: ModelMixViz::Donut,
@@ -372,6 +375,7 @@ fn chart_preferences_migrate_persist_per_screen_and_reject_hostile_fields() {
     // Hostile unknown fields and unknown enum variants must fail closed.
     for bad in [
         r#"{"theme":"graphite","motion":true,"charts":{"usage_burn":"pie3d"}}"#,
+        r#"{"theme":"graphite","motion":true,"charts":{"usage_series_mode":"ewma"}}"#,
         r#"{"theme":"graphite","motion":true,"charts":{"usage_burn":"bars","extra":"evil"}}"#,
         r#"{"theme":"graphite","motion":true,"charts":{"account_details":"radar"}}"#,
     ] {

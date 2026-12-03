@@ -2545,7 +2545,12 @@ impl App {
                 let win = m.window(tf);
                 let series = m.series(tf);
                 let (labels, raw_unobs, x_l, x_m, x_r, unit_short) =
-                    monitoring::timeframe_chart_meta(tf, m, now);
+                    monitoring::timeframe_chart_meta(
+                        tf,
+                        m,
+                        now,
+                        trogdor::model::UsageSeriesMode::Actual,
+                    );
                 let first_data = series.iter().position(|&v| v > 0).unwrap_or(series.len());
                 let unobs = raw_unobs.min(first_data);
                 let peak = series.iter().copied().max().unwrap_or(0);
