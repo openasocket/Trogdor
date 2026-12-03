@@ -11,6 +11,8 @@ import importlib.util
 import os
 import pathlib
 import plistlib
+import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -25,6 +27,10 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 MACOS_SCRIPT = REPO_ROOT / "scripts" / "bundle-macos.py"
 LINUX_SCRIPT = REPO_ROOT / "scripts" / "bundle-linux.py"
 WINDOWS_SCRIPT = REPO_ROOT / "scripts" / "bundle-windows.py"
+LINUX_INSTALL_SCRIPT = REPO_ROOT / "packaging" / "install-linux.sh"
+LINUX_UNINSTALL_SCRIPT = REPO_ROOT / "packaging" / "uninstall-linux.sh"
+WINDOWS_INSTALL_SCRIPT = REPO_ROOT / "packaging" / "install-windows.ps1"
+WINDOWS_UNINSTALL_SCRIPT = REPO_ROOT / "packaging" / "uninstall-windows.ps1"
 ICON_SIZES = (64, 128, 256, 512, 1024)
 
 
@@ -196,6 +202,80 @@ class MacosReleaseTests(unittest.TestCase):
             self.assertIn("trogdor-", rejected.stderr)
             self.assertFalse((root / "trogdor-..-macos-arm64.tar.gz").exists())
 
+    def test_dmg_stages_applications_symlink_and_keeps_app_symlink_free(self) -> None:
+        version = _version()
+        module = _load(MACOS_SCRIPT, "bundle_macos_dmg_test")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            desktop = root / "trogdor-desktop"
+            cli = root / "trogdor"
+            _fake_binary(desktop, "desktop")
+            _fake_binary(cli, "cli")
+            app = module.build_bundle(REPO_ROOT, desktop, root / "Trogdor.app", cli, False)
+            dmg = root / f"Trogdor-{version}-macos-arm64.dmg"
+
+            calls: list[list[str]] = []
+            observed_link_target: list[str] = []
+
+            def fake_run_command(cmd: list[str]) -> None:
+                calls.append(list(cmd))
+                if cmd[0] == "ditto":
+                    shutil.copytree(cmd[1], cmd[2], symlinks=False)
+                elif cmd[0] == "hdiutil":
+                    stage_dir = pathlib.Path(cmd[cmd.index("-srcfolder") + 1])
+                    apps_link = stage_dir / "Applications"
+                    self.assertTrue(apps_link.is_symlink())
+                    observed_link_target.append(os.readlink(apps_link))
+                    self.assertTrue((stage_dir / "Trogdor.app" / "Contents" / "Info.plist").is_file())
+                    module.reject_bundle_symlinks(stage_dir / "Trogdor.app")
+                    pathlib.Path(cmd[-1]).write_bytes(b"fake-dmg")
+
+            original = module.run_command
+            module.run_command = fake_run_command
+            try:
+                module.write_dmg(app, dmg)
+            finally:
+                module.run_command = original
+
+            self.assertEqual(observed_link_target, ["/Applications"])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][0], "ditto")
+            self.assertEqual(calls[1][:4], ["hdiutil", "create", "-volname", "Trogdor"])
+            self.assertIn("UDZO", calls[1])
+            self.assertIn(".partial.", pathlib.Path(calls[1][-1]).name)
+            self.assertTrue(dmg.is_file())
+            self.assertFalse(pathlib.Path(calls[1][-1]).exists())
+
+            if sys.platform == "darwin" and shutil.which("hdiutil") and shutil.which("ditto"):
+                real_dmg = root / f"Trogdor-{version}-macos-x86_64.dmg"
+                module.write_dmg(app, real_dmg)
+                mount = root / "mnt"
+                mount.mkdir()
+                attached = subprocess.run(
+                    ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(real_dmg)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                try:
+                    self.assertEqual(attached.returncode, 0, attached.stderr)
+                    self.assertTrue((mount / "Trogdor.app" / "Contents" / "Info.plist").is_file())
+                    module.reject_bundle_symlinks(mount / "Trogdor.app")
+                    apps_link = mount / "Applications"
+                    self.assertTrue(apps_link.is_symlink())
+                    self.assertEqual(os.readlink(apps_link), "/Applications")
+                finally:
+                    subprocess.run(["hdiutil", "detach", str(mount)], capture_output=True, check=False)
+
+            planted = app / "Contents" / "MacOS" / "linked"
+            os.symlink(app / "Contents" / "MacOS" / "trogdor-desktop", planted)
+            with self.assertRaises(RuntimeError) as raised:
+                module.write_dmg(app, dmg)
+            self.assertIn("symbolic link", str(raised.exception))
+            with self.assertRaises(RuntimeError) as raised_install:
+                module.install_bundle(app, root / "home", root / "legacy", None)
+            self.assertIn("symbolic link", str(raised_install.exception))
+
 
 class LinuxReleaseTests(unittest.TestCase):
     def test_archive_layout_cli_desktop_entry_and_checksums(self) -> None:
@@ -233,6 +313,8 @@ class LinuxReleaseTests(unittest.TestCase):
             _assert_sums(self, sums, [archive])
             with tarfile.open(archive, "r:gz") as tar:
                 names = tar.getnames()
+                self.assertIn("install.sh", names)
+                self.assertIn("uninstall.sh", names)
                 self.assertIn("bin/trogdor-desktop", names)
                 self.assertIn("bin/trogdor", names)
                 self.assertIn("share/applications/dev.trogdor.Trogdor.desktop", names)
@@ -243,10 +325,21 @@ class LinuxReleaseTests(unittest.TestCase):
                     self.assertTrue(member.isdir() or member.isfile())
                     self.assertNotIn("..", member.name)
                     self.assertFalse(member.name.startswith("/"))
+                install_member = tar.getmember("install.sh")
+                uninstall_member = tar.getmember("uninstall.sh")
                 desktop_member = tar.getmember("bin/trogdor-desktop")
                 cli_member = tar.getmember("bin/trogdor")
+                self.assertTrue(install_member.mode & stat.S_IXUSR)
+                self.assertTrue(uninstall_member.mode & stat.S_IXUSR)
                 self.assertTrue(desktop_member.mode & stat.S_IXUSR)
                 self.assertTrue(cli_member.mode & stat.S_IXUSR)
+                extracted_install = tar.extractfile("install.sh")
+                extracted_uninstall = tar.extractfile("uninstall.sh")
+                self.assertIsNotNone(extracted_install)
+                self.assertIsNotNone(extracted_uninstall)
+                assert extracted_install is not None and extracted_uninstall is not None
+                self.assertEqual(extracted_install.read(), LINUX_INSTALL_SCRIPT.read_bytes())
+                self.assertEqual(extracted_uninstall.read(), LINUX_UNINSTALL_SCRIPT.read_bytes())
                 entry = tar.extractfile("share/applications/dev.trogdor.Trogdor.desktop")
                 self.assertIsNotNone(entry)
                 assert entry is not None
@@ -337,6 +430,260 @@ class LinuxReleaseTests(unittest.TestCase):
             self.assertIn("symbolic link", str(raised.exception))
             self.assertFalse(archive.exists())
 
+    def test_linux_installer_scripts_syntax_and_roundtrip_smoke(self) -> None:
+        version = _version()
+        for script in (LINUX_INSTALL_SCRIPT, LINUX_UNINSTALL_SCRIPT):
+            self.assertTrue(script.is_file() and not script.is_symlink(), str(script))
+            self.assertTrue(script.stat().st_mode & stat.S_IXUSR, f"Expected executable bit on {script}")
+            for shell in ("sh", "bash"):
+                checked = subprocess.run(
+                    [shell, "-n", str(script)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(checked.returncode, 0, f"{shell} -n {script}: {checked.stderr}")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            desktop = root / "trogdor-desktop"
+            cli = root / "trogdor"
+            _fake_binary(desktop, "desktop-bytes")
+            _fake_binary(cli, "cli-bytes")
+            stage = root / "stage"
+            archive = root / f"trogdor-{version}-linux-x86_64.tar.gz"
+            built = _run(
+                LINUX_SCRIPT,
+                [
+                    "--binary",
+                    str(desktop),
+                    "--cli",
+                    str(cli),
+                    "--prefix",
+                    str(stage),
+                    "--exec-path",
+                    "trogdor-desktop",
+                    "--archive",
+                    str(archive),
+                ],
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+
+            extracted = root / "unpacked"
+            extracted.mkdir()
+            with tarfile.open(archive, "r:gz") as tar:
+                tar.extractall(extracted)
+
+            home = root / "home"
+            home.mkdir()
+            bashrc = home / ".bashrc"
+            # Intentionally omit trailing newline to test newline handling.
+            bashrc.write_text("export EXISTING_VAR=1", encoding="utf-8")
+            user_data = home / ".local" / "share" / "trogdor"
+            user_data.mkdir(parents=True)
+            (user_data / "state.sqlite3").write_text("keep-me", encoding="utf-8")
+
+            env = {
+                "HOME": str(home),
+                "PATH": "/usr/bin:/bin",
+                "SHELL": "/bin/bash",
+            }
+            install_cmd = [str(extracted / "install.sh")]
+            res = subprocess.run(install_cmd, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Setup Wizard", res.stdout)
+
+            prefix = home / ".local"
+            self.assertTrue((prefix / "bin" / "trogdor-desktop").is_file())
+            self.assertTrue((prefix / "bin" / "trogdor").is_file())
+            self.assertTrue((prefix / "share" / "trogdor" / "uninstall.sh").is_file())
+            desktop_text = (prefix / "share" / "applications" / "dev.trogdor.Trogdor.desktop").read_text(encoding="utf-8")
+            self.assertIn(f"Exec={prefix / 'bin' / 'trogdor-desktop'}\n", desktop_text)
+            for size in ICON_SIZES:
+                self.assertTrue((prefix / "share" / "icons" / "hicolor" / f"{size}x{size}" / "apps" / "dev.trogdor.Trogdor.png").is_file())
+
+            rc_text = bashrc.read_text(encoding="utf-8")
+            self.assertIn("export EXISTING_VAR=1\n# >>> trogdor bin >>>\n", rc_text)
+            self.assertEqual(rc_text.count("# >>> trogdor bin >>>"), 1)
+            self.assertEqual(rc_text.count("# <<< trogdor bin <<<"), 1)
+
+            # Re-install must remain idempotent (no duplicate PATH blocks).
+            res2 = subprocess.run(install_cmd, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(bashrc.read_text(encoding="utf-8").count("# >>> trogdor bin >>>"), 1)
+
+            # Replace installed trogdor CLI with a stub recording `uninstall --yes`.
+            marker_file = root / "uninstall-called.txt"
+            (prefix / "bin" / "trogdor").write_text(
+                f"#!/bin/sh\n"
+                f"if [ \"$1\" = \"uninstall\" ] && [ \"$2\" = \"--help\" ]; then exit 0; fi\n"
+                f"printf '%s\\n' \"$*\" > '{marker_file}'\n",
+                encoding="utf-8",
+            )
+            os.chmod(prefix / "bin" / "trogdor", 0o755)
+
+            uninstall_res = subprocess.run(
+                [str(extracted / "uninstall.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(uninstall_res.returncode, 0, uninstall_res.stderr)
+            self.assertTrue(marker_file.is_file())
+            self.assertEqual(marker_file.read_text(encoding="utf-8").strip(), "uninstall --yes")
+            self.assertFalse((prefix / "bin" / "trogdor-desktop").exists())
+            self.assertFalse((prefix / "bin" / "trogdor").exists())
+            self.assertFalse((prefix / "share" / "applications" / "dev.trogdor.Trogdor.desktop").exists())
+            for size in ICON_SIZES:
+                self.assertFalse((prefix / "share" / "icons" / "hicolor" / f"{size}x{size}" / "apps" / "dev.trogdor.Trogdor.png").exists())
+            self.assertEqual(bashrc.read_text(encoding="utf-8").strip(), "export EXISTING_VAR=1")
+            # User data preserved without --purge-data.
+            self.assertTrue((user_data / "state.sqlite3").is_file())
+
+            # Explicit --purge-data removes user data.
+            purge_res = subprocess.run(
+                [str(extracted / "uninstall.sh"), "--purge-data"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(purge_res.returncode, 0, purge_res.stderr)
+            self.assertFalse(user_data.exists())
+
+            # --no-path must not touch RC files.
+            no_path_res = subprocess.run(
+                [str(extracted / "install.sh"), "--no-path"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(no_path_res.returncode, 0, no_path_res.stderr)
+            self.assertNotIn("# >>> trogdor bin >>>", bashrc.read_text(encoding="utf-8"))
+
+            # Malformed RC blocks (unclosed begin, nested begin, stray end, duplicate blocks) must be left untouched.
+            malformed_cases = (
+                "export KEEP=1\n# >>> trogdor bin >>>\nexport IMPORTANT=2\n",
+                "export KEEP=1\n# >>> trogdor bin >>>\n# >>> trogdor bin >>>\nexport X=1\n# <<< trogdor bin <<<\n",
+                "export KEEP=1\n# <<< trogdor bin <<<\n",
+                "export KEEP=1\n# >>> trogdor bin >>>\n# <<< trogdor bin <<<\n# >>> trogdor bin >>>\n# <<< trogdor bin <<<\n",
+            )
+            for malformed in malformed_cases:
+                bashrc.write_text(malformed, encoding="utf-8")
+                bad_rc_install = subprocess.run(
+                    [str(extracted / "install.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(bad_rc_install.returncode, 0, bad_rc_install.stderr)
+                self.assertEqual(bashrc.read_text(encoding="utf-8"), malformed)
+                bad_rc_uninstall = subprocess.run(
+                    [str(extracted / "uninstall.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(bad_rc_uninstall.returncode, 0, bad_rc_uninstall.stderr)
+                self.assertEqual(bashrc.read_text(encoding="utf-8"), malformed)
+
+            # Read-only RC file must be skipped cleanly without leaving orphaned temp files.
+            bashrc.write_text("export RO=1\n", encoding="utf-8")
+            os.chmod(bashrc, 0o444)
+            try:
+                ro_res = subprocess.run(
+                    [str(extracted / "install.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ro_res.returncode, 0, ro_res.stderr)
+                self.assertEqual(bashrc.read_text(encoding="utf-8"), "export RO=1\n")
+                self.assertEqual([p.name for p in home.glob(".trogdor-rc.*")], [])
+            finally:
+                os.chmod(bashrc, 0o644)
+
+            # HOME containing traversal (..) must be rejected even when --prefix is passed.
+            bad_home_env = dict(env, HOME=str(home) + "/../escape")
+            for script_name in ("install.sh", "uninstall.sh"):
+                bad_home_res = subprocess.run(
+                    [str(extracted / script_name), "--prefix", str(prefix), "--no-path"],
+                    env=bad_home_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(bad_home_res.returncode, 0)
+                self.assertIn("HOME", bad_home_res.stderr)
+
+            # Symlinked trogdor CLI on PATH must not be invoked by uninstall.sh.
+            evil_dir = root / "evil-bin"
+            evil_dir.mkdir()
+            real_evil = root / "real-evil"
+            evil_marker = root / "evil-ran.txt"
+            real_evil.write_text(
+                f"#!/bin/sh\necho pwned > '{evil_marker}'\n",
+                encoding="utf-8",
+            )
+            os.chmod(real_evil, 0o755)
+            os.symlink(real_evil, evil_dir / "trogdor")
+            # Remove prefix trogdor so fallback PATH lookup is exercised.
+            if (prefix / "bin" / "trogdor").exists():
+                (prefix / "bin" / "trogdor").unlink()
+            sym_cli_env = dict(env, PATH=f"{evil_dir}:/usr/bin:/bin")
+            sym_cli_res = subprocess.run(
+                [str(extracted / "uninstall.sh"), "--no-path"],
+                env=sym_cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(sym_cli_res.returncode, 0, sym_cli_res.stderr)
+            self.assertFalse(evil_marker.exists())
+
+            # bundle-linux.py rejects control chars in --exec-path and quotes spaces per Freedesktop spec.
+            bad_exec = _run(
+                LINUX_SCRIPT,
+                [
+                    "--binary",
+                    str(desktop),
+                    "--prefix",
+                    str(root / "bad-exec-prefix"),
+                    "--exec-path",
+                    "trogdor-desktop\nExec=evil",
+                ],
+            )
+            self.assertNotEqual(bad_exec.returncode, 0)
+            self.assertIn("control characters", bad_exec.stderr)
+
+            spaced_prefix = root / "prefix with spaces"
+            spaced_res = _run(
+                LINUX_SCRIPT,
+                ["--binary", str(desktop), "--prefix", str(spaced_prefix)],
+            )
+            self.assertEqual(spaced_res.returncode, 0, spaced_res.stderr)
+            spaced_entry = (spaced_prefix / "share" / "applications" / "dev.trogdor.Trogdor.desktop").read_text(encoding="utf-8")
+            spaced_bin = (spaced_prefix / "bin" / "trogdor-desktop").resolve()
+            self.assertIn(f'Exec="{spaced_bin}"\n', spaced_entry)
+
+            # Symlinked prefix must be rejected.
+            sym_prefix = root / "sym-prefix"
+            os.symlink(prefix, sym_prefix)
+            sym_res = subprocess.run(
+                [str(extracted / "install.sh"), "--prefix", str(sym_prefix), "--no-path"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(sym_res.returncode, 0)
+            self.assertIn("symbolic link", sym_res.stderr)
+
 
 class WindowsReleaseTests(unittest.TestCase):
     def test_zip_layout_cli_ico_and_checksums(self) -> None:
@@ -373,17 +720,21 @@ class WindowsReleaseTests(unittest.TestCase):
             with zipfile.ZipFile(archive) as archive_file:
                 self.assertEqual(
                     sorted(archive_file.namelist()),
-                    ["Trogdor.ico", "trogdor-desktop.exe", "trogdor.exe"],
+                    ["Trogdor.ico", "install.ps1", "trogdor-desktop.exe", "trogdor.exe", "uninstall.ps1"],
                 )
                 for info in archive_file.infolist():
                     self.assertNotIn("..", info.filename)
                     self.assertFalse(info.filename.startswith("/") or "\\" in info.filename)
                 exe_mode = (archive_file.getinfo("trogdor-desktop.exe").external_attr >> 16) & 0o777
                 ico_mode = (archive_file.getinfo("Trogdor.ico").external_attr >> 16) & 0o777
+                ps1_mode = (archive_file.getinfo("install.ps1").external_attr >> 16) & 0o777
                 self.assertEqual(exe_mode, 0o755)
                 self.assertEqual(ico_mode, 0o644)
+                self.assertEqual(ps1_mode, 0o644)
                 _assert_ico(self, archive_file.read("Trogdor.ico"))
                 self.assertEqual(archive_file.read("trogdor.exe"), cli.read_bytes())
+                self.assertEqual(archive_file.read("install.ps1"), WINDOWS_INSTALL_SCRIPT.read_bytes())
+                self.assertEqual(archive_file.read("uninstall.ps1"), WINDOWS_UNINSTALL_SCRIPT.read_bytes())
 
     def test_without_cli_omits_trogdor_exe(self) -> None:
         version = _version()
@@ -400,7 +751,10 @@ class WindowsReleaseTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertFalse((output / "trogdor.exe").exists())
             with zipfile.ZipFile(archive) as archive_file:
-                self.assertEqual(sorted(archive_file.namelist()), ["Trogdor.ico", "trogdor-desktop.exe"])
+                self.assertEqual(
+                    sorted(archive_file.namelist()),
+                    ["Trogdor.ico", "install.ps1", "trogdor-desktop.exe", "uninstall.ps1"],
+                )
 
     def test_updater_targz_name_and_symlink_rejection(self) -> None:
         version = _version()
@@ -471,6 +825,57 @@ class WindowsReleaseTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as raised:
                 module.write_release_archive(output, archive, version, include_cli=True)
             self.assertIn("symbolic link", str(raised.exception))
+
+    def test_windows_installer_scripts_contract(self) -> None:
+        install_ps1 = WINDOWS_INSTALL_SCRIPT.read_text(encoding="utf-8")
+        uninstall_ps1 = WINDOWS_UNINSTALL_SCRIPT.read_text(encoding="utf-8")
+        for script_text in (install_ps1, uninstall_ps1):
+            self.assertIn("$ErrorActionPreference = 'Stop'", script_text)
+            self.assertIn("Set-StrictMode -Version Latest", script_text)
+            self.assertIn("ReparsePoint", script_text)
+            self.assertNotIn("Invoke-Expression", script_text)
+            self.assertIsNone(re.search(r"\biex\b", script_text, re.IGNORECASE))
+            self.assertIn("[Environment]::SetEnvironmentVariable('Path'", script_text)
+            self.assertIn(r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Trogdor", script_text)
+            self.assertIn("Trogdor.lnk", script_text)
+
+        for key in (
+            "'DisplayName'",
+            "'DisplayVersion'",
+            "'DisplayIcon'",
+            "'InstallLocation'",
+            "'UninstallString'",
+            "'NoModify'",
+            "'NoRepair'",
+        ):
+            self.assertIn(key, install_ps1)
+        self.assertIn(
+            "-File \"' + $uninstallDest + '\" -InstallDir \"' + $InstallDir + '\"'",
+            install_ps1,
+        )
+        self.assertIn("[char]59, [char]44", install_ps1)
+        self.assertIn("$segment -eq '..'", install_ps1)
+        self.assertIn(
+            "[System.IO.Path]::GetFullPath($Source) -ieq [System.IO.Path]::GetFullPath($Destination)",
+            install_ps1,
+        )
+
+        self.assertIn("uninstall --yes", uninstall_ps1)
+        self.assertIn("[switch]$PurgeData", uninstall_ps1)
+        self.assertIn("if ($PurgeData)", uninstall_ps1)
+        self.assertIn("[char]59, [char]44", uninstall_ps1)
+        self.assertIn("$segment -eq '..'", uninstall_ps1)
+        self.assertIn("InstallLocation", uninstall_ps1)
+        self.assertIn("function Remove-TreeNoFollow", uninstall_ps1)
+        self.assertIn("[int]$MaxDepth = 32", uninstall_ps1)
+        self.assertIn("[System.IO.Directory]::Delete($entry, $false)", uninstall_ps1)
+        self.assertIn("[System.IO.File]::Delete($entry)", uninstall_ps1)
+        self.assertNotIn("Remove-Item -LiteralPath $safe -Recurse -Force", uninstall_ps1)
+        # Ensure installed binaries are removed BEFORE deleting HKCU Uninstall metadata.
+        bin_remove_idx = uninstall_ps1.index("foreach ($fileName in @('trogdor-desktop.exe'")
+        reg_remove_idx = uninstall_ps1.index("Remove-Item -LiteralPath $regPath -Recurse -Force")
+        self.assertLess(bin_remove_idx, reg_remove_idx)
+        self.assertIn("Write-Warning \"Could not remove empty directory", uninstall_ps1)
 
 
 class ReleaseWorkflowTests(unittest.TestCase):

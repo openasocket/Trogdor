@@ -28,5 +28,6 @@ pub mod quota;
 
 pub mod refresh;
 pub mod routing;
+pub mod setup_wizard;
 pub mod shim;
 pub mod updater;

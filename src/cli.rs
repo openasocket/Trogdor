@@ -201,6 +201,29 @@ pub enum Commands {
         #[command(subcommand)]
         action: UpdateAction,
     },
+    /// Inspect first-run setup status, detected AI CLIs, PATH shims, and Maestro wiring.
+    SetupStatus {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revert Trogdor shims, shell PATH blocks, Maestro overrides, and optionally purge Trogdor data.
+    Uninstall {
+        /// Preview every revert step without modifying files or stopping processes.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also clear saved active-defaults.json entries.
+        #[arg(long)]
+        purge_defaults: bool,
+        /// Also delete Trogdor-owned state files inside the data directory (requires --yes).
+        #[arg(long)]
+        purge_data: bool,
+        /// Confirm destructive operations such as --purge-data.
+        #[arg(long)]
+        yes: bool,
+        /// Output the uninstall plan or result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -493,6 +516,49 @@ async fn execute(cli: Cli) -> Result<u8> {
                 return Ok(0);
             }
         }
+    }
+    if let Commands::SetupStatus { json } = &cli.command {
+        let data_dir = cli
+            .data_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(profiles::default_data_dir)?;
+        let home = crate::shim::os_home_dir()
+            .or_else(|| directories_next::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
+            .context("Could not locate user home directory.")?;
+        crate::setup_wizard::reject_protected_data_dir(&data_dir, &home)?;
+        return setup_status_command(&data_dir, *json);
+    }
+    if let Commands::Uninstall {
+        dry_run,
+        purge_defaults,
+        purge_data,
+        yes,
+        json,
+    } = &cli.command
+    {
+        if *purge_data && !*dry_run && !*yes {
+            anyhow::bail!(
+                "Refusing destructive --purge-data without --yes. Preview with --dry-run or rerun with --purge-data --yes."
+            );
+        }
+        let data_dir = cli
+            .data_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(profiles::default_data_dir)?;
+        let home = crate::shim::os_home_dir()
+            .or_else(|| directories_next::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
+            .context("Could not locate user home directory.")?;
+        crate::setup_wizard::reject_protected_data_dir(&data_dir, &home)?;
+        return uninstall_command(
+            &data_dir,
+            *dry_run,
+            *purge_defaults,
+            *purge_data,
+            *yes,
+            *json,
+        );
     }
     if let Commands::AccountExec { token } = &cli.command {
         let root = cli
@@ -967,7 +1033,10 @@ async fn execute(cli: Cli) -> Result<u8> {
             }
             return result;
         }
-        Commands::Shim { .. } | Commands::Shims { .. } => {}
+        Commands::Shim { .. }
+        | Commands::Shims { .. }
+        | Commands::SetupStatus { .. }
+        | Commands::Uninstall { .. } => {}
         Commands::Update { action, channel } => {
             return update_command(&store, action, channel).await;
         }
@@ -1237,6 +1306,194 @@ fn report_maestro_shims(
     }
     println!("New Maestro turns use Trogdor's system default. Already-running agents stay pinned.");
     Ok(())
+}
+
+fn setup_path_state_label(state: &crate::shim::PathResolutionState) -> String {
+    match state {
+        crate::shim::PathResolutionState::Shimmed => "shimmed".to_string(),
+        crate::shim::PathResolutionState::Shadowed(path) => format!("shadowed:{}", path.display()),
+        crate::shim::PathResolutionState::NotInstalled => "not_installed".to_string(),
+    }
+}
+
+fn setup_status_command(data_dir: &std::path::Path, json: bool) -> Result<u8> {
+    let state = crate::setup_wizard::read_setup_state_at_data_dir(data_dir)?;
+    let scan = crate::setup_wizard::scan_environment_at_data_dir(data_dir);
+    let auto_launch =
+        crate::setup_wizard::should_auto_launch_wizard_at_data_dir(data_dir, false, false);
+
+    if json {
+        let harnesses: Vec<_> = scan
+            .harnesses
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "tool": item.tool.provider_key(),
+                    "display_name": item.display_name,
+                    "binary_name": item.binary_name,
+                    "detected_path": item.detected_path,
+                    "state": setup_path_state_label(&item.state),
+                    "active_default": item.active_default,
+                })
+            })
+            .collect();
+        let shim_status = scan.shim_status.as_ref().map(|status| {
+            serde_json::json!({
+                "master": format!("{:?}", status.master),
+                "shims_dir": status.shims_dir,
+                "path_snippet": status.path_snippet,
+                "reload_snippet": status.reload_snippet,
+                "path_diagnostic": status.path_diagnostic,
+                "defaults_error": status.defaults_error,
+            })
+        });
+        let maestro_status = scan.maestro_status.as_ref().map(maestro_status_json);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "setup_state": state,
+                "auto_launch_wizard": auto_launch,
+                "posix_shims_supported": scan.posix_shims_supported,
+                "home_dir": scan.home_dir,
+                "crew_detected": scan.crew_detected,
+                "maestro_detected": scan.maestro_detected,
+                "maestro_shims_enabled": scan.maestro_shims_enabled,
+                "shell_reload_hint": scan.shell_reload_hint,
+                "shim_status": shim_status,
+                "maestro_status": maestro_status,
+                "harnesses": harnesses,
+                "discovery": scan.discovery,
+            }))?
+        );
+        return Ok(0);
+    }
+
+    let wizard_summary = match &state {
+        None => "pending (first run)".to_string(),
+        Some(s) if s.completed_at_ms.is_some() => format!(
+            "completed (step {}, shims={}, maestro={})",
+            s.last_step, s.shims_configured, s.maestro_configured
+        ),
+        Some(s) if s.skipped_at_ms.is_some() => format!("skipped (step {})", s.last_step),
+        Some(s) => format!("in progress (step {})", s.last_step),
+    };
+    println!("Trogdor Setup Status");
+    println!("  Wizard: {}", wizard_summary);
+    println!(
+        "  POSIX shims supported: {}",
+        if scan.posix_shims_supported {
+            "yes"
+        } else {
+            "no (Windows native per-launch isolation)"
+        }
+    );
+    if let Some(home) = &scan.home_dir {
+        println!("  Home directory: {}", home.display());
+    }
+    println!(
+        "  Crew detected: {}",
+        if scan.crew_detected { "yes" } else { "no" }
+    );
+    println!(
+        "  Maestro: {}",
+        if scan.maestro_shims_enabled {
+            "detected (shims connected)"
+        } else if scan.maestro_detected {
+            "detected (not connected)"
+        } else {
+            "not detected"
+        }
+    );
+    if let Some(status) = &scan.shim_status {
+        println!("  Shim master state: {:?}", status.master);
+        if let Some(diag) = &status.path_diagnostic {
+            println!("  PATH diagnostic: {diag}");
+        }
+    }
+    println!("  Shell reload hint: {}", scan.shell_reload_hint);
+    println!("Harnesses:");
+    for item in &scan.harnesses {
+        let bin_display = item
+            .detected_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".to_string());
+        let default_display = item.active_default.as_deref().unwrap_or("Native default");
+        println!(
+            "  {:<12} ({:<6})  {:<14}  default={:<18}  bin={}",
+            item.display_name,
+            item.binary_name,
+            setup_path_state_label(&item.state),
+            default_display,
+            bin_display
+        );
+    }
+    Ok(0)
+}
+
+fn uninstall_command(
+    data_dir: &std::path::Path,
+    dry_run: bool,
+    purge_defaults: bool,
+    purge_data: bool,
+    yes: bool,
+    json: bool,
+) -> Result<u8> {
+    if purge_data && !dry_run && !yes {
+        anyhow::bail!(
+            "Refusing destructive --purge-data without --yes. Preview with --dry-run or rerun with --purge-data --yes."
+        );
+    }
+    let opts = crate::setup_wizard::UninstallOptions {
+        dry_run,
+        purge_defaults,
+        purge_data,
+        stop_monitor: true,
+    };
+    if dry_run {
+        let plan = crate::setup_wizard::plan_uninstall_at_data_dir(data_dir, opts);
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": true,
+                    "steps": plan.steps,
+                    "preserves_note": plan.preserves_note,
+                    "manual_app_removal_hint": plan.manual_app_removal_hint,
+                }))?
+            );
+        } else {
+            println!("Trogdor Uninstall Plan (dry run — nothing modified):");
+            for step in &plan.steps {
+                let marker = if step.will_modify { "change" } else { "skip  " };
+                println!("  [{marker}] {}: {}", step.label, step.detail);
+            }
+            println!("Note: {}", plan.preserves_note);
+            println!("App removal: {}", plan.manual_app_removal_hint);
+        }
+        return Ok(0);
+    }
+
+    let outcome = crate::setup_wizard::execute_uninstall_at_data_dir(data_dir, opts)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        println!("Trogdor clean revert complete:");
+        for item in &outcome.reverted {
+            println!("  [reverted] {item}");
+        }
+        for item in &outcome.skipped {
+            println!("  [skipped ] {item}");
+        }
+        for warning in &outcome.warnings {
+            println!("  [warning ] {warning}");
+        }
+        if let Some(reload) = &outcome.shell_reload_hint {
+            println!("Reload your shell: {reload}");
+        }
+        println!("App removal: {}", outcome.manual_app_removal_hint);
+    }
+    Ok(0)
 }
 
 fn print_update_check(report: &UpdateCheckReport) {
@@ -1574,4 +1831,34 @@ fn update_channel_flag_works_before_or_after_the_subcommand() {
         ));
     }
     assert!(Cli::try_parse_from(["trogdor", "update", "check", "--channel", "beta"]).is_err());
+}
+
+#[test]
+fn setup_status_and_uninstall_subcommands_parse() {
+    let status = Cli::try_parse_from(["trogdor", "setup-status", "--json"]).unwrap();
+    assert!(matches!(
+        status.command,
+        Commands::SetupStatus { json: true }
+    ));
+
+    let uninstall = Cli::try_parse_from([
+        "trogdor",
+        "uninstall",
+        "--dry-run",
+        "--purge-defaults",
+        "--purge-data",
+        "--yes",
+        "--json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        uninstall.command,
+        Commands::Uninstall {
+            dry_run: true,
+            purge_defaults: true,
+            purge_data: true,
+            yes: true,
+            json: true,
+        }
+    ));
 }

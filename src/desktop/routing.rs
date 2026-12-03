@@ -144,6 +144,7 @@ impl App {
             || self.busy
             || self.handoff_busy
             || self.handoff_summarizing
+            || self.host_mutation_busy()
             || self.setup.is_some()
             || self.routing_modal.is_some()
             || self.policy_edited

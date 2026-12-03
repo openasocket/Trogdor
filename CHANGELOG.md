@@ -12,11 +12,57 @@ No public release had been published as of December 1, 2026.
 
 ## Unreleased
 
-- Accounts: launch a selected CLI account directly in a terminal without changing the system default, including observed Crew profiles. Reuse shared profile and terminal isolation; preserve concurrent sessions across default switches.
-- Accounts: separate macOS desktop profiles for installed Claude, Codex, and Antigravity, with first-use sign-in guidance and unsupported/missing-app recovery.
-
 ### Added
 
+- **Platform installers & uninstallers:**
+  - macOS `.dmg` now stages an `Applications` shortcut beside `Trogdor.app` for
+    drag-and-drop installation (leaving the updater `.tar.gz` unchanged).
+  - Linux release archives (`trogdor-<version>-linux-x86_64.tar.gz`) now bundle
+    `install.sh` and `uninstall.sh` (`packaging/install-linux.sh`,
+    `packaging/uninstall-linux.sh`), installing binaries, `.desktop` entry,
+    hicolor icons, and `~/.local/share/trogdor/uninstall.sh` into `~/.local`
+    with a marked shell RC `PATH` block and `--prefix` / `--no-path` /
+    `--purge-data` support.
+  - Windows release zips (`trogdor-<version>-windows-x86_64.zip`) now bundle
+    `install.ps1` and `uninstall.ps1` (`packaging/install-windows.ps1`,
+    `packaging/uninstall-windows.ps1`), installing to `%LOCALAPPDATA%\Trogdor`,
+    adding User `PATH`, creating a Start Menu shortcut (`Trogdor.lnk`), and
+    registering Windows **Settings → Apps → Installed Apps** (with `-PurgeData`
+    opt-in; the updater `.tar.gz` stays binaries-and-icon only).
+- **First-run 4-step Setup Wizard & CLI inspection:** automatic live-store
+  onboarding in Trogdor standalone mode persisted in `setup-state.json`
+  (**`1 Harnesses`** — Harnesses & CLI PATH, **`2 Discover`** — Find your
+  accounts / Choose accounts to import, **`3 Accounts`** — Connect accounts,
+  **`4 Routing`** — Choose your routing → **Save & start monitoring**). When
+  Crew is auto-detected on first launch, **Crew mode** starts **ON**; switch
+  **Crew mode OFF** to run or re-run via **Setup / import** or
+  **Settings → About → Re-run setup wizard**. Inspect anytime via
+  `trogdor setup-status [--json]`.
+- **Clean-Revert Uninstall:** `trogdor uninstall [--dry-run] [--purge-defaults] [--purge-data --yes] [--json]`
+  and in-app **Settings → System shims** → **Clean uninstall (revert system changes)**
+  (**Preview clean uninstall**, optional **Also clear saved default accounts**,
+  **Confirm clean revert**; in-app always preserves the data store while
+  `--purge-data --yes` is CLI-only) stop the background monitor and revert
+  Maestro overrides, PATH shims, and shell RC blocks without touching native
+  provider profiles (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.grok`,
+  `~/.antigravity`) or running AI CLI processes.
+- **Installation & onboarding guide:** added
+  [`docs/installation.md`](docs/installation.md) covering macOS, Linux, and
+  Windows installation, the 4-step Setup Wizard, and clean-revert uninstall.
+- **Unified Policies & Hybrid Smart Summary:** consolidated per-provider
+  rotation policies, multi-provider handoff failover chains, expanded workspace
+  harvest options (Git branch & diff, project rules, saved plans & artifacts,
+  checkpoints & touched files, turn limits, delivery mode, and Ollama/OpenRouter
+  fallbacks), **Hybrid Smart Summary**, and handoff history into the **Policies**
+  tab within a streamlined 6-tab navigation (**Usage**, **Accounts**,
+  **Providers**, **Continue**, **Policies**, **Settings**).
+- **Interactive hearth fire physics:** slowed the 2D GPU Navier-Stokes hearth
+  fire simulation for realistic rolling flames and added real-time click-hold
+  and drag blowing interaction over the fire.
+- **Isolated account launchers:** launch a selected CLI account directly in a
+  terminal without changing the system default (including observed Crew
+  profiles), and launch separate macOS desktop profiles for installed Claude,
+  Codex, and Antigravity with first-use sign-in guidance.
 - Opt-in RC update channel in Settings → About and CLI `update --channel rc`,
   with persisted preference, semantic version selection, and stable graduation.
 - Tag-driven RC and stable release publishing after platform checks, signing,
@@ -24,6 +70,11 @@ No public release had been published as of December 1, 2026.
   main; manual dry runs validate packaging without publishing.
 
 ### Fixed
+
+- **4-provider quota telemetry & build-gate tests:** restored Grok 2.0.7 quota
+  and usage telemetry, native Claude cache handling, Codex quota/usage checks,
+  and Antigravity multi-account fairness, backed by 4-provider build-gate tests
+  (`tests/provider_telemetry.rs`).
 
 - Stop repeating Fix PATH after a successful shim repair when the desktop still
   has an older PATH. Show shell configuration separately from actual process
@@ -105,7 +156,7 @@ Release files, for each version, OS, and architecture the workflow builds:
   enabled, healthy account under the routing threshold.
 - One-click Continue and handoff: harvested context preview, compaction for
   OpenRouter and Ollama destinations, Ollama local handoffs, and isolated
-  profile launches. Managed multi-turn routing stays on Conversation and
+  profile launches. Managed multi-turn routing stays on **Continue** and
   `trogdor chat`.
 - In-app updates. `trogdor update check` reads the GitHub release and does not
   download. `trogdor update install` verifies `SHA256SUMS` and, on a writable

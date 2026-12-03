@@ -159,14 +159,17 @@ enum CaptureView {
     Settings,
     SettingsMusic,
     SettingsShims,
+    SettingsUninstall,
     SettingsAbout,
     Usage,
     UsageModels,
     Dashboard,
     Inspector,
     BudgetEditor,
+    SetupWizard,
     Discover,
     SetupAccounts,
+    SetupRouting,
     Policy,
     HandoffDefaults,
     Activity,
@@ -390,6 +393,13 @@ enum Message {
         u64,
         Result<(String, trogdor::maestro::MaestroShimStatus), String>,
     ),
+    UninstallPreview,
+    UninstallPreviewLoaded(trogdor::setup_wizard::UninstallPlan),
+    UninstallTogglePurgeDefaults(bool),
+    UninstallConfirm,
+    UninstallDone(Result<trogdor::setup_wizard::UninstallOutcome, String>),
+    UninstallCancel,
+    UninstallCopyReloadHint,
     ShimDrainCommitted(
         trogdor::shim::ShimTool,
         Result<
@@ -583,6 +593,12 @@ struct App {
     maestro_busy: bool,
     maestro_connecting: bool,
     maestro_error: Option<String>,
+    uninstall_plan: Option<trogdor::setup_wizard::UninstallPlan>,
+    uninstall_outcome: Option<trogdor::setup_wizard::UninstallOutcome>,
+    uninstall_purge_defaults: bool,
+    uninstall_busy: bool,
+    uninstall_error: Option<String>,
+    uninstall_reload_copied: bool,
     handoff_set_system_default: bool,
     account_launching: bool,
     policy: Policy,
@@ -1019,7 +1035,10 @@ impl App {
             fire_preview_stage: args.capture_fire_stage.filter(|&i| i < 4),
             settings_tab: if args.capture_refresh_provider.is_some() {
                 settings::SettingsTab::Refresh
-            } else if matches!(args.capture_view, Some(CaptureView::SettingsShims)) {
+            } else if matches!(
+                args.capture_view,
+                Some(CaptureView::SettingsShims | CaptureView::SettingsUninstall)
+            ) {
                 settings::SettingsTab::Shims
             } else if matches!(args.capture_view, Some(CaptureView::SettingsAbout)) {
                 settings::SettingsTab::About
@@ -1217,6 +1236,12 @@ impl App {
             maestro_busy: false,
             maestro_connecting: false,
             maestro_error: None,
+            uninstall_plan: None,
+            uninstall_outcome: None,
+            uninstall_purge_defaults: false,
+            uninstall_busy: false,
+            uninstall_error: None,
+            uninstall_reload_copied: false,
             handoff_set_system_default: initial_handoff.update_system_default,
             account_launching: false,
             policy: initial_policy,
@@ -1394,6 +1419,25 @@ impl App {
             .map_or_else(Task::none, |mode| {
                 Task::done(Message::UseCrewRouting(mode == RoutingMode::Crew))
             });
+        if matches!(app.args.capture_view, Some(CaptureView::SettingsUninstall)) {
+            app.uninstall_plan = Some(Self::capture_uninstall_plan_fixture());
+        }
+        let auto_setup_task = if app.routing_mode() == RoutingMode::Standalone
+            && trogdor::setup_wizard::should_auto_launch_wizard(
+                &app.store,
+                app.args.demo,
+                app.args.capture.is_some(),
+            ) {
+            let mut setup = setup::Setup::new(Some(&app.policy));
+            setup.auto_launched = true;
+            let scan = setup
+                .update(setup::Message::Scan, &app.store)
+                .map(Message::Setup);
+            app.setup = Some(setup);
+            scan
+        } else {
+            Task::none()
+        };
         let update_check = if launch_check {
             app.start_update_check()
         } else {
@@ -1415,6 +1459,7 @@ impl App {
                 cli_probe,
                 shim_load,
                 maestro_load,
+                auto_setup_task,
                 update_check,
             ]),
         )
@@ -1555,6 +1600,8 @@ impl App {
                     | Message::ShimDrainCommitted(_, _)
                     | Message::MaestroStatusLoaded(_, _)
                     | Message::MaestroActionDone(_, _)
+                    | Message::UninstallPreviewLoaded(_)
+                    | Message::UninstallDone(_)
                     | Message::OllamaDiscovered(_)
                     | Message::OllamaContextLoaded(_, _)
                     | Message::HomestarOpened(_)
@@ -2169,7 +2216,7 @@ impl App {
                     let _ = self.update(Message::UsageProvider(id));
                     self.account_filter.clear();
                     self.page = Page::Accounts;
-                    self.setup = None;
+                    self.dismiss_setup();
                     return self.refresh_screen_quotas();
                 }
             }
@@ -2181,7 +2228,7 @@ impl App {
                     self.usage_provider = "All providers".into();
                     self.account_filter.clear();
                     self.page = Page::Accounts;
-                    self.setup = None;
+                    self.dismiss_setup();
                     self.inspected = None;
                     let _ = self.update(Message::Inspect(key));
                     self.account_tab = accounts::Detail::Limits;
@@ -2263,6 +2310,12 @@ impl App {
                                     self.settings_tab = settings::SettingsTab::Shims;
                                     Page::Settings
                                 }
+                                CaptureView::SettingsUninstall => {
+                                    self.settings_tab = settings::SettingsTab::Shims;
+                                    self.uninstall_plan =
+                                        Some(Self::capture_uninstall_plan_fixture());
+                                    Page::Settings
+                                }
                                 CaptureView::SettingsAbout => {
                                     self.settings_tab = settings::SettingsTab::About;
                                     Page::Settings
@@ -2341,9 +2394,8 @@ impl App {
                 if page != Page::Settings {
                     self.fire_preview_stage = None;
                 }
-                if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+                if self.dismiss_setup() {
                     self.page = page;
-                    self.setup = None;
                     if page == Page::Conversation {
                         return Task::batch([
                             self.discover_ollama(),
@@ -2592,23 +2644,21 @@ impl App {
                 }
             }
             Message::ConfigureProviders => {
-                if !self.busy
-                    && !self.args.demo
-                    && !self.setup.as_ref().is_some_and(setup::Setup::is_locked)
-                {
+                if !self.busy && !self.args.demo && !self.host_mutation_busy() {
                     let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
-                    setup.step = 2;
+                    setup.step = 3;
+                    let task = setup
+                        .update(setup::Message::Scan, &self.store)
+                        .map(Message::Setup);
                     self.setup = Some(setup);
+                    return task;
                 }
             }
             Message::OpenSetup => {
                 if self.setup.is_some() {
                     return Task::none();
                 }
-                if self.busy
-                    || self.args.demo
-                    || self.setup.as_ref().is_some_and(setup::Setup::is_locked)
-                {
+                if self.busy || self.args.demo || self.host_mutation_busy() {
                     return Task::none();
                 }
                 let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
@@ -2620,10 +2670,10 @@ impl App {
             }
             Message::Setup(message) => {
                 if matches!(message, setup::Message::Cancel) {
-                    if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
-                        self.setup = None;
-                        self.page = Page::Accounts;
-                    }
+                    self.close_setup_skipped();
+                    return Task::none();
+                }
+                if matches!(message, setup::Message::ApplyHarnesses) && self.host_mutation_busy() {
                     return Task::none();
                 }
                 if matches!(message, setup::Message::Closed) {
@@ -2635,8 +2685,13 @@ impl App {
                     if self.embedded.is_none() {
                         self.embedded = service::Embedded::start(self.store.clone()).ok();
                     }
-                    return self.load(false);
+                    return Task::batch([
+                        self.load(false),
+                        self.load_shim_status(),
+                        self.load_maestro_status(),
+                    ]);
                 }
+                let harnesses_applied = matches!(message, setup::Message::HarnessesApplied(Ok(_)));
                 let changed = matches!(
                     message,
                     setup::Message::Changed(_)
@@ -2645,17 +2700,20 @@ impl App {
                 );
                 if let Some(setup) = &mut self.setup {
                     let task = setup.update(message, &self.store).map(Message::Setup);
-                    return if changed {
-                        Task::batch([task, self.load(false)])
-                    } else {
-                        task
-                    };
+                    let mut tasks = vec![task];
+                    if changed {
+                        tasks.push(self.load(false));
+                    }
+                    if harnesses_applied {
+                        tasks.push(self.load_shim_status());
+                        tasks.push(self.load_maestro_status());
+                    }
+                    return Task::batch(tasks);
                 }
             }
             Message::OpenChat => {
-                if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+                if self.dismiss_setup() {
                     self.page = Page::Conversation;
-                    self.setup = None;
                     let sessions = self.scan_live_sessions();
                     let ollama = self.discover_ollama();
                     return Task::batch([sessions, ollama]);
@@ -2906,7 +2964,7 @@ impl App {
                     });
                 self.page = Page::Conversation;
                 self.advanced_runner = false;
-                self.setup = None;
+                self.dismiss_setup();
                 self.selected_handoff_dest = Some(dest_key);
                 self.handoff_status = None;
                 self.invalidate_handoff_caches();
@@ -2928,7 +2986,7 @@ impl App {
                 self.advanced_runner = show;
             }
             Message::RefreshShimStatus => {
-                if !self.shim_busy && !self.shim_loading && !self.args.demo {
+                if !self.host_mutation_busy() && !self.shim_loading && !self.args.demo {
                     let shim = self.load_shim_status();
                     let maestro = self.load_maestro_status();
                     return Task::batch([shim, maestro]);
@@ -2938,7 +2996,7 @@ impl App {
                 if epoch == self.shim_generation {
                     self.shim_loading = false;
                 }
-                if epoch != self.shim_generation || self.shim_busy {
+                if epoch != self.shim_generation || self.host_mutation_busy() {
                     return Task::none();
                 }
                 if let Some((status, probed_path)) = payload {
@@ -2962,7 +3020,7 @@ impl App {
                 }
             }
             Message::ShimInstall => {
-                if self.shim_busy || self.args.demo {
+                if self.host_mutation_busy() || self.args.demo {
                     return Task::none();
                 }
                 let Some(home) = self.shim_home() else {
@@ -3018,7 +3076,7 @@ impl App {
                 );
             }
             Message::ShimFixPath => {
-                if self.shim_busy || self.args.demo {
+                if self.host_mutation_busy() || self.args.demo {
                     return Task::none();
                 }
                 let Some(home) = self.shim_home() else {
@@ -3076,7 +3134,7 @@ impl App {
                 );
             }
             Message::ShimUninstall => {
-                if self.shim_busy || self.args.demo {
+                if self.host_mutation_busy() || self.args.demo {
                     return Task::none();
                 }
                 let Some(home) = self.shim_home() else {
@@ -3144,7 +3202,7 @@ impl App {
                 self.shim_confirm_account = account_key;
             }
             Message::ShimSetDefaultNow(tool, entry) => {
-                if self.shim_busy || self.args.demo {
+                if self.host_mutation_busy() || self.args.demo {
                     return Task::none();
                 }
                 self.shim_confirm_account = None;
@@ -3152,7 +3210,7 @@ impl App {
                 return self.commit_shim_default(tool, entry, None);
             }
             Message::ShimQueueDrain(tool, entry) => {
-                if self.shim_busy || self.args.demo {
+                if self.host_mutation_busy() || self.args.demo {
                     return Task::none();
                 }
                 let Some(status) = &self.shim_status else {
@@ -3183,7 +3241,7 @@ impl App {
                 ));
             }
             Message::ShimFlipNow(tool) => {
-                if self.shim_busy || self.args.demo {
+                if self.host_mutation_busy() || self.args.demo {
                     return Task::none();
                 }
                 if let Some(drain) = self.pending_drains.remove(&tool) {
@@ -3200,7 +3258,7 @@ impl App {
                 }
             }
             Message::ShimClearDefault(tool) => {
-                if self.shim_busy || self.args.demo {
+                if self.host_mutation_busy() || self.args.demo {
                     return Task::none();
                 }
                 let Some(home) = self.shim_home() else {
@@ -3245,7 +3303,7 @@ impl App {
                 if epoch == self.maestro_generation {
                     self.maestro_loading = false;
                 }
-                if epoch != self.maestro_generation || self.maestro_busy {
+                if epoch != self.maestro_generation || self.host_mutation_busy() {
                     return Task::none();
                 }
                 match result {
@@ -3276,6 +3334,103 @@ impl App {
                         self.maestro_error = Some(error.clone());
                         self.error = Some(error);
                     }
+                }
+            }
+            Message::UninstallPreview => {
+                if self.host_mutation_busy() || self.args.demo {
+                    return Task::none();
+                }
+                return self.load_uninstall_preview();
+            }
+            Message::UninstallPreviewLoaded(plan) => {
+                self.uninstall_busy = false;
+                self.uninstall_plan = Some(plan);
+                self.uninstall_error = None;
+            }
+            Message::UninstallTogglePurgeDefaults(enabled) => {
+                if self.host_mutation_busy() || self.args.demo {
+                    return Task::none();
+                }
+                self.uninstall_purge_defaults = enabled;
+                if self.uninstall_plan.is_some() && self.args.capture.is_none() {
+                    return self.load_uninstall_preview();
+                }
+            }
+            Message::UninstallConfirm => {
+                if self.host_mutation_busy() || self.args.demo || self.uninstall_plan.is_none() {
+                    return Task::none();
+                }
+                self.uninstall_busy = true;
+                self.uninstall_error = None;
+                self.uninstall_reload_copied = false;
+                // Stop the in-process embedded monitor before reverting host integrations.
+                self.embedded = None;
+                let store = self.store.clone();
+                let purge_defaults = self.uninstall_purge_defaults;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            trogdor::setup_wizard::execute_uninstall(
+                                &store,
+                                trogdor::setup_wizard::UninstallOptions {
+                                    dry_run: false,
+                                    purge_defaults,
+                                    purge_data: false,
+                                    stop_monitor: true,
+                                },
+                            )
+                        })
+                        .await
+                        .map_err(|_| "Clean uninstall stopped unexpectedly.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::UninstallDone,
+                );
+            }
+            Message::UninstallDone(result) => {
+                self.uninstall_busy = false;
+                match result {
+                    Ok(outcome) => {
+                        self.uninstall_plan = None;
+                        self.uninstall_outcome = Some(outcome);
+                        self.uninstall_error = None;
+                        self.pending_drains.clear();
+                        self.notice = Some(
+                            "Clean revert complete. Native provider accounts and credentials stay untouched."
+                                .into(),
+                        );
+                        return Task::batch([
+                            self.load_shim_status(),
+                            self.load_maestro_status(),
+                            self.load(false),
+                        ]);
+                    }
+                    Err(err) => {
+                        self.uninstall_error = Some(err.clone());
+                        self.error = Some(err);
+                    }
+                }
+            }
+            Message::UninstallCancel => {
+                if !self.host_mutation_busy() {
+                    self.uninstall_plan = None;
+                    self.uninstall_outcome = None;
+                    self.uninstall_error = None;
+                    self.uninstall_purge_defaults = false;
+                    self.uninstall_reload_copied = false;
+                }
+            }
+            Message::UninstallCopyReloadHint => {
+                if let Some(snippet) = self
+                    .uninstall_outcome
+                    .as_ref()
+                    .and_then(|o| o.shell_reload_hint.clone())
+                {
+                    self.uninstall_reload_copied = true;
+                    self.notice = Some(format!(
+                        "Copied '{snippet}' — run it in any already-open terminal tabs."
+                    ));
+                    return iced::clipboard::write(snippet);
                 }
             }
             Message::ShimActionDone(result) => {
@@ -3335,11 +3490,10 @@ impl App {
                 }
             }
             Message::OpenShimSettings => {
-                if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+                if self.dismiss_setup() {
                     self.page = Page::Settings;
                     self.settings_tab = settings::SettingsTab::Shims;
-                    self.setup = None;
-                    if !self.shim_busy {
+                    if !self.host_mutation_busy() {
                         return self.load_shim_status();
                     }
                 }
@@ -3689,6 +3843,12 @@ impl App {
                                     self.page = Page::Settings;
                                     self.settings_tab = settings::SettingsTab::Shims;
                                 }
+                                CaptureView::SettingsUninstall => {
+                                    self.page = Page::Settings;
+                                    self.settings_tab = settings::SettingsTab::Shims;
+                                    self.uninstall_plan =
+                                        Some(Self::capture_uninstall_plan_fixture());
+                                }
                                 CaptureView::SettingsAbout => {
                                     self.page = Page::Settings;
                                     self.settings_tab = settings::SettingsTab::About;
@@ -3721,12 +3881,28 @@ impl App {
                                     self.policies_tab = routing::PoliciesTab::History;
                                     self.page = Page::Routing;
                                 }
-                                CaptureView::Discover => return self.update(Message::OpenSetup),
-                                CaptureView::SetupAccounts => {
+                                CaptureView::SetupWizard => {
+                                    let mut setup = setup::Setup::new(
+                                        self.snapshot.as_ref().map(|s| &s.policy),
+                                    );
+                                    setup.auto_launched = true;
+                                    setup.step = 0;
+                                    setup.set_capture_env(Self::capture_setup_env_fixture());
+                                    self.setup = Some(setup);
+                                }
+                                CaptureView::Discover => {
                                     let mut setup = setup::Setup::new(
                                         self.snapshot.as_ref().map(|s| &s.policy),
                                     );
                                     setup.step = 1;
+                                    setup.set_capture_env(Self::capture_setup_env_fixture());
+                                    self.setup = Some(setup);
+                                }
+                                CaptureView::SetupAccounts => {
+                                    let mut setup = setup::Setup::new(
+                                        self.snapshot.as_ref().map(|s| &s.policy),
+                                    );
+                                    setup.step = 2;
                                     self.setup = Some(setup);
                                 }
                                 CaptureView::Conversation => {
@@ -3739,11 +3915,12 @@ impl App {
                                     self.advanced_runner = false;
                                     self.populate_capture_sessions();
                                 }
-                                CaptureView::Routing => {
+                                CaptureView::SetupRouting | CaptureView::Routing => {
                                     let mut setup = setup::Setup::new(
                                         self.snapshot.as_ref().map(|s| &s.policy),
                                     );
-                                    setup.step = 2;
+                                    setup.step = 3;
+                                    setup.set_capture_env(Self::capture_setup_env_fixture());
                                     self.setup = Some(setup);
                                 }
                                 CaptureView::StatusPanel => {}
@@ -3760,7 +3937,7 @@ impl App {
                                     );
                                 }
                             }
-                        } else if first_empty {
+                        } else if first_empty && self.setup.is_none() {
                             self.page = Page::Accounts;
                         }
                         let burn_task = self.evaluate_burnination();
@@ -4232,8 +4409,9 @@ impl App {
                     return Task::none();
                 }
                 if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
-                    self.setup = None;
-                    if self.budget_edit.is_some() {
+                    if self.setup.is_some() {
+                        self.close_setup_skipped();
+                    } else if self.budget_edit.is_some() {
                         self.budget_edit = None;
                     } else {
                         self.inspected = None;
@@ -4671,8 +4849,175 @@ impl App {
         }
     }
 
+    pub(crate) fn host_mutation_busy(&self) -> bool {
+        self.uninstall_busy
+            || self.shim_busy
+            || self.maestro_busy
+            || self.setup.as_ref().is_some_and(setup::Setup::is_locked)
+    }
+
+    fn dismiss_setup(&mut self) -> bool {
+        if self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+            return false;
+        }
+        if let Some(setup) = self.setup.take()
+            && !self.args.demo
+            && self.args.capture.is_none()
+        {
+            let already_completed = trogdor::setup_wizard::read_setup_state(&self.store)
+                .ok()
+                .flatten()
+                .and_then(|s| s.completed_at_ms)
+                .is_some();
+            if setup.auto_launched || !already_completed {
+                let _ = trogdor::setup_wizard::mark_skipped(&self.store, setup.step);
+            }
+        }
+        true
+    }
+
+    fn close_setup_skipped(&mut self) {
+        if self.setup.is_some() && self.dismiss_setup() {
+            self.page = Page::Accounts;
+        }
+    }
+
+    fn load_uninstall_preview(&mut self) -> Task<Message> {
+        self.uninstall_busy = true;
+        self.uninstall_error = None;
+        self.uninstall_outcome = None;
+        self.uninstall_reload_copied = false;
+        let store = self.store.clone();
+        let purge_defaults = self.uninstall_purge_defaults;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    trogdor::setup_wizard::plan_uninstall(
+                        &store,
+                        trogdor::setup_wizard::UninstallOptions {
+                            dry_run: true,
+                            purge_defaults,
+                            purge_data: false,
+                            stop_monitor: true,
+                        },
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| trogdor::setup_wizard::UninstallPlan {
+                    steps: Vec::new(),
+                    preserves_note:
+                        "Native provider accounts and credentials are always preserved.".into(),
+                    manual_app_removal_hint: trogdor::setup_wizard::manual_app_removal_hint(),
+                })
+            },
+            Message::UninstallPreviewLoaded,
+        )
+    }
+
+    /// In-memory environment fixture for Setup Wizard GPU captures. Never probes host filesystem or Maestro.
+    fn capture_setup_env_fixture() -> trogdor::setup_wizard::EnvironmentScan {
+        use trogdor::setup_wizard::{EnvironmentScan, HarnessScanItem};
+        use trogdor::shim::{PathResolutionState, ShimTool};
+        let shim_status = Self::capture_shim_needs_path_fixture();
+        let maestro_status = Self::capture_maestro_fixture(Some(CaptureMaestro::Disconnected));
+        EnvironmentScan {
+            posix_shims_supported: cfg!(unix),
+            home_dir: Some(PathBuf::from("/Users/demo")),
+            crew_detected: true,
+            maestro_detected: true,
+            maestro_shims_enabled: false,
+            shim_status: Some(shim_status),
+            maestro_status: Some(maestro_status),
+            harnesses: vec![
+                HarnessScanItem {
+                    tool: ShimTool::Antigravity,
+                    display_name: "Antigravity".into(),
+                    binary_name: "agy".into(),
+                    detected_path: Some(PathBuf::from("/opt/homebrew/bin/agy")),
+                    state: PathResolutionState::Shimmed,
+                    active_default: Some("Antigravity · work".into()),
+                },
+                HarnessScanItem {
+                    tool: ShimTool::Claude,
+                    display_name: "Claude".into(),
+                    binary_name: "claude".into(),
+                    detected_path: Some(PathBuf::from("/opt/homebrew/bin/claude")),
+                    state: PathResolutionState::Shadowed(PathBuf::from("/opt/homebrew/bin/claude")),
+                    active_default: None,
+                },
+                HarnessScanItem {
+                    tool: ShimTool::Codex,
+                    display_name: "Codex".into(),
+                    binary_name: "codex".into(),
+                    detected_path: Some(PathBuf::from("/opt/homebrew/bin/codex")),
+                    state: PathResolutionState::NotInstalled,
+                    active_default: None,
+                },
+                HarnessScanItem {
+                    tool: ShimTool::Grok,
+                    display_name: "Grok".into(),
+                    binary_name: "grok".into(),
+                    detected_path: None,
+                    state: PathResolutionState::NotInstalled,
+                    active_default: None,
+                },
+                HarnessScanItem {
+                    tool: ShimTool::Gemini,
+                    display_name: "Gemini".into(),
+                    binary_name: "gemini".into(),
+                    detected_path: Some(PathBuf::from("/opt/homebrew/bin/gemini")),
+                    state: PathResolutionState::NotInstalled,
+                    active_default: None,
+                },
+            ],
+            shell_reload_hint: "source ~/.zshrc".into(),
+            discovery: trogdor::discovery::Discovery::default(),
+        }
+    }
+
+    /// In-memory clean uninstall preview fixture for GPU captures. Never inspects host files.
+    fn capture_uninstall_plan_fixture() -> trogdor::setup_wizard::UninstallPlan {
+        use trogdor::setup_wizard::{UninstallPlan, UninstallStep};
+        UninstallPlan {
+            steps: vec![
+                UninstallStep {
+                    id: "stop_monitor".into(),
+                    label: "Stop background monitor".into(),
+                    detail: "Stop the Trogdor background monitor. Running AI CLI processes continue untouched.".into(),
+                    will_modify: true,
+                },
+                UninstallStep {
+                    id: "revert_maestro".into(),
+                    label: "Revert Maestro provider shims".into(),
+                    detail: "Restore prior Maestro provider customPath settings in ~/Library/Application Support/maestro/agent-configs.json.".into(),
+                    will_modify: true,
+                },
+                UninstallStep {
+                    id: "uninstall_shims".into(),
+                    label: "Remove PATH shims and shell profile block".into(),
+                    detail: "Remove 5 Trogdor shim(s) from ~/.trogdor/shims and strip '# >>> trogdor shims >>>' blocks.".into(),
+                    will_modify: true,
+                },
+                UninstallStep {
+                    id: "purge_defaults".into(),
+                    label: "Clear saved system defaults".into(),
+                    detail: "Preserved unless 'Also clear saved default accounts' is checked.".into(),
+                    will_modify: false,
+                },
+                UninstallStep {
+                    id: "clear_setup_state".into(),
+                    label: "Clear setup wizard state".into(),
+                    detail: "Remove setup-state.json.".into(),
+                    will_modify: true,
+                },
+            ],
+            preserves_note: "Native provider profiles and credentials (~/.claude, ~/.codex, ~/.gemini, ~/.grok, ~/.antigravity) and running AI CLI processes are always preserved.".into(),
+            manual_app_removal_hint: trogdor::setup_wizard::manual_app_removal_hint(),
+        }
+    }
+
     fn load_shim_status(&mut self) -> Task<Message> {
-        if self.args.demo || self.shim_busy || self.shim_loading {
+        if self.args.demo || self.host_mutation_busy() || self.shim_loading {
             return Task::none();
         }
         let Some(home) = self.shim_home() else {
@@ -4699,7 +5044,7 @@ impl App {
     fn load_maestro_status(&mut self) -> Task<Message> {
         if self.args.demo
             || self.args.capture.is_some()
-            || self.maestro_busy
+            || self.host_mutation_busy()
             || self.maestro_loading
         {
             return Task::none();
@@ -4727,7 +5072,7 @@ impl App {
     }
 
     fn start_maestro_op(&mut self, enable: bool) -> Task<Message> {
-        if self.maestro_busy || self.args.demo || self.args.capture.is_some() {
+        if self.host_mutation_busy() || self.args.demo || self.args.capture.is_some() {
             return Task::none();
         }
         let Some(home) = self.shim_home() else {
@@ -4968,7 +5313,7 @@ impl App {
     }
 
     fn evaluate_pending_drains(&mut self) -> Task<Message> {
-        if self.pending_drains.is_empty() || self.shim_busy || self.args.demo {
+        if self.pending_drains.is_empty() || self.host_mutation_busy() || self.args.demo {
             return Task::none();
         }
         let now = now_ms();
@@ -6858,5 +7203,126 @@ mod ux_tests {
         assert_ne!(app.handoff_gen, gen_before_load);
         assert!(app.handoff_preview.is_none());
         assert!(!app.policy.handoff.include_project_docs);
+    }
+
+    #[test]
+    fn first_run_auto_launches_setup_wizard_and_cancel_persists_skip_in_live_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // Capture mode never auto-launches the wizard.
+        let capture_app = app(store.clone());
+        assert!(capture_app.setup.is_none());
+
+        // Live standalone launch on a fresh store auto-opens Setup on Step 0.
+        let live_args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut live_app, _) = App::new(store.clone(), live_args.clone());
+        let setup = live_app.setup.as_ref().expect("wizard should auto-launch");
+        assert_eq!(setup.step, 0);
+        assert!(setup.auto_launched);
+
+        // Unlock scan busy flag (unit test does not drive async tasks) and cancel.
+        live_app.setup.as_mut().unwrap().busy = false;
+        let _ = live_app.update(Message::Setup(setup::Message::Cancel));
+        assert!(live_app.setup.is_none());
+
+        let persisted = trogdor::setup_wizard::read_setup_state(&store)
+            .unwrap()
+            .expect("cancel must persist skipped state");
+        assert!(persisted.skipped_at_ms.is_some());
+        assert!(persisted.completed_at_ms.is_none());
+        assert!(!trogdor::setup_wizard::should_auto_launch_wizard(
+            &store, false, false
+        ));
+
+        // Subsequent live launch does NOT auto-open the wizard again.
+        let (reopened_app, _) = App::new(store.clone(), live_args);
+        assert!(reopened_app.setup.is_none());
+    }
+
+    #[test]
+    fn clean_uninstall_preview_toggle_and_cancel_preserve_safety_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut app = app(store);
+
+        assert!(app.uninstall_plan.is_none());
+        let plan = App::capture_uninstall_plan_fixture();
+        let _ = app.update(Message::UninstallPreviewLoaded(plan));
+        assert!(app.uninstall_plan.is_some());
+        assert!(!app.uninstall_purge_defaults);
+
+        let _ = app.update(Message::UninstallTogglePurgeDefaults(true));
+        assert!(app.uninstall_purge_defaults);
+
+        let _ = app.update(Message::UninstallCancel);
+        assert!(app.uninstall_plan.is_none());
+        assert!(!app.uninstall_purge_defaults);
+    }
+
+    #[test]
+    fn nav_dismissal_persists_skip_and_rerun_cancel_preserves_completed_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let live_args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+
+        // (a) Dismissing an auto-launched first-run wizard via top nav persists skipped_at_ms.
+        let (mut live_app, _) = App::new(store.clone(), live_args.clone());
+        assert!(live_app.setup.as_ref().is_some_and(|s| s.auto_launched));
+        live_app.setup.as_mut().unwrap().busy = false;
+        let _ = live_app.update(Message::Navigate(Page::Settings));
+        assert!(live_app.setup.is_none());
+        assert_eq!(live_app.page, Page::Settings);
+        let skipped = trogdor::setup_wizard::read_setup_state(&store)
+            .unwrap()
+            .expect("nav dismissal must persist skipped state");
+        assert!(skipped.skipped_at_ms.is_some());
+        assert!(skipped.completed_at_ms.is_none());
+
+        // (b) Closing a manually re-opened wizard after mark_completed preserves completed_at_ms.
+        let completed = trogdor::setup_wizard::mark_completed(&store, 3, true, false).unwrap();
+        let completed_at = completed.completed_at_ms.expect("completed timestamp");
+        let (mut rerun_app, _) = App::new(store.clone(), live_args);
+        assert!(rerun_app.setup.is_none());
+        let _ = rerun_app.update(Message::OpenSetup);
+        assert!(rerun_app.setup.as_ref().is_some_and(|s| !s.auto_launched));
+        rerun_app.setup.as_mut().unwrap().busy = false;
+        let _ = rerun_app.update(Message::Setup(setup::Message::Cancel));
+        assert!(rerun_app.setup.is_none());
+
+        let after_cancel = trogdor::setup_wizard::read_setup_state(&store)
+            .unwrap()
+            .expect("completed state must remain");
+        assert_eq!(after_cancel.completed_at_ms, Some(completed_at));
+        assert!(after_cancel.skipped_at_ms.is_none());
+    }
+
+    #[test]
+    fn host_mutation_busy_serializes_uninstall_shims_maestro_setup_and_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut app = app(store);
+
+        app.uninstall_busy = true;
+        assert!(app.host_mutation_busy());
+        let _ = app.update(Message::OpenSetup);
+        assert!(app.setup.is_none());
+        let _ = app.update(Message::ConfigureProviders);
+        assert!(app.setup.is_none());
+        let _ = app.update(Message::ShimInstall);
+        assert!(!app.shim_busy);
+        let _ = app.update(Message::MaestroConnect);
+        assert!(!app.maestro_busy);
+
+        app.uninstall_busy = false;
+        app.shim_busy = true;
+        assert!(app.host_mutation_busy());
+        let _ = app.update(Message::UninstallPreview);
+        assert!(!app.uninstall_busy);
+        let _ = app.update(Message::OpenSetup);
+        assert!(app.setup.is_none());
+
+        app.shim_busy = false;
+        assert!(!app.host_mutation_busy());
     }
 }

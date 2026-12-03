@@ -15,7 +15,10 @@ Release archive (src/updater.rs platform_asset_name):
       --checksums .local/SHA256SUMS
 
 The archive contains only the Trogdor-owned prefix paths (``bin/``, the desktop
-entry, and hicolor icons), not the rest of ``--prefix``.
+entry, and hicolor icons) plus top-level ``install.sh`` and ``uninstall.sh``
+helpers, not the rest of ``--prefix``. On Linux, ``src/updater.rs`` verifies
+``SHA256SUMS`` and hands the verified ``.tar.gz`` to the user for manual
+install, so bundling ``install.sh`` and ``uninstall.sh`` is updater-safe.
 """
 from __future__ import annotations
 
@@ -140,25 +143,50 @@ def downscale_pow2(src_size: int, rgba: bytes, dst_size: int) -> bytes:
 ICON_SIZES = (64, 128, 256, 512, 1024)
 DESKTOP_NAME = "dev.trogdor.Trogdor.desktop"
 ICON_NAME = "dev.trogdor.Trogdor.png"
+INSTALLER_SCRIPTS = (
+    ("install.sh", pathlib.PurePosixPath("packaging/install-linux.sh")),
+    ("uninstall.sh", pathlib.PurePosixPath("packaging/uninstall-linux.sh")),
+)
 
 
 def _repo_root() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().parent.parent
 
 
+_DESKTOP_EXEC_NEEDS_QUOTE = frozenset(' "\'\\><~|&;$*?()#`=')
+
+
+def _format_desktop_exec(exec_cmd: str) -> str:
+    """Validate and quote Exec= per the Freedesktop Desktop Entry Specification."""
+    if not exec_cmd:
+        raise RuntimeError("Desktop entry Exec path must not be empty.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in exec_cmd):
+        raise RuntimeError("Desktop entry Exec path must not contain control characters.")
+    escaped_pct = exec_cmd.replace("%", "%%")
+    if any(ch in _DESKTOP_EXEC_NEEDS_QUOTE for ch in escaped_pct):
+        escaped = (
+            escaped_pct.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("`", "\\`")
+            .replace("$", "\\$")
+        )
+        return f'"{escaped}"'
+    return escaped_pct
+
+
 def _ensure_real_dir(path: pathlib.Path) -> None:
     release_common.reject_symlink_chain(path)
     path.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink() or not path.is_dir():
+    if release_common.is_link(path) or not path.is_dir():
         raise RuntimeError(f"Expected real directory at {path}")
 
 
 def _place_executable(src: pathlib.Path, dest: pathlib.Path) -> None:
-    if src.is_symlink() or not src.is_file():
-        if src.is_symlink():
+    if release_common.is_link(src) or not src.is_file():
+        if release_common.is_link(src):
             raise RuntimeError(f"Refusing to follow symbolic link at {src}")
         raise RuntimeError(f"Binary must be a regular file: {src}")
-    if dest.is_symlink():
+    if release_common.is_link(dest):
         raise RuntimeError(f"Refusing to follow symbolic link at {dest}")
     if dest.exists() and not dest.is_file():
         raise RuntimeError(f"Refusing to overwrite non-file at {dest}")
@@ -167,7 +195,7 @@ def _place_executable(src: pathlib.Path, dest: pathlib.Path) -> None:
 
 
 def _write_regular_file(path: pathlib.Path, data: bytes, mode: int = 0o644) -> None:
-    if path.is_symlink():
+    if release_common.is_link(path):
         raise RuntimeError(f"Refusing to follow symbolic link at {path}")
     if path.exists() and not path.is_file():
         raise RuntimeError(f"Refusing to overwrite non-file at {path}")
@@ -209,17 +237,26 @@ def write_release_archive(
     version: str,
     *,
     include_cli: bool,
+    repo_root: pathlib.Path | None = None,
 ) -> None:
-    """Write a symlink-free USTAR gzip of the Trogdor prefix paths."""
+    """Write a symlink-free USTAR gzip of the Trogdor prefix paths and install/uninstall scripts."""
     allowed = release_common.platform_archive_names(version, "linux", (".tar.gz",))
     release_common.require_archive_basename(dest.name, allowed)
     if not dest.name.endswith(".tar.gz"):
         raise RuntimeError("Archive path must end in .tar.gz")
-    if prefix.is_symlink() or not prefix.is_dir():
+    if release_common.is_link(prefix) or not prefix.is_dir():
         raise RuntimeError(f"Install prefix must be a real directory: {prefix}")
     release_common.reject_path_inside(dest, prefix, "archive", "install prefix")
+    root = repo_root if repo_root is not None else _repo_root()
+    scripts: list[tuple[str, pathlib.Path]] = []
+    for arcname, rel_src in INSTALLER_SCRIPTS:
+        script_path = root.joinpath(*rel_src.parts)
+        release_common.assert_real_file(script_path)
+        scripts.append((arcname, script_path))
     entries = linux_archive_entries(prefix, include_cli=include_cli)
     with release_common.ustar_gzip(dest) as writer:
+        for arcname, script_path in scripts:
+            writer.add_file(arcname, script_path, mode=0o755)
         for arcname, path, is_dir in entries:
             if is_dir:
                 writer.add_dir(arcname, path)
@@ -235,7 +272,7 @@ def install_bundle(
     exec_path: str | None,
 ) -> pathlib.Path:
     icon_src = repo_root / "assets/brand/options/02-burninator-ink/icon-1024.png"
-    if icon_src.is_symlink() or not icon_src.is_file():
+    if release_common.is_link(icon_src) or not icon_src.is_file():
         raise RuntimeError(f"Icon source must be a regular file: {icon_src}")
     width, height, rgba = decode_png_rgba(icon_src.read_bytes())
     if (width, height) != (1024, 1024):
@@ -259,7 +296,7 @@ def install_bundle(
         scaled = downscale_pow2(1024, rgba, size)
         _write_regular_file(icon_dir / ICON_NAME, encode_png_rgba(size, size, scaled))
 
-    exec_cmd = exec_path or str(dst_bin.resolve())
+    exec_cmd = _format_desktop_exec(exec_path if exec_path is not None else str(dst_bin.resolve()))
     desktop_entry = "\n".join(
         [
             "[Desktop Entry]",
@@ -340,7 +377,13 @@ def main(argv: list[str] | None = None) -> int:
             release_common.reject_path_inside(args.checksums, args.prefix, "checksums", "install prefix")
         desktop_path = install_bundle(repo_root, args.binary, args.prefix, args.cli, args.exec_path)
         if args.archive is not None:
-            write_release_archive(args.prefix, args.archive, version, include_cli=args.cli is not None)
+            write_release_archive(
+                args.prefix,
+                args.archive,
+                version,
+                include_cli=args.cli is not None,
+                repo_root=repo_root,
+            )
         if args.checksums is not None:
             release_common.write_checksums([args.archive], args.checksums)
         print(f"Installed Linux bundle at {args.prefix.resolve()} ({desktop_path.name})")

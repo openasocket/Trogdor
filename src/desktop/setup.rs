@@ -1,6 +1,8 @@
 use iced::{
-    Alignment, Element, Fill, Task,
-    widget::{Space, button, checkbox, column, container, pick_list, row, text, text_input},
+    Alignment, Border, Element, Fill, Font, Length, Task,
+    widget::{
+        Space, button, checkbox, column, container, pick_list, row, scrollable, text, text_input,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,10 +13,13 @@ use trogdor::{
     model::*,
     onboarding::{self, AuthVerification, LoginLaunchOutcome},
     profiles, service,
+    setup_wizard::{self, EnvironmentScan, HarnessScanItem, HarnessSetupOutcome},
+    shim::{MasterShimState, PathResolutionState},
     store::Store,
 };
 
 const WAIT_AUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const TOTAL_STEPS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -23,7 +28,12 @@ pub enum Message {
     AccountsPage(usize),
     CopyStatus,
     Scan,
-    Scanned(Result<Discovery, String>),
+    EnvironmentScanned(Result<Box<EnvironmentScan>, String>),
+    ToggleInstallShims(bool),
+    ToggleEnableMaestro(bool),
+    ApplyHarnesses,
+    HarnessesApplied(Result<(HarnessSetupOutcome, Box<EnvironmentScan>), String>),
+    CopyReloadHint,
     Choose(String, bool),
     Import,
     Name(String),
@@ -45,14 +55,24 @@ pub enum Message {
     Changed(Result<String, String>),
     Closed,
 }
+
 pub struct Setup {
     pub step: usize,
     pub busy: bool,
+    pub auto_launched: bool,
     page: usize,
     account_page: usize,
     creating: bool,
     importing: bool,
     verifying: bool,
+    applying_harnesses: bool,
+    env_scan: Option<EnvironmentScan>,
+    install_shims: bool,
+    enable_maestro: bool,
+    user_touched_install_shims: bool,
+    user_touched_enable_maestro: bool,
+    harness_outcome: Option<HarnessSetupOutcome>,
+    reload_copied: bool,
     report: Option<Discovery>,
     selected: BTreeSet<String>,
     auth_status: BTreeMap<String, AuthVerification>,
@@ -65,6 +85,7 @@ pub struct Setup {
     notice: String,
     error: Option<String>,
 }
+
 impl Setup {
     pub fn is_locked(&self) -> bool {
         self.busy || self.verifying
@@ -74,11 +95,20 @@ impl Setup {
         Self {
             step: 0,
             busy: false,
+            auto_launched: false,
             page: 0,
             account_page: 0,
             creating: false,
             importing: false,
             verifying: false,
+            applying_harnesses: false,
+            env_scan: None,
+            install_shims: false,
+            enable_maestro: false,
+            user_touched_install_shims: false,
+            user_touched_enable_maestro: false,
+            harness_outcome: None,
+            reload_copied: false,
             report: None,
             selected: BTreeSet::new(),
             auth_status: BTreeMap::new(),
@@ -93,6 +123,77 @@ impl Setup {
             notice: String::new(),
             error: None,
         }
+    }
+
+    /// Populate offline environment data for deterministic GPU captures without touching host files.
+    pub fn set_capture_env(&mut self, scan: EnvironmentScan) {
+        self.apply_env_scan(scan);
+    }
+
+    fn apply_env_scan(&mut self, scan: EnvironmentScan) {
+        let (rec_shims, rec_maestro) = recommended_harness_checks(&scan);
+        if !self.user_touched_install_shims {
+            self.install_shims = rec_shims;
+        }
+        if !self.user_touched_enable_maestro {
+            self.enable_maestro = rec_maestro;
+        }
+        self.report = Some(scan.discovery.clone());
+        self.env_scan = Some(scan);
+        self.selected.clear();
+        self.page = 0;
+    }
+
+    fn shims_configured(&self) -> bool {
+        self.harness_outcome
+            .as_ref()
+            .is_some_and(|o| o.shims_installed)
+            || self.env_scan.as_ref().is_some_and(|env| {
+                env.shim_status.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.master,
+                        MasterShimState::Active | MasterShimState::ShellConfigured
+                    )
+                })
+            })
+    }
+
+    fn maestro_configured(&self) -> bool {
+        self.harness_outcome
+            .as_ref()
+            .is_some_and(|o| o.maestro_enabled)
+            || self
+                .env_scan
+                .as_ref()
+                .is_some_and(|env| env.maestro_shims_enabled)
+    }
+
+    fn current_reload_hint(&self) -> Option<&str> {
+        if let Some(hint) = self
+            .harness_outcome
+            .as_ref()
+            .and_then(|o| o.shell_reload_hint.as_deref())
+        {
+            return Some(hint);
+        }
+        self.env_scan.as_ref().and_then(|env| {
+            let show = env.posix_shims_supported
+                && env.shim_status.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.master,
+                        MasterShimState::Active | MasterShimState::ShellConfigured
+                    )
+                });
+            show.then_some(env.shell_reload_hint.as_str())
+        })
+    }
+
+    fn wants_harness_apply(&self) -> bool {
+        let Some(env) = &self.env_scan else {
+            return false;
+        };
+        env.posix_shims_supported
+            && (self.install_shims || (env.maestro_detected && self.enable_maestro))
     }
 
     /// Non-blocking background verification poll while waiting for a launched terminal sign-in.
@@ -120,6 +221,7 @@ impl Setup {
             |r| Message::Verified(r, true),
         )
     }
+
     fn work(
         &mut self,
         store: Store,
@@ -140,6 +242,7 @@ impl Setup {
             Message::Changed,
         )
     }
+
     pub fn update(&mut self, message: Message, store: &Store) -> Task<Message> {
         match message {
             Message::Cancel => {}
@@ -153,26 +256,104 @@ impl Setup {
                     return Task::none();
                 }
                 self.busy = true;
+                self.applying_harnesses = false;
                 self.error = None;
+                let s = store.clone();
                 return Task::perform(
-                    async {
-                        tokio::task::spawn_blocking(discovery::scan_default)
-                            .await
-                            .map_err(|_| "Discovery could not finish.".to_string())?
-                            .map_err(|e| e.to_string())
+                    async move {
+                        let scan =
+                            tokio::task::spawn_blocking(move || setup_wizard::scan_environment(&s))
+                                .await
+                                .map_err(|_| "Environment scan could not finish.".to_string())?;
+                        Ok(Box::new(scan))
                     },
-                    Message::Scanned,
+                    Message::EnvironmentScanned,
                 );
             }
-            Message::Scanned(result) => {
+            Message::EnvironmentScanned(result) => {
                 self.busy = false;
+                self.applying_harnesses = false;
                 match result {
-                    Ok(r) => {
-                        self.report = Some(r);
-                        self.selected.clear();
-                        self.page = 0;
+                    Ok(scan) => {
+                        self.apply_env_scan(*scan);
+                        self.error = None;
                     }
                     Err(e) => self.error = Some(e),
+                }
+            }
+            Message::ToggleInstallShims(on) => {
+                if !self.is_locked() {
+                    self.install_shims = on;
+                    self.user_touched_install_shims = true;
+                    self.harness_outcome = None;
+                }
+            }
+            Message::ToggleEnableMaestro(on) => {
+                if !self.is_locked() {
+                    self.enable_maestro = on;
+                    self.user_touched_enable_maestro = true;
+                    self.harness_outcome = None;
+                }
+            }
+            Message::ApplyHarnesses => {
+                if self.is_locked() || !self.wants_harness_apply() {
+                    return Task::none();
+                }
+                let install_shims = self.install_shims;
+                let enable_maestro = self
+                    .env_scan
+                    .as_ref()
+                    .is_some_and(|env| env.maestro_detected && self.enable_maestro);
+                self.busy = true;
+                self.applying_harnesses = true;
+                self.error = None;
+                let s = store.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let outcome = setup_wizard::apply_harness_setup(
+                                &s,
+                                install_shims,
+                                enable_maestro,
+                            )?;
+                            let scan = setup_wizard::scan_environment(&s);
+                            Ok::<_, anyhow::Error>((outcome, Box::new(scan)))
+                        })
+                        .await
+                        .map_err(|_| "Harness setup could not finish.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::HarnessesApplied,
+                );
+            }
+            Message::HarnessesApplied(result) => {
+                self.busy = false;
+                self.applying_harnesses = false;
+                match result {
+                    Ok((outcome, scan)) => {
+                        self.user_touched_install_shims = false;
+                        self.user_touched_enable_maestro = false;
+                        self.apply_env_scan(*scan);
+                        self.reload_copied = false;
+                        self.notice = if outcome.warnings.is_empty() {
+                            outcome.summary.clone()
+                        } else {
+                            format!("{} ({})", outcome.summary, outcome.warnings[0])
+                        };
+                        self.harness_outcome = Some(outcome);
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        self.error = Some(e);
+                    }
+                }
+            }
+            Message::CopyReloadHint => {
+                if let Some(snippet) = self.current_reload_hint().map(str::to_string) {
+                    self.reload_copied = true;
+                    self.notice =
+                        format!("Copied '{snippet}' — run it in any already-open terminal tabs.");
+                    return iced::clipboard::write(snippet);
                 }
             }
             Message::Choose(key, on) => {
@@ -194,12 +375,31 @@ impl Setup {
                 self.importing = true;
                 let keys = self.selected.clone();
                 let budget = self.budget.clone();
-                return self.work(store.clone(),move|s|{
-                    let budget=if budget.trim().is_empty(){None}else{Some(budget.trim().parse::<u64>().map_err(|_|anyhow::anyhow!("Enter a whole-number daily token budget."))?)};
-                    let mut imported=0; let mut errors=vec![];
-                    for key in keys {match discovery::import_default(&s,&key,None,budget) {Ok(_)=>imported+=1,Err(e)=>errors.push(e.to_string())}}
-                    if !errors.is_empty(){anyhow::bail!("Imported {imported} accounts. Remaining accounts: {}",errors.join(" "));}
-                    Ok(format!("Imported {imported} accounts. Source profiles are unchanged. Refresh to verify capacity; keychain-only accounts need sign-in."))
+                return self.work(store.clone(), move |s| {
+                    let budget = if budget.trim().is_empty() {
+                        None
+                    } else {
+                        Some(budget.trim().parse::<u64>().map_err(|_| {
+                            anyhow::anyhow!("Enter a whole-number daily token budget.")
+                        })?)
+                    };
+                    let mut imported = 0;
+                    let mut errors = vec![];
+                    for key in keys {
+                        match discovery::import_default(&s, &key, None, budget) {
+                            Ok(_) => imported += 1,
+                            Err(e) => errors.push(e.to_string()),
+                        }
+                    }
+                    if !errors.is_empty() {
+                        anyhow::bail!(
+                            "Imported {imported} accounts. Remaining accounts: {}",
+                            errors.join(" ")
+                        );
+                    }
+                    Ok(format!(
+                        "Imported {imported} accounts. Source profiles are unchanged. Refresh to verify capacity; keychain-only accounts need sign-in."
+                    ))
                 });
             }
             Message::Create => {
@@ -392,7 +592,7 @@ impl Setup {
             },
             Message::Next => {
                 if !self.is_locked() {
-                    self.step = (self.step + 1).min(2);
+                    self.step = (self.step + 1).min(TOTAL_STEPS - 1);
                     self.error = None;
                 }
             }
@@ -405,12 +605,35 @@ impl Setup {
             Message::Finish => {
                 let (provider, fallback, threshold) =
                     (self.provider, self.fallback, self.threshold.clone());
-                return self.work(store.clone(),move|s|{
-                    let n=threshold.trim().parse::<f64>().map_err(|_|anyhow::anyhow!("Enter a switch threshold from 1 to 100."))?;
-                    let mut order=vec![provider];if fallback {order.extend(Provider::ALL.into_iter().filter(|p|*p!=provider));}
-                    for p in &order {profiles::executable(*p)?; anyhow::ensure!(s.accounts()?.iter().any(|a|a.provider==*p),"Add an account for {p} before enabling it.");}
-                    s.update_policy(|p|{p.provider_order=order;p.threshold_pct=n;Ok(())})?;
-
+                let shims_configured = self.shims_configured();
+                let maestro_configured = self.maestro_configured();
+                return self.work(store.clone(), move |s| {
+                    let n = threshold
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| anyhow::anyhow!("Enter a switch threshold from 1 to 100."))?;
+                    let mut order = vec![provider];
+                    if fallback {
+                        order.extend(Provider::ALL.into_iter().filter(|p| *p != provider));
+                    }
+                    for p in &order {
+                        profiles::executable(*p)?;
+                        anyhow::ensure!(
+                            s.accounts()?.iter().any(|a| a.provider == *p),
+                            "Add an account for {p} before enabling it."
+                        );
+                    }
+                    s.update_policy(|p| {
+                        p.provider_order = order;
+                        p.threshold_pct = n;
+                        Ok(())
+                    })?;
+                    setup_wizard::mark_completed(
+                        &s,
+                        TOTAL_STEPS - 1,
+                        shims_configured,
+                        maestro_configured,
+                    )?;
                     Ok("Setup saved. Monitor running. Use Conversation for context-preserving turns; routing waits for fresh capacity.".into())
                 });
             }
@@ -425,7 +648,7 @@ impl Setup {
                         }
                         if self.importing {
                             self.selected.clear();
-                            self.step = 1;
+                            self.step = 2;
                         }
                         self.creating = false;
                         self.importing = false;
@@ -446,6 +669,305 @@ impl Setup {
         }
         Task::none()
     }
+
+    fn view_harnesses_step<'a>(&'a self, c: super::appearance::Colors) -> Element<'a, Message> {
+        use super::appearance::{compact, hint, primary, secondary};
+        let locked = self.is_locked();
+
+        let scan_label = if self.busy && !self.applying_harnesses {
+            "Scanning…"
+        } else {
+            "Rescan"
+        };
+        let mut left = column![
+            row![
+                column![
+                    text("Harnesses & CLI PATH")
+                        .size(17)
+                        .font(super::appearance::font_semibold()),
+                    text("Detected AI CLIs on this computer. Running sessions stay untouched.")
+                        .size(11)
+                        .color(c.muted),
+                ]
+                .spacing(2)
+                .width(Fill),
+                button(text(scan_label).size(12))
+                    .padding([6, 11])
+                    .style(secondary)
+                    .on_press_maybe((!locked).then_some(Message::Scan)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+
+        if let Some(env) = &self.env_scan {
+            let mut list = column![].spacing(5);
+            for item in &env.harnesses {
+                let (badge_label, badge_color) = harness_badge(item, c);
+                let pc = super::appearance::provider_colors(item.tool.provider_key(), c);
+                let path_el: Element<'a, Message> = match &item.detected_path {
+                    Some(path) => {
+                        let full = path.display().to_string();
+                        hint(compact(&full, 30), full, c)
+                    }
+                    None => text("Not found on PATH").size(11).color(c.muted).into(),
+                };
+                let badge_el: Element<'a, Message> = match &item.state {
+                    PathResolutionState::Shadowed(blocker) => {
+                        let tip = format!(
+                            "Shadowed by {}",
+                            compact(&blocker.display().to_string(), 52)
+                        );
+                        iced::widget::tooltip(
+                            super::appearance::status_pill(badge_label, badge_color, c),
+                            container(text(tip).size(11).color(c.ink))
+                                .padding([5, 8])
+                                .style(move |_| container::Style {
+                                    background: Some(c.surface.into()),
+                                    border: Border {
+                                        width: 1.0,
+                                        color: c.line,
+                                        radius: 6.into(),
+                                    },
+                                    ..Default::default()
+                                }),
+                            iced::widget::tooltip::Position::Top,
+                        )
+                        .into()
+                    }
+                    _ => super::appearance::status_pill(badge_label, badge_color, c),
+                };
+                list = list.push(
+                    super::appearance::sub_card(
+                        row![
+                            row![
+                                super::appearance::status_dot(pc.accent, 7.0),
+                                column![
+                                    text(&item.display_name)
+                                        .size(12)
+                                        .font(super::appearance::font_semibold())
+                                        .color(c.ink),
+                                    text(&item.binary_name)
+                                        .size(10)
+                                        .font(Font::MONOSPACE)
+                                        .color(c.muted),
+                                ]
+                                .spacing(1),
+                            ]
+                            .spacing(7)
+                            .align_y(Alignment::Center)
+                            .width(114),
+                            container(path_el).width(Fill),
+                            container(badge_el).width(108).align_x(Alignment::End),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        c,
+                    )
+                    .padding([6, 10]),
+                );
+            }
+            left = left
+                .push(scrollable(container(list).padding(iced::padding::right(6))).height(Fill));
+        } else {
+            left = left.push(
+                super::appearance::well_box(
+                    text(if self.busy {
+                        "Scanning installed CLIs, shell PATH, and Maestro…"
+                    } else {
+                        "Click Rescan to detect installed AI CLI tools."
+                    })
+                    .size(12)
+                    .color(c.muted),
+                    c,
+                )
+                .padding([12, 12]),
+            );
+        }
+
+        let mut right = column![].spacing(8);
+        if let Some(env) = &self.env_scan {
+            if env.posix_shims_supported {
+                let mut config_card = column![
+                    row![
+                        text("CLI integration")
+                            .size(14)
+                            .font(super::appearance::font_semibold())
+                            .width(Fill),
+                        super::appearance::status_pill(
+                            if self.shims_configured() {
+                                "Shims ready"
+                            } else {
+                                "Optional"
+                            },
+                            if self.shims_configured() {
+                                c.positive
+                            } else {
+                                c.muted
+                            },
+                            c,
+                        ),
+                    ]
+                    .align_y(Alignment::Center),
+                    checkbox(self.install_shims)
+                        .label("Install CLI shims & configure PATH")
+                        .size(17)
+                        .text_size(12)
+                        .on_toggle_maybe((!locked).then_some(Message::ToggleInstallShims)),
+                    text("Adds lightweight wrappers in ~/.trogdor/shims so new CLI launches follow your active account.")
+                        .size(11)
+                        .color(c.muted),
+                ]
+                .spacing(6);
+
+                if env.maestro_detected {
+                    config_card = config_card
+                        .push(
+                            checkbox(self.enable_maestro)
+                                .label("Connect Maestro to Trogdor shims")
+                                .size(17)
+                                .text_size(12)
+                                .on_toggle_maybe((!locked).then_some(Message::ToggleEnableMaestro)),
+                        )
+                        .push(
+                            text(if env.maestro_shims_enabled {
+                                "Maestro is already wired to Trogdor shims."
+                            } else {
+                                "Maestro detected — new turns will use Trogdor's active account."
+                            })
+                            .size(11)
+                            .color(if env.maestro_shims_enabled {
+                                c.positive
+                            } else {
+                                c.muted
+                            }),
+                        );
+                }
+
+                let apply_label = if self.applying_harnesses {
+                    "Configuring…"
+                } else if self.harness_outcome.is_some() {
+                    "Re-apply harness setup"
+                } else {
+                    "Configure harnesses"
+                };
+                let apply_enabled = !locked && self.wants_harness_apply();
+                let apply_style: fn(&iced::Theme, button::Status) -> button::Style =
+                    if self.harness_outcome.is_none() && self.wants_harness_apply() {
+                        primary
+                    } else {
+                        secondary
+                    };
+                config_card = config_card.push(
+                    row![
+                        button(
+                            text(apply_label)
+                                .size(12)
+                                .font(super::appearance::font_semibold())
+                        )
+                        .padding([7, 12])
+                        .style(apply_style)
+                        .on_press_maybe(apply_enabled.then_some(Message::ApplyHarnesses)),
+                        Space::new().width(Fill),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+                right = right.push(super::appearance::sub_card(config_card, c));
+
+                if let Some(reload_hint) = self.current_reload_hint() {
+                    right = right.push(super::appearance::well_box(
+                        column![
+                            row![
+                                super::appearance::kicker("Reload open terminal tabs", c),
+                                Space::new().width(Fill),
+                                button(
+                                    text(if self.reload_copied {
+                                        "Copied ✓"
+                                    } else {
+                                        "Copy"
+                                    })
+                                    .size(11)
+                                    .font(super::appearance::font_semibold())
+                                )
+                                .padding([3, 8])
+                                .style(secondary)
+                                .on_press(Message::CopyReloadHint),
+                            ]
+                            .align_y(Alignment::Center),
+                            text(reload_hint)
+                                .size(11)
+                                .font(Font::MONOSPACE)
+                                .color(c.ink),
+                        ]
+                        .spacing(4),
+                        c,
+                    ));
+                }
+
+                if let Some(outcome) = &self.harness_outcome
+                    && !outcome.warnings.is_empty()
+                {
+                    let warn_text = outcome.warnings.join(" ");
+                    right = right.push(super::appearance::well_box(
+                        hint(compact(&warn_text, 96), warn_text, c),
+                        c,
+                    ));
+                }
+
+                if env.crew_detected {
+                    right = right.push(
+                        text("Crew detected — discovered accounts are ready on Step 2.")
+                            .size(11)
+                            .color(c.accent),
+                    );
+                }
+            } else {
+                let detected_count = env
+                    .harnesses
+                    .iter()
+                    .filter(|h| h.detected_path.is_some())
+                    .count();
+                right = right.push(super::appearance::sub_card(
+                    column![
+                        text("Native Windows isolation")
+                            .size(14)
+                            .font(super::appearance::font_semibold()),
+                        text("Windows launches each CLI with isolated profile environment variables natively — no POSIX PATH shims or shell profile edits are required.")
+                            .size(12)
+                            .color(c.muted),
+                        text(format!(
+                            "{detected_count} of {} supported CLIs detected on PATH.",
+                            env.harnesses.len()
+                        ))
+                        .size(11)
+                        .color(if detected_count > 0 {
+                            c.positive
+                        } else {
+                            c.muted
+                        }),
+                    ]
+                    .spacing(6),
+                    c,
+                ));
+            }
+        }
+
+        right = right.push(Space::new().height(Fill)).push(
+            text("No tools installed yet? You can continue now and configure shims anytime in Settings → System shims.")
+                .size(11)
+                .color(c.muted),
+        );
+
+        row![
+            container(left).width(Length::FillPortion(12)).height(Fill),
+            container(right).width(Length::FillPortion(9)).height(Fill),
+        ]
+        .spacing(16)
+        .height(Fill)
+        .into()
+    }
+
     pub fn view<'a>(
         &'a self,
         snapshot: Option<&'a Snapshot>,
@@ -466,35 +988,39 @@ impl Setup {
         };
         let header = row![
             text("Set up Trogdor")
-                .size(21)
+                .size(20)
                 .font(super::appearance::font_semibold()),
             Space::new().width(Fill),
-            step_badge(0, "1 Discover"),
+            step_badge(0, "1 Harnesses"),
             text("—").size(11).color(c.muted),
-            step_badge(1, "2 Accounts"),
+            step_badge(1, "2 Discover"),
             text("—").size(11).color(c.muted),
-            step_badge(2, "3 Routing"),
+            step_badge(2, "3 Accounts"),
+            text("—").size(11).color(c.muted),
+            step_badge(3, "4 Routing"),
         ]
-        .spacing(8)
+        .spacing(6)
         .align_y(Alignment::Center)
         .height(34);
+
         let content: Element<'a, Message> = match self.step {
-            0 => {
+            0 => self.view_harnesses_step(c),
+            1 => {
                 let mut tools = column![
-                    text("Find your setup").size(18),
-                    text("Scan for Crew accounts and compatible command-line tools.")
-                        .size(13)
+                    text("Find your accounts").size(18),
+                    text("Import existing Crew or native profiles without touching source credentials.")
+                        .size(12)
                         .color(c.muted),
                     button(if self.busy {
                         "Scanning…"
                     } else {
                         "Scan again"
                     })
-                    .padding(12)
+                    .padding([9, 12])
                     .style(secondary)
-                    .on_press_maybe((!self.busy).then_some(Message::Scan))
+                    .on_press_maybe((!self.is_locked()).then_some(Message::Scan))
                 ]
-                .spacing(10);
+                .spacing(8);
                 if let Some(r) = &self.report {
                     for h in r.harnesses.iter().filter(|h| h.supported) {
                         tools = tools.push(
@@ -543,7 +1069,7 @@ impl Setup {
                     .push(
                         text_input("e.g. 100000", &self.budget)
                             .on_input(Message::Budget)
-                            .padding(12),
+                            .padding(10),
                     );
                 let mut found = column![text("Choose accounts to import").size(18)].spacing(6);
                 if let Some(r) = &self.report {
@@ -645,7 +1171,7 @@ impl Setup {
                 .height(Fill)
                 .into()
             }
-            1 => {
+            2 => {
                 let valid = validate_id(&self.name).is_ok() && valid_budget(&self.budget, false);
                 let items = snapshot.map_or(&[][..], |s| s.accounts.as_slice());
                 let mut accounts = column![
@@ -685,7 +1211,7 @@ impl Setup {
                         button("Create")
                             .padding([11, 14])
                             .style(primary)
-                            .on_press_maybe((!self.busy && valid).then_some(Message::Create))
+                            .on_press_maybe((!self.is_locked() && valid).then_some(Message::Create))
                     ]
                     .spacing(8)
                 ]
@@ -745,21 +1271,22 @@ impl Setup {
                                     }
                                 })
                                 .on_press_maybe(
-                                    (!self.busy)
+                                    (!self.is_locked())
                                         .then(|| Message::LaunchLogin(a.account.id.clone()))
                                 ),
                             button("Verify")
                                 .padding([9, 10])
                                 .style(secondary)
                                 .on_press_maybe(
-                                    (!self.busy && !self.verifying)
+                                    (!self.is_locked())
                                         .then(|| Message::Verify(a.account.id.clone()))
                                 ),
                             button("Copy cmd")
                                 .padding([9, 10])
                                 .style(secondary)
                                 .on_press_maybe(
-                                    (!self.busy).then(|| Message::Login(a.account.id.clone()))
+                                    (!self.is_locked())
+                                        .then(|| Message::Login(a.account.id.clone()))
                                 )
                         ]
                         .spacing(8)
@@ -804,10 +1331,10 @@ impl Setup {
                     column![
                         super::appearance::kicker("Preferred provider", c),
                         pick_list(Provider::ALL, Some(self.provider), Message::Provider)
-                            .padding(11)
+                            .padding(10)
                             .width(Fill),
                     ]
-                    .spacing(6),
+                    .spacing(5),
                     checkbox(self.fallback)
                         .label("Allow context sharing across Codex, Claude and Antigravity")
                         .on_toggle(Message::Fallback),
@@ -816,7 +1343,7 @@ impl Setup {
                             .size(13)
                             .font(super::appearance::font_semibold()),
                         text_input("90", &self.threshold)
-                            .padding(10)
+                            .padding(9)
                             .on_input(Message::Threshold)
                             .width(96)
                     ]
@@ -825,14 +1352,14 @@ impl Setup {
                     super::appearance::well_box(
                         column![
                             super::appearance::kicker("Starting routing rule", c),
-                            text(summary_text).size(13).color(c.ink),
+                            text(summary_text).size(12).color(c.ink),
                         ]
                         .spacing(4),
                         c,
                     )
-                    .padding([10, 12]),
+                    .padding([8, 12]),
                 ]
-                .spacing(14)
+                .spacing(11)
                 .width(Fill);
                 if !valid {
                     form = form.push(
@@ -843,53 +1370,123 @@ impl Setup {
                 } else if !can_finish(snapshot, self.provider, self.fallback, &self.threshold) {
                     form = form.push(
                         text(format!(
-                            "Connect at least one {} account (or enable cross-provider sharing) before starting.",
+                            "Connect at least one {} account (or disable cross-provider sharing) before starting.",
                             super::appearance::provider_name(&self.provider.to_string())
                         ))
                         .size(12)
                         .color(c.muted),
                     );
                 }
+
+                let (harness_check, harness_dot) = if self
+                    .env_scan
+                    .as_ref()
+                    .is_some_and(|e| !e.posix_shims_supported)
+                {
+                    ("Native Windows isolation", c.positive)
+                } else if self.shims_configured() && self.maestro_configured() {
+                    ("CLI shims + Maestro connected", c.positive)
+                } else if self.shims_configured() {
+                    ("CLI shims configured", c.positive)
+                } else {
+                    ("Optional · configure in Settings", c.muted)
+                };
+                let accounts_slice = snapshot.map_or(&[][..], |s| s.accounts.as_slice());
+                let ready_count = accounts_slice
+                    .iter()
+                    .filter(|a| a.readiness == Readiness::Ready || a.account.authenticated)
+                    .count();
+                let (accounts_check, accounts_dot) = if accounts_slice.is_empty() {
+                    ("No accounts added yet".to_string(), c.warning)
+                } else {
+                    (
+                        format!("{ready_count} of {} ready", accounts_slice.len()),
+                        if ready_count > 0 {
+                            c.positive
+                        } else {
+                            c.accent
+                        },
+                    )
+                };
+                let (policy_check, policy_dot) = if valid {
+                    (
+                        format!(
+                            "{} · switch at {:.0}%",
+                            super::appearance::provider_name(&self.provider.to_string()),
+                            parsed_pct.unwrap_or(90.0)
+                        ),
+                        c.positive,
+                    )
+                } else {
+                    ("Invalid threshold".to_string(), c.negative)
+                };
+
+                let check_row = |label: &'static str, detail: String, dot: iced::Color| {
+                    row![
+                        super::appearance::status_dot(dot, 7.0),
+                        text(label)
+                            .size(12)
+                            .font(super::appearance::font_semibold())
+                            .color(c.ink)
+                            .width(82),
+                        text(compact(&detail, 34))
+                            .size(11)
+                            .color(c.muted)
+                            .width(Fill),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                };
+
+                let ready_checklist = super::appearance::sub_card(
+                    column![
+                        super::appearance::kicker("Ready checklist", c),
+                        check_row("Harnesses", harness_check.to_string(), harness_dot),
+                        check_row("Accounts", accounts_check, accounts_dot),
+                        check_row("Policies", policy_check, policy_dot),
+                    ]
+                    .spacing(5),
+                    c,
+                )
+                .padding([8, 10]);
+
                 let guarantee = |title: &'static str, body: &'static str| {
                     super::appearance::sub_card(
                         column![
                             text(title)
-                                .size(13)
+                                .size(12)
                                 .font(super::appearance::font_semibold())
                                 .color(c.ink),
-                            text(body).size(12).color(c.muted),
+                            text(body).size(11).color(c.muted),
                         ]
-                        .spacing(3),
+                        .spacing(2),
                         c,
                     )
+                    .padding([7, 10])
                 };
+
                 row![
                     form,
                     column![
-                        text("What moves with you")
-                            .size(17)
-                            .font(super::appearance::font_semibold()),
+                        ready_checklist,
                         guarantee(
                             "Portable checkpoints",
-                            "Saved requests, responses, and reported tool activity follow each managed turn."
+                            "Saved requests, responses, and tool activity follow each managed turn."
                         ),
                         guarantee(
-                            "Isolated profiles",
-                            "Running work stays pinned on its account. Interrupted turns require review before continuing."
-                        ),
-                        guarantee(
-                            "Fresh-quota gating",
-                            "Sign in to each account, then refresh. Routing waits for a verified capacity reading."
+                            "Isolated profiles & fresh-quota gating",
+                            "Running work stays pinned. Automatic routing waits for verified capacity."
                         ),
                     ]
-                    .spacing(10)
-                    .width(336)
+                    .spacing(8)
+                    .width(340)
                 ]
-                .spacing(24)
+                .spacing(20)
                 .height(Fill)
                 .into()
             }
         };
+
         let status = self.error.as_ref().unwrap_or(&self.notice);
         let statusrow: Option<Element<'a, Message>> = if status.is_empty() {
             None
@@ -919,18 +1516,28 @@ impl Setup {
                 .into(),
             )
         };
+
         let finish_ready = can_finish(snapshot, self.provider, self.fallback, &self.threshold);
-        let (label, message, enabled) = if self.step == 0 && !self.selected.is_empty() {
+        let locked = self.is_locked();
+        let cancel_label = if self.auto_launched {
+            "Skip setup"
+        } else {
+            "Close setup"
+        };
+
+        let (label, message, enabled) = if self.step == 0 {
+            ("Continue".into(), Message::Next, true)
+        } else if self.step == 1 && !self.selected.is_empty() {
             (
                 format!("Import {} & continue", self.selected.len()),
                 Message::Import,
                 valid_budget(&self.budget, false),
             )
-        } else if self.step < 2 {
+        } else if self.step < TOTAL_STEPS - 1 {
             (
                 "Continue".into(),
                 Message::Next,
-                self.step == 0 || snapshot.is_some_and(|s| !s.accounts.is_empty()),
+                self.step == 1 || snapshot.is_some_and(|s| !s.accounts.is_empty()),
             )
         } else {
             (
@@ -939,28 +1546,46 @@ impl Setup {
                 finish_ready,
             )
         };
-        let locked = self.is_locked();
+
+        let primary_cta_style: fn(&iced::Theme, button::Status) -> button::Style =
+            if self.step == 0 && self.harness_outcome.is_none() && self.wants_harness_apply() {
+                secondary
+            } else {
+                primary
+            };
+        let step0_label =
+            if self.step == 0 && self.harness_outcome.is_none() && self.wants_harness_apply() {
+                "Continue without shims".to_string()
+            } else {
+                label
+            };
+
         let footer = row![
-            button("Close setup")
-                .padding(12)
+            button(cancel_label)
+                .padding([10, 12])
                 .style(secondary)
                 .on_press_maybe((!locked).then_some(Message::Cancel)),
-            text(format!("Step {} of 3", self.step + 1))
+            text(format!("Step {} of {TOTAL_STEPS}", self.step + 1))
                 .size(12)
                 .color(c.muted),
             Space::new().width(Fill),
             button("Back")
-                .padding(12)
+                .padding([10, 12])
                 .style(secondary)
                 .on_press_maybe((self.step > 0 && !locked).then_some(Message::Back)),
-            button(text(if locked { "Working…".into() } else { label }))
-                .padding(12)
-                .style(primary)
-                .on_press_maybe((enabled && !locked).then_some(message))
+            button(text(if locked {
+                "Working…".into()
+            } else {
+                step0_label
+            }))
+            .padding([10, 14])
+            .style(primary_cta_style)
+            .on_press_maybe((enabled && !locked).then_some(message))
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center)
         .height(44);
+
         let mut wizard_col = column![header, container(content).height(Fill)].spacing(10);
         if let Some(statusrow) = statusrow {
             wizard_col = wizard_col.push(statusrow);
@@ -969,6 +1594,46 @@ impl Setup {
         panel(wizard_col, c).height(Fill).into()
     }
 }
+
+fn harness_badge(
+    item: &HarnessScanItem,
+    c: super::appearance::Colors,
+) -> (&'static str, iced::Color) {
+    match &item.state {
+        PathResolutionState::Shimmed => ("Shimmed", c.positive),
+        PathResolutionState::Shadowed(_) => ("Shadowed", c.warning),
+        PathResolutionState::NotInstalled => {
+            if item.detected_path.is_some() {
+                ("Detected", c.accent)
+            } else {
+                ("Not installed", c.muted)
+            }
+        }
+    }
+}
+
+fn recommended_harness_checks(env: &EnvironmentScan) -> (bool, bool) {
+    if !env.posix_shims_supported {
+        return (false, false);
+    }
+    let any_detected = env.harnesses.iter().any(|h| {
+        h.detected_path.is_some()
+            || matches!(
+                h.state,
+                PathResolutionState::Shimmed | PathResolutionState::Shadowed(_)
+            )
+    });
+    let shims_active = env.shim_status.as_ref().is_some_and(|s| {
+        matches!(
+            s.master,
+            MasterShimState::Active | MasterShimState::ShellConfigured
+        )
+    });
+    let install_shims = any_detected && !shims_active;
+    let enable_maestro = env.maestro_detected && !env.maestro_shims_enabled;
+    (install_shims, enable_maestro)
+}
+
 fn valid_budget(value: &str, required: bool) -> bool {
     if value.trim().is_empty() {
         !required
@@ -979,6 +1644,7 @@ fn valid_budget(value: &str, required: bool) -> bool {
             .is_ok_and(|n| n > 0 && n <= i64::MAX as u64)
     }
 }
+
 fn can_finish(
     snapshot: Option<&Snapshot>,
     provider: Provider,
@@ -997,6 +1663,7 @@ fn can_finish(
                         .all(|p| s.accounts.iter().any(|a| a.account.provider == *p)))
         })
 }
+
 fn display_name(name: &str) -> String {
     let mut name = name.strip_prefix("crew-").unwrap_or(name);
     for prefix in ["codex-", "claude-", "antigravity-"] {
@@ -1006,9 +1673,54 @@ fn display_name(name: &str) -> String {
     }
     name.replace('-', " ")
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use trogdor::shim::ShimTool;
+
+    fn sample_env(
+        posix: bool,
+        shimmed: bool,
+        maestro_detected: bool,
+        maestro_enabled: bool,
+    ) -> EnvironmentScan {
+        EnvironmentScan {
+            posix_shims_supported: posix,
+            home_dir: Some(PathBuf::from("/Users/demo")),
+            crew_detected: false,
+            maestro_detected,
+            maestro_shims_enabled: maestro_enabled,
+            shim_status: None,
+            maestro_status: None,
+            harnesses: vec![
+                HarnessScanItem {
+                    tool: ShimTool::Claude,
+                    display_name: "Claude".into(),
+                    binary_name: "claude".into(),
+                    detected_path: Some(PathBuf::from("/opt/homebrew/bin/claude")),
+                    state: if shimmed {
+                        PathResolutionState::Shimmed
+                    } else {
+                        PathResolutionState::NotInstalled
+                    },
+                    active_default: None,
+                },
+                HarnessScanItem {
+                    tool: ShimTool::Grok,
+                    display_name: "Grok".into(),
+                    binary_name: "grok".into(),
+                    detected_path: None,
+                    state: PathResolutionState::NotInstalled,
+                    active_default: None,
+                },
+            ],
+            shell_reload_hint: "source ~/.zshrc".into(),
+            discovery: Discovery::default(),
+        }
+    }
+
     #[test]
     fn setup_rejects_unusable_budgets_and_cleans_only_display_names() {
         assert!(!valid_budget("NaN", false));
@@ -1018,5 +1730,73 @@ mod tests {
         assert!(valid_budget("100000", true));
         assert_eq!(display_name("crew-claude-claude-work"), "work");
         assert!(!can_finish(None, Provider::Codex, true, "90"));
+    }
+
+    #[test]
+    fn recommended_checks_precheck_unshimmed_posix_harnesses_and_maestro_only_when_needed() {
+        let env = sample_env(true, false, true, false);
+        assert_eq!(recommended_harness_checks(&env), (true, true));
+
+        let win = sample_env(false, false, true, false);
+        assert_eq!(recommended_harness_checks(&win), (false, false));
+
+        let maestro_done = sample_env(true, false, true, true);
+        assert_eq!(recommended_harness_checks(&maestro_done), (true, false));
+    }
+
+    #[test]
+    fn harness_badge_distinguishes_shimmed_shadowed_detected_and_not_installed() {
+        let c = super::super::appearance::colors(DesktopTheme::Graphite);
+        let mk = |detected: bool, state: PathResolutionState| HarnessScanItem {
+            tool: ShimTool::Claude,
+            display_name: "Claude".into(),
+            binary_name: "claude".into(),
+            detected_path: detected.then(|| PathBuf::from("/opt/homebrew/bin/claude")),
+            state,
+            active_default: None,
+        };
+        assert_eq!(
+            harness_badge(&mk(true, PathResolutionState::Shimmed), c).0,
+            "Shimmed"
+        );
+        assert_eq!(
+            harness_badge(
+                &mk(
+                    true,
+                    PathResolutionState::Shadowed(PathBuf::from("/usr/local/bin/claude"))
+                ),
+                c
+            )
+            .0,
+            "Shadowed"
+        );
+        assert_eq!(
+            harness_badge(&mk(true, PathResolutionState::NotInstalled), c).0,
+            "Detected"
+        );
+        assert_eq!(
+            harness_badge(&mk(false, PathResolutionState::NotInstalled), c).0,
+            "Not installed"
+        );
+    }
+
+    #[test]
+    fn wizard_steps_advance_through_all_four_steps_and_populate_discovery_from_env_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut setup = Setup::new(None);
+        assert_eq!(setup.step, 0);
+        let env = sample_env(true, false, true, false);
+        let _ = setup.update(Message::EnvironmentScanned(Ok(Box::new(env))), &store);
+        assert!(setup.report.is_some());
+        assert!(setup.install_shims);
+        assert!(setup.enable_maestro);
+
+        for expected in [1, 2, 3, 3] {
+            let _ = setup.update(Message::Next, &store);
+            assert_eq!(setup.step, expected);
+        }
+        let _ = setup.update(Message::Back, &store);
+        assert_eq!(setup.step, 2);
     }
 }

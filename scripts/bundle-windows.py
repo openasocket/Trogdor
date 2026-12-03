@@ -8,8 +8,9 @@
       --checksums .local/SHA256SUMS
 
 ``--archive`` writes that ``.zip`` (``trogdor-desktop.exe``, optional ``trogdor.exe``,
-``Trogdor.ico``). The same flag also accepts ``trogdor-<version>-windows-<arch>.tar.gz``,
-which is the filename ``platform_asset_name`` in ``src/updater.rs`` looks up.
+``Trogdor.ico``, ``install.ps1``, ``uninstall.ps1``). The same flag also accepts
+``trogdor-<version>-windows-<arch>.tar.gz``, which contains only the binaries and
+``Trogdor.ico`` for ``platform_asset_name`` in ``src/updater.rs``.
 The in-app updater does not select the ``.zip``.
 """
 from __future__ import annotations
@@ -151,6 +152,10 @@ def build_ico(rgba_1024: bytes, sizes: tuple[int, ...] = (16, 32, 64, 128, 256))
 DESKTOP_NAME = "trogdor-desktop.exe"
 CLI_NAME = "trogdor.exe"
 ICON_NAME = "Trogdor.ico"
+ZIP_INSTALLER_SCRIPTS = (
+    ("install.ps1", pathlib.PurePosixPath("packaging/install-windows.ps1")),
+    ("uninstall.ps1", pathlib.PurePosixPath("packaging/uninstall-windows.ps1")),
+)
 
 
 def _repo_root() -> pathlib.Path:
@@ -160,16 +165,16 @@ def _repo_root() -> pathlib.Path:
 def _ensure_real_dir(path: pathlib.Path) -> None:
     release_common.reject_symlink_chain(path)
     path.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink() or not path.is_dir():
+    if release_common.is_link(path) or not path.is_dir():
         raise RuntimeError(f"Expected real directory at {path}")
 
 
 def _place_executable(src: pathlib.Path, dest: pathlib.Path) -> None:
-    if src.is_symlink() or not src.is_file():
-        if src.is_symlink():
+    if release_common.is_link(src) or not src.is_file():
+        if release_common.is_link(src):
             raise RuntimeError(f"Refusing to follow symbolic link at {src}")
         raise RuntimeError(f"Binary must be a regular file: {src}")
-    if dest.is_symlink():
+    if release_common.is_link(dest):
         raise RuntimeError(f"Refusing to follow symbolic link at {dest}")
     if dest.exists() and not dest.is_file():
         raise RuntimeError(f"Refusing to overwrite non-file at {dest}")
@@ -191,11 +196,12 @@ def write_release_archive(
     version: str,
     *,
     include_cli: bool,
+    repo_root: pathlib.Path | None = None,
 ) -> None:
-    """Write the Windows zip, or the updater tar.gz when ``dest`` uses that name."""
+    """Write the Windows zip (with install/uninstall scripts), or the updater tar.gz."""
     allowed = release_common.platform_archive_names(version, "windows", (".zip", ".tar.gz"))
     release_common.require_archive_basename(dest.name, allowed)
-    if output.is_symlink() or not output.is_dir():
+    if release_common.is_link(output) or not output.is_dir():
         raise RuntimeError(f"Output directory must be a real directory: {output}")
     release_common.reject_path_inside(dest, output, "archive", "output directory")
     names = packaged_names(include_cli=include_cli)
@@ -207,9 +213,17 @@ def write_release_archive(
         return
     if not dest.name.endswith(".zip"):
         raise RuntimeError(f"Archive path must end in .zip or .tar.gz: {dest.name}")
+    root = repo_root if repo_root is not None else _repo_root()
+    scripts: list[tuple[str, pathlib.Path]] = []
+    for arcname, rel_src in ZIP_INSTALLER_SCRIPTS:
+        script_path = root.joinpath(*rel_src.parts)
+        release_common.assert_real_file(script_path)
+        scripts.append((arcname, script_path))
     with release_common.zip_archive(dest) as writer:
         for _name, path in files:
             writer.add_file(path.name, path)
+        for arcname, script_path in scripts:
+            writer.add_file(arcname, script_path)
 
 
 def install_bundle(
@@ -219,7 +233,7 @@ def install_bundle(
     cli: pathlib.Path | None,
 ) -> None:
     icon_src = repo_root / "assets/brand/options/02-burninator-ink/icon-1024.png"
-    if icon_src.is_symlink() or not icon_src.is_file():
+    if release_common.is_link(icon_src) or not icon_src.is_file():
         raise RuntimeError(f"Icon source must be a regular file: {icon_src}")
     width, height, rgba = decode_png_rgba(icon_src.read_bytes())
     if (width, height) != (1024, 1024):
@@ -229,7 +243,7 @@ def install_bundle(
     _place_executable(binary, output / DESKTOP_NAME)
     cli_dst = output / CLI_NAME
     if cli is None:
-        if cli_dst.is_symlink():
+        if release_common.is_link(cli_dst):
             raise RuntimeError(f"Refusing to follow symbolic link at {cli_dst}")
         if cli_dst.is_file():
             cli_dst.unlink()
@@ -238,7 +252,7 @@ def install_bundle(
     else:
         _place_executable(cli, cli_dst)
     ico_path = output / ICON_NAME
-    if ico_path.is_symlink():
+    if release_common.is_link(ico_path):
         raise RuntimeError(f"Refusing to follow symbolic link at {ico_path}")
     if ico_path.exists() and not ico_path.is_file():
         raise RuntimeError(f"Refusing to overwrite non-file at {ico_path}")
@@ -292,7 +306,13 @@ def main(argv: list[str] | None = None) -> int:
             release_common.reject_path_inside(args.checksums, args.output, "checksums", "output directory")
         install_bundle(repo_root, args.binary, args.output, args.cli)
         if args.archive is not None:
-            write_release_archive(args.output, args.archive, version, include_cli=args.cli is not None)
+            write_release_archive(
+                args.output,
+                args.archive,
+                version,
+                include_cli=args.cli is not None,
+                repo_root=repo_root,
+            )
         if args.checksums is not None:
             release_common.write_checksums([args.archive], args.checksums)
         print(args.output.resolve())

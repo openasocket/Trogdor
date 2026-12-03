@@ -27,6 +27,26 @@ UPDATER_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 UPDATER_MAX_TAR_ENTRIES = 4096
 UPDATER_MAX_PATH_COMPONENTS = 16
 UPDATER_MAX_SUMS_BYTES = 256 * 1024
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def is_link(path: pathlib.Path) -> bool:
+    """Return True for POSIX symlinks and Windows symlinks or NTFS junctions."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            if is_junction(path):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    return bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def asset_name_ok(name: str) -> bool:
@@ -50,7 +70,7 @@ def require_asset_name(name: str, kind: str) -> None:
 
 def cargo_version(repo_root: pathlib.Path) -> str:
     cargo_toml = repo_root / "Cargo.toml"
-    if cargo_toml.is_file() and not cargo_toml.is_symlink():
+    if cargo_toml.is_file() and not is_link(cargo_toml):
         text = cargo_toml.read_text(encoding="utf-8")
         match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
         if match:
@@ -146,7 +166,7 @@ def write_publish_checksums(dist: pathlib.Path, repo_root: pathlib.Path) -> path
     ``.tar.gz`` and ``.dmg`` are included together when both exist. A previous
     ``SHA256SUMS`` in ``dist`` is replaced.
     """
-    if dist.is_symlink() or not dist.is_dir():
+    if is_link(dist) or not dist.is_dir():
         raise RuntimeError(f"Artifact directory must be a real directory: {dist}")
     version = cargo_version(repo_root)
     expected = workflow_publish_names(version)
@@ -156,7 +176,7 @@ def write_publish_checksums(dist: pathlib.Path, repo_root: pathlib.Path) -> path
     for path in dist.iterdir():
         if path.name == SUMS_NAME:
             continue
-        if path.is_symlink() or not path.is_file():
+        if is_link(path) or not path.is_file():
             raise RuntimeError(f"Release artifact must be a regular file: {path}")
         found.append(path.name)
     present_intel = [name for name in intel if name in found]
@@ -221,7 +241,7 @@ def reject_symlink_chain(path: pathlib.Path, stop_at: pathlib.Path | None = None
     for candidate in reversed(checked):
         if str(candidate) in ("/tmp", "/var", "/etc"):
             continue
-        if candidate.is_symlink():
+        if is_link(candidate):
             raise RuntimeError(f"Refusing to follow symbolic link at {candidate}")
 
 
@@ -263,14 +283,14 @@ def _reserve(count: int, uncompressed: int, size: int) -> tuple[int, int]:
 
 
 def assert_real_dir(path: pathlib.Path) -> None:
-    if path.is_symlink():
+    if is_link(path):
         raise RuntimeError(f"Refusing to follow symbolic link at {path}")
     if not path.is_dir():
         raise RuntimeError(f"Expected real directory at {path}")
 
 
 def assert_real_file(path: pathlib.Path) -> int:
-    if path.is_symlink():
+    if is_link(path):
         raise RuntimeError(f"Refusing to follow symbolic link at {path}")
     if not path.is_file():
         raise RuntimeError(f"Refusing to archive special file {path}")
@@ -297,12 +317,15 @@ class TarArchiveWriter:
         self._stamp(info)
         self._tar.addfile(info)
 
-    def add_file(self, arcname: str, path: pathlib.Path) -> None:
+    def add_file(self, arcname: str, path: pathlib.Path, *, mode: int | None = None) -> None:
         size = assert_real_file(path)
         self._claim(arcname, size)
         info = tarfile.TarInfo(arcname)
         info.type = tarfile.REGTYPE
-        info.mode = 0o755 if (path.stat().st_mode & 0o111) else 0o644
+        if mode is None:
+            info.mode = 0o755 if (path.stat().st_mode & 0o111) else 0o644
+        else:
+            info.mode = mode
         info.size = size
         self._stamp(info)
         with path.open("rb") as handle:
@@ -349,13 +372,13 @@ class ZipArchiveWriter:
 
 def _staging_path(dest: pathlib.Path) -> pathlib.Path:
     reject_symlink_chain(dest)
-    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+    if is_link(dest) or (dest.exists() and not dest.is_file()):
         raise RuntimeError(f"Refusing to overwrite non-file at {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.parent.is_symlink() or not dest.parent.is_dir():
+    if is_link(dest.parent) or not dest.parent.is_dir():
         raise RuntimeError(f"Expected real directory at {dest.parent}")
     tmp = dest.parent / f".{dest.name}.partial.{os.getpid()}"
-    if tmp.exists() or tmp.is_symlink():
+    if tmp.exists() or is_link(tmp):
         raise RuntimeError(f"Unexpected staging path {tmp}")
     return tmp
 
@@ -372,7 +395,7 @@ def _finish_staged(tmp: pathlib.Path, dest: pathlib.Path) -> None:
 
 
 def _discard_staged(tmp: pathlib.Path) -> None:
-    if tmp.exists() and not tmp.is_symlink():
+    if tmp.exists() and not is_link(tmp):
         tmp.unlink()
 
 
@@ -407,7 +430,7 @@ def zip_archive(dest: pathlib.Path) -> Iterator[ZipArchiveWriter]:
 
 
 def sha256_file(path: pathlib.Path) -> str:
-    if path.is_symlink() or not path.is_file():
+    if is_link(path) or not path.is_file():
         raise RuntimeError(f"Refusing to hash non-regular file {path}")
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -426,12 +449,12 @@ def write_checksums(artifacts: list[pathlib.Path], dest: pathlib.Path) -> None:
         )
     require_asset_name(dest.name, "Checksum")
     reject_symlink_chain(dest)
-    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+    if is_link(dest) or (dest.exists() and not dest.is_file()):
         raise RuntimeError(f"Refusing to overwrite non-file at {dest}")
     lines: list[str] = []
     seen: set[str] = set()
     for artifact in artifacts:
-        if artifact.is_symlink() or not artifact.is_file():
+        if is_link(artifact) or not artifact.is_file():
             raise RuntimeError(f"Refusing to checksum non-regular file {artifact}")
         if dest.exists() and dest.resolve() == artifact.resolve():
             raise RuntimeError("Refusing to overwrite a release artifact with SHA256SUMS.")
@@ -445,7 +468,7 @@ def write_checksums(artifacts: list[pathlib.Path], dest: pathlib.Path) -> None:
         raise RuntimeError("Checksum file is too large.")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / f".{dest.name}.partial.{os.getpid()}"
-    if tmp.exists() or tmp.is_symlink():
+    if tmp.exists() or is_link(tmp):
         raise RuntimeError(f"Unexpected staging path {tmp}")
     try:
         fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)

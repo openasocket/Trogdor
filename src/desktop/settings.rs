@@ -320,7 +320,7 @@ impl App {
             None if self.maestro_loading => ("Checking…", c.accent),
             None => ("Not connected", c.muted),
         };
-        let locked = self.maestro_busy || self.args.demo;
+        let locked = self.host_mutation_busy() || self.args.demo;
         let maestro_missing = connection == Some(MaestroConnection::NotInstalled);
         let show_disconnect = matches!(
             connection,
@@ -407,6 +407,254 @@ impl App {
             .into()
     }
 
+    fn clean_uninstall_card(&self, c: appearance::Colors) -> Element<'_, Message> {
+        let locked = self.host_mutation_busy() || self.args.demo;
+        let card: Element<'_, Message> = if let Some(outcome) = &self.uninstall_outcome {
+            let mut body = column![
+                row![
+                    text("Clean uninstall complete")
+                        .size(13)
+                        .font(appearance::font_semibold())
+                        .width(Fill),
+                    appearance::status_pill("Reverted", c.positive, c),
+                    button(text("Done").size(11).font(appearance::font_semibold()))
+                        .padding([4, 9])
+                        .style(secondary)
+                        .on_press_maybe(
+                            (!self.host_mutation_busy()).then_some(Message::UninstallCancel)
+                        ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text(format!(
+                    "{} reverted · {} unchanged. Native provider accounts & credentials stay untouched.",
+                    outcome.reverted.len(),
+                    outcome.skipped.len()
+                ))
+                .size(11)
+                .color(c.positive),
+            ]
+            .spacing(5);
+
+            if let Some(reload) = &outcome.shell_reload_hint {
+                body = body.push(
+                    appearance::well_box(
+                        row![
+                            text(reload)
+                                .size(11)
+                                .font(Font::MONOSPACE)
+                                .color(c.ink)
+                                .width(Fill),
+                            button(
+                                text(if self.uninstall_reload_copied {
+                                    "Copied ✓"
+                                } else {
+                                    "Copy"
+                                })
+                                .size(11)
+                                .font(appearance::font_semibold())
+                            )
+                            .padding([3, 8])
+                            .style(secondary)
+                            .on_press(Message::UninstallCopyReloadHint),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        c,
+                    )
+                    .padding([5, 8]),
+                );
+            }
+
+            body = body.push(
+                text(appearance::compact(&outcome.manual_app_removal_hint, 130))
+                    .size(11)
+                    .color(c.muted),
+            );
+
+            if !outcome.warnings.is_empty() {
+                let warn = outcome.warnings.join(" ");
+                body = body.push(appearance::hint(
+                    appearance::compact(&warn, 90),
+                    warn,
+                    appearance::Colors {
+                        ink: c.warning,
+                        ..c
+                    },
+                ));
+            }
+            appearance::sub_card(body, c)
+                .id("clean-uninstall-card")
+                .padding([8, 10])
+                .into()
+        } else if let Some(plan) = &self.uninstall_plan {
+            fn wrap_tip<'a>(
+                content: Element<'a, Message>,
+                full: &str,
+                c: appearance::Colors,
+            ) -> Element<'a, Message> {
+                let full_clean = appearance::sanitize_display(full, 512);
+                iced::widget::tooltip(
+                    content,
+                    container(text(full_clean).size(11).color(c.ink))
+                        .max_width(440)
+                        .padding([6, 10])
+                        .style(move |_| container::Style {
+                            background: Some(c.surface.into()),
+                            border: Border {
+                                width: 1.0,
+                                color: c.line,
+                                radius: 6.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .into()
+            }
+
+            let mut steps_col = column![].spacing(4);
+            for step in plan
+                .steps
+                .iter()
+                .filter(|s| s.id != "purge_data" || s.will_modify)
+            {
+                let dot = if step.will_modify { c.warning } else { c.muted };
+                let full_tip = format!("{}: {}", step.label, step.detail);
+                let step_row = row![
+                    appearance::status_dot(dot, 6.0),
+                    text(appearance::compact(&step.label, 34))
+                        .size(11)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .font(appearance::font_semibold())
+                        .color(c.ink)
+                        .width(204),
+                    text(appearance::compact(&step.detail, 48))
+                        .size(11)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .color(c.muted)
+                        .width(Fill),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Fill);
+                steps_col = steps_col.push(wrap_tip(step_row.into(), &full_tip, c));
+            }
+
+            let mut body = column![
+                row![
+                    text("Clean uninstall (revert system changes)")
+                        .size(13)
+                        .font(appearance::font_semibold())
+                        .width(Fill),
+                    appearance::status_pill("Preview", c.warning, c),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                wrap_tip(
+                    text("Native provider accounts & credentials stay untouched.")
+                        .size(11)
+                        .color(c.positive)
+                        .into(),
+                    &plan.preserves_note,
+                    c,
+                ),
+                scrollable(container(steps_col).padding(iced::padding::right(6))).height(86),
+                checkbox(self.uninstall_purge_defaults)
+                    .label("Also clear saved default accounts")
+                    .size(15)
+                    .text_size(11)
+                    .on_toggle_maybe((!locked).then_some(Message::UninstallTogglePurgeDefaults)),
+                row![
+                    button(
+                        text(if self.uninstall_busy {
+                            "Reverting…"
+                        } else {
+                            "Confirm clean revert"
+                        })
+                        .size(12)
+                        .font(appearance::font_semibold())
+                    )
+                    .padding([6, 12])
+                    .style(primary)
+                    .on_press_maybe((!locked).then_some(Message::UninstallConfirm)),
+                    button(text("Cancel").size(12))
+                        .padding([6, 10])
+                        .style(secondary)
+                        .on_press_maybe(
+                            (!self.host_mutation_busy()).then_some(Message::UninstallCancel)
+                        ),
+                    Space::new().width(Fill),
+                    text(if self.args.demo {
+                        "Disabled in demo"
+                    } else {
+                        "Data store preserved"
+                    })
+                    .size(10)
+                    .color(c.muted),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(5);
+
+            if let Some(err) = &self.uninstall_error {
+                body = body.push(
+                    text(appearance::compact(err, 110))
+                        .size(11)
+                        .color(c.negative),
+                );
+            }
+
+            appearance::sub_card(body, c)
+                .id("clean-uninstall-card")
+                .padding([8, 10])
+                .into()
+        } else {
+            let mut body = column![
+                row![
+                    column![
+                        text("Clean uninstall (revert system changes)")
+                            .size(13)
+                            .font(appearance::font_semibold()),
+                        text("Reverts Maestro paths, PATH shims, and shell RC blocks. Native accounts stay untouched.")
+                            .size(11)
+                            .color(c.muted),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    button(
+                        text(if self.uninstall_busy {
+                            "Scanning…"
+                        } else {
+                            "Preview clean uninstall"
+                        })
+                        .size(12)
+                        .font(appearance::font_semibold())
+                    )
+                    .padding([6, 11])
+                    .style(secondary)
+                    .on_press_maybe((!locked).then_some(Message::UninstallPreview)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(4);
+            if let Some(err) = &self.uninstall_error {
+                body = body.push(
+                    text(appearance::compact(err, 110))
+                        .size(11)
+                        .color(c.negative),
+                );
+            }
+            appearance::sub_card(body, c)
+                .id("clean-uninstall-card")
+                .padding([8, 10])
+                .into()
+        };
+        card
+    }
+
     fn shims_view(&self) -> Element<'_, Message> {
         use trogdor::shim::{MasterShimState, PathResolutionState, ShimTool};
 
@@ -422,8 +670,8 @@ impl App {
         let path_snippet = status
             .map(|s| s.path_snippet.clone())
             .unwrap_or_else(trogdor::shim::path_export_snippet);
-        let can_mutate = cfg!(unix) && !self.shim_busy && !self.args.demo;
-        let can_refresh = !self.shim_busy && !self.shim_loading && !self.args.demo;
+        let can_mutate = cfg!(unix) && !self.host_mutation_busy() && !self.args.demo;
+        let can_refresh = !self.host_mutation_busy() && !self.shim_loading && !self.args.demo;
         let refresh_label = if self.shim_loading {
             "Checking…"
         } else {
@@ -937,15 +1185,7 @@ impl App {
             );
         }
 
-        right = right.push(appearance::well_box(
-            text(
-                "Pick any account in Accounts → Set as system default, or check the system-default \
-                 option when launching a handoff in Continue.",
-            )
-            .size(11)
-            .color(c.muted),
-            c,
-        ));
+        right = right.push(self.clean_uninstall_card(c));
 
         row![
             panel(left, c).width(Length::FillPortion(9)).height(Fill),
@@ -1647,27 +1887,68 @@ impl App {
                 .width(Length::FillPortion(1))
             };
 
-            let left_col = column![
+            let bordered_tip = |tip: &'static str| {
+                container(text(tip).size(11).color(c.ink))
+                    .padding([6, 10])
+                    .style(move |_| container::Style {
+                        background: Some(c.surface.into()),
+                        border: Border {
+                            width: 1.0,
+                            color: c.line,
+                            radius: 6.into(),
+                        },
+                        ..Default::default()
+                    })
+            };
+
+            let rerun_setup_btn: Element<'_, Message> = {
+                let can_rerun = !self.busy
+                    && !self.args.demo
+                    && !self.host_mutation_busy()
+                    && self.routing_mode() == RoutingMode::Standalone;
+                let btn = button(
+                    text("Re-run setup wizard")
+                        .size(12)
+                        .font(appearance::font_semibold()),
+                )
+                .padding([6, 11])
+                .style(secondary)
+                .on_press_maybe(can_rerun.then_some(Message::OpenSetup));
+                if self.routing_mode() == RoutingMode::Crew {
+                    iced::widget::tooltip(
+                        btn,
+                        bordered_tip("Switch to Trogdor standalone mode to run the setup wizard."),
+                        iced::widget::tooltip::Position::Top,
+                    )
+                    .into()
+                } else {
+                    btn.into()
+                }
+            };
+
+            let left_scroll = column![
                 row![
-                    image(self.wordmark.clone()).width(48).height(48),
+                    image(self.wordmark.clone()).width(44).height(44),
                     column![
-                        text("TROGDOR").size(22).font(appearance::font_mono_bold()),
+                        text("TROGDOR").size(20).font(appearance::font_mono_bold()),
                         text(format!(
                             "{} · v{}",
                             icon::TAGLINE,
                             env!("CARGO_PKG_VERSION")
                         ))
-                        .size(12)
+                        .size(11)
                         .font(appearance::font_semibold())
                         .color(c.accent),
-                        text("Consummate V's. One beefy arm. Zero credential tampering.")
-                            .size(11)
-                            .color(c.muted),
                     ]
-                    .spacing(2),
+                    .spacing(2)
+                    .width(Fill),
+                    rerun_setup_btn,
                 ]
-                .spacing(12)
+                .spacing(10)
                 .align_y(Alignment::Center),
+                text("Consummate V's. One beefy arm. Zero credential tampering.")
+                    .size(11)
+                    .color(c.muted),
                 text("Why Trogdor?")
                     .size(15)
                     .font(appearance::font_semibold()),
@@ -1693,7 +1974,6 @@ impl App {
                     .spacing(2),
                     c,
                 ),
-                Space::new().height(Fill),
                 text("Keep the fire burning — and burninate responsibly.")
                     .size(12)
                     .color(c.muted),
@@ -1714,7 +1994,7 @@ impl App {
                 )
             };
 
-            let right_col = column![
+            let right_scroll = column![
                 text("Support Homestar Runner")
                     .size(19)
                     .font(appearance::font_semibold()),
@@ -1737,32 +2017,41 @@ impl App {
                     "Fire up Trogdor!, Peasant's Quest, and the arcade classics.",
                 ),
                 appearance::sub_card(text(HOMESTAR_DISCLAIMER).size(11).color(c.muted), c,),
-                Space::new().height(Fill),
-                row![
-                    button(
-                        text("Visit homestarrunner.com ↗")
-                            .size(13)
-                            .font(appearance::font_semibold())
-                            .width(Fill)
-                            .align_x(Alignment::Center)
-                    )
-                    .padding([9, 14])
-                    .width(Fill)
-                    .style(primary)
-                    .on_press(Message::OpenHomestarUrl),
-                    iced::widget::tooltip(
-                        button(text("Copy").size(12).font(appearance::font_semibold()))
-                            .padding([9, 13])
-                            .style(secondary)
-                            .on_press(Message::CopyHomestarUrl),
-                        text("Copy https://homestarrunner.com").size(11),
-                        iced::widget::tooltip::Position::Top,
-                    ),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
             ]
             .spacing(8);
+
+            let right_actions = row![
+                button(
+                    text("Visit homestarrunner.com ↗")
+                        .size(13)
+                        .font(appearance::font_semibold())
+                        .width(Fill)
+                        .align_x(Alignment::Center)
+                )
+                .padding([9, 14])
+                .width(Fill)
+                .style(primary)
+                .on_press(Message::OpenHomestarUrl),
+                iced::widget::tooltip(
+                    button(text("Copy").size(12).font(appearance::font_semibold()))
+                        .padding([9, 13])
+                        .style(secondary)
+                        .on_press(Message::CopyHomestarUrl),
+                    bordered_tip("Copy https://homestarrunner.com"),
+                    iced::widget::tooltip::Position::Top,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let left_col =
+                scrollable(container(left_scroll).padding(iced::padding::right(8))).height(Fill);
+            let right_col = column![
+                scrollable(container(right_scroll).padding(iced::padding::right(8))).height(Fill),
+                right_actions,
+            ]
+            .spacing(8)
+            .height(Fill);
 
             let body = row![
                 panel(left_col, c).width(Fill).height(Fill),

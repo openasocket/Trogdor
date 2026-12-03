@@ -371,24 +371,35 @@ def write_dmg(bundle: pathlib.Path, dest: pathlib.Path) -> None:
     if dest.exists() and (dest.is_symlink() or not dest.is_file()):
         raise RuntimeError(f"Refusing to overwrite non-file at {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="trogdor-dmg-") as tmp:
-        stage = pathlib.Path(tmp) / "stage"
-        stage.mkdir()
-        run_command(["ditto", str(bundle), str(stage / "Trogdor.app")])
-        run_command(
-            [
-                "hdiutil",
-                "create",
-                "-volname",
-                "Trogdor",
-                "-srcfolder",
-                str(stage),
-                "-ov",
-                "-format",
-                "UDZO",
-                str(dest),
-            ]
-        )
+    tmp_dmg = dest.parent / f".{dest.name}.partial.{os.getpid()}.dmg"
+    if tmp_dmg.exists() or tmp_dmg.is_symlink():
+        raise RuntimeError(f"Unexpected staging path {tmp_dmg}")
+    try:
+        with tempfile.TemporaryDirectory(prefix="trogdor-dmg-") as tmp:
+            stage = pathlib.Path(tmp) / "stage"
+            stage.mkdir()
+            run_command(["ditto", str(bundle), str(stage / "Trogdor.app")])
+            os.symlink("/Applications", stage / "Applications")
+            run_command(
+                [
+                    "hdiutil",
+                    "create",
+                    "-volname",
+                    "Trogdor",
+                    "-srcfolder",
+                    str(stage),
+                    "-ov",
+                    "-format",
+                    "UDZO",
+                    str(tmp_dmg),
+                ]
+            )
+        os.chmod(tmp_dmg, 0o644)
+        os.replace(tmp_dmg, dest)
+    except Exception:
+        if tmp_dmg.exists() and not tmp_dmg.is_symlink():
+            tmp_dmg.unlink()
+        raise
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -736,6 +747,7 @@ def install_bundle(
     if stage_app.exists():
         shutil.rmtree(stage_app)
 
+    reject_bundle_symlinks(built_bundle)
     shutil.copytree(built_bundle, stage_app, symlinks=False)
     if sign_identity:
         sign_bundle(stage_app, sign_identity)
