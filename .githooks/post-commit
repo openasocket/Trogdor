@@ -1,0 +1,6 @@
+#!/bin/sh
+GIT_DIR_PATH="$(git rev-parse --git-common-dir 2>/dev/null || git rev-parse --git-dir)"
+LOCAL_HOOK="$GIT_DIR_PATH/hooks/post-commit"
+if [ -x "$LOCAL_HOOK" ] && [ "$LOCAL_HOOK" != "$0" ]; then
+    exec "$LOCAL_HOOK" "$@"
+fi

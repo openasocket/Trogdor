@@ -7427,4 +7427,408 @@ mod ux_tests {
         app.shim_busy = false;
         assert!(!app.host_mutation_busy());
     }
+
+    #[test]
+    fn e2e_all_four_providers_usage_accounts_charts_and_views_render_without_regression() {
+        use trogdor::analytics::Timeframe;
+        use trogdor::model::{ModelMixViz, TimeSeriesViz, UsageSeriesMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let config = home.join(".config/crew");
+        std::fs::create_dir_all(&config).unwrap();
+
+        let now = now_ms();
+        let iso = |ms: i64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let recent = now - 5 * 60_000;
+        let three_hours_ago = now - 3 * 3_600_000;
+        let four_days_ago = now - 4 * 86_400_000;
+        let fifteen_days_ago = now - 15 * 86_400_000;
+
+        // 1. Antigravity: live 1h activity on native profile.
+        let ag_dir = home.join(".gemini/antigravity-cli/brain/e2e-c1/.system_generated/logs");
+        std::fs::create_dir_all(&ag_dir).unwrap();
+        std::fs::write(
+            ag_dir.join("transcript.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": iso(recent),
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "cache_read_tokens": 300
+                })
+            ),
+        )
+        .unwrap();
+
+        // 2. Codex: live 1h activity on native profile.
+        let cx_dir = home.join(".codex/sessions/2026/12/03");
+        std::fs::create_dir_all(&cx_dir).unwrap();
+        std::fs::write(
+            cx_dir.join("rollout-e2e.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"timestamp": iso(recent - 10_000), "type": "turn_context", "payload": {"model": "gpt-6-astra"}}),
+                serde_json::json!({"timestamp": iso(recent), "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 2000, "output_tokens": 400, "cached_input_tokens": 500, "reasoning_output_tokens": 100}}}})
+            ),
+        )
+        .unwrap();
+
+        // 3. Claude: native $HOME/.claude.json accountUuid + hot & cold rollups (plus symlinked shared projects on Unix).
+        let cl_root = home.join(".claude");
+        let cl_projects = cl_root.join("projects/e2e-proj");
+        std::fs::create_dir_all(&cl_projects).unwrap();
+        std::fs::write(cl_root.join(".claude.json"), "{}").unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "oauthAccount": { "accountUuid": "uuid-e2e-local" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cl_projects.join("s-cl-local.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({"type": "system", "sessionId": "s-cl-local", "accountUuid": "uuid-e2e-local"}),
+                serde_json::json!({"timestamp": iso(recent), "sessionId": "s-cl-local", "message": {"id": "m-hot", "model": "claude-opus-5-5", "usage": {"input_tokens": 800, "output_tokens": 150, "cache_read_input_tokens": 500, "cache_creation_input_tokens": 50}}}),
+                serde_json::json!({"timestamp": iso(fifteen_days_ago), "sessionId": "s-cl-local", "message": {"id": "m-cold", "model": "claude-opus-5-5", "usage": {"input_tokens": 2500, "output_tokens": 500, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let shared_a = home.join(".claude-shared-a");
+            let shared_b = home.join(".claude-shared-b");
+            for root in [&shared_a, &shared_b] {
+                std::fs::create_dir_all(root).unwrap();
+                std::os::unix::fs::symlink(cl_root.join("projects"), root.join("projects"))
+                    .unwrap();
+                std::fs::write(
+                    root.join(".claude.json"),
+                    serde_json::to_vec(&serde_json::json!({
+                        "oauthAccount": { "accountUuid": "uuid-e2e-shared" }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                cl_projects.join("s-cl-shared.jsonl"),
+                format!(
+                    "{}\n",
+                    serde_json::json!({"timestamp": iso(recent), "sessionId": "s-cl-shared", "accountUuid": "uuid-e2e-shared", "message": {"id": "m-sh", "model": "claude-sonnet-5-5", "usage": {"input_tokens": 1200, "output_tokens": 300, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
+                ),
+            )
+            .unwrap();
+        }
+
+        // 4. Grok: activity ONLY 3h ago (0 in 1h, 120,000 in 24h) with BOTH usage.json and updates.jsonl (must not 2x).
+        let gk_dir = home.join(".grok/sessions/proj/s-grok-dual");
+        std::fs::create_dir_all(&gk_dir).unwrap();
+        std::fs::write(
+            gk_dir.join("usage.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "sessionId": "s-grok-dual",
+                "updatedAt": iso(three_hours_ago),
+                "turns": [{
+                    "turnId": "t1",
+                    "endedAt": iso(three_hours_ago),
+                    "inputTokens": 100_000,
+                    "outputTokens": 20_000,
+                    "cachedReadTokens": 40_000,
+                    "primaryModelId": "grok-4.7"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            gk_dir.join("updates.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "timestamp": three_hours_ago / 1000,
+                    "timestamp_us": three_hours_ago * 1000,
+                    "method": "_x.ai/session/update",
+                    "params": {
+                        "sessionId": "s-grok-dual",
+                        "update": {
+                            "sessionUpdate": "turn_completed",
+                            "model": "grok-4.7",
+                            "usage": {
+                                "inputTokens": 100_000,
+                                "outputTokens": 20_000,
+                                "cachedReadTokens": 40_000,
+                                "cacheCreationTokens": 0,
+                                "reasoningTokens": 0
+                            }
+                        }
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        // Crew SQLite ledger with stale/zero telemetry cache (must NEVER zero out live local logs).
+        let db = rusqlite::Connection::open(config.join("ledger.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE account_profiles(
+                profile_id TEXT, harness_type TEXT, slot_label TEXT, health_status TEXT,
+                routing_strategy TEXT, quota_used_pct REAL, reset_at_ms INTEGER,
+                total_tokens_consumed INTEGER, consumption_velocity_per_min REAL,
+                est_api_value_usd REAL, total_vv_produced REAL, updated_at_ms INTEGER
+            );
+            CREATE TABLE account_telemetry_cache(
+                profile_id TEXT, harness_type TEXT, schema_version INTEGER,
+                observed_at_ms INTEGER, body TEXT
+            );",
+        )
+        .unwrap();
+        let mut profiles = vec![
+            ("antigravity-local", "antigravity", "Antigravity Local"),
+            ("codex-local", "codex", "Codex Local"),
+            ("claude-local", "claude", "Claude Local"),
+            ("grok-local", "grok", "Grok Local"),
+        ];
+        #[cfg(unix)]
+        {
+            profiles.push(("shared-a", "claude", "Claude Shared A"));
+            profiles.push(("shared-b", "claude", "Claude Shared B"));
+        }
+        for (id, harness, label) in profiles {
+            db.execute(
+                "INSERT INTO account_profiles VALUES (?1,?2,?3,'healthy','least_used',10.0,?4,0,0.0,0.0,0.0,?5)",
+                rusqlite::params![id, harness, label, now + 5 * 3_600_000, now - 60_000],
+            )
+            .unwrap();
+            let zero_cache = serde_json::json!({
+                "harness": harness,
+                "profileId": id,
+                "dataSource": "local_session_logs",
+                "quotaStatus": "fresh",
+                "quotaObservedAtMs": now - 60_000,
+                "tokens1m": 0,
+                "tokensPrev1m": 0,
+                "tokens1h": 0,
+                "tokens24h": 0,
+                "tokens7d": 0
+            });
+            db.execute(
+                "INSERT INTO account_telemetry_cache VALUES (?1,?2,1,?3,?4)",
+                rusqlite::params![id, harness, now - 60_000, zero_cache.to_string()],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let locs = trogdor::crew::Locations::new(home.clone(), config.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut observed = rt
+            .block_on(accounts::read_observed(
+                std::sync::Arc::new(std::sync::Mutex::new(trogdor::crew::Observer::default())),
+                locs.clone(),
+                trogdor::refresh::Settings::default(),
+                true,
+                true,
+            ))
+            .expect("read_observed across all 4 providers");
+
+        // Add a 7d-only secondary Antigravity account to exercise 7d auto-timeframe fallback in UI.
+        observed.accounts.push(trogdor::crew::Account {
+            key: "antigravity:antigravity-tablet".into(),
+            id: "antigravity-tablet".into(),
+            label: "Antigravity Tablet".into(),
+            harness: "antigravity".into(),
+            metrics: trogdor::analytics::Metrics::from_samples(
+                [trogdor::analytics::Sample {
+                    at: four_days_ago,
+                    model: "gemini-4-neon-high".into(),
+                    session: "s-tablet".into(),
+                    tokens: trogdor::analytics::Tokens {
+                        input: 5_000,
+                        ..Default::default()
+                    },
+                }]
+                .iter(),
+                now,
+            ),
+            ..Default::default()
+        });
+
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let store = Store::open(&data_dir).unwrap();
+        let _ = trogdor::setup_wizard::mark_completed(&store, 4, false, false);
+        let mut app = app(store);
+        app.crew_locations = Some(locs);
+        app.crew_availability.detected = true;
+        app.mode = RoutingMode::Crew;
+        let epoch = app.mode_epoch;
+        let _ = app.update(Message::CrewLoaded(epoch, Ok(observed)));
+
+        // Verify numeric accuracy for every provider and account before rendering UI.
+        let snap = app.usage_snapshot().expect("usage snapshot loaded");
+        let by_key = |k: &str| {
+            snap.accounts
+                .iter()
+                .find(|a| a.key == k)
+                .unwrap_or_else(|| panic!("missing account {k}"))
+        };
+        assert_eq!(
+            by_key("antigravity:antigravity-local").metrics.tokens_1h,
+            1_500
+        );
+        assert_eq!(by_key("codex:codex-local").metrics.tokens_1h, 2_400);
+        assert_eq!(by_key("claude:claude-local").metrics.tokens_1h, 1_500);
+        assert_eq!(
+            by_key("claude:claude-local")
+                .metrics
+                .window(Timeframe::Days30)
+                .tokens,
+            4_500
+        );
+        assert_eq!(by_key("grok:grok-local").metrics.tokens_1h, 0);
+        assert_eq!(
+            by_key("grok:grok-local").metrics.tokens_24h,
+            120_000,
+            "Grok dual usage.json + updates.jsonl must never 2x double-count"
+        );
+        assert_eq!(
+            by_key("grok:grok-local").metrics.minute_burn_24h.len(),
+            1440
+        );
+        assert_eq!(
+            by_key("grok:grok-local")
+                .metrics
+                .minute_burn_24h
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0),
+            120_000
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(by_key("claude:shared-a").metrics.tokens_24h, 0);
+            assert_eq!(by_key("claude:shared-b").metrics.tokens_24h, 0);
+            let claude_prov = snap
+                .providers
+                .iter()
+                .find(|p| p.harness == "claude")
+                .expect("claude provider summary");
+            assert_eq!(claude_prov.unassigned_tokens_24h, 1_500);
+        }
+
+        // Exercise Usage page across every timeframe, series mode, chart style, detail tab, and provider filter.
+        let _ = app.update(Message::Navigate(Page::Usage));
+        for provider in ["All providers", "antigravity", "codex", "claude", "grok"] {
+            let _ = app.update(Message::UsageProvider(provider.into()));
+            for tf in Timeframe::ALL {
+                let _ = app.update(Message::UsageTimeframe(tf));
+                for mode in [UsageSeriesMode::Actual, UsageSeriesMode::RollingAvg] {
+                    let _ = app.update(Message::UsageSeriesMode(mode));
+                    let _ = app.window_view(app.main_window);
+                }
+            }
+        }
+        let _ = app.update(Message::UsageProvider("All providers".into()));
+        let _ = app.update(Message::UsageTimeframe(Timeframe::Hours24));
+        for viz in [
+            TimeSeriesViz::Bars,
+            TimeSeriesViz::Area,
+            TimeSeriesViz::Lollipop,
+        ] {
+            let _ = app.update(Message::UsageBurnViz(viz));
+            let _ = app.window_view(app.main_window);
+        }
+        for viz in [ModelMixViz::Bars, ModelMixViz::Donut, ModelMixViz::Share] {
+            let _ = app.update(Message::UsageModelsViz(viz));
+            let _ = app.window_view(app.main_window);
+        }
+        let _ = app.update(Message::UsageDetail(monitoring::Detail::Routing));
+        let _ = app.window_view(app.main_window);
+        let _ = app.update(Message::UsageDetail(monitoring::Detail::Usage));
+
+        // Exercise Accounts grid + clicking EVERY provider's account card & all 4 detail tabs.
+        let _ = app.update(Message::UsageTimeframe(Timeframe::Hour1));
+        let _ = app.update(Message::Navigate(Page::Accounts));
+        let _ = app.window_view(app.main_window);
+
+        let mut card_expectations = vec![
+            ("crew:antigravity:antigravity-local", Timeframe::Hour1),
+            ("crew:antigravity:antigravity-tablet", Timeframe::Days7),
+            ("crew:codex:codex-local", Timeframe::Hour1),
+            ("crew:claude:claude-local", Timeframe::Hour1),
+            ("crew:grok:grok-local", Timeframe::Hours24),
+        ];
+        #[cfg(unix)]
+        card_expectations.push(("crew:claude:shared-a", Timeframe::Hour1));
+
+        for (card_key, expected_tf) in card_expectations {
+            let _ = app.update(Message::Inspect(card_key.into()));
+            assert_eq!(
+                app.account_timeframe, expected_tf,
+                "auto-selected timeframe mismatch for {card_key}"
+            );
+            assert_eq!(
+                app.usage_timeframe,
+                Timeframe::Hour1,
+                "inspecting {card_key} must never mutate main Usage tab timeframe"
+            );
+            for detail in [
+                accounts::Detail::Limits,
+                accounts::Detail::Usage,
+                accounts::Detail::Models,
+                accounts::Detail::Routing,
+            ] {
+                let _ = app.update(Message::AccountTab(detail));
+                let _ = app.window_view(app.main_window);
+            }
+            let _ = app.update(Message::CloseInspector);
+        }
+
+        // Exercise OpenRouter card, Providers, Continue, Policies, Settings (all tabs), and Setup Wizard.
+        let _ = app.update(Message::Inspect("openrouter".into()));
+        let _ = app.window_view(app.main_window);
+        let _ = app.update(Message::CloseInspector);
+
+        for page in [
+            Page::Providers,
+            Page::Conversation,
+            Page::Routing,
+            Page::Settings,
+        ] {
+            let _ = app.update(Message::Navigate(page));
+            let _ = app.window_view(app.main_window);
+        }
+        for tab in [
+            settings::SettingsTab::Appearance,
+            settings::SettingsTab::Music,
+            settings::SettingsTab::Refresh,
+            settings::SettingsTab::Shims,
+            settings::SettingsTab::About,
+        ] {
+            let _ = app.update(Message::SettingsTab(tab));
+            let _ = app.window_view(app.main_window);
+        }
+        // In Crew observer mode, OpenSetup is guarded; in Standalone mode, Setup Wizard opens and renders.
+        app.mode = RoutingMode::Standalone;
+        let _ = app.update(Message::OpenSetup);
+        assert!(app.setup.is_some());
+        let _ = app.window_view(app.main_window);
+    }
 }

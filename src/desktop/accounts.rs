@@ -5434,7 +5434,8 @@ mod tests {
     fn desktop_standalone_and_crew_usage_pipeline_preserves_live_local_burn_over_stale_crew_ledger()
     {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
         let config = home.join(".config/crew");
         std::fs::create_dir_all(&config).unwrap();
         let now = now_ms();
@@ -5585,10 +5586,10 @@ mod tests {
                 true,
             ))
             .unwrap();
-        let mut crew_app = quota_refresh_app(dir.path());
+        let mut crew_app = quota_refresh_app(&base);
         crew_app.crew_locations = Some(crew::Locations::new(
-            dir.path().join("home"),
-            dir.path().join("home/.config/crew"),
+            base.join("home"),
+            base.join("home/.config/crew"),
         ));
         crew_app.crew_availability.detected = true;
         crew_app.mode = RoutingMode::Crew;

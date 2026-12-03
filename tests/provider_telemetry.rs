@@ -1186,7 +1186,7 @@ fn all_four_providers_report_accurate_usage_models_and_never_authorize_unconfirm
 #[test]
 fn stale_crew_ledger_cannot_zero_out_live_local_usage_for_all_four_providers() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
+    let home = dir.path().canonicalize().unwrap().join("home");
     let config = home.join(".config/crew");
     fs::create_dir_all(&config).unwrap();
     let now = 1_796_317_200_000_i64; // 2026-12-03 UTC
@@ -1487,7 +1487,7 @@ fn claude_shared_projects_attributes_sessions_via_account_uuid_and_sessions_dir(
     use std::os::unix::fs::symlink;
 
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
+    let home = dir.path().canonicalize().unwrap().join("home");
     let config = home.join(".config/crew");
     fs::create_dir_all(&config).unwrap();
     let now = 1_796_317_200_000_i64; // 2026-12-03 UTC

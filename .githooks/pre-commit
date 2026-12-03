@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+if [ "${TROGDOR_SKIP_HOOKS:-0}" = "1" ]; then
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec python3 "$REPO_ROOT/scripts/verify.py" --quick

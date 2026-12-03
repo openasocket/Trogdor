@@ -18,12 +18,17 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libvulkan-dev libasound2-dev
       - uses: actions/setup-python@v5
-        if: runner.os == 'Linux'
+        if: runner.os != 'Windows'
         with:
           python-version: "3.x"
-      - run: python scripts/test_bundlers.py
-        if: runner.os == 'Linux'
+      - run: python3 scripts/test_bundlers.py
+        if: runner.os != 'Windows'
+      - run: python3 -m unittest tests/test_bundle_macos.py
+        if: runner.os == 'macOS'
       - run: cargo fmt --check
       - run: cargo test --locked --all-targets --features desktop --no-fail-fast
       - run: cargo clippy --locked --all-targets --features desktop -- -D warnings
       - run: cargo build --locked --features desktop --bins
+      - name: End-to-end rendered desktop smoke check
+        if: runner.os == 'macOS'
+        run: python3 scripts/e2e_desktop_smoke.py --binary target/debug/trogdor-desktop
