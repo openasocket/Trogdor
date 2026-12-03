@@ -294,42 +294,66 @@ pub(super) fn apply(result: &mut Snapshot, cache: &mut BTreeMap<String, Observat
         };
         let local_prev = account.metrics.clone();
         let mut merged = observation.metrics();
-        // Preserve local transcript scanner's 24h hourly buckets & >7d historical rollups when available.
-        if local_prev.hourly_burn_24h.iter().any(|&v| v > 0) {
-            merged.hourly_burn_24h = local_prev.hourly_burn_24h;
-        }
-        if let Some(le) = local_prev.earliest_activity {
-            merged.earliest_activity = Some(merged.earliest_activity.map_or(le, |ce| ce.min(le)));
-        }
-        if local_prev.daily_burn_365d.len() == crate::analytics::MAX_HISTORY_DAYS {
-            let older_end = crate::analytics::MAX_HISTORY_DAYS - 7;
-            if local_prev.daily_burn_365d[..older_end]
-                .iter()
-                .any(|&v| v > 0)
-            {
-                merged.daily_burn_365d[..older_end]
-                    .copy_from_slice(&local_prev.daily_burn_365d[..older_end]);
-                merged.max_horizon_days = crate::analytics::MAX_HISTORY_DAYS as u16;
-                merged.windows.d30 = local_prev.windows.d30;
-                merged.windows.d90 = local_prev.windows.d90;
-                merged.windows.y1 = local_prev.windows.y1;
+        let local_has_usage = local_prev.tokens_1m > 0
+            || local_prev.tokens_1h > 0
+            || local_prev.tokens_24h > 0
+            || local_prev.tokens_7d > 0;
+        let crew_is_zero = merged.tokens_1m == 0
+            && merged.tokens_1h == 0
+            && merged.tokens_24h == 0
+            && merged.tokens_7d == 0;
+        let local_newer_activity = match (local_prev.last_activity, merged.last_activity) {
+            (Some(local_at), Some(crew_at)) => local_at > crew_at,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let local_tracks_more_recent = local_prev.tokens_1m > merged.tokens_1m
+            || local_prev.tokens_1h > merged.tokens_1h
+            || local_prev.tokens_24h > merged.tokens_24h;
+        let keep_local_metrics =
+            local_has_usage && (crew_is_zero || local_newer_activity || local_tracks_more_recent);
+        if keep_local_metrics {
+            account.metrics = local_prev;
+            account.coverage = "Local logs · fresher than Crew collector".into();
+        } else {
+            // Preserve local transcript scanner's 24h hourly buckets & >7d historical rollups when available.
+            if local_prev.hourly_burn_24h.iter().any(|&v| v > 0) {
+                merged.hourly_burn_24h = local_prev.hourly_burn_24h;
             }
+            if let Some(le) = local_prev.earliest_activity {
+                merged.earliest_activity =
+                    Some(merged.earliest_activity.map_or(le, |ce| ce.min(le)));
+            }
+            if local_prev.daily_burn_365d.len() == crate::analytics::MAX_HISTORY_DAYS {
+                let older_end = crate::analytics::MAX_HISTORY_DAYS - 7;
+                if local_prev.daily_burn_365d[..older_end]
+                    .iter()
+                    .any(|&v| v > 0)
+                {
+                    merged.daily_burn_365d[..older_end]
+                        .copy_from_slice(&local_prev.daily_burn_365d[..older_end]);
+                    merged.max_horizon_days = crate::analytics::MAX_HISTORY_DAYS as u16;
+                    merged.windows.d30 = local_prev.windows.d30;
+                    merged.windows.d90 = local_prev.windows.d90;
+                    merged.windows.y1 = local_prev.windows.y1;
+                }
+            }
+            account.metrics = merged;
+            account.coverage = format!(
+                "Crew telemetry · {}",
+                match observation.data_source.as_str() {
+                    "provider_rate_limits" => "provider quota and local history",
+                    "local_session_logs" => "local session history",
+                    _ => "Crew ledger",
+                }
+            );
         }
-        account.metrics = merged;
         account.plan_type = observation.plan_type.as_ref().map(|s| safe_text(s, 100));
         account.quota_status = observation.quota_status.clone();
         account.quota_summary = observation
             .vendor_unit_summary
             .as_ref()
             .map(|s| safe_text(s, 512));
-        account.coverage = format!(
-            "Crew telemetry · {}",
-            match observation.data_source.as_str() {
-                "provider_rate_limits" => "provider quota and local history",
-                "local_session_logs" => "local session history",
-                _ => "Crew ledger",
-            }
-        );
         account.vendor_source = "Crew live collector".into();
         account.limits = observation
             .vendor_limits
@@ -352,9 +376,28 @@ pub(super) fn apply(result: &mut Snapshot, cache: &mut BTreeMap<String, Observat
             .collect();
         let published = accounts.iter().filter(|a| a.metrics.from_crew).count();
         if published == accounts.len() && published > 0 {
-            provider.metrics = Metrics::combine(accounts.iter().map(|a| &a.metrics));
-            provider.unassigned_tokens_24h = 0;
-            provider.coverage = "Crew collector · all registered accounts".into();
+            let crew_combined = Metrics::combine(accounts.iter().map(|a| &a.metrics));
+            let provider_local_has_usage = provider.metrics.tokens_1m > 0
+                || provider.metrics.tokens_1h > 0
+                || provider.metrics.tokens_24h > 0
+                || provider.metrics.tokens_7d > 0;
+            let crew_combined_zero = crew_combined.tokens_1m == 0
+                && crew_combined.tokens_1h == 0
+                && crew_combined.tokens_24h == 0
+                && crew_combined.tokens_7d == 0;
+            let provider_local_fresher =
+                match (provider.metrics.last_activity, crew_combined.last_activity) {
+                    (Some(local_at), Some(crew_at)) => local_at > crew_at,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+            if provider_local_has_usage && (crew_combined_zero || provider_local_fresher) {
+                provider.coverage = "Local logs · fresher than Crew collector".into();
+            } else {
+                provider.metrics = crew_combined;
+                provider.unassigned_tokens_24h = 0;
+                provider.coverage = "Crew collector · all registered accounts".into();
+            }
         } else if published > 0 {
             provider.coverage = format!(
                 "Local logs · Crew feed covers {published}/{} accounts; totals use logs only",
@@ -532,5 +575,77 @@ mod tests {
         }
         put(&db, "alpha", observation("alpha"));
         assert!(read(&db, NOW, &mut cache).is_err());
+    }
+
+    #[test]
+    fn stale_or_zero_crew_telemetry_never_overwrites_fresher_local_usage() {
+        let db = database();
+        // Zeroed Crew collector row (e.g., Codex/Grok collector reporting 0 while local logs are active).
+        let mut zero_obs = observation("alpha");
+        zero_obs["tokens1m"] = json!(0);
+        zero_obs["tokensPrev1m"] = json!(0);
+        zero_obs["tokens1h"] = json!(0);
+        zero_obs["tokensPrev1h"] = json!(0);
+        zero_obs["tokens5h"] = json!(0);
+        zero_obs["tokensPrev5h"] = json!(0);
+        zero_obs["tokens24h"] = json!(0);
+        zero_obs["tokensPrev24h"] = json!(0);
+        zero_obs["tokens7d"] = json!(0);
+        zero_obs["dailyBurn7d"] = json!([0, 0, 0, 0, 0, 0, 0]);
+        zero_obs["minuteBurn1h"] = json!(vec![0; 60]);
+        zero_obs["burnTokensPerSec"] = json!(0.0);
+        zero_obs["burnVelocityTokensPerMin"] = json!(0.0);
+        zero_obs["lastActivityAtMs"] = json!(null);
+        put(&db, "alpha", zero_obs);
+
+        // Lagging Crew collector row (last activity 3m ago, 1m=0, 1h=50 while local logs show 1m=620, 1h=4300).
+        let mut stale_obs = observation("beta");
+        stale_obs["tokens1m"] = json!(0);
+        stale_obs["tokens1h"] = json!(50);
+        stale_obs["tokens24h"] = json!(200);
+        stale_obs["lastActivityAtMs"] = json!(NOW - 180_000);
+        put(&db, "beta", stale_obs);
+
+        let mut cache = BTreeMap::new();
+        read(&db, NOW, &mut cache).unwrap();
+
+        let mut result = snapshot();
+        result.accounts[0].metrics = Metrics {
+            observed_at: NOW,
+            tokens_1m: 120,
+            tokens_1h: 2_400,
+            tokens_24h: 24_000,
+            tokens_7d: 69_000,
+            last_activity: Some(NOW - 5_000),
+            ..Default::default()
+        };
+        result.accounts[1].metrics = Metrics {
+            observed_at: NOW,
+            tokens_1m: 620,
+            tokens_1h: 4_300,
+            tokens_24h: 66_000,
+            tokens_7d: 150_000,
+            last_activity: Some(NOW - 2_000),
+            ..Default::default()
+        };
+        result.providers[0].metrics = Metrics::combine(result.accounts.iter().map(|a| &a.metrics));
+        result.metrics = result.providers[0].metrics.clone();
+
+        apply(&mut result, &mut cache);
+
+        // Fresher local usage MUST survive for both accounts, the provider, and overall totals.
+        assert_eq!(result.accounts[0].metrics.tokens_1m, 120);
+        assert_eq!(result.accounts[0].metrics.tokens_24h, 24_000);
+        assert!(!result.accounts[0].metrics.from_crew);
+        assert_eq!(result.accounts[1].metrics.tokens_1m, 620);
+        assert_eq!(result.accounts[1].metrics.tokens_1h, 4_300);
+        assert!(!result.accounts[1].metrics.from_crew);
+        assert_eq!(result.providers[0].metrics.tokens_1m, 740);
+        assert_eq!(result.providers[0].metrics.tokens_1h, 6_700);
+        assert_eq!(result.metrics.tokens_1m, 740);
+        assert_eq!(result.metrics.tokens_24h, 90_000);
+        // Crew quota limits still attach cleanly even when local usage metrics win.
+        assert_eq!(result.accounts[0].limits.len(), 2);
+        assert_eq!(result.accounts[1].limits.len(), 2);
     }
 }

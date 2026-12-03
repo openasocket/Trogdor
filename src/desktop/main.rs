@@ -1506,7 +1506,7 @@ impl App {
             let observer = self.crew_observer.clone();
             let settings = self.refresh.clone();
             let crew_task = Task::perform(
-                accounts::read_observed(observer, locations, settings, force),
+                accounts::read_observed(observer, locations, settings, force, true),
                 move |result| Message::CrewLoaded(epoch, result),
             );
             if !self.args.demo

@@ -987,7 +987,7 @@ impl App {
                 };
                 let result = if read_crew {
                     if let Some(l) = locations {
-                        read_observed(observer, l, settings, force).await
+                        read_observed(observer, l, settings, force, false).await
                     } else {
                         Ok(Default::default())
                     }
@@ -4394,12 +4394,13 @@ pub(super) async fn read_observed(
     locations: crew::Locations,
     settings: refresh::Settings,
     force: bool,
+    published: bool,
 ) -> Result<crew::Snapshot, String> {
     let snapshot = tokio::task::spawn_blocking(move || {
         observer
             .lock()
             .map_err(|_| anyhow::anyhow!("Account reader stopped."))
-            .and_then(|mut o| o.read_scheduled(&locations, now_ms(), true, &settings, force))
+            .and_then(|mut o| o.read_scheduled(&locations, now_ms(), published, &settings, force))
     })
     .await
     .map_err(|_| "Account reader stopped.".to_string())?
@@ -5269,5 +5270,174 @@ mod tests {
                 .as_ref()
                 .is_some_and(|e| e.is_enabled && e.utilization_pct == Some(10.0))
         );
+    }
+
+    #[test]
+    fn desktop_standalone_and_crew_usage_pipeline_preserves_live_local_burn_over_stale_crew_ledger()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config = home.join(".config/crew");
+        std::fs::create_dir_all(&config).unwrap();
+        let now = now_ms();
+        let recent = now - 10_000;
+        let iso_recent = chrono::DateTime::from_timestamp_millis(recent)
+            .unwrap()
+            .to_rfc3339();
+
+        // Real Crew ledger with stale/zero telemetry cache for codex and grok.
+        let db = rusqlite::Connection::open(config.join("ledger.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE account_profiles(
+                profile_id TEXT, harness_type TEXT, slot_label TEXT, health_status TEXT,
+                routing_strategy TEXT, quota_used_pct REAL, reset_at_ms INTEGER,
+                total_tokens_consumed INTEGER, consumption_velocity_per_min REAL,
+                est_api_value_usd REAL, total_vv_produced REAL, updated_at_ms INTEGER
+            );
+            CREATE TABLE account_telemetry_cache(
+                profile_id TEXT, harness_type TEXT, schema_version INTEGER,
+                observed_at_ms INTEGER, body TEXT
+            );",
+        )
+        .unwrap();
+        for (id, harness) in [("codex-local", "codex"), ("grok-local", "grok")] {
+            db.execute(
+                "INSERT INTO account_profiles VALUES (?1,?2,?1,'healthy','least_used',5.0,?3,0,0.0,0.0,0.0,?4)",
+                rusqlite::params![id, harness, now + 3_600_000, now - 60_000],
+            )
+            .unwrap();
+            let zero_body = serde_json::json!({
+                "harness": harness,
+                "profileId": id,
+                "dataSource": "local_session_logs",
+                "quotaStatus": "fresh",
+                "quotaObservedAtMs": now - 60_000,
+                "planType": "pro",
+                "vendorUnitSummary": "Provider windows",
+                "vendorLimits": [],
+                "tokens1m": 0, "tokensPrev1m": 0,
+                "tokens1h": 0, "tokensPrev1h": 0,
+                "tokens5h": 0, "tokensPrev5h": 0,
+                "tokens24h": 0, "tokensPrev24h": 0,
+                "tokens7d": 0,
+                "dailyBurn7d": [0, 0, 0, 0, 0, 0, 0],
+                "minuteBurn1h": vec![0; 60],
+                "fiveHourAnalysis": {
+                    "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0,
+                    "turns": 0, "sessions": 0, "estimatedApiUsd": 0.0, "cacheSavingsUsd": 0.0, "models": []
+                },
+                "burnTokensPerSec": 0.0,
+                "burnVelocityTokensPerMin": 0.0,
+                "estApiValue7dUsd": 0.0,
+                "lastActivityAtMs": null,
+                "observedAtMs": now - 30_000
+            });
+            db.execute(
+                "INSERT INTO account_telemetry_cache VALUES (?1,?2,1,?3,?4)",
+                rusqlite::params![id, harness, now - 30_000, zero_body.to_string()],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Fresh local transcripts for Codex (2400 tok) and Grok (3300 tok).
+        let cx_dir = home.join(".codex/sessions/2026/12/03");
+        std::fs::create_dir_all(&cx_dir).unwrap();
+        std::fs::write(
+            cx_dir.join("rollout-live.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"timestamp": iso_recent, "type": "turn_context", "payload": {"model": "gpt-6-astra"}}),
+                serde_json::json!({"timestamp": iso_recent, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 2000, "output_tokens": 400, "cached_input_tokens": 500, "reasoning_output_tokens": 100}}}})
+            ),
+        )
+        .unwrap();
+        let gk_dir = home.join(".grok/agent-host/sessions/live-g1");
+        std::fs::create_dir_all(&gk_dir).unwrap();
+        std::fs::write(
+            gk_dir.join("usage.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "sessionId": "live-g1",
+                "updatedAt": iso_recent,
+                "turns": [{
+                    "turnId": "t1",
+                    "endedAt": iso_recent,
+                    "inputTokens": 3000,
+                    "outputTokens": 300,
+                    "cachedReadTokens": 1000,
+                    "primaryModelId": "grok-4.7"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let locs = crew::Locations::new(home, config);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Standalone desktop pipeline: read_observed(published=false) -> InventoryLoaded -> usage_snapshot().
+        let standalone_obs = rt
+            .block_on(read_observed(
+                std::sync::Arc::new(std::sync::Mutex::new(crew::Observer::default())),
+                locs.clone(),
+                refresh::Settings::default(),
+                true,
+                false,
+            ))
+            .unwrap();
+        let mut standalone_app = quota_refresh_app(dir.path());
+        let _ = standalone_app.update(Message::InventoryLoaded(true, Ok(standalone_obs), None));
+        let usage = standalone_app
+            .usage_snapshot()
+            .expect("standalone usage snapshot");
+        assert_eq!(usage.metrics.tokens_1m, 5_700);
+        assert_eq!(usage.metrics.tokens_1h, 5_700);
+        assert_eq!(usage.metrics.tokens_24h, 5_700);
+        assert_eq!(
+            usage
+                .providers
+                .iter()
+                .find(|p| p.harness == "codex")
+                .unwrap()
+                .metrics
+                .tokens_1m,
+            2_400
+        );
+        assert_eq!(
+            usage
+                .providers
+                .iter()
+                .find(|p| p.harness == "grok")
+                .unwrap()
+                .metrics
+                .tokens_1m,
+            3_300
+        );
+
+        // 2. Crew mode desktop pipeline: read_observed(published=true) -> CrewLoaded -> usage_snapshot().
+        let crew_obs = rt
+            .block_on(read_observed(
+                std::sync::Arc::new(std::sync::Mutex::new(crew::Observer::default())),
+                locs,
+                refresh::Settings::default(),
+                true,
+                true,
+            ))
+            .unwrap();
+        let mut crew_app = quota_refresh_app(dir.path());
+        crew_app.crew_locations = Some(crew::Locations::new(
+            dir.path().join("home"),
+            dir.path().join("home/.config/crew"),
+        ));
+        crew_app.crew_availability.detected = true;
+        crew_app.mode = RoutingMode::Crew;
+        let epoch = crew_app.mode_epoch;
+        let _ = crew_app.update(Message::CrewLoaded(epoch, Ok(crew_obs)));
+        let crew_usage = crew_app.usage_snapshot().expect("crew usage snapshot");
+        assert_eq!(crew_usage.metrics.tokens_1m, 5_700);
+        assert_eq!(crew_usage.metrics.tokens_24h, 5_700);
     }
 }

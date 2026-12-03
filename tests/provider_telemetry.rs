@@ -1182,3 +1182,201 @@ fn all_four_providers_report_accurate_usage_models_and_never_authorize_unconfirm
         );
     }
 }
+
+#[test]
+fn stale_crew_ledger_cannot_zero_out_live_local_usage_for_all_four_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let config = home.join(".config/crew");
+    fs::create_dir_all(&config).unwrap();
+    let now = 1_796_317_200_000_i64; // 2026-12-03 UTC
+
+    // Create a Crew SQLite ledger with registered accounts + stale/zero account_telemetry_cache
+    // (mirrors the real failure mode where Crew's collector reports 0 for Codex/Grok and 1m=0
+    // while local transcripts have live recent token burn).
+    let ledger_path = config.join("ledger.db");
+    let db = rusqlite::Connection::open(&ledger_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE account_profiles(
+            profile_id TEXT, harness_type TEXT, slot_label TEXT, health_status TEXT,
+            routing_strategy TEXT, quota_used_pct REAL, reset_at_ms INTEGER,
+            total_tokens_consumed INTEGER, consumption_velocity_per_min REAL,
+            est_api_value_usd REAL, total_vv_produced REAL, updated_at_ms INTEGER
+        );
+        CREATE TABLE account_telemetry_cache(
+            profile_id TEXT, harness_type TEXT, schema_version INTEGER,
+            observed_at_ms INTEGER, body TEXT
+        );",
+    )
+    .unwrap();
+
+    for (id, harness, label, stale_1h) in [
+        ("antigravity-local", "antigravity", "AGY Local", 200_u64),
+        ("claude-local", "claude", "Claude Local", 100_u64),
+        ("codex-local", "codex", "Codex Local", 0_u64),
+        ("grok-local", "grok", "Grok Local", 0_u64),
+    ] {
+        db.execute(
+            "INSERT INTO account_profiles VALUES (?1,?2,?3,'healthy','least_used',10.0,?4,0,0.0,0.0,0.0,?5)",
+            rusqlite::params![id, harness, label, now + 5 * HOUR, now - 120_000],
+        )
+        .unwrap();
+        let body = json!({
+            "harness": harness,
+            "profileId": id,
+            "dataSource": "local_session_logs",
+            "quotaStatus": "fresh",
+            "quotaObservedAtMs": now - 60_000,
+            "planType": "pro",
+            "vendorUnitSummary": "Provider windows",
+            "vendorLimits": [{"group": harness, "windowLabel": "5h", "usedPct": 12.0, "resetAtMs": now + 4 * HOUR}],
+            "tokens1m": 0,
+            "tokensPrev1m": 0,
+            "tokens1h": stale_1h,
+            "tokensPrev1h": 0,
+            "tokens5h": stale_1h,
+            "tokensPrev5h": 0,
+            "tokens24h": stale_1h,
+            "tokensPrev24h": 0,
+            "tokens7d": stale_1h,
+            "dailyBurn7d": [0, 0, 0, 0, 0, 0, stale_1h],
+            "minuteBurn1h": vec![0; 60],
+            "fiveHourAnalysis": {
+                "input": stale_1h, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0,
+                "turns": usize::from(stale_1h > 0), "sessions": usize::from(stale_1h > 0),
+                "estimatedApiUsd": 0.0, "cacheSavingsUsd": 0.0, "models": []
+            },
+            "burnTokensPerSec": 0.0,
+            "burnVelocityTokensPerMin": 0.0,
+            "estApiValue7dUsd": 0.0,
+            "lastActivityAtMs": if stale_1h > 0 { json!(now - 180_000) } else { json!(null) },
+            "observedAtMs": now - 30_000
+        });
+        db.execute(
+            "INSERT INTO account_telemetry_cache VALUES (?1,?2,1,?3,?4)",
+            rusqlite::params![id, harness, now - 30_000, body.to_string()],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    // Write fresh live local transcripts (within the last 15 seconds) for all 4 providers.
+    let recent = now - 15_000;
+
+    // Antigravity
+    let agy_dir = home.join(".gemini/antigravity-cli/brain/live-conv/.system_generated/logs");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::write(
+        agy_dir.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": iso_ms(recent),
+                "model": "gemini-4-neon-high",
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "cache_read_tokens": 300
+            })
+        ),
+    )
+    .unwrap();
+
+    // Codex
+    let cx_dir = home.join(".codex/sessions/2026/12/03");
+    fs::create_dir_all(&cx_dir).unwrap();
+    fs::write(
+        cx_dir.join("rollout-live.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"timestamp": iso_ms(recent - 1_000), "type": "turn_context", "payload": {"model": "gpt-6-astra"}}),
+            json!({"timestamp": iso_ms(recent), "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 2000, "output_tokens": 400, "cached_input_tokens": 500, "reasoning_output_tokens": 100}}}})
+        ),
+    )
+    .unwrap();
+
+    // Claude
+    let cl_dir = home.join(".claude/projects/live-proj");
+    fs::create_dir_all(&cl_dir).unwrap();
+    fs::write(
+        cl_dir.join("live-session.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "timestamp": iso_ms(recent),
+                "sessionId": "live-s1",
+                "message": {
+                    "id": "m1",
+                    "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 800,
+                        "output_tokens": 150,
+                        "cache_read_input_tokens": 500,
+                        "cache_creation_input_tokens": 50
+                    }
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    // Grok 2.0.7
+    let gk_dir = home.join(".grok/agent-host/sessions/live-g1");
+    fs::create_dir_all(&gk_dir).unwrap();
+    fs::write(
+        gk_dir.join("usage.json"),
+        serde_json::to_vec(&json!({
+            "sessionId": "live-g1",
+            "updatedAt": iso_ms(recent),
+            "turns": [{
+                "turnId": "t1",
+                "endedAt": iso_ms(recent),
+                "inputTokens": 3000,
+                "outputTokens": 300,
+                "cachedReadTokens": 1000,
+                "primaryModelId": "grok-4.7"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let locs = Locations::new(home, config);
+    // Test BOTH Standalone path (`read_independent`, published=false) AND Crew path (`read`, published=true).
+    for (mode_name, snap) in [
+        (
+            "standalone (published=false)",
+            Observer::default().read_independent(&locs, now).unwrap(),
+        ),
+        (
+            "crew (published=true)",
+            Observer::default().read(&locs, now).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            snap.metrics.tokens_1m,
+            1500 + 2400 + 1500 + 3300,
+            "{mode_name}: aggregate 1m tokens must reflect live local burn, never 0"
+        );
+        assert_eq!(
+            snap.metrics.tokens_1h,
+            1500 + 2400 + 1500 + 3300,
+            "{mode_name}: aggregate 1h tokens must reflect live local burn"
+        );
+        for (harness, expected) in [
+            ("antigravity", 1500_u64),
+            ("codex", 2400_u64),
+            ("claude", 1500_u64),
+            ("grok", 3300_u64),
+        ] {
+            let p = snap
+                .providers
+                .iter()
+                .find(|p| p.harness == harness)
+                .unwrap_or_else(|| panic!("{mode_name}: missing provider {harness}"));
+            assert_eq!(p.metrics.tokens_1m, expected, "{mode_name}: {harness} 1m");
+            assert_eq!(p.metrics.tokens_1h, expected, "{mode_name}: {harness} 1h");
+            assert_eq!(p.metrics.tokens_24h, expected, "{mode_name}: {harness} 24h");
+        }
+    }
+}
