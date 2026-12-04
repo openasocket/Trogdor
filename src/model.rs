@@ -924,6 +924,10 @@ pub struct Policy {
     /// Context-packaging, hybrid smart summarization, delivery, and fallback defaults for handoffs.
     #[serde(default, skip_serializing_if = "HandoffPolicy::is_default")]
     pub handoff: HandoffPolicy,
+    /// Opt-in Reset Predictor routing: prioritize burning low-utilization accounts that have fresh,
+    /// confirmed remaining quota before an imminent personal or predicted provider reset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_predictor_harvest: bool,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -940,6 +944,7 @@ impl Default for Policy {
             provider_policies: BTreeMap::new(),
             multi_provider_policies: Vec::new(),
             handoff: HandoffPolicy::default(),
+            reset_predictor_harvest: false,
         }
     }
 }

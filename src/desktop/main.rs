@@ -14,6 +14,7 @@ mod monitoring;
 mod music;
 mod projections;
 mod providers;
+mod resets;
 mod routing;
 mod settings;
 mod setup;
@@ -22,6 +23,7 @@ mod views;
 use clap::Parser;
 use iced::{Element, Subscription, Task, widget::text_editor};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -177,9 +179,11 @@ enum CaptureView {
     SetupAccounts,
     SetupRouting,
     Policy,
+    PoliciesMaestro,
     HandoffDefaults,
     Activity,
     Accounts,
+    Resets,
     Routing,
     Conversation,
     Continue,
@@ -192,6 +196,7 @@ enum Page {
     Settings,
     Usage,
     Accounts,
+    Resets,
     Conversation,
     Routing,
 }
@@ -238,6 +243,11 @@ enum Message {
     SettingsTab(settings::SettingsTab),
     OpenHomestarUrl,
     HomestarOpened(Result<(), String>),
+    RefreshResetTrackers,
+    ResetTrackersLoaded(trogdor::resets::ResetTrackerCache),
+    ToggleResetPredictorHarvest(bool),
+    OpenResetTrackerUrl(String),
+    ResetTrackerUrlOpened(Result<(), String>),
     CopyHomestarUrl,
     CheckForUpdates,
     AutoCheckUpdates(bool),
@@ -355,6 +365,7 @@ enum Message {
         Option<(trogdor::shim::ShimTool, Result<(), String>)>,
     ),
     CopyHandoff,
+    CopyHandoffForMaestro,
     HandoffCopyReady(u64, u64, String, String, Result<String, String>),
     BuildSmartSummary,
     SmartSummaryReady(
@@ -490,6 +501,9 @@ struct App {
     // Crew/native, then private. Keep a forced request until that inventory is available.
     quota_refresh_pending: [bool; 2],
     quota_reload_pending: bool,
+    auto_standby_refresh_at: BTreeMap<trogdor::harvest::Harness, i64>,
+    reset_tracker_cache: trogdor::resets::ResetTrackerCache,
+    reset_tracker_polling: bool,
     native_quotas: Option<trogdor::crew::Snapshot>,
     private_quotas: Option<trogdor::crew::Snapshot>,
     activity_polled: Option<Instant>,
@@ -732,7 +746,15 @@ fn validate_opener_url(url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "That link is not allowed.".to_string())?;
     let host = parsed.host_str().unwrap_or("");
     if parsed.scheme() != "https"
-        || !matches!(host, "github.com" | "homestarrunner.com")
+        || !matches!(
+            host,
+            "github.com"
+                | "homestarrunner.com"
+                | "antigravityreset.com"
+                | "codex-reset.com"
+                | "claude-resets.com"
+                | "costgoat.com"
+        )
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.port().is_some()
@@ -1039,6 +1061,11 @@ impl App {
         }
         let initial_policy = store.policy().unwrap_or_default();
         let initial_handoff = initial_policy.handoff.clone();
+        let reset_tracker_cache = if args.demo || capture {
+            trogdor::resets::demo_cache(now_ms())
+        } else {
+            store.load_reset_tracker_cache().unwrap_or_default()
+        };
         let mut app = Self {
             mode,
             crew_candidate,
@@ -1085,6 +1112,9 @@ impl App {
             quota_authorizing: None,
             quota_refresh_pending: [true; 2],
             quota_reload_pending: false,
+            auto_standby_refresh_at: BTreeMap::new(),
+            reset_tracker_cache,
+            reset_tracker_polling: false,
             native_quotas: None,
             private_quotas: None,
             activity_polled: None,
@@ -1496,6 +1526,7 @@ impl App {
         } else {
             Task::none()
         };
+        let reset_trackers = app.refresh_reset_trackers(false);
         (
             app,
             Task::batch([
@@ -1514,6 +1545,7 @@ impl App {
                 maestro_load,
                 auto_setup_task,
                 update_check,
+                reset_trackers,
             ]),
         )
     }
@@ -1707,6 +1739,8 @@ impl App {
                     | Message::OllamaDiscovered(_)
                     | Message::OllamaContextLoaded(_, _)
                     | Message::HomestarOpened(_)
+                    | Message::ResetTrackersLoaded(_)
+                    | Message::ResetTrackerUrlOpened(_)
                     | Message::ReleaseNotesOpened(_)
                     | Message::UpdateChecked(_, _)
                     | Message::UpdateInstalled(_, _)
@@ -2016,6 +2050,53 @@ impl App {
                     ));
                 }
             },
+            Message::RefreshResetTrackers => {
+                return self.refresh_reset_trackers(true);
+            }
+            Message::ResetTrackersLoaded(fetched) => {
+                self.reset_tracker_polling = false;
+                if !fetched.events.is_empty() || fetched.codex_live_forecast.is_some() {
+                    self.reset_tracker_cache = fetched;
+                } else if !fetched.source_errors.is_empty() {
+                    self.reset_tracker_cache.source_errors = fetched.source_errors;
+                }
+                return self.evaluate_auto_handoffs();
+            }
+            Message::ToggleResetPredictorHarvest(enabled) => {
+                if self.busy || self.args.demo {
+                    return Task::none();
+                }
+                let msg = if enabled {
+                    "Reset Predictor auto-harvest enabled: Trogdor will prioritize low-usage accounts before imminent resets."
+                } else {
+                    "Reset Predictor auto-harvest disabled."
+                };
+                return self.spawn_policy_update(
+                    move |p| {
+                        p.reset_predictor_harvest = enabled;
+                        Ok(())
+                    },
+                    msg.into(),
+                );
+            }
+            Message::OpenResetTrackerUrl(url) => {
+                if self.args.capture.is_some() {
+                    return Task::none();
+                }
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || open_allowlisted_https(&url))
+                            .await
+                            .unwrap_or_else(|_| Err("Browser launcher stopped.".into()))
+                    },
+                    Message::ResetTrackerUrlOpened,
+                );
+            }
+            Message::ResetTrackerUrlOpened(result) => {
+                if let Err(e) = result {
+                    self.error = Some(format!("Could not open reset tracker link ({e})."));
+                }
+            }
             Message::CopyHomestarUrl => {
                 self.notice = Some("Copied https://homestarrunner.com to clipboard.".into());
                 return iced::clipboard::write(HOMESTAR_URL.to_string());
@@ -2442,8 +2523,13 @@ impl App {
                         if let Some(preview) = self.args.capture_view.take() {
                             self.page = match preview {
                                 CaptureView::Providers => Page::Providers,
+                                CaptureView::Resets => Page::Resets,
                                 CaptureView::Policy | CaptureView::Routing => {
                                     self.policies_tab = routing::PoliciesTab::Rules;
+                                    Page::Routing
+                                }
+                                CaptureView::PoliciesMaestro => {
+                                    self.policies_tab = routing::PoliciesTab::Maestro;
                                     Page::Routing
                                 }
                                 CaptureView::HandoffDefaults => {
@@ -2553,6 +2639,9 @@ impl App {
                     }
                     if matches!(page, Page::Accounts | Page::Providers) {
                         return self.refresh_screen_quotas();
+                    }
+                    if page == Page::Resets {
+                        return self.refresh_reset_trackers(false);
                     }
                 }
             }
@@ -3031,6 +3120,9 @@ impl App {
             }
             Message::CopyHandoff => {
                 return self.copy_selected_handoff();
+            }
+            Message::CopyHandoffForMaestro => {
+                return self.copy_selected_handoff_for_maestro();
             }
             Message::HandoffCopyReady(epoch, hgen, acct_key, sid, result) => {
                 if epoch != self.mode_epoch || hgen != self.handoff_gen {
@@ -3980,6 +4072,7 @@ impl App {
                         if let Some(preview) = preview {
                             match preview {
                                 CaptureView::Providers => self.page = Page::Providers,
+                                CaptureView::Resets => self.page = Page::Resets,
                                 CaptureView::Dashboard | CaptureView::Accounts => {
                                     self.page = Page::Accounts
                                 }
@@ -4025,6 +4118,10 @@ impl App {
                                 }
                                 CaptureView::Policy => {
                                     self.policies_tab = routing::PoliciesTab::Rules;
+                                    self.page = Page::Routing;
+                                }
+                                CaptureView::PoliciesMaestro => {
+                                    self.policies_tab = routing::PoliciesTab::Maestro;
                                     self.page = Page::Routing;
                                 }
                                 CaptureView::HandoffDefaults => {
@@ -5001,6 +5098,7 @@ impl App {
                     tool,
                     tool_type: maestro_tool_type(tool),
                     state,
+                    env_bypass_vars: Vec::new(),
                 }
             })
             .collect();
@@ -5286,6 +5384,40 @@ impl App {
             .is_some_and(|d| d.account_key == full_key || d.config_root == config_root)
     }
 
+    /// True when `full_key` is either the explicit system default in `active-defaults.json`
+    /// OR the native local profile that `trogdor shim <tool>` passes through to when no override is set.
+    fn is_account_effective_system_default(
+        &self,
+        tool: trogdor::shim::ShimTool,
+        full_key: &str,
+        config_root: &std::path::Path,
+        is_private: bool,
+    ) -> bool {
+        if self.is_account_system_default(tool, full_key, config_root) {
+            return true;
+        }
+        if is_private {
+            return false;
+        }
+        let Some(status) = self.shim_status.as_ref() else {
+            return false;
+        };
+        if status.defaults.get(tool).is_some() {
+            return false;
+        }
+        let Some(home) = self.shim_home() else {
+            return false;
+        };
+        let native = home.join(tool.native_rel());
+        if config_root == native {
+            return true;
+        }
+        match (config_root.canonicalize(), native.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
     fn provider_active_work(&self, tool: trogdor::shim::ShimTool) -> (usize, bool) {
         let activity = self.provider_activity_for_drain(tool, "", now_ms());
         let burning = !activity.burn_velocity.is_finite() || activity.burn_velocity > 0.0;
@@ -5554,8 +5686,22 @@ impl App {
             Some(&shim_status.defaults),
             now,
         );
+        let mut standby_refresh_harness: Option<trogdor::harvest::Harness> = None;
         for alert in alerts {
             let Some(dest) = alert.destination else {
+                if alert.same_harness_needs_refresh
+                    && standby_refresh_harness.is_none()
+                    && !self.quota_polling
+                {
+                    let last = self
+                        .auto_standby_refresh_at
+                        .get(&alert.source_harness)
+                        .copied()
+                        .unwrap_or(0);
+                    if now.saturating_sub(last) >= 60_000 {
+                        standby_refresh_harness = Some(alert.source_harness);
+                    }
+                }
                 continue;
             };
             // Cross-provider handoffs require explicit user confirmation + context transfer.
@@ -5614,6 +5760,45 @@ impl App {
                 tool.binary_name(),
                 appearance::compact(&entry.label, 28),
                 dest.max_used_pct,
+            ));
+        }
+        if let Some(harness) = standby_refresh_harness {
+            self.auto_standby_refresh_at.insert(harness, now);
+            return self.load_standby_quotas_for_harness(harness);
+        }
+        // Opt-in Reset Predictor harvest: when no account is exhausted yet, optionally prioritize
+        // low-utilization accounts with fresh confirmed headroom before an imminent reset.
+        if let Some((tool, entry, headline, unused_pct)) =
+            self.pick_reset_harvest_switch(&candidates, &policy, &shim_status.defaults, now)
+        {
+            let baseline = shim_status.defaults.get(tool).map(|d| d.set_at_ms);
+            let (active_sessions, burning) = self.provider_active_work(tool);
+            if active_sessions == 0 && !burning {
+                self.notice = Some(format!(
+                    "Reset Predictor: {} — switching {} default → {} ({:.0}% unused before reset).",
+                    headline,
+                    tool.binary_name(),
+                    appearance::compact(&entry.label, 28),
+                    unused_pct,
+                ));
+                return self.commit_shim_default(tool, entry, Some(baseline));
+            }
+            self.pending_drains.insert(
+                tool,
+                trogdor::shim::PendingDrain::new(
+                    tool,
+                    entry.clone(),
+                    baseline,
+                    now,
+                    active_sessions,
+                    burning,
+                ),
+            );
+            self.notice = Some(format!(
+                "Reset Predictor queued: {} — will switch {} default → {} once active work settles.",
+                headline,
+                tool.binary_name(),
+                appearance::compact(&entry.label, 28),
             ));
         }
         Task::none()
@@ -8141,5 +8326,235 @@ mod ux_tests {
         let _ = app.window_view(app.main_window);
         let _ = app.update(Message::PreviewBurnination);
         assert!(app.burnination.is_active());
+    }
+
+    #[test]
+    fn all_provider_handoff_fixes_maestro_panel_and_reset_predictor_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let agy_local = home.join(".gemini/antigravity-cli");
+        let agy_backup = home.join(".crew-homes/agy-backup/.gemini/antigravity-cli");
+        let grok_local = home.join(".grok");
+        let grok_backup = home.join(".crew-homes/grok-backup/.grok");
+        for p in [&agy_local, &agy_backup, &grok_local, &grok_backup] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let now = now_ms();
+
+        // 1. Confirmed persisted native Claude quota survives SQLite reload (not discarded!).
+        let mut persisted = std::collections::BTreeMap::new();
+        persisted.insert(
+            "claude:claude-local".to_string(),
+            trogdor::quota::PersistedQuota {
+                root: agy_local.clone(),
+                checked_at_ms: now - 10_000,
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly · All models".into(),
+                    used_pct: 42.0,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now - 10_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                plan: Some("max".into()),
+                confirmed: true,
+                error: None,
+                source: Some(trogdor::quota::SOURCE_NATIVE_CLAUDE.into()),
+                ..Default::default()
+            },
+        );
+        let mut collector = trogdor::quota::Collector::default();
+        collector.load_persisted(persisted);
+        let exported = collector.export_persisted();
+        assert!(
+            exported
+                .get("claude:claude-local")
+                .is_some_and(|p| p.confirmed && p.limits.len() == 1),
+            "confirmed SOURCE_NATIVE_CLAUDE entry must survive load_persisted"
+        );
+
+        // 2. Reset tracker cache round-trips cleanly through SQLite metadata.
+        let demo_resets = trogdor::resets::demo_cache(now);
+        store.save_reset_tracker_cache(&demo_resets).unwrap();
+        let loaded_resets = store.load_reset_tracker_cache().unwrap();
+        assert_eq!(loaded_resets.events.len(), 4);
+
+        // 3. Allowlisted reset tracker URLs pass opener validation; untrusted hosts fail closed.
+        for ok_url in [
+            trogdor::resets::ANTIGRAVITY_RESET_URL,
+            trogdor::resets::CODEX_RESET_URL,
+            trogdor::resets::CLAUDE_RESETS_URL,
+            trogdor::resets::COSTGOAT_RESETS_URL,
+        ] {
+            assert!(validate_opener_url(ok_url).is_ok(), "should allow {ok_url}");
+        }
+        assert!(validate_opener_url("https://evil.example/resets").is_err());
+        assert!(validate_opener_url("http://antigravityreset.com/").is_err());
+
+        // 4. Implicit native default (empty active-defaults.json for Antigravity) keeps idle
+        //    antigravity-local active, and stale standby backup triggers targeted standby refresh!
+        let mut app = app(store);
+        app.args.capture = None;
+        app.mode = RoutingMode::Standalone;
+        app.cli_installed = [true; 4];
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            home.clone(),
+            home.join(".config/crew"),
+        ));
+        app.shim_status = Some(trogdor::shim::ShimSystemStatus {
+            master: trogdor::shim::MasterShimState::Active,
+            shims_dir: home.join(".trogdor/shims"),
+            path_snippet: String::new(),
+            reload_snippet: String::new(),
+            defaults: trogdor::shim::ActiveDefaults::empty(now),
+            defaults_error: None,
+            path_diagnostic: None,
+            tools: Vec::new(),
+        });
+        app.maestro_status = Some(App::capture_maestro_fixture(Some(
+            CaptureMaestro::Connected,
+        )));
+        app.reset_tracker_cache = loaded_resets;
+
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "antigravity:antigravity-local".into(),
+                    id: "antigravity-local".into(),
+                    harness: "antigravity".into(),
+                    label: "Antigravity · local".into(),
+                    root: agy_local.clone(),
+                    health: "healthy".into(),
+                    active: false, // idle — no live velocity, no Crew state.json!
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Gemini Models · Weekly Limit".into(),
+                        used_pct: 99.0,
+                        reset_at: Some(now + 48 * 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "antigravity:drestablet".into(),
+                    id: "drestablet".into(),
+                    harness: "antigravity".into(),
+                    label: "Antigravity · drestablet".into(),
+                    root: agy_backup.clone(),
+                    health: "healthy".into(),
+                    active: false,
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Gemini Models · Weekly Limit".into(),
+                        used_pct: 5.0,
+                        reset_at: Some(now + 4 * 3_600_000),
+                        observed_at: now - 600_000, // 10 min stale standby!
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let _ = app.evaluate_auto_handoffs();
+        assert!(
+            app.auto_standby_refresh_at
+                .contains_key(&trogdor::harvest::Harness::Antigravity),
+            "exhausted implicit native default with stale standby must trigger targeted standby verification"
+        );
+        assert!(
+            app.pending_drains.is_empty(),
+            "stale standby must NEVER be flipped before fresh verification"
+        );
+
+        // 5. Same-provider Grok -> Grok handoff works even when legacy provider_order excludes Grok.
+        let grok_policy = Policy {
+            provider_order: vec![Provider::Codex, Provider::Claude, Provider::Antigravity],
+            ..Default::default()
+        };
+        let grok_cands = vec![
+            trogdor::handoff::CandidateAccount {
+                account_key: "crew:grok:grok-local".into(),
+                account_id: "grok-local".into(),
+                harness: trogdor::harvest::Harness::Grok,
+                label: "Grok · local".into(),
+                active: true,
+                enabled: true,
+                removed: false,
+                cli_installed: true,
+                health: "healthy".into(),
+                limits: vec![trogdor::usage::Limit {
+                    label: "Grok · Weekly allowance".into(),
+                    used_pct: 98.0,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now - 1_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                standalone_readiness: None,
+                env_home: home.clone(),
+                config_root: grok_local,
+            },
+            trogdor::handoff::CandidateAccount {
+                account_key: "crew:grok:grok-backup".into(),
+                account_id: "grok-backup".into(),
+                harness: trogdor::harvest::Harness::Grok,
+                label: "Grok · backup".into(),
+                active: false,
+                enabled: true,
+                removed: false,
+                cli_installed: true,
+                health: "healthy".into(),
+                limits: vec![trogdor::usage::Limit {
+                    label: "Grok · Weekly allowance".into(),
+                    used_pct: 12.0,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now - 1_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                standalone_readiness: None,
+                env_home: home.join(".crew-homes/grok-backup"),
+                config_root: grok_backup,
+            },
+        ];
+        let grok_alerts = trogdor::handoff::evaluate_alerts(&grok_cands, &grok_policy, now);
+        assert_eq!(grok_alerts.len(), 1);
+        assert_eq!(
+            grok_alerts[0]
+                .destination
+                .as_ref()
+                .map(|d| d.account_key.as_str()),
+            Some("crew:grok:grok-backup"),
+            "Grok -> Grok same-provider failover must work with default legacy provider_order"
+        );
+
+        // 6. Opt-in Reset Predictor harvest selects fresh low-usage account before imminent reset.
+        app.policy.reset_predictor_harvest = true;
+        if let Some(snap) = app.crew_inventory.as_mut() {
+            snap.accounts[0].limits[0].used_pct = 55.0; // healthy active
+            snap.accounts[1].limits[0].observed_at = now - 1_000; // fresh backup with 95% unused + reset in 4h!
+        }
+        let cands = app.handoff_candidates();
+        let harvest = app.pick_reset_harvest_switch(
+            &cands,
+            &app.policy,
+            &app.shim_status.as_ref().unwrap().defaults,
+            now,
+        );
+        assert_eq!(
+            harvest.as_ref().map(|(_, e, _, _)| e.account_key.as_str()),
+            Some("crew:antigravity:drestablet")
+        );
+
+        // 7. Both new views (Resets page & Policies -> Maestro sub-tab) render cleanly.
+        app.page = Page::Resets;
+        let _ = app.window_view(app.main_window);
+        app.page = Page::Routing;
+        app.policies_tab = routing::PoliciesTab::Maestro;
+        let _ = app.window_view(app.main_window);
     }
 }

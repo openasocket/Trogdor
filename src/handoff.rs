@@ -97,6 +97,14 @@ impl CandidateAccount {
     }
 
     pub fn policy_permits_harness(&self, policy: &Policy) -> bool {
+        self.policy_permits_harness_for_source(None, policy)
+    }
+
+    pub fn policy_permits_harness_for_source(
+        &self,
+        source_harness: Option<Harness>,
+        policy: &Policy,
+    ) -> bool {
         let rp = RoutingProvider::from(self.harness);
         if policy.is_globally_excluded(rp) {
             return false;
@@ -114,12 +122,23 @@ impl CandidateAccount {
         }
         match self.harness.as_str().parse::<Provider>() {
             Ok(provider) => policy.permits(provider),
-            // Non-managed harnesses (Grok) cannot bypass an explicit legacy provider_order allowlist.
-            Err(_) => policy.provider_order.is_empty(),
+            // Same-provider non-managed failover (Grok -> Grok) never bypasses a cross-provider
+            // legacy `provider_order` allowlist; cross-provider into Grok still requires empty
+            // legacy `provider_order` or an explicit policy.
+            Err(_) => source_harness == Some(self.harness) || policy.provider_order.is_empty(),
         }
     }
 
     pub fn is_verified_ready(&self, policy: &Policy, now_ms: i64) -> bool {
+        self.is_verified_ready_for_source(None, policy, now_ms)
+    }
+
+    pub fn is_verified_ready_for_source(
+        &self,
+        source_harness: Option<Harness>,
+        policy: &Policy,
+        now_ms: i64,
+    ) -> bool {
         if policy.paused || !self.enabled || self.removed || !self.cli_installed {
             return false;
         }
@@ -134,7 +153,7 @@ impl CandidateAccount {
         {
             return false;
         }
-        if !self.policy_permits_harness(policy) {
+        if !self.policy_permits_harness_for_source(source_harness, policy) {
             return false;
         }
         if !self.has_fresh_quota(policy, now_ms) {
@@ -484,7 +503,9 @@ pub fn recommend_destination(
     let mut eligible: Vec<&CandidateAccount> = candidates
         .iter()
         .filter(|c| {
-            if c.account_key == source_key || !c.is_verified_ready(policy, now_ms) {
+            if c.account_key == source_key
+                || !c.is_verified_ready_for_source(Some(source_harness), policy, now_ms)
+            {
                 return false;
             }
             if let Some(src_root) = &source_root_canon
@@ -582,7 +603,7 @@ pub fn recommend_destination(
     // policies can never leak disallowed providers into legacy recommendations.
     eligible.retain(|c| match c.harness.as_str().parse::<Provider>() {
         Ok(provider) => policy.permits(provider),
-        Err(_) => policy.provider_order.is_empty(),
+        Err(_) => c.harness == source_harness || policy.provider_order.is_empty(),
     });
     if eligible.is_empty() {
         return Err("No other account has fresh, verified remaining capacity right now.".into());
@@ -938,8 +959,7 @@ fn build_destination_command(
             cmd.arg(bootstrap);
         }
         Harness::Antigravity => {
-            let native_home =
-                directories_next::BaseDirs::new().and_then(|d| d.home_dir().canonicalize().ok());
+            let native_home = crate::shim::os_home_dir().and_then(|d| d.canonicalize().ok());
             cmd.env("HOME", env_home_canon)
                 .env("USERPROFILE", env_home_canon)
                 .env("AGY_CONFIG_DIR", env_home_canon.join(".gemini/config"))

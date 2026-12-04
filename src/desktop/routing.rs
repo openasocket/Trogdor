@@ -481,6 +481,7 @@ pub(super) enum RoutingModalAction {
 pub(super) enum PoliciesTab {
     #[default]
     Rules,
+    Maestro,
     Defaults,
     History,
 }
@@ -797,7 +798,11 @@ impl App {
 
     /// Spawn an async, field-scoped SQLite policy transaction off the UI thread so concurrent
     /// CLI/external edits to unrelated fields are never clobbered and UI frames never block.
-    fn spawn_policy_update<F>(&mut self, edit: F, success_notice: String) -> Task<Message>
+    pub(super) fn spawn_policy_update<F>(
+        &mut self,
+        edit: F,
+        success_notice: String,
+    ) -> Task<Message>
     where
         F: FnOnce(&mut Policy) -> anyhow::Result<()> + Send + 'static,
     {
@@ -1275,6 +1280,9 @@ impl App {
                     "Control when accounts rotate within a provider or fail over to another provider."
                 }
             }
+            PoliciesTab::Maestro => {
+                "Live Maestro provider shim wiring, next-turn account targets, bypass checks, and drain-then-flip handoffs."
+            }
             PoliciesTab::Defaults => {
                 "A handoff packs your chat memory, git state & project rules so another account or tool can pick up where you left off."
             }
@@ -1313,6 +1321,20 @@ impl App {
                 ))
                 .on_press(Message::HandoffPolicy(HandoffPolicyAction::SelectTab(
                     PoliciesTab::Rules
+                ))),
+                button(text("Maestro").size(12).font(
+                    if self.policies_tab == PoliciesTab::Maestro {
+                        appearance::font_semibold()
+                    } else {
+                        Font::DEFAULT
+                    }
+                ))
+                .padding([5, 10])
+                .style(appearance::segment_button(
+                    self.policies_tab == PoliciesTab::Maestro
+                ))
+                .on_press(Message::HandoffPolicy(HandoffPolicyAction::SelectTab(
+                    PoliciesTab::Maestro
                 ))),
                 button(text("Handoff defaults").size(12).font(
                     if self.policies_tab == PoliciesTab::Defaults {
@@ -1359,6 +1381,17 @@ impl App {
         ]
         .spacing(10)
         .align_y(Alignment::Center);
+
+        if self.policies_tab == PoliciesTab::Maestro {
+            return panel(
+                column![header, self.maestro_policies_body(c)]
+                    .spacing(10)
+                    .height(Fill),
+                c,
+            )
+            .height(Fill)
+            .into();
+        }
 
         if self.policies_tab == PoliciesTab::Defaults {
             let d = &self.handoff_draft;
@@ -2707,6 +2740,320 @@ impl App {
                 ..Default::default()
             })
             .into()
+    }
+
+    fn maestro_policies_body(&self, c: appearance::Colors) -> Element<'_, Message> {
+        use appearance::{compact, primary, provider_colors, secondary, status_pill, sub_card};
+        use iced::{
+            Alignment, Length,
+            widget::{container, row, scrollable},
+        };
+        use trogdor::maestro::{MaestroConnection, ToolWireState, connection_pill};
+
+        let locked = self.host_mutation_busy() || self.args.demo;
+        let connection = self.maestro_status.as_ref().map(|s| s.connection);
+        let (pill, pill_color) = match connection {
+            Some(conn) => (
+                connection_pill(conn),
+                match conn {
+                    MaestroConnection::Connected => c.positive,
+                    MaestroConnection::NotInstalled => c.muted,
+                    MaestroConnection::Disconnected | MaestroConnection::Partial => c.warning,
+                },
+            ),
+            None if self.maestro_loading => ("Checking…", c.accent),
+            None => ("Not connected", c.muted),
+        };
+
+        let maestro_missing = connection == Some(MaestroConnection::NotInstalled);
+        let show_connect = !matches!(connection, Some(MaestroConnection::Connected));
+        let show_disconnect = matches!(
+            connection,
+            Some(MaestroConnection::Connected | MaestroConnection::Partial)
+        );
+        let mut header_actions = row![status_pill(pill, pill_color, c)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if show_connect {
+            let lbl = if self.maestro_busy && self.maestro_connecting {
+                "Connecting…"
+            } else {
+                "Connect Maestro"
+            };
+            header_actions = header_actions.push(
+                button(text(lbl).size(12).font(appearance::font_semibold()))
+                    .padding([6, 12])
+                    .style(primary)
+                    .on_press_maybe(
+                        (!locked && !maestro_missing).then_some(Message::MaestroConnect),
+                    ),
+            );
+        }
+        if show_disconnect {
+            let lbl = if self.maestro_busy && !self.maestro_connecting {
+                "Disconnecting…"
+            } else {
+                "Disconnect"
+            };
+            header_actions = header_actions.push(
+                button(text(lbl).size(12).font(appearance::font_semibold()))
+                    .padding([6, 12])
+                    .style(secondary)
+                    .on_press_maybe((!locked).then_some(Message::MaestroDisconnect)),
+            );
+        }
+        header_actions = header_actions.push(
+            button(text("Open Continue →").size(12))
+                .padding([6, 10])
+                .style(secondary)
+                .on_press(Message::Navigate(Page::Conversation)),
+        );
+
+        let top_banner = sub_card(
+            column![
+                row![
+                    column![
+                        text("Maestro Seamless Handoff Bridge")
+                            .size(14)
+                            .font(appearance::font_semibold()),
+                        text(
+                            "New Maestro turns spawn Trogdor shims and automatically pick up account failovers. Already-running Maestro PIDs stay pinned to their concrete profile paths."
+                        )
+                        .size(11)
+                        .color(c.muted),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    header_actions,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6),
+            c,
+        );
+
+        let now = now_ms();
+        let candidates = self.handoff_candidates();
+        let policy = self.effective_policy();
+        let defaults = self.shim_status.as_ref().map(|s| &s.defaults);
+
+        let mut rows = column![].spacing(8);
+        if let Some(status) = self.maestro_status.as_ref() {
+            for tool_status in &status.tools {
+                let tool = tool_status.tool;
+                let pcol = provider_colors(tool.provider_key(), c).accent;
+                let (wire_label, wire_col) = match &tool_status.state {
+                    ToolWireState::Shimmed => ("Shimmed", c.positive),
+                    ToolWireState::Unset => ("Not pinned", c.warning),
+                    ToolWireState::Other(_) => ("Custom path", c.warning),
+                    ToolWireState::Invalid => ("Invalid config", c.negative),
+                    ToolWireState::Unavailable => ("Maestro not found", c.muted),
+                };
+
+                let explicit_default = defaults.and_then(|d| d.get(tool));
+                let target_cand = explicit_default
+                    .and_then(|d| {
+                        candidates.iter().find(|cand| {
+                            cand.account_key == d.account_key || cand.config_root == d.config_root
+                        })
+                    })
+                    .or_else(|| {
+                        candidates.iter().find(|cand| {
+                            cand.harness.as_str() == tool.provider_key()
+                                && self.is_account_effective_system_default(
+                                    tool,
+                                    &cand.account_key,
+                                    &cand.config_root,
+                                    cand.account_key.starts_with("private:"),
+                                )
+                        })
+                    });
+
+                let next_turn_desc = if let Some(d) = explicit_default {
+                    let pct_str = target_cand
+                        .and_then(|cand| cand.peak_used_pct())
+                        .map(|p| format!(" · {:.0}% used", p))
+                        .unwrap_or_default();
+                    format!(
+                        "Next turn → {} (pinned default{pct_str})",
+                        compact(&d.label, 34)
+                    )
+                } else if let Some(cand) = target_cand {
+                    let pct_str = cand
+                        .peak_used_pct()
+                        .map(|p| format!(" · {:.0}% used", p))
+                        .unwrap_or_default();
+                    format!(
+                        "Next turn → {} (native profile{pct_str})",
+                        compact(&cand.label, 34)
+                    )
+                } else {
+                    "Next turn → native CLI profile (no Trogdor account tracked)".to_string()
+                };
+
+                let mut meta_col = column![
+                    row![
+                        text(tool.display_name())
+                            .size(13)
+                            .font(appearance::font_semibold())
+                            .color(pcol),
+                        text(format!("maestro: {}", tool_status.tool_type))
+                            .size(11)
+                            .color(c.muted),
+                        status_pill(wire_label, wire_col, c),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(next_turn_desc).size(11).color(c.muted),
+                ]
+                .spacing(3)
+                .width(Fill);
+
+                if !tool_status.env_bypass_vars.is_empty() {
+                    meta_col = meta_col.push(
+                        text(format!(
+                            "Warning: customEnvVars sets {} — this bypasses Trogdor shim switching for Maestro turns. Clear it in Maestro agent settings.",
+                            tool_status.env_bypass_vars.join(", ")
+                        ))
+                        .size(11)
+                        .color(c.warning),
+                    );
+                }
+
+                let mut action_row = row![].spacing(6).align_y(Alignment::Center);
+                if let Some(drain) = self.pending_drains.get(&tool) {
+                    action_row = action_row
+                        .push(status_pill(
+                            format!("Draining → {}", compact(&drain.target.label, 18)),
+                            c.accent,
+                            c,
+                        ))
+                        .push(
+                            button(text("Flip now").size(11))
+                                .padding([5, 9])
+                                .style(primary)
+                                .on_press_maybe((!locked).then_some(Message::ShimFlipNow(tool))),
+                        )
+                        .push(
+                            button(text("Cancel").size(11))
+                                .padding([5, 8])
+                                .style(secondary)
+                                .on_press(Message::ShimCancelDrain(tool)),
+                        );
+                } else if let Some(harness) = trogdor::harvest::Harness::parse(tool.provider_key())
+                {
+                    let current_key = explicit_default
+                        .map(|d| d.account_key.as_str())
+                        .or_else(|| target_cand.map(|cand| cand.account_key.as_str()))
+                        .unwrap_or("");
+                    let current_root = explicit_default
+                        .map(|d| d.config_root.as_path())
+                        .or_else(|| target_cand.map(|cand| cand.config_root.as_path()));
+                    if let Ok(rec) = trogdor::handoff::recommend_destination(
+                        current_key,
+                        current_root,
+                        harness,
+                        &candidates,
+                        &policy,
+                        now,
+                    ) && !rec.cross_harness
+                        && let Some(backup) = candidates
+                            .iter()
+                            .find(|cand| cand.account_key == rec.account_key)
+                    {
+                        let entry = trogdor::shim::ToolDefault {
+                            account_key: backup.account_key.clone(),
+                            label: backup.label.clone(),
+                            env_home: backup.env_home.clone(),
+                            config_root: backup.config_root.clone(),
+                            set_at_ms: now,
+                        };
+                        let (active_sessions, burning) = self.provider_active_work(tool);
+                        let msg = if active_sessions > 0 || burning {
+                            Message::ShimQueueDrain(tool, entry)
+                        } else {
+                            Message::ShimSetDefaultNow(tool, entry)
+                        };
+                        let btn_text = format!(
+                            "Switch → {} ({:.0}%)",
+                            compact(&backup.label, 18),
+                            rec.max_used_pct
+                        );
+                        action_row = action_row.push(
+                            button(text(btn_text).size(11).font(appearance::font_semibold()))
+                                .padding([5, 10])
+                                .style(secondary)
+                                .on_press_maybe((!locked).then_some(msg)),
+                        );
+                    }
+                }
+
+                rows = rows.push(
+                    container(
+                        row![meta_col, action_row]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([10, 12])
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(appearance::mix(c.surface, pcol, 0.045).into()),
+                        text_color: Some(c.ink),
+                        border: iced::Border {
+                            width: 1.0,
+                            color: appearance::mix(c.border_subtle, pcol, 0.42),
+                            radius: 10.into(),
+                        },
+                        ..Default::default()
+                    }),
+                );
+            }
+        } else {
+            rows = rows.push(sub_card(
+                text("Checking Maestro agent configuration…")
+                    .size(12)
+                    .color(c.muted),
+                c,
+            ));
+        }
+
+        let tip_card = sub_card(
+            column![
+                text("How Maestro handoffs work")
+                    .size(12)
+                    .font(appearance::font_semibold()),
+                text("• Same-provider failover: when an account hits your threshold, Trogdor flips active-defaults.json automatically (or drains first if a turn is active). New Maestro turns use the backup account immediately.")
+                    .size(11)
+                    .color(c.muted),
+                text("• Cross-provider or exhausted chat tab: Maestro pins each tab to one provider and session ID. Open Continue → Copy for Maestro tab to paste a compact context brief into a fresh Maestro tab.")
+                    .size(11)
+                    .color(c.muted),
+                text("• Trogdor never modifies maestro-sessions.json, never kills running Maestro PIDs, and keeps a mode-0600 backup before touching maestro-agent-configs.json.")
+                    .size(11)
+                    .color(c.muted),
+            ]
+            .spacing(4),
+            c,
+        );
+
+        let mut content = column![top_banner, rows, tip_card].spacing(10);
+        if let Some(err) = &self.maestro_error {
+            content = content.push(text(compact(err, 160)).size(11).color(c.negative));
+        }
+
+        scrollable(
+            container(content)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 4.0,
+                    bottom: 8.0,
+                    left: 0.0,
+                })
+                .width(Fill),
+        )
+        .height(Length::Fill)
+        .into()
     }
 }
 

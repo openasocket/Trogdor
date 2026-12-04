@@ -191,6 +191,10 @@ pub struct ToolMaestroStatus {
     pub tool: ShimTool,
     pub tool_type: &'static str,
     pub state: ToolWireState,
+    /// Non-empty `customEnvVars` keys in `maestro-agent-configs.json` that force
+    /// `trogdor shim` to pass through (`caller_explicit_override`) and skip account routing.
+    /// Stores key names only — never values.
+    pub env_bypass_vars: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +352,7 @@ fn unavailable_tools() -> Vec<ToolMaestroStatus> {
             tool,
             tool_type: maestro_tool_type(tool),
             state: ToolWireState::Unavailable,
+            env_bypass_vars: Vec::new(),
         })
         .collect()
 }
@@ -359,6 +364,7 @@ fn unset_tools() -> Vec<ToolMaestroStatus> {
             tool,
             tool_type: maestro_tool_type(tool),
             state: ToolWireState::Unset,
+            env_bypass_vars: Vec::new(),
         })
         .collect()
 }
@@ -377,6 +383,31 @@ fn rollup(tools: &[ToolMaestroStatus]) -> MaestroConnection {
     }
 }
 
+fn bypass_env_keys_for_tool(tool: ShimTool) -> &'static [&'static str] {
+    match tool {
+        ShimTool::Claude => &["CLAUDE_CONFIG_DIR"],
+        ShimTool::Codex => &["CODEX_HOME"],
+        ShimTool::Antigravity => &["AGY_CONFIG_DIR", "HOME"],
+        ShimTool::Grok => &["GROK_HOME", "HOME"],
+        ShimTool::Gemini => &["GEMINI_CLI_HOME", "GEMINI_CONFIG_DIR", "HOME"],
+    }
+}
+
+fn detect_env_bypass_vars(tool: ShimTool, entry: &Value) -> Vec<String> {
+    let Some(env_map) = entry.get("customEnvVars").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for &key in bypass_env_keys_for_tool(tool) {
+        if let Some(val) = env_map.get(key)
+            && val.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            found.push(key.to_string());
+        }
+    }
+    found
+}
+
 fn tool_states(home: &Path, root: &Value) -> Result<Vec<ToolMaestroStatus>> {
     ensure!(
         root.is_object(),
@@ -392,7 +423,8 @@ fn tool_states(home: &Path, root: &Value) -> Result<Vec<ToolMaestroStatus>> {
     let mut tools = Vec::with_capacity(ShimTool::ALL.len());
     for tool in ShimTool::ALL {
         let tool_type = maestro_tool_type(tool);
-        let state = match configs.and_then(|map| map.get(tool_type)) {
+        let entry_opt = configs.and_then(|map| map.get(tool_type));
+        let state = match entry_opt {
             None => ToolWireState::Unset,
             Some(entry) if !entry.is_object() => ToolWireState::Invalid,
             Some(entry) => match entry.get("customPath") {
@@ -405,10 +437,15 @@ fn tool_states(home: &Path, root: &Value) -> Result<Vec<ToolMaestroStatus>> {
                 Some(_) => ToolWireState::Invalid,
             },
         };
+        let env_bypass_vars = entry_opt
+            .filter(|e| e.is_object())
+            .map(|e| detect_env_bypass_vars(tool, e))
+            .unwrap_or_default();
         tools.push(ToolMaestroStatus {
             tool,
             tool_type,
             state,
+            env_bypass_vars,
         });
     }
     Ok(tools)
@@ -916,4 +953,55 @@ fn acquire_maestro_lock(home: &Path) -> Result<File> {
     );
     file.lock_exclusive()?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod maestro_env_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn detects_custom_env_vars_that_bypass_trogdor_shims_without_storing_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let maestro_dir = dir.path().join("maestro");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&maestro_dir).unwrap();
+        let cfg = json!({
+            "configs": {
+                "claude-code": {
+                    "customPath": home.join(".trogdor/shims/claude").to_string_lossy(),
+                    "customEnvVars": {"CLAUDE_CONFIG_DIR": "/secret/path", "OTHER_VAR": "1"}
+                },
+                "antigravity": {
+                    "customPath": home.join(".trogdor/shims/agy").to_string_lossy(),
+                    "customEnvVars": {"HOME": "/tmp/custom-home", "AGY_CONFIG_DIR": ""}
+                },
+                "codex": {
+                    "customPath": home.join(".trogdor/shims/codex").to_string_lossy(),
+                    "customEnvVars": {}
+                }
+            }
+        });
+        fs::write(
+            maestro_dir.join(AGENT_CONFIGS_FILE),
+            serde_json::to_vec_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        let st = detect_maestro_shim_status(&home, &maestro_dir).unwrap();
+        let claude = st
+            .tools
+            .iter()
+            .find(|t| t.tool == ShimTool::Claude)
+            .unwrap();
+        assert_eq!(claude.env_bypass_vars, vec!["CLAUDE_CONFIG_DIR"]);
+        let agy = st
+            .tools
+            .iter()
+            .find(|t| t.tool == ShimTool::Antigravity)
+            .unwrap();
+        assert_eq!(agy.env_bypass_vars, vec!["HOME"]);
+        let codex = st.tools.iter().find(|t| t.tool == ShimTool::Codex).unwrap();
+        assert!(codex.env_bypass_vars.is_empty());
+    }
 }

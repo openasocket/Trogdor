@@ -851,6 +851,8 @@ impl App {
             self.account_tiles(c)
         } else if self.page == Page::Providers {
             self.providers_view(c)
+        } else if self.page == Page::Resets {
+            self.resets_view(c)
         } else if self.page == Page::Routing {
             self.crew_routing(snap, c)
         } else {
@@ -860,6 +862,7 @@ impl App {
                     Page::Usage => self.usage_view(s, c),
                     Page::Accounts => self.account_tiles(c),
                     Page::Providers => self.providers_view(c),
+                    Page::Resets => self.resets_view(c),
                     Page::Routing | Page::Conversation => self.crew_routing(Some(s), c),
                 },
                 None => panel(

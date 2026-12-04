@@ -724,6 +724,95 @@ impl App {
             Task::none()
         }
     }
+    pub(super) fn load_standby_quotas_for_harness(
+        &mut self,
+        harness: trogdor::harvest::Harness,
+    ) -> Task<Message> {
+        if self.quota_polling
+            || self.args.demo
+            || (self.args.capture.is_some() && !self.args.capture_live_quotas)
+        {
+            return Task::none();
+        }
+        let mut crew_snap = self.crew_inventory.clone();
+        let mut private_snap = self.private_inventory.clone();
+        if crew_snap.is_none() && private_snap.is_none() {
+            return Task::none();
+        }
+        let home = if let Some(locations) = &self.crew_candidate {
+            locations.home.clone()
+        } else if let Some(dirs) = directories_next::BaseDirs::new() {
+            dirs.home_dir().to_path_buf()
+        } else {
+            return Task::none();
+        };
+        let store_root = self.store.root.clone();
+        self.quota_polling = true;
+        let settings = self.refresh.clone();
+        let standby_quota_secs = self.standby_quota_secs;
+        let active_defaults = self.shim_status.as_ref().map(|s| s.defaults.clone());
+        let collector = self.quota_collector.clone();
+        let persist_store =
+            (!self.args.demo && self.args.capture.is_none()).then(|| self.store.clone());
+        let harness_key = harness.as_str();
+        Task::perform(
+            async move {
+                let persisted = {
+                    let mut guard = collector.lock().await;
+                    let mut dirty = false;
+                    if let Some(snap) = crew_snap.as_mut() {
+                        dirty |= guard
+                            .refresh_with_options(
+                                snap,
+                                &home,
+                                &settings,
+                                trogdor::quota::RefreshOptions {
+                                    store_root: None,
+                                    force: true,
+                                    only_key: None,
+                                    authorize_keychain: false,
+                                    allow_native_fallback: true,
+                                    filter: trogdor::quota::RefreshFilter::ProviderStandby(
+                                        harness_key,
+                                    ),
+                                    standby_quota_secs,
+                                    active_defaults: active_defaults.as_ref(),
+                                },
+                            )
+                            .await;
+                    }
+                    if let Some(snap) = private_snap.as_mut() {
+                        dirty |= guard
+                            .refresh_with_options(
+                                snap,
+                                &home,
+                                &settings,
+                                trogdor::quota::RefreshOptions {
+                                    store_root: Some(store_root.as_path()),
+                                    force: true,
+                                    only_key: None,
+                                    authorize_keychain: false,
+                                    allow_native_fallback: true,
+                                    filter: trogdor::quota::RefreshFilter::ProviderStandby(
+                                        harness_key,
+                                    ),
+                                    standby_quota_secs,
+                                    active_defaults: active_defaults.as_ref(),
+                                },
+                            )
+                            .await;
+                    }
+                    (dirty && persist_store.is_some()).then(|| guard.export_persisted())
+                };
+                if let (Some(store), Some(cache)) = (persist_store, persisted) {
+                    let _ =
+                        tokio::task::spawn_blocking(move || store.save_quota_cache(&cache)).await;
+                }
+                (crew_snap, private_snap)
+            },
+            |(crew_q, priv_q)| Message::PoolQuotasLoaded(Box::new((crew_q, priv_q))),
+        )
+    }
     pub(super) fn refresh_screen_quotas(&mut self) -> Task<Message> {
         Task::batch([self.load_quotas(true), self.load_openrouter(true)])
     }

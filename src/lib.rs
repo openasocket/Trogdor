@@ -27,6 +27,7 @@ mod account_removal;
 pub mod quota;
 
 pub mod refresh;
+pub mod resets;
 pub mod routing;
 pub mod setup_wizard;
 pub mod shim;

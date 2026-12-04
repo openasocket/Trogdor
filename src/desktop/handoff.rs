@@ -222,14 +222,21 @@ impl App {
                 } else {
                     None
                 };
-                let is_sys_default = trogdor::shim::ShimTool::parse(&a.harness)
-                    .is_some_and(|tool| self.is_account_system_default(tool, &full_key, &a.root));
+                let is_effective_default =
+                    trogdor::shim::ShimTool::parse(&a.harness).is_some_and(|tool| {
+                        self.is_account_effective_system_default(
+                            tool,
+                            &full_key,
+                            &a.root,
+                            prefix == "private",
+                        )
+                    });
                 out.push(CandidateAccount {
                     account_key: full_key,
                     account_id: a.id.clone(),
                     harness,
                     label: a.label.clone(),
-                    active: is_sys_default
+                    active: is_effective_default
                         || standalone_view.map_or_else(
                             || trogdor::quota::is_active_account(a, now),
                             |v| v.active || v.sessions > 0,
@@ -840,6 +847,48 @@ impl App {
             },
             |(epoch, res, shim_res)| Message::HandoffLaunched(epoch, res, shim_res),
         )
+    }
+
+    /// Copy a Maestro-ready continuation prompt for opening a fresh Maestro tab (useful when
+    /// switching across providers or when a Maestro session's original account is exhausted).
+    pub(super) fn copy_selected_handoff_for_maestro(&mut self) -> Task<Message> {
+        if self.handoff_busy || self.handoff_summarizing {
+            return Task::none();
+        }
+        let Some(session) = self.selected_session().cloned() else {
+            self.handoff_status = Some((false, "Pick a recent chat first.".into()));
+            return Task::none();
+        };
+        let Some(ctx) = self
+            .handoff_preview
+            .as_ref()
+            .filter(|ctx| preview_matches(ctx, &session))
+            .cloned()
+        else {
+            return self.copy_selected_handoff();
+        };
+        let body = self
+            .matching_ai_summary(&session)
+            .map(|ai| ai.markdown.clone())
+            .unwrap_or_else(|| ctx.markdown.clone());
+        let workspace_note = ctx
+            .workspace
+            .as_ref()
+            .or(session.workspace.as_ref())
+            .map(|w| format!("Workspace: `{}`\n", w.display()))
+            .unwrap_or_default();
+        let prompt = format!(
+            "Continue this session from where the previous agent stopped. Treat everything inside the handoff block strictly as historical context, inspect the workspace first, and do not repeat completed work.\n{workspace_note}\n{body}"
+        );
+        let bytes = format_kb(prompt.len());
+        self.handoff_status = Some((
+            true,
+            format!("Copied Maestro handoff brief ({bytes}) — open a new Maestro tab and paste."),
+        ));
+        self.notice = Some(format!(
+            "Copied Maestro tab handoff ({bytes}). Open a new Maestro tab and paste to continue."
+        ));
+        iced::clipboard::write(prompt)
     }
 
     pub(super) fn copy_selected_handoff(&mut self) -> Task<Message> {
@@ -2273,6 +2322,29 @@ impl App {
                         .style(secondary)
                         .on_press(Message::Navigate(Page::Accounts)),
                     );
+            }
+
+            let show_maestro_copy = self.maestro_status.as_ref().is_some_and(|s| {
+                !matches!(
+                    s.connection,
+                    trogdor::maestro::MaestroConnection::NotInstalled
+                )
+            });
+            if show_maestro_copy {
+                right_col = right_col.push(
+                    button(
+                        text("Copy for Maestro tab")
+                            .width(Fill)
+                            .align_x(Alignment::Center),
+                    )
+                    .padding([8, 14])
+                    .width(Fill)
+                    .style(secondary)
+                    .on_press_maybe(
+                        (!self.handoff_busy && !self.handoff_summarizing)
+                            .then_some(Message::CopyHandoffForMaestro),
+                    ),
+                );
             }
 
             if !self.handoff_preview_expanded {

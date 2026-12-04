@@ -9,10 +9,11 @@ use iced::{
 };
 
 /// Single shared top-level navigation definition across Trogdor mode and Crew mode.
-pub(super) const NAV_TABS: [(Page, &str); 6] = [
+pub(super) const NAV_TABS: [(Page, &str); 7] = [
     (Page::Usage, "Usage"),
     (Page::Accounts, "Accounts"),
     (Page::Providers, "Providers"),
+    (Page::Resets, "Resets"),
     (Page::Conversation, "Continue"),
     (Page::Routing, "Policies"),
     (Page::Settings, "Settings"),
@@ -242,6 +243,8 @@ impl App {
             self.account_tiles(c)
         } else if self.page == Page::Providers {
             self.providers_view(c)
+        } else if self.page == Page::Resets {
+            self.resets_view(c)
         } else if self.page == Page::Conversation {
             self.continue_view(c)
         } else if let Some(s) = &self.snapshot {
@@ -253,6 +256,7 @@ impl App {
                 ),
                 Page::Accounts => self.account_tiles(c),
                 Page::Providers => self.providers_view(c),
+                Page::Resets => self.resets_view(c),
                 Page::Conversation => self.continue_view(c),
                 Page::Routing => self.routing_view(s, c),
             }

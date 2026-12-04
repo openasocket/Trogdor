@@ -178,6 +178,36 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn load_reset_tracker_cache(&self) -> Result<crate::resets::ResetTrackerCache> {
+        let raw: Option<String> = self
+            .connect()?
+            .query_row(
+                "SELECT substr(value,1,262145) FROM metadata WHERE name='reset-tracker-cache'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            None => Ok(crate::resets::ResetTrackerCache::default()),
+            Some(raw) => {
+                ensure!(raw.len() <= 262_144, "Reset tracker cache is too large.");
+                let cache: crate::resets::ResetTrackerCache =
+                    serde_json::from_str(&raw).context("Reset tracker cache could not be read.")?;
+                cache.validate()?;
+                Ok(cache)
+            }
+        }
+    }
+    pub fn save_reset_tracker_cache(&self, cache: &crate::resets::ResetTrackerCache) -> Result<()> {
+        cache.validate()?;
+        let body = serde_json::to_string(cache)?;
+        ensure!(body.len() <= 262_144, "Reset tracker cache is too large.");
+        self.connect()?.execute(
+            "INSERT INTO metadata(name,value) VALUES('reset-tracker-cache',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+            [body],
+        )?;
+        Ok(())
+    }
     pub fn load_quota_cache(
         &self,
     ) -> Result<std::collections::BTreeMap<String, crate::quota::PersistedQuota>> {

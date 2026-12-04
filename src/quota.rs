@@ -198,6 +198,36 @@ pub fn is_system_default_account(
     }
 }
 
+/// True when `active-defaults.json` has no override for `account`'s tool, so `trogdor shim`
+/// passes through to the user's native local profile (`home.join(tool.native_rel())`).
+pub fn is_implicit_native_default_account(
+    account: &crate::crew::Account,
+    is_private: bool,
+    home_canon: &Path,
+    defaults: Option<&crate::shim::ActiveDefaults>,
+) -> bool {
+    if is_private {
+        return false;
+    }
+    let Some(defaults) = defaults else {
+        return false;
+    };
+    let Some(tool) = crate::shim::ShimTool::parse(&account.harness) else {
+        return false;
+    };
+    if defaults.get(tool).is_some() {
+        return false;
+    }
+    let native = home_canon.join(tool.native_rel());
+    if account.root == native {
+        return true;
+    }
+    match (account.root.canonicalize(), native.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub fn interval_secs_with_standby(
     account: &crate::crew::Account,
     settings: &crate::refresh::Settings,
@@ -779,13 +809,13 @@ impl Cached {
         let source = match p.source.as_deref() {
             Some(s) if s == SOURCE_ANTIGRAVITY => SOURCE_ANTIGRAVITY,
             Some(s) if s == SOURCE => SOURCE,
-            Some(s) if s == SOURCE_NATIVE_CLAUDE && !p.confirmed => SOURCE_NATIVE_CLAUDE,
+            Some(s) if s == SOURCE_NATIVE_CLAUDE => SOURCE_NATIVE_CLAUDE,
             None => SOURCE,
             Some(_) => return None,
         };
         let limits_valid = p.limits.iter().all(|l| {
             !l.local_budget
-                && (p.confirmed || l.unconfirmed)
+                && (p.confirmed == !l.unconfirmed)
                 && l.used_pct.is_finite()
                 && (0.0..=100.0).contains(&l.used_pct)
                 && (l.observed_at > 0
@@ -925,6 +955,9 @@ pub enum RefreshFilter<'a> {
     All,
     OnlyKey(&'a str),
     StandbyOrUnconfirmed,
+    /// Targeted on-demand verification for standby backups of one provider (used when
+    /// the active account hits its threshold and standby capacity must be freshly verified).
+    ProviderStandby(&'a str),
 }
 
 #[derive(Clone, Copy)]
@@ -1094,12 +1127,34 @@ impl Collector {
                 }
                 RefreshFilter::StandbyOrUnconfirmed => {
                     let active = is_active_account(account, now)
-                        || is_system_default_account(account, is_private, opts.active_defaults);
+                        || is_system_default_account(account, is_private, opts.active_defaults)
+                        || is_implicit_native_default_account(
+                            account,
+                            is_private,
+                            &home_canon,
+                            opts.active_defaults,
+                        );
                     let needs_check = !active
                         || self.cache.get(&ckey).is_none_or(|c| {
                             !c.confirmed || c.limits.is_empty() || has_elapsed_reset(&c.limits, now)
                         });
                     if !needs_check {
+                        continue;
+                    }
+                }
+                RefreshFilter::ProviderStandby(harness_filter) => {
+                    if !account.harness.eq_ignore_ascii_case(harness_filter) {
+                        continue;
+                    }
+                    let is_default =
+                        is_system_default_account(account, is_private, opts.active_defaults)
+                            || is_implicit_native_default_account(
+                                account,
+                                is_private,
+                                &home_canon,
+                                opts.active_defaults,
+                            );
+                    if is_default {
                         continue;
                     }
                 }
@@ -1112,7 +1167,13 @@ impl Collector {
                 continue;
             }
             let base_interval = settings.get(harness).quota_secs;
-            let interval = if is_system_default_account(account, is_private, opts.active_defaults) {
+            let interval = if is_system_default_account(account, is_private, opts.active_defaults)
+                || is_implicit_native_default_account(
+                    account,
+                    is_private,
+                    &home_canon,
+                    opts.active_defaults,
+                ) {
                 base_interval
             } else {
                 interval_secs_with_standby(account, settings, opts.standby_quota_secs, now)
