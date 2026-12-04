@@ -2,10 +2,19 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const SEC15: i64 = 15_000;
 pub const MINUTE: i64 = 60_000;
+pub const MIN15: i64 = 15 * MINUTE;
 pub const HOUR: i64 = 60 * MINUTE;
+pub const HOUR6: i64 = 6 * HOUR;
 pub const DAY: i64 = 86_400_000;
 pub const MAX_HISTORY_DAYS: usize = 365;
+pub const BUCKETS_1H: usize = 240; // 15s × 240 = 1h
+pub const BUCKETS_24H: usize = 1440; // 1m × 1440 = 24h
+pub const BUCKETS_7D: usize = 672; // 15m × 672 = 7d
+pub const BUCKETS_30D: usize = 720; // 1h × 720 = 30d
+pub const BUCKETS_90D: usize = 360; // 6h × 360 = 90d
+pub const BUCKETS_1Y: usize = 365; // 1d × 365 = 1y
 const MAX_ROLLUP_MODELS: usize = 32;
 const MAX_WINDOW_MODELS: usize = 16;
 
@@ -138,7 +147,8 @@ pub struct ModelUsage {
     pub turns: u64,
 }
 
-/// Bounded cold-tier daily rollup for historical transcripts (8d..=365d).
+/// Bounded cold-tier daily rollup for historical transcripts (8d..=365d),
+/// preserving 24 hourly token buckets so 30d (1h) and 90d (6h) views retain sub-day resolution.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DailyRollup {
     pub tokens: Tokens,
@@ -148,19 +158,47 @@ pub struct DailyRollup {
     pub cache_savings_usd: f64,
     pub priced_tokens: u64,
     pub by_model: BTreeMap<String, ModelUsage>,
+    #[serde(default)]
+    pub hourly: [u64; 24],
 }
 
 impl DailyRollup {
     pub fn fold_sample(&mut self, s: &Sample, new_session: bool) {
-        self.fold_delta(&s.model, &s.tokens, true, new_session);
+        self.fold_delta_at(s.at, &s.model, &s.tokens, true, new_session);
     }
 
     pub fn fold_delta(&mut self, model: &str, delta: &Tokens, count_turn: bool, new_session: bool) {
+        self.fold_delta_inner(None, model, delta, count_turn, new_session);
+    }
+
+    pub fn fold_delta_at(
+        &mut self,
+        at: i64,
+        model: &str,
+        delta: &Tokens,
+        count_turn: bool,
+        new_session: bool,
+    ) {
+        let hour_idx = at.div_euclid(HOUR).rem_euclid(24) as usize;
+        self.fold_delta_inner(Some(hour_idx), model, delta, count_turn, new_session);
+    }
+
+    fn fold_delta_inner(
+        &mut self,
+        hour_idx: Option<usize>,
+        model: &str,
+        delta: &Tokens,
+        count_turn: bool,
+        new_session: bool,
+    ) {
         let n = delta.total();
         if n == 0 && !count_turn && !new_session {
             return;
         }
         self.tokens.add(delta);
+        if let Some(h) = hour_idx.filter(|&h| h < 24) {
+            self.hourly[h] = self.hourly[h].saturating_add(n);
+        }
         if count_turn {
             self.turns = self.turns.saturating_add(1);
         }
@@ -216,6 +254,9 @@ impl DailyRollup {
         self.estimated_api_usd = sat_add_f64(self.estimated_api_usd, rhs.estimated_api_usd);
         self.cache_savings_usd = sat_add_f64(self.cache_savings_usd, rhs.cache_savings_usd);
         self.priced_tokens = self.priced_tokens.saturating_add(rhs.priced_tokens);
+        for (dst, src) in self.hourly.iter_mut().zip(rhs.hourly) {
+            *dst = dst.saturating_add(src);
+        }
         for (name, mu) in &rhs.by_model {
             let key = if self.by_model.contains_key(name) || self.by_model.len() < MAX_ROLLUP_MODELS
             {
@@ -447,10 +488,22 @@ pub struct Metrics {
     /// 24 hourly buckets (oldest -> newest) retained for backward compatibility.
     #[serde(default)]
     pub hourly_burn_24h: Vec<u64>,
+    /// 240 fixed wall-clock 15-second buckets (oldest -> newest) for the 1h view.
+    #[serde(default)]
+    pub burn_15s_1h: Vec<u64>,
     /// 1,440 fixed wall-clock 1-minute buckets (oldest -> newest) for the 24h view.
     #[serde(default)]
     pub minute_burn_24h: Vec<u64>,
-    /// 365 daily buckets (oldest -> newest) for 7d, 30d, 90d, and 1y charts.
+    /// 672 fixed wall-clock 15-minute buckets (oldest -> newest) for the 7d view.
+    #[serde(default)]
+    pub burn_15m_7d: Vec<u64>,
+    /// 720 fixed wall-clock 1-hour buckets (oldest -> newest) for the 30d view.
+    #[serde(default)]
+    pub burn_1h_30d: Vec<u64>,
+    /// 360 fixed wall-clock 6-hour buckets (oldest -> newest) for the 90d view.
+    #[serde(default)]
+    pub burn_6h_90d: Vec<u64>,
+    /// 365 daily buckets (oldest -> newest) for the 1y chart and fallback daily totals.
     #[serde(default)]
     pub daily_burn_365d: Vec<u64>,
     /// Per-timeframe summaries (1h, 24h, 7d, 30d, 90d, 1y).
@@ -473,7 +526,11 @@ impl Metrics {
             minute_burn: vec![0; 60],
             daily_burn: vec![0; 7],
             hourly_burn_24h: vec![0; 24],
-            minute_burn_24h: vec![0; 1440],
+            burn_15s_1h: vec![0; BUCKETS_1H],
+            minute_burn_24h: vec![0; BUCKETS_24H],
+            burn_15m_7d: vec![0; BUCKETS_7D],
+            burn_1h_30d: vec![0; BUCKETS_30D],
+            burn_6h_90d: vec![0; BUCKETS_90D],
             daily_burn_365d: vec![0; MAX_HISTORY_DAYS],
             max_horizon_days: MAX_HISTORY_DAYS as u16,
             ..Self::default()
@@ -491,8 +548,11 @@ impl Metrics {
         let mut oldest_15 = now;
         let mut oldest_5 = now;
         let today_bucket = now.div_euclid(DAY);
+        let cur_hour6 = now.div_euclid(HOUR6);
         let cur_hour = now.div_euclid(HOUR);
+        let cur_min15 = now.div_euclid(MIN15);
         let cur_minute = now.div_euclid(MINUTE);
+        let cur_sec15 = now.div_euclid(SEC15);
 
         for s in samples {
             if s.at > now.saturating_add(5_000) {
@@ -529,19 +589,38 @@ impl Metrics {
                 let day = 6 - day_bucket_age;
                 m.daily_burn[day] = m.daily_burn[day].saturating_add(n);
             }
+            let hour6_bucket_age = cur_hour6.saturating_sub(s.at.div_euclid(HOUR6)).max(0) as usize;
+            if hour6_bucket_age < BUCKETS_90D {
+                let idx = BUCKETS_90D - 1 - hour6_bucket_age;
+                m.burn_6h_90d[idx] = m.burn_6h_90d[idx].saturating_add(n);
+            }
             let hour_bucket_age = cur_hour.saturating_sub(s.at.div_euclid(HOUR)).max(0) as usize;
             if hour_bucket_age < 24 {
                 let hi = 23 - hour_bucket_age;
                 m.hourly_burn_24h[hi] = m.hourly_burn_24h[hi].saturating_add(n);
+            }
+            if hour_bucket_age < BUCKETS_30D {
+                let idx = BUCKETS_30D - 1 - hour_bucket_age;
+                m.burn_1h_30d[idx] = m.burn_1h_30d[idx].saturating_add(n);
+            }
+            let min15_bucket_age = cur_min15.saturating_sub(s.at.div_euclid(MIN15)).max(0) as usize;
+            if min15_bucket_age < BUCKETS_7D {
+                let idx = BUCKETS_7D - 1 - min15_bucket_age;
+                m.burn_15m_7d[idx] = m.burn_15m_7d[idx].saturating_add(n);
             }
             let min_bucket_age = cur_minute.saturating_sub(s.at.div_euclid(MINUTE)).max(0) as usize;
             if min_bucket_age < 60 {
                 let mi = 59 - min_bucket_age;
                 m.minute_burn[mi] = m.minute_burn[mi].saturating_add(n);
             }
-            if min_bucket_age < 1440 {
-                let mi24 = 1439 - min_bucket_age;
+            if min_bucket_age < BUCKETS_24H {
+                let mi24 = BUCKETS_24H - 1 - min_bucket_age;
                 m.minute_burn_24h[mi24] = m.minute_burn_24h[mi24].saturating_add(n);
+            }
+            let sec15_bucket_age = cur_sec15.saturating_sub(s.at.div_euclid(SEC15)).max(0) as usize;
+            if sec15_bucket_age < BUCKETS_1H {
+                let idx = BUCKETS_1H - 1 - sec15_bucket_age;
+                m.burn_15s_1h[idx] = m.burn_15s_1h[idx].saturating_add(n);
             }
 
             w_1y.add_sample(s, n, cost, saved, priced);
@@ -639,6 +718,44 @@ impl Metrics {
             m.last_activity = Some(m.last_activity.map_or(approx_ms, |l| l.max(approx_ms)));
             let idx = MAX_HISTORY_DAYS - 1 - day_age_usize;
             m.daily_burn_365d[idx] = m.daily_burn_365d[idx].saturating_add(n);
+            let has_hourly = rollup.hourly.iter().any(|&v| v > 0);
+            if has_hourly {
+                for (h, &hv) in rollup.hourly.iter().enumerate() {
+                    if hv == 0 {
+                        continue;
+                    }
+                    let abs_hour = day_bucket.saturating_mul(24).saturating_add(h as i64);
+                    if let Some(h_age) = cur_hour.checked_sub(abs_hour)
+                        && (0..BUCKETS_30D as i64).contains(&h_age)
+                    {
+                        let bi = BUCKETS_30D - 1 - h_age as usize;
+                        m.burn_1h_30d[bi] = m.burn_1h_30d[bi].saturating_add(hv);
+                    }
+                    let abs_h6 = abs_hour.div_euclid(6);
+                    if let Some(h6_age) = cur_hour6.checked_sub(abs_h6)
+                        && (0..BUCKETS_90D as i64).contains(&h6_age)
+                    {
+                        let bi = BUCKETS_90D - 1 - h6_age as usize;
+                        m.burn_6h_90d[bi] = m.burn_6h_90d[bi].saturating_add(hv);
+                    }
+                }
+            } else {
+                // Legacy rollup without hourly breakdown: place at midday UTC so totals stay exact.
+                let abs_hour = day_bucket.saturating_mul(24).saturating_add(12);
+                if let Some(h_age) = cur_hour.checked_sub(abs_hour)
+                    && (0..BUCKETS_30D as i64).contains(&h_age)
+                {
+                    let bi = BUCKETS_30D - 1 - h_age as usize;
+                    m.burn_1h_30d[bi] = m.burn_1h_30d[bi].saturating_add(n);
+                }
+                let abs_h6 = abs_hour.div_euclid(6);
+                if let Some(h6_age) = cur_hour6.checked_sub(abs_h6)
+                    && (0..BUCKETS_90D as i64).contains(&h6_age)
+                {
+                    let bi = BUCKETS_90D - 1 - h6_age as usize;
+                    m.burn_6h_90d[bi] = m.burn_6h_90d[bi].saturating_add(n);
+                }
+            }
             w_1y.add_rollup(rollup);
             if day_age_usize < 90 {
                 w_90d.add_rollup(rollup);
@@ -694,7 +811,8 @@ impl Metrics {
         self.windows.get(tf)
     }
 
-    /// Series buckets for the requested timeframe (oldest -> newest).
+    /// High-resolution series buckets for the requested timeframe (oldest -> newest).
+    /// Falls back cleanly to legacy/Crew coarser vectors only when a snapshot has no high-res buckets.
     pub fn series(&self, tf: Timeframe) -> Vec<u64> {
         let daily_365 = if self.daily_burn_365d.len() == MAX_HISTORY_DAYS {
             &self.daily_burn_365d
@@ -703,62 +821,57 @@ impl Metrics {
         };
         match tf {
             Timeframe::Hour1 => {
-                if self.minute_burn.len() == 60 {
-                    self.minute_burn.clone()
+                if self.burn_15s_1h.len() == BUCKETS_1H
+                    && (!self.from_crew || self.burn_15s_1h.iter().any(|&v| v > 0))
+                {
+                    self.burn_15s_1h.clone()
+                } else if !self.minute_burn.is_empty()
+                    && (self.from_crew || self.minute_burn.iter().any(|&v| v > 0))
+                {
+                    tail_padded(&self.minute_burn, 60)
                 } else {
-                    let mut out = vec![0; 60];
-                    let off = 60usize.saturating_sub(self.minute_burn.len());
-                    for (dst, src) in out[off..].iter_mut().zip(&self.minute_burn) {
-                        *dst = *src;
-                    }
-                    out
+                    tail_padded(&self.burn_15s_1h, BUCKETS_1H)
                 }
             }
-            Timeframe::Hours24 => {
-                if self.minute_burn_24h.len() == 1440 {
-                    self.minute_burn_24h.clone()
-                } else {
-                    let mut out = vec![0; 1440];
-                    let off = 1440usize.saturating_sub(self.minute_burn_24h.len());
-                    for (dst, src) in out[off..].iter_mut().zip(&self.minute_burn_24h) {
-                        *dst = *src;
-                    }
-                    out
-                }
-            }
+            Timeframe::Hours24 => tail_padded(&self.minute_burn_24h, BUCKETS_24H),
             Timeframe::Days7 => {
-                if self.daily_burn.len() == 7 {
-                    self.daily_burn.clone()
+                if self.burn_15m_7d.len() == BUCKETS_7D
+                    && (!self.from_crew || self.burn_15m_7d.iter().any(|&v| v > 0))
+                {
+                    self.burn_15m_7d.clone()
+                } else if self.daily_burn.iter().any(|&v| v > 0) || self.from_crew {
+                    if self.daily_burn.len() == 7 {
+                        self.daily_burn.clone()
+                    } else {
+                        tail_padded(daily_365, 7)
+                    }
                 } else {
-                    tail_padded(daily_365, 7)
+                    tail_padded(&self.burn_15m_7d, BUCKETS_7D)
                 }
             }
-            Timeframe::Days30 => tail_padded(daily_365, 30),
+            Timeframe::Days30 => {
+                if self.burn_1h_30d.len() == BUCKETS_30D
+                    && (!self.from_crew || self.burn_1h_30d.iter().any(|&v| v > 0))
+                {
+                    self.burn_1h_30d.clone()
+                } else if daily_365.iter().rev().take(30).any(|&v| v > 0) || self.from_crew {
+                    tail_padded(daily_365, 30)
+                } else {
+                    tail_padded(&self.burn_1h_30d, BUCKETS_30D)
+                }
+            }
             Timeframe::Days90 => {
-                // 13 weekly buckets (7 days each = 91 days ending today).
-                let days = tail_padded(daily_365, 91);
-                days.chunks(7)
-                    .map(|w| w.iter().copied().fold(0u64, u64::saturating_add))
-                    .collect()
-            }
-            Timeframe::Year1 => {
-                // 12 monthly buckets partitioning the 365 daily buckets (11 × 30d + 1 × 35d -> balanced ~30/31d).
-                let days = tail_padded(daily_365, MAX_HISTORY_DAYS);
-                let mut out = Vec::with_capacity(12);
-                let mut start = 0usize;
-                for m in 0..12 {
-                    let len = if m < 5 { 31 } else { 30 };
-                    let end = (start + len).min(days.len());
-                    out.push(
-                        days[start..end]
-                            .iter()
-                            .copied()
-                            .fold(0u64, u64::saturating_add),
-                    );
-                    start = end;
+                if self.burn_6h_90d.len() == BUCKETS_90D
+                    && (!self.from_crew || self.burn_6h_90d.iter().any(|&v| v > 0))
+                {
+                    self.burn_6h_90d.clone()
+                } else if daily_365.iter().rev().take(90).any(|&v| v > 0) || self.from_crew {
+                    tail_padded(daily_365, 90)
+                } else {
+                    tail_padded(&self.burn_6h_90d, BUCKETS_90D)
                 }
-                out
             }
+            Timeframe::Year1 => tail_padded(daily_365, BUCKETS_1Y),
         }
     }
 
@@ -863,7 +976,11 @@ impl Metrics {
                 (&mut total.minute_burn, &m.minute_burn),
                 (&mut total.daily_burn, &m.daily_burn),
                 (&mut total.hourly_burn_24h, &m.hourly_burn_24h),
+                (&mut total.burn_15s_1h, &m.burn_15s_1h),
                 (&mut total.minute_burn_24h, &m.minute_burn_24h),
+                (&mut total.burn_15m_7d, &m.burn_15m_7d),
+                (&mut total.burn_1h_30d, &m.burn_1h_30d),
+                (&mut total.burn_6h_90d, &m.burn_6h_90d),
                 (&mut total.daily_burn_365d, &m.daily_burn_365d),
             ] {
                 if from.len() > to.len() {
@@ -910,12 +1027,23 @@ fn tail_padded(src: &[u64], len: usize) -> Vec<u64> {
 /// the Usage chart to Rolling Average mode.
 pub fn rolling_avg_window(tf: Timeframe) -> usize {
     match tf {
-        Timeframe::Hour1 => 5,
-        Timeframe::Hours24 => 15,
-        Timeframe::Days7 => 3,
-        Timeframe::Days30 => 7,
-        Timeframe::Days90 => 3,
-        Timeframe::Year1 => 3,
+        Timeframe::Hour1 => 20,   // 5m over 15s buckets
+        Timeframe::Hours24 => 15, // 15m over 1m buckets
+        Timeframe::Days7 => 12,   // 3h over 15m buckets
+        Timeframe::Days30 => 24,  // 24h over 1h buckets
+        Timeframe::Days90 => 12,  // 3d over 6h buckets
+        Timeframe::Year1 => 7,    // 7d over 1d buckets
+    }
+}
+
+/// Resolution-aware moving-average window length (adapts automatically for legacy/Crew fallback series).
+pub fn rolling_avg_window_for_len(tf: Timeframe, len: usize) -> usize {
+    match (tf, len) {
+        (Timeframe::Hour1, 60) => 5,
+        (Timeframe::Days7, 7) => 3,
+        (Timeframe::Days30, 30) => 7,
+        (Timeframe::Days90, 90) => 7,
+        _ => rolling_avg_window(tf),
     }
 }
 
@@ -990,13 +1118,29 @@ mod tests {
         );
         // Year1 never fabricates a prior-year delta.
         assert_eq!(m.window(Timeframe::Year1).previous_tokens, None);
-        // Series lengths match chart contracts.
-        assert_eq!(m.series(Timeframe::Hour1).len(), 60);
-        assert_eq!(m.series(Timeframe::Hours24).len(), 1440);
-        assert_eq!(m.series(Timeframe::Days7).len(), 7);
-        assert_eq!(m.series(Timeframe::Days30).len(), 30);
-        assert_eq!(m.series(Timeframe::Days90).len(), 13);
-        assert_eq!(m.series(Timeframe::Year1).len(), 12);
+        // Series lengths match high-resolution chart contracts across all 6 windows.
+        assert_eq!(m.series(Timeframe::Hour1).len(), BUCKETS_1H);
+        assert_eq!(m.series(Timeframe::Hours24).len(), BUCKETS_24H);
+        assert_eq!(m.series(Timeframe::Days7).len(), BUCKETS_7D);
+        assert_eq!(m.series(Timeframe::Days30).len(), BUCKETS_30D);
+        assert_eq!(m.series(Timeframe::Days90).len(), BUCKETS_90D);
+        assert_eq!(m.series(Timeframe::Year1).len(), BUCKETS_1Y);
+        assert_eq!(
+            m.series(Timeframe::Hour1).iter().sum::<u64>(),
+            m.window(Timeframe::Hour1).tokens
+        );
+        assert_eq!(
+            m.series(Timeframe::Days7).iter().sum::<u64>(),
+            m.window(Timeframe::Days7).tokens
+        );
+        assert_eq!(
+            m.series(Timeframe::Days30).iter().sum::<u64>(),
+            m.window(Timeframe::Days30).tokens
+        );
+        assert_eq!(
+            m.series(Timeframe::Days90).iter().sum::<u64>(),
+            m.window(Timeframe::Days90).tokens
+        );
         assert_eq!(
             m.series(Timeframe::Year1).iter().sum::<u64>(),
             m.window(Timeframe::Year1).tokens
@@ -1049,8 +1193,8 @@ mod tests {
             daily_burn_365d: vec![u64::MAX; MAX_HISTORY_DAYS],
             ..Default::default()
         };
-        assert_eq!(huge.series(Timeframe::Days90), vec![u64::MAX; 13]);
-        assert_eq!(huge.series(Timeframe::Year1), vec![u64::MAX; 12]);
+        assert_eq!(huge.series(Timeframe::Days90), vec![u64::MAX; 90]);
+        assert_eq!(huge.series(Timeframe::Year1), vec![u64::MAX; BUCKETS_1Y]);
     }
 
     #[test]

@@ -316,12 +316,24 @@ pub(super) fn apply(result: &mut Snapshot, cache: &mut BTreeMap<String, Observat
             account.metrics = local_prev;
             account.coverage = "Local logs · fresher than Crew collector".into();
         } else {
-            // Preserve local transcript scanner's 24h minute/hourly buckets & >7d historical rollups when available.
+            // Preserve local transcript scanner's high-res buckets & >7d historical rollups when available.
             if local_prev.hourly_burn_24h.iter().any(|&v| v > 0) {
                 merged.hourly_burn_24h = local_prev.hourly_burn_24h;
             }
+            if local_prev.burn_15s_1h.iter().any(|&v| v > 0) {
+                merged.burn_15s_1h = local_prev.burn_15s_1h;
+            }
             if local_prev.minute_burn_24h.iter().any(|&v| v > 0) {
                 merged.minute_burn_24h = local_prev.minute_burn_24h;
+            }
+            if local_prev.burn_15m_7d.iter().any(|&v| v > 0) {
+                merged.burn_15m_7d = local_prev.burn_15m_7d;
+            }
+            if local_prev.burn_1h_30d.iter().any(|&v| v > 0) {
+                merged.burn_1h_30d = local_prev.burn_1h_30d;
+            }
+            if local_prev.burn_6h_90d.iter().any(|&v| v > 0) {
+                merged.burn_6h_90d = local_prev.burn_6h_90d;
             }
             if let Some(le) = local_prev.earliest_activity {
                 merged.earliest_activity =

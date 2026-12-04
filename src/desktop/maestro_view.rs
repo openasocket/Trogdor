@@ -993,27 +993,15 @@ impl App {
             let dup_siblings = self.duplicate_claude_siblings(bound_key, acc);
             if !dup_siblings.is_empty() {
                 let siblings = compact(&dup_siblings.join(", "), 96);
-                account_row = account_row.push(tooltip(
+                account_row = account_row.push(appearance::tip_styled(
                     status_pill("Shared login", c.warning, c),
-                    container(
-                        text(format!(
-                            "Shares Anthropic login with {siblings}. Trogdor will skip duplicate-UUID siblings during failover."
-                        ))
-                        .size(11)
-                        .color(c.ink),
-                    )
-                    .padding([6, 8])
-                    .max_width(320)
-                    .style(move |_| container::Style {
-                        background: Some(c.raised.into()),
-                        border: Border {
-                            width: 1.0,
-                            color: c.warning,
-                            radius: 6.into(),
-                        },
-                        ..Default::default()
-                    }),
+                    format!(
+                        "Shares Anthropic login with {siblings}. Trogdor will skip duplicate-UUID siblings during failover."
+                    ),
                     tooltip::Position::Top,
+                    c.warning,
+                    320.0,
+                    c,
                 ));
             }
         }
@@ -1339,30 +1327,17 @@ impl App {
             let btn_el: Element<'a, Message> = if target_shimmed {
                 btn.into()
             } else {
-                tooltip(
+                appearance::tip_styled(
                     btn,
-                    container(
-                        text(format!(
-                            "{} is not shimmed in Maestro yet. Connect Maestro or wire its shim in Provider Shims before converting.",
-                            target_tool.display_name()
-                        ))
-                        .size(11)
-                        .color(c.ink),
-                    )
-                    .padding([6, 8])
-                    .max_width(320)
-                    .style(move |_| container::Style {
-                        background: Some(c.raised.into()),
-                        border: Border {
-                            width: 1.0,
-                            color: c.warning,
-                            radius: 6.into(),
-                        },
-                        ..Default::default()
-                    }),
+                    format!(
+                        "{} is not shimmed in Maestro yet. Connect Maestro or wire its shim in Provider Shims before converting.",
+                        target_tool.display_name()
+                    ),
                     tooltip::Position::Top,
+                    c.warning,
+                    320.0,
+                    c,
                 )
-                .into()
             };
             cross_items.push(btn_el);
         }

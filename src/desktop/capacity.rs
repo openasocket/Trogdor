@@ -120,15 +120,15 @@ fn bar<'a>(pools: &[&Pool], c: Colors) -> Element<'a, Message> {
     let scale = (count.max(1)) as f64;
     for p in pools {
         if let Some(part) = segment(p.remaining / scale, provider_colors(&p.provider, c).accent) {
-            chart = chart.push(tooltip(
+            chart = chart.push(appearance::tip(
                 part,
-                text(format!(
+                format!(
                     "{}: {} allowances remaining",
                     provider_name(&p.provider),
                     p.value()
-                ))
-                .size(12),
+                ),
                 tooltip::Position::Top,
+                c,
             ));
         }
         used += (p.reported as f64 - p.remaining).max(0.);
@@ -275,14 +275,14 @@ impl App {
             } else {
                 p.provider.clone()
             }));
-            cards.push(
-                tooltip(
-                    card,
-                    container(text(detail).size(12)).padding(8).max_width(360),
-                    tooltip::Position::Bottom,
-                )
-                .into(),
-            );
+            cards.push(appearance::tip_styled(
+                card,
+                detail,
+                tooltip::Position::Bottom,
+                c.line,
+                360.0,
+                c,
+            ));
         }
         if all.iter().any(|a| matches!(a, Account::Cloud)) {
             let pc = provider_colors("openrouter", c);

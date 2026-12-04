@@ -197,12 +197,13 @@ pub(super) fn usd_bars<'a>(values: &[f64], height: f32, c: Colors) -> Element<'a
                 background: Some(if value > 0. { c.accent } else { c.line }.into()),
                 ..Default::default()
             });
-        chart = chart.push(tooltip(
+        chart = chart.push(appearance::tip(
             column![Space::new().height(Fill), bar]
                 .height(height)
                 .width(Length::FillPortion(1)),
-            text(format!("Interval {} · ${value:.4} recorded", i + 1)).size(12),
+            format!("Interval {} · ${value:.4} recorded", i + 1),
             tooltip::Position::Top,
+            c,
         ));
     }
     chart.into()
@@ -1346,13 +1347,21 @@ impl App {
                         let desktop_reason =
                             trogdor::account_launch::desktop_unavailable_reason(tool);
                         row![
-                            tooltip(button(text(if self.account_launching { "Opening…" } else { "Launch CLI" }).size(12))
-                                .padding([8, 11]).style(primary)
-                                .on_press_maybe(can_launch.then(|| Message::AccountLaunch(a.key(), trogdor::account_launch::LaunchKind::Cli))),
-                                "Open this account in a new terminal. System default stays unchanged.", tooltip::Position::Bottom),
-                            tooltip(button(text("Launch desktop").size(12)).padding([8, 11]).style(secondary)
-                                .on_press_maybe((can_launch && desktop_reason.is_none()).then(|| Message::AccountLaunch(a.key(), trogdor::account_launch::LaunchKind::Desktop))),
-                                desktop_reason.unwrap_or("Open a separate desktop profile for this account. First use may require desktop sign-in."), tooltip::Position::Bottom),
+                            appearance::tip(
+                                button(text(if self.account_launching { "Opening…" } else { "Launch CLI" }).size(12))
+                                    .padding([8, 11]).style(primary)
+                                    .on_press_maybe(can_launch.then(|| Message::AccountLaunch(a.key(), trogdor::account_launch::LaunchKind::Cli))),
+                                "Open this account in a new terminal. System default stays unchanged.",
+                                tooltip::Position::Bottom,
+                                c,
+                            ),
+                            appearance::tip(
+                                button(text("Launch desktop").size(12)).padding([8, 11]).style(secondary)
+                                    .on_press_maybe((can_launch && desktop_reason.is_none()).then(|| Message::AccountLaunch(a.key(), trogdor::account_launch::LaunchKind::Desktop))),
+                                desktop_reason.unwrap_or("Open a separate desktop profile for this account. First use may require desktop sign-in."),
+                                tooltip::Position::Bottom,
+                                c,
+                            ),
                         ].spacing(6).into()
                     } else {
                         Space::new().width(0).into()
@@ -1872,7 +1881,7 @@ impl App {
                 let tip = format!(
                     "Shared Anthropic login{org_part} with {siblings}. These profiles draw from the same quota pool; Trogdor will not fail over between them."
                 );
-                row2 = row2.push(tooltip(
+                row2 = row2.push(appearance::tip_styled(
                     row![
                         appearance::status_dot(c.warning, 6.0),
                         text("Shared login")
@@ -1883,19 +1892,11 @@ impl App {
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center),
-                    container(text(tip).size(11).color(c.ink))
-                        .padding([6, 8])
-                        .max_width(340)
-                        .style(move |_| container::Style {
-                            background: Some(c.raised.into()),
-                            border: iced::Border {
-                                width: 1.0,
-                                color: c.warning,
-                                radius: 6.into(),
-                            },
-                            ..Default::default()
-                        }),
+                    tip,
                     tooltip::Position::Top,
+                    c.warning,
+                    340.0,
+                    c,
                 ));
             }
             let is_fresh_quota = matches!(local_quota_state, Some(QuotaDisplayState::Fresh(_)));
@@ -1926,7 +1927,7 @@ impl App {
                         ));
                     }
                 }
-                row2 = row2.push(tooltip(
+                row2 = row2.push(appearance::tip(
                     row![
                         appearance::status_dot(dot_col, 6.0),
                         text(lbl)
@@ -1937,18 +1938,9 @@ impl App {
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center),
-                    container(text(tip).size(11).color(c.ink))
-                        .padding([6, 8])
-                        .style(move |_| container::Style {
-                            background: Some(c.raised.into()),
-                            border: iced::Border {
-                                width: 1.0,
-                                color: c.line,
-                                radius: 6.into(),
-                            },
-                            ..Default::default()
-                        }),
+                    tip,
                     tooltip::Position::Top,
+                    c,
                 ));
             } else if let Some(eu) = acc.extra_usage.as_ref().filter(|e| e.is_enabled) {
                 let dot_col = if is_fresh_quota { pc.accent } else { pc.muted };
@@ -1966,7 +1958,7 @@ impl App {
                     }
                     _ => "Claude extra usage overage is enabled on this account.".into(),
                 };
-                row2 = row2.push(tooltip(
+                row2 = row2.push(appearance::tip(
                     row![
                         appearance::status_dot(dot_col, 6.0),
                         text(lbl)
@@ -1977,18 +1969,9 @@ impl App {
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center),
-                    container(text(tip).size(11).color(c.ink))
-                        .padding([6, 8])
-                        .style(move |_| container::Style {
-                            background: Some(c.raised.into()),
-                            border: iced::Border {
-                                width: 1.0,
-                                color: c.line,
-                                radius: 6.into(),
-                            },
-                            ..Default::default()
-                        }),
+                    tip,
                     tooltip::Position::Top,
+                    c,
                 ));
             }
         }
@@ -2061,12 +2044,13 @@ impl App {
                 );
                 let explanation = quota_state(a, self.standby_quota_secs, now)
                     .unwrap_or_else(|| "Remaining share of the tightest provider allowance. Open limits for each window.".into());
-                content = content.push(tooltip(
+                content = content.push(appearance::tip_styled(
                     gauge,
-                    container(text(explanation).size(12))
-                        .padding(8)
-                        .max_width(350),
+                    explanation,
                     tooltip::Position::Top,
+                    c.line,
+                    350.0,
+                    c,
                 ));
             }
             Account::Cloud => {
@@ -2149,7 +2133,7 @@ impl App {
                 })
                 .on_press(Message::Inspect(account_key.clone()));
 
-            let cli_btn = tooltip(
+            let cli_btn = appearance::tip(
                 button(
                     text(if self.account_launching {
                         "Opening…"
@@ -2167,23 +2151,11 @@ impl App {
                         trogdor::account_launch::LaunchKind::Cli,
                     )
                 })),
-                container(
-                    text("Open this account in a new terminal. System default stays unchanged.")
-                        .size(11),
-                )
-                .padding([6, 8])
-                .style(move |_| container::Style {
-                    background: Some(c.raised.into()),
-                    border: iced::Border {
-                        width: 1.0,
-                        color: c.line,
-                        radius: 6.into(),
-                    },
-                    ..Default::default()
-                }),
+                "Open this account in a new terminal. System default stays unchanged.",
                 tooltip::Position::Top,
+                c,
             );
-            let desktop_btn = tooltip(
+            let desktop_btn = appearance::tip_styled(
                 button(text("Desktop").size(11))
                     .padding([4, 9])
                     .style(secondary)
@@ -2193,26 +2165,13 @@ impl App {
                             trogdor::account_launch::LaunchKind::Desktop,
                         )
                     })),
-                container(
-                    text(
-                        desktop_reason.unwrap_or(
-                            "Open a separate desktop profile for this account. First use may require desktop sign-in.",
-                        ),
-                    )
-                    .size(11),
-                )
-                .padding([6, 8])
-                .max_width(300)
-                .style(move |_| container::Style {
-                    background: Some(c.raised.into()),
-                    border: iced::Border {
-                        width: 1.0,
-                        color: c.line,
-                        radius: 6.into(),
-                    },
-                    ..Default::default()
-                }),
+                desktop_reason.unwrap_or(
+                    "Open a separate desktop profile for this account. First use may require desktop sign-in.",
+                ),
                 tooltip::Position::Top,
+                c.line,
+                300.0,
+                c,
             );
             let launch_strip = container(
                 row![
@@ -2845,12 +2804,18 @@ impl App {
                 let known = m.last_activity.is_some();
                 let tf = self.account_timeframe;
                 let series_mode = self.charts.usage_series_mode;
-                let avg_win = trogdor::analytics::rolling_avg_window(tf);
                 let now = now_ms();
                 let win = m.window(tf);
                 let raw_series = m.series(tf);
-                let (labels, raw_unobs, x_l, x_m, x_r, unit_short) =
-                    monitoring::timeframe_chart_meta(tf, m, now, series_mode);
+                let meta =
+                    monitoring::timeframe_chart_meta(tf, m, raw_series.len(), now, series_mode);
+                let avg_win = trogdor::analytics::rolling_avg_window_for_len(tf, raw_series.len());
+                let labels = meta.labels;
+                let raw_unobs = meta.unobs_prefix;
+                let x_l = meta.x_left;
+                let x_m = meta.x_mid;
+                let x_r = meta.x_right;
+                let unit_short = meta.unit_short;
                 let first_data = raw_series
                     .iter()
                     .position(|&v| v > 0)
@@ -2892,14 +2857,8 @@ impl App {
                     c,
                 );
                 let mode_tag = match series_mode {
-                    trogdor::model::UsageSeriesMode::Actual => match tf {
-                        trogdor::analytics::Timeframe::Hour1
-                        | trogdor::analytics::Timeframe::Hours24 => "1M ACTUAL".to_string(),
-                        _ => format!("1{} ACTUAL", unit_short.to_uppercase()),
-                    },
-                    trogdor::model::UsageSeriesMode::RollingAvg => {
-                        format!("{avg_win}{} ROLLING AVG", unit_short.to_uppercase())
-                    }
+                    trogdor::model::UsageSeriesMode::Actual => meta.actual_tag,
+                    trogdor::model::UsageSeriesMode::RollingAvg => meta.rolling_tag,
                 };
                 let mut tf_bar = row![
                     text(format!("{} token burn", tf.title()))
@@ -2936,6 +2895,7 @@ impl App {
                     &plot_series,
                     &labels,
                     unobs,
+                    unit_short,
                     Length::Fixed(chart_height),
                     self.theme,
                     c,

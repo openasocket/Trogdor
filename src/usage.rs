@@ -599,7 +599,7 @@ impl Parsed {
             self.daily_rollups
                 .entry(bucket)
                 .or_default()
-                .fold_delta(&s.model, &delta, false, false);
+                .fold_delta_at(s.at, &s.model, &delta, false, false);
             return;
         }
         if self.cold_dedup.len() >= MAX_COLD_DEDUP {

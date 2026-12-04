@@ -34,10 +34,11 @@ pub(super) fn routing_signals_well<'a>(
             appearance::mix(c.surface, c.positive, 0.14),
             appearance::mix(c.border_subtle, c.positive, 0.42),
         );
-        active_row = active_row.push(iced::widget::tooltip(
+        active_row = active_row.push(appearance::tip(
             chip,
-            text(sig.detail.clone()).size(11),
+            sig.detail.clone(),
             iced::widget::tooltip::Position::Top,
+            c,
         ));
     }
     active_row = active_row
@@ -49,10 +50,11 @@ pub(super) fn routing_signals_well<'a>(
         .align_y(Alignment::Center);
     for wt in &criteria.planned_work_types {
         let chip = appearance::pill(wt.label(), c.muted, c.surface, c.border_subtle);
-        work_row = work_row.push(iced::widget::tooltip(
+        work_row = work_row.push(appearance::tip(
             chip,
-            text("Task-type routing criteria arrives with upcoming Crew intelligence.").size(11),
+            "Task-type routing criteria arrives with upcoming Crew intelligence.",
             iced::widget::tooltip::Position::Top,
+            c,
         ));
     }
     work_row = work_row

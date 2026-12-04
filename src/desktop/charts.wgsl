@@ -156,9 +156,9 @@ fn eval_curve(x_norm: f32) -> f32 {
     if (n <= 1) {
         return sample_at(0);
     }
-    if (n > 60) {
-        // Dense per-minute timeline (e.g. 1,440 1m buckets across 24h):
-        // use pixel-span max so no real 1-minute peak is ever aliased away.
+    if (n > 60 || area.viz_style == 1u || area.viz_style == 2u) {
+        // High-density timeline (15s/1m/15m/1h/6h/1d) and discrete Bars/Lollipop:
+        // use pixel-span max so no real spike is ever aliased away.
         let half_px = 0.55 / max(area.width, 1.0);
         let lo_f = clamp(x_norm - half_px, 0.0, 1.0) * f32(n - 1);
         let hi_f = clamp(x_norm + half_px, 0.0, 1.0) * f32(n - 1);
@@ -238,16 +238,32 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
     let curve_y = 0.08 + curve_val * 0.84;
 
     if (area.viz_style == 1u || area.viz_style == 2u) {
-        // High-density GPU Bars (1u) or Lollipop (2u) for 1,440 1-minute increments.
+        // High-density GPU Bars (1u) or Lollipop (2u) across every timeframe resolution.
+        let n_f = f32(clamp(area.count, 1u, 1440u));
+        let px_per_bucket = w / max(n_f, 1.0);
+        let cell_f = fract(clamp(uv.x, 0.0, 0.999999) * n_f);
+        // Add a subtle crisp bar gutter only when buckets are wider than ~3.5px;
+        // packed dense series (like 1,440 24h buckets) stay continuous.
+        let gutter_mask = select(
+            1.0,
+            smoothstep(0.0, 0.14, cell_f) * (1.0 - smoothstep(0.86, 1.0, cell_f)),
+            px_per_bucket >= 3.5 && area.viz_style == 1u,
+        );
+        let stem_mask = select(
+            1.0,
+            smoothstep(0.28, 0.44, cell_f) * (1.0 - smoothstep(0.56, 0.72, cell_f)),
+            px_per_bucket >= 3.5 && area.viz_style == 2u,
+        );
         let above_base = smoothstep(0.072, 0.082, y);
         let below_top = 1.0 - smoothstep(curve_y - px_y * 0.8, curve_y + px_y * 0.8, y);
-        let in_bar = above_base * below_top * select(0.0, 1.0, curve_val > 0.001);
+        let in_bar = above_base * below_top * select(0.0, 1.0, curve_val > 0.001) * gutter_mask * stem_mask;
         let abs_heat = clamp((y - 0.08) / 0.84, 0.0, 1.0);
         let bar_col = thermal_color(clamp(abs_heat * 0.72 + curve_val * 0.35, 0.0, 1.0), is_paper);
         let cap = (1.0 - smoothstep(0.0, px_y * select(1.8, 3.2, area.viz_style == 2u), abs(y - curve_y)))
-            * select(0.0, 1.0, curve_val > 0.002);
+            * select(0.0, 1.0, curve_val > 0.002)
+            * gutter_mask;
         let cap_col = mix(thermal_color(curve_val, is_paper), vec3f(1.0, 0.97, 0.90), select(0.28, 0.04, is_paper));
-        let bar_alpha = in_bar * select(select(0.86, 0.78, is_paper), select(0.42, 0.36, is_paper), area.viz_style == 2u);
+        let bar_alpha = in_bar * select(select(0.86, 0.78, is_paper), select(0.46, 0.40, is_paper), area.viz_style == 2u);
 
         var col = area.line_color.rgb;
         var alpha = max(grid_alpha, base_line * 0.50);
@@ -256,7 +272,16 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
         col = mix(col, cap_col, cap);
         alpha = max(alpha, cap);
 
-        let n_f = f32(clamp(area.count, 1u, 1440u));
+        // Softly dim pre-history unobserved prefix so Bars/Lollipop never pretend missing history is measured 0.
+        if (area.unobs_count > 0u && area.count > 1u) {
+            let cutoff_x = (f32(area.unobs_count) - 0.5) / max(n_f - 1.0, 1.0);
+            if (uv.x < cutoff_x) {
+                let unobs_dash = step(0.42, fract(uv.x * w / 8.0));
+                col = mix(area.line_color.rgb, col, 0.28);
+                alpha = max(grid_alpha * 0.45, min(alpha * 0.35, 0.40) * unobs_dash);
+            }
+        }
+
         let peak_x = select(0.5, f32(area.peak_idx) / max(n_f - 1.0, 1.0), area.count > 1u);
         let peak_y = 0.08 + sample_at(i32(area.peak_idx)) * 0.84;
         let pd = length(vec2f((uv.x - peak_x) * w, (y - peak_y) * h));

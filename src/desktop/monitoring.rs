@@ -216,15 +216,11 @@ pub(super) fn bars<'a>(values: &[u64], height: f32, c: Colors, unit: &str) -> El
         let col = column![Space::new().height(Fill), bar]
             .width(Length::FillPortion(1))
             .height(height);
-        chart = chart.push(tooltip(
+        chart = chart.push(appearance::tip(
             col,
-            text(format!(
-                "{} {unit} ago · {} tokens",
-                values.len() - 1 - i,
-                v
-            ))
-            .size(12),
+            format!("{} {unit} ago · {} tokens", values.len() - 1 - i, v),
             tooltip::Position::Top,
+            c,
         ));
     }
     chart.into()
@@ -276,17 +272,14 @@ pub(super) fn coverage_badge<'a>(
             appearance::mix(c.surface, c.warning, 0.14),
             appearance::mix(c.border_subtle, c.warning, 0.45),
         );
-        return Some(
-            tooltip(
-                pill,
-                text(format!(
-                    "Crew telemetry covers up to {horizon} days; switch to local logs for longer history."
-                ))
-                .size(11),
-                tooltip::Position::Top,
-            )
-            .into(),
-        );
+        return Some(appearance::tip(
+            pill,
+            format!(
+                "Crew telemetry covers up to {horizon} days; switch to local logs for longer history."
+            ),
+            tooltip::Position::Top,
+            c,
+        ));
     }
     let observed = m.observed_days(now)?;
     if observed < span {
@@ -296,19 +289,24 @@ pub(super) fn coverage_badge<'a>(
             appearance::mix(c.surface, c.warning, 0.14),
             appearance::mix(c.border_subtle, c.warning, 0.45),
         );
-        return Some(
-            tooltip(
-                pill,
-                text(format!(
-                    "Local transcripts cover {observed} of {span} days; earlier buckets are unobserved."
-                ))
-                .size(11),
-                tooltip::Position::Top,
-            )
-            .into(),
-        );
+        return Some(appearance::tip(
+            pill,
+            format!(
+                "Local transcripts cover {observed} of {span} days; earlier buckets are unobserved."
+            ),
+            tooltip::Position::Top,
+            c,
+        ));
     }
     None
+}
+
+fn fmt_local_hms(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map_or_else(|| "—".into(), |dt| dt.format("%H:%M:%S").to_string())
 }
 
 fn fmt_local_hm(ms: i64) -> String {
@@ -327,12 +325,55 @@ fn fmt_local_md(ms: i64) -> String {
         .map_or_else(|| "—".into(), |dt| dt.format("%b %-d").to_string())
 }
 
+fn fmt_local_md_hm(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map_or_else(|| "—".into(), |dt| dt.format("%b %-d %H:%M").to_string())
+}
+
+pub(super) struct TimeframeChartMeta {
+    pub labels: Vec<String>,
+    pub unobs_prefix: usize,
+    pub x_left: String,
+    pub x_mid: String,
+    pub x_right: String,
+    pub unit_short: &'static str,
+    pub actual_tag: &'static str,
+    pub rolling_tag: &'static str,
+    pub avg_label: &'static str,
+    pub peak_label: &'static str,
+}
+
+fn unobs_for_step(
+    earliest: Option<i64>,
+    first_bucket_ms: i64,
+    step_ms: i64,
+    count: usize,
+) -> usize {
+    let Some(e) = earliest else {
+        return count;
+    };
+    if e <= first_bucket_ms {
+        0
+    } else {
+        let delta = e.saturating_sub(first_bucket_ms);
+        (delta / step_ms).clamp(0, count as i64) as usize
+    }
+}
+
 pub(super) fn timeframe_chart_meta(
     tf: trogdor::analytics::Timeframe,
     m: &Metrics,
+    series_len: usize,
     now: i64,
     mode: trogdor::model::UsageSeriesMode,
-) -> (Vec<String>, usize, String, String, String, &'static str) {
+) -> TimeframeChartMeta {
+    use trogdor::analytics::{
+        BUCKETS_1H, BUCKETS_1Y, BUCKETS_7D, BUCKETS_30D, BUCKETS_90D, DAY, HOUR, HOUR6, MIN15,
+        MINUTE, SEC15,
+    };
     let observed_days = m.observed_days(now).unwrap_or(0) as usize;
     let anchor = if m.observed_at > 0 {
         m.observed_at
@@ -340,17 +381,43 @@ pub(super) fn timeframe_chart_meta(
         now
     };
     let rolling = mode == trogdor::model::UsageSeriesMode::RollingAvg;
-    let avg_win = trogdor::analytics::rolling_avg_window(tf);
     match tf {
+        trogdor::analytics::Timeframe::Hour1 if series_len == BUCKETS_1H => {
+            let cur_ms = anchor.div_euclid(SEC15) * SEC15;
+            let labels = (0..BUCKETS_1H)
+                .map(|i| {
+                    let start = cur_ms - ((BUCKETS_1H - 1 - i) as i64) * SEC15;
+                    let end = start + SEC15;
+                    if rolling {
+                        format!("{} (5m avg)", fmt_local_hms(start))
+                    } else if i + 1 == BUCKETS_1H {
+                        format!("{}–{} (live)", fmt_local_hms(start), fmt_local_hms(end))
+                    } else {
+                        format!("{}–{}", fmt_local_hms(start), fmt_local_hms(end))
+                    }
+                })
+                .collect();
+            TimeframeChartMeta {
+                labels,
+                unobs_prefix: 0,
+                x_left: fmt_local_hm(cur_ms - ((BUCKETS_1H - 1) as i64) * SEC15),
+                x_mid: fmt_local_hm(cur_ms - (BUCKETS_1H as i64 / 2) * SEC15),
+                x_right: fmt_local_hm(cur_ms),
+                unit_short: "15s",
+                actual_tag: "15S ACTUAL",
+                rolling_tag: "5M ROLLING AVG",
+                avg_label: "15s avg",
+                peak_label: "Peak 15s",
+            }
+        }
         trogdor::analytics::Timeframe::Hour1 => {
-            let cur_min_ms =
-                anchor.div_euclid(trogdor::analytics::MINUTE) * trogdor::analytics::MINUTE;
+            let cur_min_ms = anchor.div_euclid(MINUTE) * MINUTE;
             let labels = (0..60)
                 .map(|i| {
-                    let start = cur_min_ms - (59 - i as i64) * trogdor::analytics::MINUTE;
-                    let end = start + trogdor::analytics::MINUTE;
+                    let start = cur_min_ms - (59 - i as i64) * MINUTE;
+                    let end = start + MINUTE;
                     if rolling {
-                        format!("{} ({avg_win}m avg)", fmt_local_hm(start))
+                        format!("{} (5m avg)", fmt_local_hm(start))
                     } else if i == 59 {
                         format!("{}–{} (live)", fmt_local_hm(start), fmt_local_hm(end))
                     } else {
@@ -358,24 +425,27 @@ pub(super) fn timeframe_chart_meta(
                     }
                 })
                 .collect();
-            (
+            TimeframeChartMeta {
                 labels,
-                0,
-                fmt_local_hm(cur_min_ms - 59 * trogdor::analytics::MINUTE),
-                fmt_local_hm(cur_min_ms - 30 * trogdor::analytics::MINUTE),
-                fmt_local_hm(cur_min_ms),
-                "m",
-            )
+                unobs_prefix: 0,
+                x_left: fmt_local_hm(cur_min_ms - 59 * MINUTE),
+                x_mid: fmt_local_hm(cur_min_ms - 30 * MINUTE),
+                x_right: fmt_local_hm(cur_min_ms),
+                unit_short: "m",
+                actual_tag: "1M ACTUAL",
+                rolling_tag: "5M ROLLING AVG",
+                avg_label: "Min avg",
+                peak_label: "Peak minute",
+            }
         }
         trogdor::analytics::Timeframe::Hours24 => {
-            let cur_min_ms =
-                anchor.div_euclid(trogdor::analytics::MINUTE) * trogdor::analytics::MINUTE;
+            let cur_min_ms = anchor.div_euclid(MINUTE) * MINUTE;
             let labels = (0..1440)
                 .map(|i| {
-                    let start = cur_min_ms - (1439 - i as i64) * trogdor::analytics::MINUTE;
-                    let end = start + trogdor::analytics::MINUTE;
+                    let start = cur_min_ms - (1439 - i as i64) * MINUTE;
+                    let end = start + MINUTE;
                     if rolling {
-                        format!("{} ({avg_win}m avg)", fmt_local_hm(start))
+                        format!("{} (15m avg)", fmt_local_hm(start))
                     } else if i == 1439 {
                         format!("{}–{} (live)", fmt_local_hm(start), fmt_local_hm(end))
                     } else {
@@ -383,24 +453,56 @@ pub(super) fn timeframe_chart_meta(
                     }
                 })
                 .collect();
-            (
+            TimeframeChartMeta {
                 labels,
-                0,
-                fmt_local_hm(cur_min_ms - 1439 * trogdor::analytics::MINUTE),
-                fmt_local_hm(cur_min_ms - 720 * trogdor::analytics::MINUTE),
-                fmt_local_hm(cur_min_ms),
-                "m",
-            )
+                unobs_prefix: 0,
+                x_left: fmt_local_hm(cur_min_ms - 1439 * MINUTE),
+                x_mid: fmt_local_hm(cur_min_ms - 720 * MINUTE),
+                x_right: fmt_local_hm(cur_min_ms),
+                unit_short: "m",
+                actual_tag: "1M ACTUAL",
+                rolling_tag: "15M ROLLING AVG",
+                avg_label: "Min avg",
+                peak_label: "Peak minute",
+            }
+        }
+        trogdor::analytics::Timeframe::Days7 if series_len == BUCKETS_7D => {
+            let cur_ms = anchor.div_euclid(MIN15) * MIN15;
+            let first_ms = cur_ms - ((BUCKETS_7D - 1) as i64) * MIN15;
+            let labels = (0..BUCKETS_7D)
+                .map(|i| {
+                    let start = first_ms + (i as i64) * MIN15;
+                    let end = start + MIN15;
+                    if rolling {
+                        format!("{} (3h avg)", fmt_local_md_hm(start))
+                    } else if i + 1 == BUCKETS_7D {
+                        format!("{}–{} (live)", fmt_local_md_hm(start), fmt_local_hm(end))
+                    } else {
+                        format!("{}–{}", fmt_local_md_hm(start), fmt_local_hm(end))
+                    }
+                })
+                .collect();
+            TimeframeChartMeta {
+                labels,
+                unobs_prefix: unobs_for_step(m.earliest_activity, first_ms, MIN15, BUCKETS_7D),
+                x_left: fmt_local_md(first_ms),
+                x_mid: fmt_local_md(first_ms + (BUCKETS_7D as i64 / 2) * MIN15),
+                x_right: fmt_local_md(cur_ms),
+                unit_short: "15m",
+                actual_tag: "15M ACTUAL",
+                rolling_tag: "3H ROLLING AVG",
+                avg_label: "15m avg",
+                peak_label: "Peak 15m",
+            }
         }
         trogdor::analytics::Timeframe::Days7 => {
             let unobs = 7usize.saturating_sub(observed_days.max(1));
-            let today_ms = anchor.div_euclid(trogdor::analytics::DAY) * trogdor::analytics::DAY;
             let labels = (0..7)
                 .map(|i| {
-                    let day_ms = today_ms - (6 - i as i64) * trogdor::analytics::DAY;
+                    let day_ms = anchor - (6 - i as i64) * DAY;
                     let md = fmt_local_md(day_ms);
                     if rolling {
-                        format!("{md} ({avg_win}d avg)")
+                        format!("{md} (3d avg)")
                     } else if i == 6 {
                         format!("{md} (Today)")
                     } else {
@@ -408,24 +510,56 @@ pub(super) fn timeframe_chart_meta(
                     }
                 })
                 .collect();
-            (
+            TimeframeChartMeta {
                 labels,
-                if observed_days == 0 { 7 } else { unobs },
-                fmt_local_md(today_ms - 6 * trogdor::analytics::DAY),
-                fmt_local_md(today_ms - 3 * trogdor::analytics::DAY),
-                fmt_local_md(today_ms),
-                "d",
-            )
+                unobs_prefix: if observed_days == 0 { 7 } else { unobs },
+                x_left: fmt_local_md(anchor - 6 * DAY),
+                x_mid: fmt_local_md(anchor - 3 * DAY),
+                x_right: fmt_local_md(anchor),
+                unit_short: "d",
+                actual_tag: "1D ACTUAL",
+                rolling_tag: "3D ROLLING AVG",
+                avg_label: "Daily avg",
+                peak_label: "Peak day",
+            }
+        }
+        trogdor::analytics::Timeframe::Days30 if series_len == BUCKETS_30D => {
+            let cur_ms = anchor.div_euclid(HOUR) * HOUR;
+            let first_ms = cur_ms - ((BUCKETS_30D - 1) as i64) * HOUR;
+            let labels = (0..BUCKETS_30D)
+                .map(|i| {
+                    let start = first_ms + (i as i64) * HOUR;
+                    let end = start + HOUR;
+                    if rolling {
+                        format!("{} (24h avg)", fmt_local_md_hm(start))
+                    } else if i + 1 == BUCKETS_30D {
+                        format!("{}–{} (live)", fmt_local_md_hm(start), fmt_local_hm(end))
+                    } else {
+                        format!("{}–{}", fmt_local_md_hm(start), fmt_local_hm(end))
+                    }
+                })
+                .collect();
+            TimeframeChartMeta {
+                labels,
+                unobs_prefix: unobs_for_step(m.earliest_activity, first_ms, HOUR, BUCKETS_30D),
+                x_left: fmt_local_md(first_ms),
+                x_mid: fmt_local_md(first_ms + (BUCKETS_30D as i64 / 2) * HOUR),
+                x_right: fmt_local_md(cur_ms),
+                unit_short: "h",
+                actual_tag: "1H ACTUAL",
+                rolling_tag: "24H ROLLING AVG",
+                avg_label: "Hourly avg",
+                peak_label: "Peak hour",
+            }
         }
         trogdor::analytics::Timeframe::Days30 => {
             let unobs = 30usize.saturating_sub(observed_days.max(1));
-            let today_ms = anchor.div_euclid(trogdor::analytics::DAY) * trogdor::analytics::DAY;
             let labels = (0..30)
                 .map(|i| {
-                    let day_ms = today_ms - (29 - i as i64) * trogdor::analytics::DAY;
+                    let day_ms = anchor - (29 - i as i64) * DAY;
                     let md = fmt_local_md(day_ms);
                     if rolling {
-                        format!("{md} ({avg_win}d avg)")
+                        format!("{md} (7d avg)")
                     } else if i == 29 {
                         format!("{md} (Today)")
                     } else {
@@ -433,65 +567,107 @@ pub(super) fn timeframe_chart_meta(
                     }
                 })
                 .collect();
-            (
+            TimeframeChartMeta {
                 labels,
-                if observed_days == 0 { 30 } else { unobs },
-                fmt_local_md(today_ms - 29 * trogdor::analytics::DAY),
-                fmt_local_md(today_ms - 15 * trogdor::analytics::DAY),
-                fmt_local_md(today_ms),
-                "d",
-            )
+                unobs_prefix: if observed_days == 0 { 30 } else { unobs },
+                x_left: fmt_local_md(anchor - 29 * DAY),
+                x_mid: fmt_local_md(anchor - 15 * DAY),
+                x_right: fmt_local_md(anchor),
+                unit_short: "d",
+                actual_tag: "1D ACTUAL",
+                rolling_tag: "7D ROLLING AVG",
+                avg_label: "Daily avg",
+                peak_label: "Peak day",
+            }
+        }
+        trogdor::analytics::Timeframe::Days90 if series_len == BUCKETS_90D => {
+            let cur_ms = anchor.div_euclid(HOUR6) * HOUR6;
+            let first_ms = cur_ms - ((BUCKETS_90D - 1) as i64) * HOUR6;
+            let labels = (0..BUCKETS_90D)
+                .map(|i| {
+                    let start = first_ms + (i as i64) * HOUR6;
+                    let end = start + HOUR6;
+                    if rolling {
+                        format!("{} (3d avg)", fmt_local_md_hm(start))
+                    } else if i + 1 == BUCKETS_90D {
+                        format!("{}–{} (live)", fmt_local_md_hm(start), fmt_local_hm(end))
+                    } else {
+                        format!("{}–{}", fmt_local_md_hm(start), fmt_local_hm(end))
+                    }
+                })
+                .collect();
+            TimeframeChartMeta {
+                labels,
+                unobs_prefix: unobs_for_step(m.earliest_activity, first_ms, HOUR6, BUCKETS_90D),
+                x_left: fmt_local_md(first_ms),
+                x_mid: fmt_local_md(first_ms + (BUCKETS_90D as i64 / 2) * HOUR6),
+                x_right: fmt_local_md(cur_ms),
+                unit_short: "6h",
+                actual_tag: "6H ACTUAL",
+                rolling_tag: "3D ROLLING AVG",
+                avg_label: "6h avg",
+                peak_label: "Peak 6h",
+            }
         }
         trogdor::analytics::Timeframe::Days90 => {
-            let obs_weeks = observed_days.div_ceil(7);
-            let unobs = 13usize.saturating_sub(obs_weeks.max(1));
-            let today_ms = anchor.div_euclid(trogdor::analytics::DAY) * trogdor::analytics::DAY;
-            let labels = (0..13)
+            let unobs = 90usize.saturating_sub(observed_days.max(1));
+            let labels = (0..90)
                 .map(|i| {
-                    let end_ms = today_ms - (12 - i as i64) * 7 * trogdor::analytics::DAY;
-                    let start_ms = end_ms - 6 * trogdor::analytics::DAY;
-                    let span = format!("{}–{}", fmt_local_md(start_ms), fmt_local_md(end_ms));
+                    let day_ms = anchor - (89 - i as i64) * DAY;
+                    let md = fmt_local_md(day_ms);
                     if rolling {
-                        format!("{span} ({avg_win}w avg)")
+                        format!("{md} (7d avg)")
+                    } else if i == 89 {
+                        format!("{md} (Today)")
                     } else {
-                        span
+                        md
                     }
                 })
                 .collect();
-            (
+            TimeframeChartMeta {
                 labels,
-                if observed_days == 0 { 13 } else { unobs },
-                fmt_local_md(today_ms - 90 * trogdor::analytics::DAY),
-                fmt_local_md(today_ms - 45 * trogdor::analytics::DAY),
-                fmt_local_md(today_ms),
-                "wk",
-            )
+                unobs_prefix: if observed_days == 0 { 90 } else { unobs },
+                x_left: fmt_local_md(anchor - 89 * DAY),
+                x_mid: fmt_local_md(anchor - 45 * DAY),
+                x_right: fmt_local_md(anchor),
+                unit_short: "d",
+                actual_tag: "1D ACTUAL",
+                rolling_tag: "7D ROLLING AVG",
+                avg_label: "Daily avg",
+                peak_label: "Peak day",
+            }
         }
         trogdor::analytics::Timeframe::Year1 => {
-            let obs_months = observed_days.div_ceil(30);
-            let unobs = 12usize.saturating_sub(obs_months.max(1));
-            let labels = (0..12)
+            let unobs = BUCKETS_1Y.saturating_sub(observed_days.max(1));
+            let labels = (0..BUCKETS_1Y)
                 .map(|i| {
-                    let base = if i == 11 {
-                        "This month".into()
-                    } else {
-                        format!("{}mo ago", 11 - i)
-                    };
+                    let day_ms = anchor - ((BUCKETS_1Y - 1 - i) as i64) * DAY;
+                    let md = fmt_local_md(day_ms);
                     if rolling {
-                        format!("{base} ({avg_win}mo avg)")
+                        format!("{md} (7d avg)")
+                    } else if i + 1 == BUCKETS_1Y {
+                        format!("{md} (Today)")
                     } else {
-                        base
+                        md
                     }
                 })
                 .collect();
-            (
+            TimeframeChartMeta {
                 labels,
-                if observed_days == 0 { 12 } else { unobs },
-                "12m ago".into(),
-                "6m".into(),
-                "This mo".into(),
-                "mo",
-            )
+                unobs_prefix: if observed_days == 0 {
+                    BUCKETS_1Y
+                } else {
+                    unobs
+                },
+                x_left: fmt_local_md(anchor - ((BUCKETS_1Y - 1) as i64) * DAY),
+                x_mid: fmt_local_md(anchor - (BUCKETS_1Y as i64 / 2) * DAY),
+                x_right: fmt_local_md(anchor),
+                unit_short: "d",
+                actual_tag: "1D ACTUAL",
+                rolling_tag: "7D ROLLING AVG",
+                avg_label: "Daily avg",
+                peak_label: "Peak day",
+            }
         }
     }
 }
@@ -1236,16 +1412,21 @@ impl App {
 
         let win = m.window(tf);
         let raw_series = m.series(tf);
-        let (bucket_labels, raw_unobs_prefix, x_left, x_mid, x_right, unit_short) =
-            timeframe_chart_meta(tf, m, now, series_mode);
+        let meta = timeframe_chart_meta(tf, m, raw_series.len(), now, series_mode);
+        let bucket_labels = meta.labels;
+        let raw_unobs_prefix = meta.unobs_prefix;
+        let x_left = meta.x_left;
+        let x_mid = meta.x_mid;
+        let x_right = meta.x_right;
+        let unit_short = meta.unit_short;
         // Never mark buckets with real data as unobserved, and keep observed denominator truthful
-        // so Daily/Weekly/Monthly avg can never exceed Peak.
+        // so avg can never exceed Peak.
         let first_data = raw_series
             .iter()
             .position(|&v| v > 0)
             .unwrap_or(raw_series.len());
         let unobs_prefix = raw_unobs_prefix.min(first_data);
-        let avg_win = trogdor::analytics::rolling_avg_window(tf);
+        let avg_win = trogdor::analytics::rolling_avg_window_for_len(tf, raw_series.len());
         let series = match series_mode {
             trogdor::model::UsageSeriesMode::Actual => raw_series.clone(),
             trogdor::model::UsageSeriesMode::RollingAvg => {
@@ -1292,30 +1473,18 @@ impl App {
                 }
                 _ => {
                     let (dt, ct) = change_opt(win.tokens, win.previous_tokens, c);
-                    let avg_label = match tf {
-                        trogdor::analytics::Timeframe::Days7
-                        | trogdor::analytics::Timeframe::Days30 => "Daily avg",
-                        trogdor::analytics::Timeframe::Days90 => "Weekly avg",
-                        _ => "Monthly avg",
-                    };
-                    let peak_label = match tf {
-                        trogdor::analytics::Timeframe::Days7
-                        | trogdor::analytics::Timeframe::Days30 => "Peak day",
-                        trogdor::analytics::Timeframe::Days90 => "Peak week",
-                        _ => "Peak month",
-                    };
                     row![
                         metric(tf.title(), amount(win.tokens), dt, ct, c),
                         metric(
-                            avg_label,
+                            meta.avg_label,
                             format!("{}/{unit_short}", amount(avg_series)),
                             format!("{} turns", win.turns),
                             c.muted,
                             c
                         ),
                         metric(
-                            peak_label,
-                            amount(peak_series),
+                            meta.peak_label,
+                            format!("{}/{unit_short}", amount(peak_series)),
                             format!("Est. ${:.2} API", finite_non_neg(win.estimated_api_usd)),
                             c.muted,
                             c
@@ -1355,6 +1524,7 @@ impl App {
                     &series,
                     &bucket_labels,
                     unobs_prefix,
+                    unit_short,
                     Fill,
                     self.theme,
                     c,
@@ -1416,14 +1586,8 @@ impl App {
                 .width(Fill);
 
             let mode_tag = match series_mode {
-                trogdor::model::UsageSeriesMode::Actual => match tf {
-                    trogdor::analytics::Timeframe::Hour1
-                    | trogdor::analytics::Timeframe::Hours24 => "1M ACTUAL".to_string(),
-                    _ => format!("1{} ACTUAL", unit_short.to_uppercase()),
-                },
-                trogdor::model::UsageSeriesMode::RollingAvg => {
-                    format!("{avg_win}{} ROLLING AVG", unit_short.to_uppercase())
-                }
+                trogdor::model::UsageSeriesMode::Actual => meta.actual_tag,
+                trogdor::model::UsageSeriesMode::RollingAvg => meta.rolling_tag,
             };
             let chart_heading = format!(
                 "TOKEN BURN · {} · {mode_tag}{}",
@@ -2380,7 +2544,7 @@ impl App {
                 .width(Length::Shrink)
                 .padding([4, 9]),
                 Space::new().width(Fill),
-                tooltip(
+                appearance::tip(
                     sub_card(
                         text(format!("Reasoning {}", amount(t.reasoning)))
                             .size(11)
@@ -2390,8 +2554,9 @@ impl App {
                     )
                     .width(Length::Shrink)
                     .padding([4, 9]),
-                    text("Reasoning tokens are included inside Output tokens.").size(11),
+                    "Reasoning tokens are included inside Output tokens.",
                     tooltip::Position::Top,
+                    c,
                 ),
             ]
             .align_y(Alignment::Center),

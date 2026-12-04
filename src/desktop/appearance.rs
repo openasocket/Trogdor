@@ -778,6 +778,72 @@ pub fn compact(value: &str, limit: usize) -> String {
     }
 }
 
+/// Opaque floating tooltip surface with crisp border and drop shadow so hover text
+/// never overlays unreadably on top of underlying UI widgets or charts in any theme.
+pub fn tooltip_surface(c: Colors, border_color: Color) -> container::Style {
+    let is_light = luminance(c.background) > 0.5;
+    let bg = if is_light {
+        c.surface
+    } else {
+        mix(c.raised, c.ink, 0.04)
+    };
+    let shadow_color = if is_light {
+        Color::from_rgba(0.06, 0.09, 0.16, 0.18)
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.52)
+    };
+    container::Style {
+        background: Some(Color { a: 1.0, ..bg }.into()),
+        text_color: Some(c.ink),
+        border: Border {
+            radius: 7.into(),
+            width: 1.0,
+            color: border_color,
+        },
+        shadow: Shadow {
+            color: shadow_color,
+            offset: Vector::new(0.0, 3.0),
+            blur_radius: 12.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Canonical styled tooltip: opaque background, border, drop shadow, viewport snapping,
+/// and sanitized wrapped text. All desktop tooltips must route through `appearance::tip*`
+/// or `appearance::hint` (enforced by unit tests) so bare transparent text never occurs.
+pub fn tip<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    label: impl Into<String>,
+    pos: tooltip::Position,
+    c: Colors,
+) -> Element<'a, M> {
+    tip_styled(content, label, pos, c.line, 380.0, c)
+}
+
+/// Styled tooltip with a custom semantic border color (e.g. `c.warning`) and max width.
+pub fn tip_styled<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    label: impl Into<String>,
+    pos: tooltip::Position,
+    border_color: Color,
+    max_width: f32,
+    c: Colors,
+) -> Element<'a, M> {
+    let clean_tip = sanitize_display(&label.into(), 512);
+    tooltip(
+        content,
+        container(text(clean_tip).size(12).color(c.ink))
+            .padding([6, 10])
+            .max_width(max_width)
+            .style(move |_| tooltip_surface(c, border_color)),
+        pos,
+    )
+    .gap(6)
+    .snap_within_viewport(true)
+    .into()
+}
+
 pub fn hint<'a, M: 'a>(
     label: impl Into<String>,
     full: impl Into<String>,
@@ -787,26 +853,14 @@ pub fn hint<'a, M: 'a>(
     let clean_full = sanitize_display(&full.into(), 512);
     tooltip(
         text(clean_label).size(13).color(c.ink),
-        container(text(clean_full).size(13))
+        container(text(clean_full).size(13).color(c.ink))
             .padding(10)
             .max_width(650)
-            .style(move |_| container::Style {
-                background: Some(c.raised.into()),
-                text_color: Some(c.ink),
-                border: Border {
-                    radius: 7.into(),
-                    width: 1.0,
-                    color: c.line,
-                },
-                shadow: Shadow {
-                    color: c.shadow,
-                    offset: Vector::new(0.0, 2.0),
-                    blur_radius: 8.0,
-                },
-                ..Default::default()
-            }),
+            .style(move |_| tooltip_surface(c, c.line)),
         tooltip::Position::FollowCursor,
     )
+    .gap(6)
+    .snap_within_viewport(true)
     .into()
 }
 
@@ -922,5 +976,80 @@ mod tests {
         assert_eq!(page_range(3, 20, 5), 15..20);
         assert_eq!(page_range(3, 6, 5), 5..6);
         assert_eq!(compact("工作账户abcdef", 5), "工作账户…");
+    }
+
+    #[test]
+    fn tooltip_surface_is_opaque_and_high_contrast_across_all_themes() {
+        for theme in DesktopTheme::ALL {
+            let base = colors(theme);
+            for c in [
+                base,
+                provider_colors("claude", base),
+                provider_colors("codex", base),
+                provider_colors("antigravity", base),
+                provider_colors("grok", base),
+                provider_colors("openrouter", base),
+            ] {
+                let style = tooltip_surface(c, c.line);
+                let Some(iced::Background::Color(bg)) = style.background else {
+                    panic!("{theme}: tooltip surface must have a solid background color");
+                };
+                assert_eq!(bg.a, 1.0, "{theme}: tooltip background must be 100% opaque");
+                let fg = style
+                    .text_color
+                    .expect("tooltip surface must set explicit text_color");
+                assert!(
+                    contrast(fg, bg) >= 7.0,
+                    "{theme}: tooltip text contrast {:.2} below WCAG AAA (7.0)",
+                    contrast(fg, bg)
+                );
+                assert!(
+                    style.border.width >= 1.0,
+                    "{theme}: tooltip must have a visible border"
+                );
+                assert!(
+                    style.shadow.blur_radius >= 8.0 && style.shadow.color.a > 0.0,
+                    "{theme}: tooltip must cast a separating elevation shadow"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_desktop_tooltips_use_styled_appearance_helpers() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/desktop");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("read src/desktop") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            if path.file_name().and_then(|s| s.to_str()) == Some("appearance.rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read desktop source");
+            for (idx, line) in src.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                let bytes = line.as_bytes();
+                let mut pos = 0;
+                while let Some(found) = line[pos..].find("tooltip(") {
+                    let abs = pos + found;
+                    let prev = abs.checked_sub(1).map(|i| bytes[i]);
+                    let is_raw_call =
+                        !matches!(prev, Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'));
+                    if is_raw_call {
+                        offenders.push(format!("{}:{}", path.display(), idx + 1));
+                    }
+                    pos = abs + "tooltip(".len();
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "Found raw unstyled tooltip(...) calls outside appearance.rs (use appearance::tip / appearance::tip_styled / appearance::hint): {offenders:?}"
+        );
     }
 }

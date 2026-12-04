@@ -1,5 +1,5 @@
 use iced::{
-    Alignment, Border, Element, Fill, Font, Length, Task,
+    Alignment, Element, Fill, Font, Length, Task,
     widget::{
         Space, button, checkbox, column, container, pick_list, row, scrollable, text, text_input,
     },
@@ -719,22 +719,12 @@ impl Setup {
                             "Shadowed by {}",
                             compact(&blocker.display().to_string(), 52)
                         );
-                        iced::widget::tooltip(
+                        super::appearance::tip(
                             super::appearance::status_pill(badge_label, badge_color, c),
-                            container(text(tip).size(11).color(c.ink))
-                                .padding([5, 8])
-                                .style(move |_| container::Style {
-                                    background: Some(c.surface.into()),
-                                    border: Border {
-                                        width: 1.0,
-                                        color: c.line,
-                                        radius: 6.into(),
-                                    },
-                                    ..Default::default()
-                                }),
+                            tip,
                             iced::widget::tooltip::Position::Top,
+                            c,
                         )
-                        .into()
                     }
                     _ => super::appearance::status_pill(badge_label, badge_color, c),
                 };

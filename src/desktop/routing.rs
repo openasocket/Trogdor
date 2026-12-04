@@ -1819,27 +1819,17 @@ impl App {
                 let handoff_badge: Element<'_, Message> = if summary.is_multi_provider {
                     let name = summary.applied_chain_name.as_deref().unwrap_or("Chain");
                     let full_flow = format!("{name}: {}", summary.handoff_flow);
-                    tooltip(
+                    appearance::tip(
                         appearance::pill(
                             compact(&full_flow, 50),
                             pc.accent,
                             appearance::mix(c.surface, pc.accent, 0.14),
                             pc.accent,
                         ),
-                        container(text(full_flow).size(11))
-                            .padding([6, 8])
-                            .style(move |_| container::Style {
-                                background: Some(c.raised.into()),
-                                border: iced::Border {
-                                    width: 1.0,
-                                    color: c.line,
-                                    radius: 6.into(),
-                                },
-                                ..Default::default()
-                            }),
+                        full_flow,
                         tooltip::Position::Top,
+                        c,
                     )
-                    .into()
                 } else {
                     appearance::pill("Single provider only", c.muted, c.surface, c.border_subtle)
                 };
@@ -1892,21 +1882,13 @@ impl App {
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
-                    tooltip(
+                    appearance::tip_styled(
                         text(compact(&order_full, 58)).size(12).color(c.ink),
-                        container(text(order_full).size(11))
-                            .padding([6, 8])
-                            .max_width(380)
-                            .style(move |_| container::Style {
-                                background: Some(c.raised.into()),
-                                border: iced::Border {
-                                    width: 1.0,
-                                    color: c.line,
-                                    radius: 6.into(),
-                                },
-                                ..Default::default()
-                            }),
+                        order_full,
                         tooltip::Position::Top,
+                        c.line,
+                        380.0,
+                        c,
                     ),
                     handoff_badge,
                 ]

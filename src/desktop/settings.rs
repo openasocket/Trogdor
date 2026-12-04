@@ -493,24 +493,14 @@ impl App {
                 full: &str,
                 c: appearance::Colors,
             ) -> Element<'a, Message> {
-                let full_clean = appearance::sanitize_display(full, 512);
-                iced::widget::tooltip(
+                appearance::tip_styled(
                     content,
-                    container(text(full_clean).size(11).color(c.ink))
-                        .max_width(440)
-                        .padding([6, 10])
-                        .style(move |_| container::Style {
-                            background: Some(c.surface.into()),
-                            border: Border {
-                                width: 1.0,
-                                color: c.line,
-                                radius: 6.into(),
-                            },
-                            ..Default::default()
-                        }),
+                    full,
                     iced::widget::tooltip::Position::Top,
+                    c.line,
+                    440.0,
+                    c,
                 )
-                .into()
             }
 
             let mut steps_col = column![].spacing(4);
@@ -807,23 +797,14 @@ impl App {
                     ..Default::default()
                 });
             let diag_el: Element<'_, Message> = if diag.chars().count() > 170 {
-                iced::widget::tooltip(
+                appearance::tip_styled(
                     callout,
-                    container(text(diag).size(11).color(c.ink))
-                        .max_width(420)
-                        .padding([6, 10])
-                        .style(move |_| container::Style {
-                            background: Some(c.surface.into()),
-                            border: Border {
-                                width: 1.0,
-                                color: c.line,
-                                radius: 6.into(),
-                            },
-                            ..Default::default()
-                        }),
+                    diag,
                     iced::widget::tooltip::Position::Bottom,
+                    c.line,
+                    420.0,
+                    c,
                 )
-                .into()
             } else {
                 callout.into()
             };
@@ -1067,22 +1048,12 @@ impl App {
                             appearance::compact(&blocker.display().to_string(), 52)
                         )
                     };
-                    iced::widget::tooltip(
+                    appearance::tip(
                         appearance::status_pill(path_label, path_color, c),
-                        container(text(tip).size(11).color(c.ink))
-                            .padding([4, 8])
-                            .style(move |_| container::Style {
-                                background: Some(c.surface.into()),
-                                border: Border {
-                                    width: 1.0,
-                                    color: c.line,
-                                    radius: 6.into(),
-                                },
-                                ..Default::default()
-                            }),
+                        tip,
                         iced::widget::tooltip::Position::Top,
+                        c,
                     )
-                    .into()
                 }
                 _ => appearance::status_pill(path_label, path_color, c),
             };
@@ -1912,20 +1883,6 @@ impl App {
                 .width(Length::FillPortion(1))
             };
 
-            let bordered_tip = |tip: &'static str| {
-                container(text(tip).size(11).color(c.ink))
-                    .padding([6, 10])
-                    .style(move |_| container::Style {
-                        background: Some(c.surface.into()),
-                        border: Border {
-                            width: 1.0,
-                            color: c.line,
-                            radius: 6.into(),
-                        },
-                        ..Default::default()
-                    })
-            };
-
             let rerun_setup_btn: Element<'_, Message> = {
                 let can_rerun = !self.busy
                     && !self.args.demo
@@ -1940,12 +1897,12 @@ impl App {
                 .style(secondary)
                 .on_press_maybe(can_rerun.then_some(Message::OpenSetup));
                 if self.routing_mode() == RoutingMode::Crew {
-                    iced::widget::tooltip(
+                    appearance::tip(
                         btn,
-                        bordered_tip("Switch to Trogdor standalone mode to run the setup wizard."),
+                        "Switch to Trogdor standalone mode to run the setup wizard.",
                         iced::widget::tooltip::Position::Top,
+                        c,
                     )
-                    .into()
                 } else {
                     btn.into()
                 }
@@ -2084,13 +2041,14 @@ impl App {
                 .width(Fill)
                 .style(primary)
                 .on_press(Message::OpenHomestarUrl),
-                iced::widget::tooltip(
+                appearance::tip(
                     button(text("Copy").size(12).font(appearance::font_semibold()))
                         .padding([9, 13])
                         .style(secondary)
                         .on_press(Message::CopyHomestarUrl),
-                    bordered_tip("Copy https://homestarrunner.com"),
+                    "Copy https://homestarrunner.com",
                     iced::widget::tooltip::Position::Top,
+                    c,
                 ),
             ]
             .spacing(8)

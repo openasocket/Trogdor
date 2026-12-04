@@ -3,7 +3,7 @@
 use crate::appearance::Colors;
 use iced::{
     Alignment, Border, Color, Element, Fill, Length, Rectangle, mouse, wgpu,
-    widget::{Space, column, container, row, shader, stack, text, tooltip},
+    widget::{Space, column, container, row, shader, stack, tooltip},
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use trogdor::model::{DesktopTheme, TimeSeriesViz};
@@ -671,6 +671,7 @@ pub(crate) fn dashed_track<'a, M: 'a>(height: f32, c: Colors) -> Element<'a, M> 
 /// Upgraded multi-timeframe rounded column chart with recessed column tracks, distinct hairline
 /// rendering for unobserved pre-history buckets, and highlighted latest bucket.
 /// Uses proportional `FillPortion` vertical sizing so bars fill any `Length` cleanly aligned to Y-axis.
+#[allow(dead_code)]
 pub(crate) fn bucket_columns<'a, M: 'a>(
     values: &[u64],
     labels: &[String],
@@ -768,7 +769,7 @@ pub(crate) fn bucket_columns<'a, M: 'a>(
         } else {
             format!("{label} · {} tokens", crate::monitoring::amount(v))
         };
-        chart = chart.push(tooltip(col, text(tip).size(12), tooltip::Position::Top));
+        chart = chart.push(crate::appearance::tip(col, tip, tooltip::Position::Top, c));
     }
     chart.into()
 }
@@ -819,14 +820,11 @@ pub(crate) fn daily_columns<'a, M: 'a>(values: &[u64], height: f32, c: Colors) -
         } else {
             format!("{} days ago", len - 1 - i)
         };
-        chart = chart.push(tooltip(
+        chart = chart.push(crate::appearance::tip(
             col,
-            text(format!(
-                "{day_label} · {} tokens",
-                crate::monitoring::amount(v)
-            ))
-            .size(12),
+            format!("{day_label} · {} tokens", crate::monitoring::amount(v)),
             tooltip::Position::Top,
+            c,
         ));
     }
     chart.into()
@@ -871,7 +869,7 @@ pub(crate) fn stacked_bar_titled<'a, M: 'a>(
                 ..Default::default()
             });
         bar = bar.push(
-            container(tooltip(seg, text(tip).size(12), tooltip::Position::Top))
+            container(crate::appearance::tip(seg, tip, tooltip::Position::Top, c))
                 .width(Length::FillPortion(portion))
                 .height(height),
         );
@@ -943,6 +941,7 @@ pub(crate) fn threshold_bar<'a, M: 'a>(
 }
 
 /// Tufte-style stem + dot lollipop time-series with horizontal average reference line and hover tooltips.
+#[allow(dead_code)]
 pub(crate) fn lollipop_columns<'a, M: 'a>(
     values: &[u64],
     labels: &[String],
@@ -1063,7 +1062,7 @@ pub(crate) fn lollipop_columns<'a, M: 'a>(
         } else {
             format!("{label} · {} tokens", crate::monitoring::amount(v))
         };
-        cols = cols.push(tooltip(slot, text(tip).size(12), tooltip::Position::Top));
+        cols = cols.push(crate::appearance::tip(slot, tip, tooltip::Position::Top, c));
     }
 
     if max == 0 || obs_avg == 0 {
@@ -1096,42 +1095,62 @@ pub(crate) fn lollipop_columns<'a, M: 'a>(
     stack![avg_overlay, cols].width(Fill).height(height).into()
 }
 
-/// Transparent hover hit-strip over dense GPU charts (e.g. 1,440 1-minute 24h buckets)
-/// showing the exact peak 1-minute increment inside each hovered slice.
+/// Transparent hover hit-strip over GPU time-series charts (all 6 timeframes)
+/// showing the exact bucket or slice peak with opaque styled tooltips.
 fn dense_hover_overlay<'a, M: 'a>(
     values: &[u64],
     labels: &[String],
+    unobserved_prefix: usize,
+    unit_short: &str,
     height: Length,
+    c: Colors,
 ) -> Element<'a, M> {
     let len = values.len();
+    if len == 0 {
+        return Space::new().width(Fill).height(height).into();
+    }
     let slices = 96usize.min(len).max(1);
     let mut cols = row![].width(Fill).height(height);
     for s in 0..slices {
         let start = s * len / slices;
         let end = ((s + 1) * len / slices).max(start + 1).min(len);
+        let all_unobs = end <= unobserved_prefix;
         let mut peak_idx = start;
         let mut peak_val = 0u64;
         let mut sum: u128 = 0;
+        let mut obs_count: u128 = 0;
         for (idx, &v) in values[start..end].iter().enumerate() {
             let abs = start + idx;
+            if abs < unobserved_prefix && v == 0 {
+                continue;
+            }
             sum = sum.saturating_add(u128::from(v));
+            obs_count += 1;
             if v >= peak_val {
                 peak_val = v;
                 peak_idx = abs;
             }
         }
-        let span_count = (end - start).max(1) as u128;
+        let span_count = obs_count.max(1);
         let slice_avg = (sum / span_count) as u64;
         let peak_label = labels
             .get(peak_idx)
             .cloned()
-            .unwrap_or_else(|| format!("Minute {}", peak_idx + 1));
-        let tip = if peak_val == 0 {
+            .unwrap_or_else(|| format!("Bucket {}", peak_idx + 1));
+        let tip = if all_unobs {
             let first = labels.get(start).map(String::as_str).unwrap_or("Window");
-            format!("{first} · 0 tok/m")
+            format!("{first} · before local log history")
+        } else if end - start == 1 {
+            format!(
+                "{peak_label} · {} tok/{unit_short}",
+                crate::monitoring::amount(peak_val)
+            )
+        } else if peak_val == 0 {
+            let first = labels.get(start).map(String::as_str).unwrap_or("Window");
+            format!("{first} · 0 tok/{unit_short}")
         } else {
             format!(
-                "{peak_label} · Peak {}/m (window avg {}/m)",
+                "{peak_label} · Peak {}/{unit_short} (slice avg {}/{unit_short})",
                 crate::monitoring::amount(peak_val),
                 crate::monitoring::amount(slice_avg)
             )
@@ -1139,53 +1158,40 @@ fn dense_hover_overlay<'a, M: 'a>(
         let hit = container(Space::new().width(Fill).height(Fill))
             .width(Length::FillPortion(1))
             .height(Fill);
-        cols = cols.push(tooltip(hit, text(tip).size(12), tooltip::Position::Top));
+        cols = cols.push(crate::appearance::tip(hit, tip, tooltip::Position::Top, c));
     }
     cols.into()
 }
 
-/// Unified time-series dispatcher across Bars, GPU Area, and Lollipop visualizations.
+/// Unified high-resolution GPU thermal time-series chart across Area, Bars, and Lollipop
+/// for every timeframe (1h, 24h, 7d, 30d, 90d, 1y) with opaque hover tooltips.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn time_series_chart<'a, M: 'a>(
     viz: TimeSeriesViz,
     values: &[u64],
     labels: &[String],
     unobserved_prefix: usize,
+    unit_short: &str,
     height: Length,
     theme: DesktopTheme,
     c: Colors,
 ) -> Element<'a, M> {
-    if values.len() > 60 {
-        let style = match viz {
-            TimeSeriesViz::Area => 0,
-            TimeSeriesViz::Bars => 1,
-            TimeSeriesViz::Lollipop => 2,
-        };
-        let gpu = shader(AreaChart {
-            values: values.to_vec(),
-            unobs: unobserved_prefix,
-            style,
-            theme,
-            colors: c,
-        })
-        .width(Fill)
-        .height(height);
-        let overlay = dense_hover_overlay(values, labels, height);
-        return stack![gpu, overlay].width(Fill).height(height).into();
-    }
-    match viz {
-        TimeSeriesViz::Bars => bucket_columns(values, labels, unobserved_prefix, height, c),
-        TimeSeriesViz::Area => shader(AreaChart {
-            values: values.to_vec(),
-            unobs: unobserved_prefix,
-            style: 0,
-            theme,
-            colors: c,
-        })
-        .width(Fill)
-        .height(height)
-        .into(),
-        TimeSeriesViz::Lollipop => lollipop_columns(values, labels, unobserved_prefix, height, c),
-    }
+    let style = match viz {
+        TimeSeriesViz::Area => 0,
+        TimeSeriesViz::Bars => 1,
+        TimeSeriesViz::Lollipop => 2,
+    };
+    let gpu = shader(AreaChart {
+        values: values.to_vec(),
+        unobs: unobserved_prefix,
+        style,
+        theme,
+        colors: c,
+    })
+    .width(Fill)
+    .height(height);
+    let overlay = dense_hover_overlay(values, labels, unobserved_prefix, unit_short, height, c);
+    stack![gpu, overlay].width(Fill).height(height).into()
 }
 
 /// Scale sanitized USD values into `[0..=100_000]` without intermediate `+Inf` overflow on subnormals.
@@ -1366,10 +1372,11 @@ pub(crate) fn usd_series_chart<'a, M: 'a>(
             .get(i)
             .cloned()
             .unwrap_or_else(|| format!("Bucket {}", i + 1));
-        row_el = row_el.push(tooltip(
+        row_el = row_el.push(crate::appearance::tip(
             slot,
-            text(format!("{label} · ${v:.4}")).size(12),
+            format!("{label} · ${v:.4}"),
             tooltip::Position::Top,
+            c,
         ));
     }
     row_el.into()
