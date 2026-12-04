@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
     io::Read,
@@ -20,6 +20,10 @@ use std::{
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_DEFAULTS_BYTES: usize = 16 * 1024;
+pub const MAESTRO_ROUTES_VERSION: u32 = 1;
+pub const MAX_MAESTRO_ROUTES_BYTES: usize = 256 * 1024;
+pub const MAX_MAESTRO_AGENT_ROUTES: usize = 512;
+const MAX_MAESTRO_TURN_BYTES: usize = 16 * 1024;
 pub const MAX_RC_BYTES: usize = 1024 * 1024;
 pub const SHIM_MAGIC_HEADER: &str = "# trogdor-shim-v1:";
 pub const MAX_SHIM_DEPTH: u8 = 16;
@@ -275,6 +279,18 @@ fn defaults_lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join("active-defaults.lock")
 }
 
+pub fn maestro_agent_routes_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("maestro-agent-routes.json")
+}
+
+fn maestro_agent_routes_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("maestro-agent-routes.lock")
+}
+
+pub fn maestro_turns_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("maestro-turns")
+}
+
 pub fn shims_dir(home: &Path) -> PathBuf {
     home.join(".trogdor").join("shims")
 }
@@ -400,10 +416,24 @@ pub fn default_rc_targets(home: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// Reject ASCII/Unicode control characters and Unicode bidirectional formatting overrides/isolates.
+pub(crate) fn is_unsafe_shim_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+                | '\u{FEFF}'
+        )
+}
+
 fn clean_label(raw: &str, max_chars: usize) -> Result<String> {
     let clean: String = raw
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !is_unsafe_shim_char(*c))
         .take(max_chars)
         .collect();
     let trimmed = clean.trim().to_string();
@@ -420,7 +450,7 @@ fn validate_strict_label(label: &str) -> Result<()> {
         !trimmed.is_empty()
             && trimmed.len() <= 256
             && trimmed.chars().count() <= 80
-            && !label.chars().any(char::is_control),
+            && !label.chars().any(is_unsafe_shim_char),
         "Invalid account label."
     );
     Ok(())
@@ -430,7 +460,7 @@ fn validate_account_key(key: &str) -> Result<()> {
     ensure!(
         !key.is_empty()
             && key.len() <= 160
-            && !key.chars().any(char::is_control)
+            && !key.chars().any(is_unsafe_shim_char)
             && !key.contains(".."),
         "Invalid account key."
     );
@@ -683,6 +713,666 @@ pub fn set_default(
     Ok(current)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaestroAgentRoute {
+    pub agent_id: String,
+    pub tool: ShimTool,
+    pub target: ToolDefault,
+    #[serde(default = "default_true")]
+    pub auto_switch: bool,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaestroAgentRoutes {
+    pub version: u32,
+    pub updated_at_ms: i64,
+    pub agents: BTreeMap<String, MaestroAgentRoute>,
+    #[serde(default)]
+    pub auto_switch_opt_out: BTreeSet<String>,
+}
+
+impl MaestroAgentRoutes {
+    pub fn empty(now_ms: i64) -> Self {
+        Self {
+            version: MAESTRO_ROUTES_VERSION,
+            updated_at_ms: now_ms,
+            agents: BTreeMap::new(),
+            auto_switch_opt_out: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaestroTurnRecord {
+    pub agent_id: String,
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    #[serde(default)]
+    pub query_source: Option<String>,
+    pub tool: ShimTool,
+    #[serde(default)]
+    pub account_key: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub config_root: Option<PathBuf>,
+    pub pid: u32,
+    pub turn_started_at_ms: i64,
+    pub turn_count: u64,
+}
+
+/// Strictly validate a Maestro agent identifier before using it in filenames, CLI args, or route maps.
+pub fn validate_maestro_agent_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 128
+            && id.as_bytes()[0].is_ascii_alphanumeric()
+            && !id.contains("..")
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Invalid Maestro agent ID."
+    );
+    Ok(())
+}
+
+fn sanitize_optional_meta(raw: Option<String>, max_chars: usize) -> Option<String> {
+    let raw = raw?;
+    let clean: String = raw
+        .chars()
+        .filter(|c| !is_unsafe_shim_char(*c))
+        .take(max_chars)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Lock-free atomic read of `maestro-agent-routes.json`. Returns `Ok(None)` if absent.
+pub fn read_maestro_agent_routes(data_dir: &Path) -> Result<Option<MaestroAgentRoutes>> {
+    let path = maestro_agent_routes_path(data_dir);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => {
+            ensure!(
+                !profiles::is_link(&meta) && meta.is_file(),
+                "maestro-agent-routes.json must be a regular file."
+            );
+        }
+    }
+    profiles::reject_symlink_ancestors(&path, "maestro-agent-routes.json")?;
+    let bytes = profiles::read_bounded(&path, MAX_MAESTRO_ROUTES_BYTES)?;
+    let parsed: MaestroAgentRoutes =
+        serde_json::from_slice(&bytes).context("maestro-agent-routes.json is malformed.")?;
+    ensure!(
+        parsed.version == MAESTRO_ROUTES_VERSION,
+        "Unsupported maestro-agent-routes.json schema version."
+    );
+    ensure!(
+        parsed.agents.len() <= MAX_MAESTRO_AGENT_ROUTES,
+        "maestro-agent-routes.json exceeds maximum route count."
+    );
+    ensure!(
+        parsed.auto_switch_opt_out.len() <= MAX_MAESTRO_AGENT_ROUTES,
+        "maestro-agent-routes.json exceeds maximum opt-out count."
+    );
+    for (key, route) in &parsed.agents {
+        validate_maestro_agent_id(key)?;
+        ensure!(
+            route.agent_id == *key,
+            "Mismatched agent_id in maestro-agent-routes.json."
+        );
+        validate_account_key(&route.target.account_key)?;
+        validate_strict_label(&route.target.label)?;
+    }
+    for agent_id in &parsed.auto_switch_opt_out {
+        validate_maestro_agent_id(agent_id)?;
+    }
+    Ok(Some(parsed))
+}
+
+fn acquire_maestro_routes_lock(data_dir: &Path) -> Result<fs::File> {
+    ensure_private_dir(data_dir, "Trogdor data directory")?;
+    let lock_path = maestro_agent_routes_lock_path(data_dir);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        ensure!(
+            !profiles::is_link(&meta) && meta.is_file(),
+            "maestro-agent-routes.lock must not be a symbolic link."
+        );
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(&lock_path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "maestro-agent-routes.lock must be a regular file."
+    );
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+fn write_maestro_routes_atomic(data_dir: &Path, routes: &MaestroAgentRoutes) -> Result<()> {
+    let dst = maestro_agent_routes_path(data_dir);
+    profiles::reject_symlink_ancestors(&dst, "maestro-agent-routes.json")?;
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        ensure!(
+            !profiles::is_link(&meta) && meta.is_file(),
+            "maestro-agent-routes.json must be a regular file."
+        );
+    }
+    let bytes = serde_json::to_vec_pretty(routes)?;
+    ensure!(
+        bytes.len() <= MAX_MAESTRO_ROUTES_BYTES,
+        "maestro-agent-routes.json exceeds size limit."
+    );
+    let tmp = data_dir.join(format!(
+        ".maestro-agent-routes.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    profiles::write_private_new(&tmp, &bytes)?;
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Atomically persist a per-agent Maestro route override and return the updated route table
+/// along with the prior route (if any) captured inside the same exclusive file lock.
+/// When `auto_switch` is `None`, preserves the prior route's `auto_switch` or
+/// `!auto_switch_opt_out.contains(agent_id)`.
+pub fn set_maestro_agent_route_returning_prior(
+    data_dir: &Path,
+    home: &Path,
+    agent_id: &str,
+    tool: ShimTool,
+    mut entry: ToolDefault,
+    auto_switch: Option<bool>,
+    now_ms: i64,
+) -> Result<(MaestroAgentRoutes, Option<MaestroAgentRoute>)> {
+    validate_maestro_agent_id(agent_id)?;
+    entry.label = clean_label(&entry.label, 80)?;
+    let (env_canon, cfg_canon) = validate_tool_default(data_dir, home, tool, &entry)?;
+    entry.env_home = env_canon;
+    entry.config_root = cfg_canon;
+
+    let _lock = acquire_maestro_routes_lock(data_dir)?;
+    let mut current =
+        read_maestro_agent_routes(data_dir)?.unwrap_or_else(|| MaestroAgentRoutes::empty(0));
+    let prior_route = current.agents.get(agent_id).cloned();
+    if prior_route.is_none() {
+        ensure!(
+            current.agents.len() < MAX_MAESTRO_AGENT_ROUTES,
+            "Maximum Maestro agent routes ({MAX_MAESTRO_AGENT_ROUTES}) reached."
+        );
+    }
+    let effective_auto_switch = auto_switch.unwrap_or_else(|| {
+        prior_route
+            .as_ref()
+            .map(|r| r.auto_switch)
+            .unwrap_or_else(|| !current.auto_switch_opt_out.contains(agent_id))
+    });
+    if effective_auto_switch {
+        current.auto_switch_opt_out.remove(agent_id);
+    } else {
+        if !current.auto_switch_opt_out.contains(agent_id) {
+            ensure!(
+                current.auto_switch_opt_out.len() < MAX_MAESTRO_AGENT_ROUTES,
+                "Maximum Maestro auto-switch opt-out entries ({MAX_MAESTRO_AGENT_ROUTES}) reached."
+            );
+        }
+        current.auto_switch_opt_out.insert(agent_id.to_string());
+    }
+    let prev_ts = prior_route
+        .as_ref()
+        .map_or(0, |r| r.updated_at_ms.max(r.target.set_at_ms));
+    let next_ts = now_ms.max(prev_ts.saturating_add(1));
+    entry.set_at_ms = next_ts;
+    current.version = MAESTRO_ROUTES_VERSION;
+    current.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
+    current.agents.insert(
+        agent_id.to_string(),
+        MaestroAgentRoute {
+            agent_id: agent_id.to_string(),
+            tool,
+            target: entry,
+            auto_switch: effective_auto_switch,
+            updated_at_ms: next_ts,
+        },
+    );
+    write_maestro_routes_atomic(data_dir, &current)?;
+    Ok((current, prior_route))
+}
+
+/// Atomically persist a per-agent Maestro route override.
+pub fn set_maestro_agent_route(
+    data_dir: &Path,
+    home: &Path,
+    agent_id: &str,
+    tool: ShimTool,
+    entry: ToolDefault,
+    auto_switch: bool,
+    now_ms: i64,
+) -> Result<MaestroAgentRoutes> {
+    set_maestro_agent_route_returning_prior(
+        data_dir,
+        home,
+        agent_id,
+        tool,
+        entry,
+        Some(auto_switch),
+        now_ms,
+    )
+    .map(|(routes, _)| routes)
+}
+
+/// Toggle `auto_switch` for any valid Maestro agent ID. Persists opt-outs in
+/// `auto_switch_opt_out` without pinning unpinned (`ProviderDefault` / `NativeProfile`) agents,
+/// and updates `route.auto_switch` if a pinned route exists.
+/// Returns `Ok(Some(routes))` for backwards compatibility with callers inspecting `Option`.
+pub fn set_maestro_agent_auto_switch(
+    data_dir: &Path,
+    agent_id: &str,
+    auto_switch: bool,
+    now_ms: i64,
+) -> Result<Option<MaestroAgentRoutes>> {
+    validate_maestro_agent_id(agent_id)?;
+    let _lock = acquire_maestro_routes_lock(data_dir)?;
+    let mut current =
+        read_maestro_agent_routes(data_dir)?.unwrap_or_else(|| MaestroAgentRoutes::empty(0));
+    if auto_switch {
+        current.auto_switch_opt_out.remove(agent_id);
+    } else {
+        if !current.auto_switch_opt_out.contains(agent_id) {
+            ensure!(
+                current.auto_switch_opt_out.len() < MAX_MAESTRO_AGENT_ROUTES,
+                "Maximum Maestro auto-switch opt-out entries ({MAX_MAESTRO_AGENT_ROUTES}) reached."
+            );
+        }
+        current.auto_switch_opt_out.insert(agent_id.to_string());
+    }
+    if let Some(route) = current.agents.get_mut(agent_id) {
+        route.auto_switch = auto_switch;
+        route.updated_at_ms = now_ms.max(route.updated_at_ms.saturating_add(1));
+    }
+    current.version = MAESTRO_ROUTES_VERSION;
+    current.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
+    write_maestro_routes_atomic(data_dir, &current)?;
+    Ok(Some(current))
+}
+
+/// Atomically remove a per-agent route override. Fails closed if `maestro-agent-routes.json` is
+/// corrupt or unreadable rather than wiping unrelated agents.
+pub fn clear_maestro_agent_route(
+    data_dir: &Path,
+    agent_id: &str,
+    now_ms: i64,
+) -> Result<MaestroAgentRoutes> {
+    validate_maestro_agent_id(agent_id)?;
+    let _lock = acquire_maestro_routes_lock(data_dir)?;
+    let dst = maestro_agent_routes_path(data_dir);
+    profiles::reject_symlink_ancestors(&dst, "maestro-agent-routes.json")?;
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        ensure!(
+            !profiles::is_link(&meta) && meta.is_file(),
+            "maestro-agent-routes.json must be a regular file."
+        );
+    }
+    let mut current =
+        read_maestro_agent_routes(data_dir)?.unwrap_or_else(|| MaestroAgentRoutes::empty(0));
+    current.agents.remove(agent_id);
+    current.version = MAESTRO_ROUTES_VERSION;
+    current.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
+    write_maestro_routes_atomic(data_dir, &current)?;
+    Ok(current)
+}
+
+fn read_single_turn_record(path: &Path) -> Option<MaestroTurnRecord> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if profiles::is_link(&meta) || !meta.is_file() || meta.len() > MAX_MAESTRO_TURN_BYTES as u64 {
+        return None;
+    }
+    let bytes = profiles::read_bounded(path, MAX_MAESTRO_TURN_BYTES).ok()?;
+    let mut rec: MaestroTurnRecord = serde_json::from_slice(&bytes).ok()?;
+    validate_maestro_agent_id(&rec.agent_id).ok()?;
+    rec.tab_id = sanitize_optional_meta(rec.tab_id, 128);
+    rec.query_source = sanitize_optional_meta(rec.query_source, 64);
+    rec.account_label = sanitize_optional_meta(rec.account_label, 120);
+    rec.account_key = sanitize_optional_meta(rec.account_key, 160);
+    Some(rec)
+}
+
+/// Direct lookup of `maestro-turns/<agent_id>.json` without directory-scan caps.
+pub fn read_maestro_turn_record(data_dir: &Path, agent_id: &str) -> Option<MaestroTurnRecord> {
+    validate_maestro_agent_id(agent_id).ok()?;
+    let dir = maestro_turns_dir(data_dir);
+    profiles::reject_symlink_ancestors(&dir, "Maestro turns directory").ok()?;
+    let dir_meta = fs::symlink_metadata(&dir).ok()?;
+    if profiles::is_link(&dir_meta) || !dir_meta.is_dir() {
+        return None;
+    }
+    let path = dir.join(format!("{agent_id}.json"));
+    profiles::reject_symlink_ancestors(&path, "Maestro turn record").ok()?;
+    let rec = read_single_turn_record(&path)?;
+    (rec.agent_id == agent_id).then_some(rec)
+}
+
+/// Atomically write `maestro-turns/<agent_id>.json` (mode `0600`), preserving & incrementing
+/// prior `turn_count` and rejecting symlinks or exceeding 512 turn files.
+pub fn record_maestro_turn(data_dir: &Path, record: &MaestroTurnRecord) -> Result<()> {
+    validate_maestro_agent_id(&record.agent_id)?;
+    ensure_private_dir(data_dir, "Trogdor data directory")?;
+    let dir = maestro_turns_dir(data_dir);
+    ensure_private_dir(&dir, "Maestro turns directory")?;
+
+    let dst = dir.join(format!("{}.json", record.agent_id));
+    let existed = match fs::symlink_metadata(&dst) {
+        Ok(meta) => {
+            ensure!(
+                !profiles::is_link(&meta) && meta.is_file(),
+                "Maestro turn record must be a regular file."
+            );
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+
+    let prior_count = if existed {
+        read_single_turn_record(&dst).map_or(0, |r| r.turn_count)
+    } else {
+        let mut count = 0usize;
+        for entry in fs::read_dir(&dir)? {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|n| !n.starts_with('.') && n.ends_with(".json"))
+            {
+                count += 1;
+                if count >= MAX_MAESTRO_AGENT_ROUTES {
+                    bail!(
+                        "Maestro turns directory reached limit of {MAX_MAESTRO_AGENT_ROUTES} files."
+                    );
+                }
+            }
+        }
+        0
+    };
+
+    let mut next = record.clone();
+    next.tab_id = sanitize_optional_meta(next.tab_id, 128);
+    next.query_source = sanitize_optional_meta(next.query_source, 64);
+    next.account_label = sanitize_optional_meta(next.account_label, 120);
+    next.account_key = sanitize_optional_meta(next.account_key, 160);
+    next.turn_count = if prior_count > 0 {
+        prior_count.saturating_add(1)
+    } else {
+        record.turn_count.max(1)
+    };
+
+    let bytes = serde_json::to_vec_pretty(&next)?;
+    ensure!(
+        bytes.len() <= MAX_MAESTRO_TURN_BYTES,
+        "Maestro turn record exceeds size limit."
+    );
+
+    let tmp = dir.join(format!(
+        ".turn.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    profiles::write_private_new(&tmp, &bytes)?;
+    if let Ok(meta) = fs::symlink_metadata(&dst)
+        && profiles::is_link(&meta)
+    {
+        let _ = fs::remove_file(&tmp);
+        bail!("Maestro turn record must not be a symbolic link.");
+    }
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Read up to 512 regular non-symlink `.json` turn telemetry records from `maestro-turns/`.
+pub fn read_maestro_turn_records(data_dir: &Path) -> Vec<MaestroTurnRecord> {
+    let dir = maestro_turns_dir(data_dir);
+    if profiles::reject_symlink_ancestors(&dir, "Maestro turns directory").is_err() {
+        return Vec::new();
+    }
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
+        return Vec::new();
+    };
+    if profiles::is_link(&meta) || !meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for entry in entries.take(MAX_MAESTRO_AGENT_ROUTES * 2) {
+        if records.len() >= MAX_MAESTRO_AGENT_ROUTES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || !name_str.ends_with(".json") {
+            continue;
+        }
+        let Some(stem) = name_str.strip_suffix(".json") else {
+            continue;
+        };
+        if validate_maestro_agent_id(stem).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(rec) = read_single_turn_record(&path)
+            && rec.agent_id == stem
+        {
+            records.push(rec);
+        }
+    }
+    records
+}
+
+#[cfg(target_os = "macos")]
+fn macos_live_owned_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
+    if pid <= 1 {
+        return None;
+    }
+    let pid_t = libc::pid_t::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid_t,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if ret <= 0 || (ret as usize) < std::mem::size_of::<libc::proc_bsdinfo>() {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    const SZOMB: u32 = 5;
+    if info.pbi_status == SZOMB || info.pbi_uid != unsafe { libc::geteuid() } {
+        return None;
+    }
+    Some(info)
+}
+
+/// Check whether a process ID owned by the current UID is currently alive and not a zombie.
+/// `EPERM` (another UID's process) and zombie processes always return `false`.
+pub fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_live_owned_bsdinfo(pid).is_some()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if pid <= 1 {
+            return false;
+        }
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // EPERM means another UID's process, which can never be our exec'd turn.
+        if unsafe { libc::kill(pid_t, 0) } != 0 {
+            return false;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) else {
+            return false;
+        };
+        let Some(state) = after_comm.chars().next() else {
+            return false;
+        };
+        !matches!(state, 'Z' | 'X' | 'x')
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+    {
+        if pid <= 1 {
+            return false;
+        }
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        unsafe { libc::kill(pid_t, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Check whether a recorded Maestro turn PID is still alive, owned by our UID, not a zombie,
+/// and (on macOS) was not recycled after `record.turn_started_at_ms`.
+pub fn is_turn_pid_alive(record: &MaestroTurnRecord) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(info) = macos_live_owned_bsdinfo(record.pid) else {
+            return false;
+        };
+        let start_ms = i64::try_from(info.pbi_start_tvsec)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000)
+            .saturating_add(i64::try_from(info.pbi_start_tvusec).unwrap_or(0) / 1000);
+        start_ms <= record.turn_started_at_ms.saturating_add(5_000)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        is_pid_alive(record.pid)
+    }
+}
+
+/// Resolve the effective profile for a Maestro turn and record hot-path turn telemetry
+/// right before `exec()`. Strictly fail-open with zero stdout/stderr output.
+pub fn record_maestro_turn_for_env<F>(tool: ShimTool, data_dir: &Path, home: &Path, get_env: F)
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(agent_id) = get_env("MAESTRO_CALLER_AGENT_ID")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| validate_maestro_agent_id(s).is_ok())
+    else {
+        return;
+    };
+
+    let tab_id = get_env("MAESTRO_CALLER_TAB_ID").and_then(|v| v.into_string().ok());
+    let query_source = get_env("MAESTRO_QUERY_SOURCE").and_then(|v| v.into_string().ok());
+
+    let bypassed = is_truthy_env(get_env("TROGDOR_BYPASS_SHIM").as_deref())
+        || is_truthy_env(get_env("TROGDOR_SHIM_BYPASS").as_deref());
+    let real_home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let explicit_override = caller_explicit_override(tool, &real_home_canon, &get_env);
+
+    let (account_key, account_label, config_root) = if bypassed || explicit_override {
+        (None, None, None)
+    } else if let Some((target, _env_canon, cfg_canon)) =
+        resolve_valid_maestro_route(data_dir, home, &agent_id, tool)
+    {
+        (
+            Some(target.account_key),
+            Some(target.label),
+            Some(cfg_canon),
+        )
+    } else if let Ok(Some(defaults)) = read_defaults(data_dir)
+        && let Some(def) = defaults.get(tool)
+        && let Ok((_env_canon, cfg_canon)) = validate_tool_default(data_dir, home, tool, def)
+    {
+        (
+            Some(def.account_key.clone()),
+            Some(def.label.clone()),
+            Some(cfg_canon),
+        )
+    } else {
+        (
+            Some(format!("native:{}", tool.provider_key())),
+            Some("Native profile".to_string()),
+            Some(real_home_canon.join(tool.native_rel())),
+        )
+    };
+
+    let record = MaestroTurnRecord {
+        agent_id,
+        tab_id,
+        query_source,
+        tool,
+        account_key,
+        account_label,
+        config_root,
+        pid: std::process::id(),
+        turn_started_at_ms: crate::now_ms(),
+        turn_count: 1,
+    };
+    let _ = record_maestro_turn(data_dir, &record);
+}
+
+fn resolve_valid_maestro_route(
+    data_dir: &Path,
+    home: &Path,
+    agent_id: &str,
+    tool: ShimTool,
+) -> Option<(ToolDefault, PathBuf, PathBuf)> {
+    let routes = read_maestro_agent_routes(data_dir).ok()??;
+    let route = routes.agents.get(agent_id)?;
+    if route.tool != tool {
+        return None;
+    }
+    let (env_canon, cfg_canon) = validate_tool_default(data_dir, home, tool, &route.target).ok()?;
+    Some((route.target.clone(), env_canon, cfg_canon))
+}
+
 /// Atomically clear one tool's system default (`Some(tool)`) or all defaults (`None`).
 /// Recovers cleanly if `active-defaults.json` is a regular non-symlink corrupt file.
 pub fn clear_default(
@@ -929,6 +1619,167 @@ where
     }
 }
 
+struct ResolvedTurnAttribution {
+    agent_id: Option<String>,
+    tab_id: Option<String>,
+    query_source: Option<String>,
+    account_key: Option<String>,
+    account_label: Option<String>,
+    config_root: Option<PathBuf>,
+}
+
+fn build_shim_command_with_attribution<F>(
+    tool: ShimTool,
+    data_dir: &Path,
+    home: &Path,
+    real_bin: &Path,
+    args: &[OsString],
+    depth: u8,
+    get_env: &F,
+) -> (Command, Option<String>, ResolvedTurnAttribution)
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut cmd = Command::new(real_bin);
+    cmd.args(args);
+    cmd.env("TROGDOR_SHIM_DEPTH", depth.saturating_add(1).to_string());
+
+    let maestro_agent_id = get_env("MAESTRO_CALLER_AGENT_ID")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| validate_maestro_agent_id(s).is_ok());
+    let tab_id = get_env("MAESTRO_CALLER_TAB_ID").and_then(|v| v.into_string().ok());
+    let query_source = get_env("MAESTRO_QUERY_SOURCE").and_then(|v| v.into_string().ok());
+
+    let make_attr = |account_key, account_label, config_root| ResolvedTurnAttribution {
+        agent_id: maestro_agent_id.clone(),
+        tab_id: tab_id.clone(),
+        query_source: query_source.clone(),
+        account_key,
+        account_label,
+        config_root,
+    };
+
+    if is_truthy_env(get_env("TROGDOR_BYPASS_SHIM").as_deref())
+        || is_truthy_env(get_env("TROGDOR_SHIM_BYPASS").as_deref())
+    {
+        return (cmd, None, make_attr(None, None, None));
+    }
+
+    let real_home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    if let Some(agent_id) = maestro_agent_id.as_deref() {
+        cmd.env("TROGDOR_MAESTRO_AGENT_ID", agent_id);
+    }
+
+    if caller_explicit_override(tool, &real_home_canon, get_env) {
+        return (cmd, None, make_attr(None, None, None));
+    }
+
+    if let Some(agent_id) = maestro_agent_id.as_deref()
+        && let Some((target, env_canon, cfg_canon)) =
+            resolve_valid_maestro_route(data_dir, home, agent_id, tool)
+    {
+        if let Err(err) =
+            configure_profile_environment(&mut cmd, tool, &env_canon, &real_home_canon, get_env)
+        {
+            return (
+                cmd,
+                Some(format!(
+                    "Trogdor shim warning: could not initialize isolated profile for {} ({err}); running native {}. Set TROGDOR_BYPASS_SHIM=1 to bypass.",
+                    tool.binary_name(),
+                    tool.binary_name()
+                )),
+                make_attr(
+                    Some(format!("native:{}", tool.provider_key())),
+                    Some("Native profile".to_string()),
+                    Some(real_home_canon.join(tool.native_rel())),
+                ),
+            );
+        }
+        cmd.env("TROGDOR_SHIM_PINNED_TOOL", tool.provider_key());
+        cmd.env("TROGDOR_SHIM_ACCOUNT", &target.account_key);
+        return (
+            cmd,
+            None,
+            make_attr(
+                Some(target.account_key),
+                Some(target.label),
+                Some(cfg_canon),
+            ),
+        );
+    }
+
+    let native_attr = || {
+        make_attr(
+            Some(format!("native:{}", tool.provider_key())),
+            Some("Native profile".to_string()),
+            Some(real_home_canon.join(tool.native_rel())),
+        )
+    };
+
+    let defaults = match read_defaults(data_dir) {
+        Ok(Some(d)) => d,
+        Ok(None) => return (cmd, None, native_attr()),
+        Err(err) => {
+            return (
+                cmd,
+                Some(format!(
+                    "Trogdor shim warning: could not read active-defaults.json ({err}); running native {}. Run 'trogdor shims clear' or set TROGDOR_BYPASS_SHIM=1.",
+                    tool.binary_name()
+                )),
+                native_attr(),
+            );
+        }
+    };
+
+    let Some(entry) = defaults.get(tool) else {
+        return (cmd, None, native_attr());
+    };
+
+    let (env_canon, cfg_canon) = match validate_tool_default(data_dir, home, tool, entry) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                cmd,
+                Some(format!(
+                    "Trogdor shim warning: saved default for {} is invalid ({err}); running native {}. Run 'trogdor shims clear {}' or set TROGDOR_BYPASS_SHIM=1.",
+                    tool.binary_name(),
+                    tool.binary_name(),
+                    tool.binary_name()
+                )),
+                native_attr(),
+            );
+        }
+    };
+
+    if let Err(err) =
+        configure_profile_environment(&mut cmd, tool, &env_canon, &real_home_canon, get_env)
+    {
+        return (
+            cmd,
+            Some(format!(
+                "Trogdor shim warning: could not initialize isolated profile for {} ({err}); running native {}. Run 'trogdor shims clear {}' or set TROGDOR_BYPASS_SHIM=1.",
+                tool.binary_name(),
+                tool.binary_name(),
+                tool.binary_name()
+            )),
+            native_attr(),
+        );
+    }
+
+    cmd.env("TROGDOR_SHIM_PINNED_TOOL", tool.provider_key());
+    cmd.env("TROGDOR_SHIM_ACCOUNT", &entry.account_key);
+    (
+        cmd,
+        None,
+        make_attr(
+            Some(entry.account_key.clone()),
+            Some(entry.label.clone()),
+            Some(cfg_canon),
+        ),
+    )
+}
+
 /// Build the child `Command` for `trogdor shim <tool> -- [args...]`.
 /// Never fails on missing/corrupt defaults (`INV-SHIM-05`): returns an optional sanitized stderr
 /// warning and passes straight through to `real_bin`.
@@ -944,59 +1795,9 @@ pub fn build_shim_command_with_env<F>(
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    let mut cmd = Command::new(real_bin);
-    cmd.args(args);
-    cmd.env("TROGDOR_SHIM_DEPTH", depth.saturating_add(1).to_string());
-
-    if is_truthy_env(get_env("TROGDOR_BYPASS_SHIM").as_deref())
-        || is_truthy_env(get_env("TROGDOR_SHIM_BYPASS").as_deref())
-    {
-        return (cmd, None);
-    }
-
-    let real_home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-    if caller_explicit_override(tool, &real_home_canon, &get_env) {
-        return (cmd, None);
-    }
-
-    let defaults = match read_defaults(data_dir) {
-        Ok(Some(d)) => d,
-        Ok(None) => return (cmd, None),
-        Err(err) => {
-            return (
-                cmd,
-                Some(format!(
-                    "Trogdor shim warning: could not read active-defaults.json ({err}); running native {}. Run 'trogdor shims clear' or set TROGDOR_BYPASS_SHIM=1.",
-                    tool.binary_name()
-                )),
-            );
-        }
-    };
-
-    let Some(entry) = defaults.get(tool) else {
-        return (cmd, None);
-    };
-
-    let (env_canon, _cfg_canon) = match validate_tool_default(data_dir, home, tool, entry) {
-        Ok(pair) => pair,
-        Err(err) => {
-            return (
-                cmd,
-                Some(format!(
-                    "Trogdor shim warning: saved default for {} is invalid ({err}); running native {}. Run 'trogdor shims clear {}' or set TROGDOR_BYPASS_SHIM=1.",
-                    tool.binary_name(),
-                    tool.binary_name(),
-                    tool.binary_name()
-                )),
-            );
-        }
-    };
-
-    configure_profile_environment(&mut cmd, tool, &env_canon, &real_home_canon, &get_env);
-
-    cmd.env("TROGDOR_SHIM_PINNED_TOOL", tool.provider_key());
-    cmd.env("TROGDOR_SHIM_ACCOUNT", &entry.account_key);
-    (cmd, None)
+    let (cmd, warning, _attribution) =
+        build_shim_command_with_attribution(tool, data_dir, home, real_bin, args, depth, &get_env);
+    (cmd, warning)
 }
 
 /// Apply a validated concrete profile to a child without changing provider defaults.
@@ -1007,7 +1808,8 @@ pub(crate) fn configure_profile_environment<F>(
     env_canon: &Path,
     real_home_canon: &Path,
     get_env: &F,
-) where
+) -> Result<()>
+where
     F: Fn(&str) -> Option<OsString>,
 {
     match tool {
@@ -1025,6 +1827,7 @@ pub(crate) fn configure_profile_environment<F>(
         ShimTool::Antigravity => {
             let is_isolated = env_canon != real_home_canon;
             if is_isolated {
+                profiles::ensure_isolated_keychain(env_canon, Some(real_home_canon))?;
                 cmd.env("HOME", env_canon).env("USERPROFILE", env_canon);
                 maybe_inherit_gitconfig(cmd, real_home_canon, get_env);
             }
@@ -1041,11 +1844,13 @@ pub(crate) fn configure_profile_environment<F>(
         }
         ShimTool::Grok | ShimTool::Gemini => {
             if env_canon != real_home_canon {
+                profiles::ensure_isolated_keychain(env_canon, Some(real_home_canon))?;
                 cmd.env("HOME", env_canon).env("USERPROFILE", env_canon);
                 maybe_inherit_gitconfig(cmd, real_home_canon, get_env);
             }
         }
     }
+    Ok(())
 }
 
 fn maybe_inherit_gitconfig<F>(cmd: &mut Command, real_home_canon: &Path, get_env: &F)
@@ -1094,12 +1899,27 @@ pub fn exec_shim(data_dir: &Path, tool_arg: &str, args: &[OsString]) -> u8 {
             return 127;
         }
     };
-    let (mut cmd, warning) =
-        build_shim_command_with_env(tool, data_dir, &home, &real_bin, args, depth, |k| {
+    let (mut cmd, warning, attribution) =
+        build_shim_command_with_attribution(tool, data_dir, &home, &real_bin, args, depth, &|k| {
             std::env::var_os(k)
         });
     if let Some(msg) = warning {
         eprintln!("{msg}");
+    }
+    if let Some(agent_id) = attribution.agent_id {
+        let record = MaestroTurnRecord {
+            agent_id,
+            tab_id: attribution.tab_id,
+            query_source: attribution.query_source,
+            tool,
+            account_key: attribution.account_key,
+            account_label: attribution.account_label,
+            config_root: attribution.config_root,
+            pid: std::process::id(),
+            turn_started_at_ms: crate::now_ms(),
+            turn_count: 1,
+        };
+        let _ = record_maestro_turn(data_dir, &record);
     }
     #[cfg(unix)]
     {

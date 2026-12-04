@@ -217,20 +217,116 @@ pub(super) enum QuotaDisplayState {
     Unconfirmed,
 }
 
+/// True when a quota window is scoped to a single model tier (e.g. `"Weekly · Fable"`,
+/// `"Weekly · Opus"`, `"Weekly · Sonnet"`) rather than an account-wide allowance
+/// (`"5-hour · All models"`, `"Weekly · All models"`, `"Weekly · OAuth apps"`).
+pub(super) fn is_model_scoped_window(label: &str) -> bool {
+    let mut parts = label.splitn(2, '·');
+    let Some(head) = parts.next().map(str::trim) else {
+        return false;
+    };
+    let Some(scope) = parts.next().map(str::trim) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("weekly") || scope.is_empty() {
+        return false;
+    }
+    !scope.eq_ignore_ascii_case("all models") && !scope.eq_ignore_ascii_case("oauth apps")
+}
+
+/// Non-local provider quota windows used for headline capacity, classification, and blocking resets.
+/// Prefers general account-wide windows (`All models`, `5-hour`, `Weekly`) so a saturated
+/// model-scoped cap (e.g. `Weekly · Fable = 100%`) never masks available `All models` capacity.
+/// Falls back to all non-local windows only when no general windows are reported.
+pub(super) fn primary_quota_limits_from_slice(
+    limits: &[trogdor::usage::Limit],
+) -> Vec<&trogdor::usage::Limit> {
+    let non_local: Vec<&trogdor::usage::Limit> =
+        limits.iter().filter(|l| !l.local_budget).collect();
+    let general: Vec<&trogdor::usage::Limit> = non_local
+        .iter()
+        .copied()
+        .filter(|l| !is_model_scoped_window(&l.label))
+        .collect();
+    if general.is_empty() {
+        non_local
+    } else {
+        general
+    }
+}
+
+pub(super) fn primary_quota_limits(a: &crew::Account) -> Vec<&trogdor::usage::Limit> {
+    primary_quota_limits_from_slice(&a.limits)
+}
+
+fn has_elapsed_primary_reset(a: &crew::Account, now: i64) -> bool {
+    primary_quota_limits(a)
+        .iter()
+        .any(|l| !l.unconfirmed && l.reset_at.is_some_and(|r| r > 0 && r <= now))
+}
+
+/// Concise suffix when a model-scoped weekly window (e.g. `Weekly · Fable`) is >= 90% used
+/// while general `All models` capacity still has remaining headroom.
+fn model_scoped_warning_suffix(a: &crew::Account) -> Option<String> {
+    let non_local: Vec<&trogdor::usage::Limit> =
+        a.limits.iter().filter(|l| !l.local_budget).collect();
+    let has_general = non_local.iter().any(|l| !is_model_scoped_window(&l.label));
+    if !has_general {
+        return None;
+    }
+    let tightest = non_local
+        .iter()
+        .copied()
+        .filter(|l| {
+            is_model_scoped_window(&l.label)
+                && l.used_pct.is_finite()
+                && (0.0..=100.0).contains(&l.used_pct)
+                && l.used_pct >= 90.0
+        })
+        .max_by(|a, b| a.used_pct.total_cmp(&b.used_pct))?;
+    let model = tightest
+        .label
+        .split_once('·')
+        .map(|(_, s)| s.trim())
+        .filter(|s| !s.is_empty())?;
+    let rem = (100.0 - tightest.used_pct).clamp(0.0, 100.0);
+    Some(format!(" · {} {:.0}%", compact(model, 14), rem))
+}
+
 pub(super) fn classify_quota(a: &crew::Account, now: i64) -> QuotaDisplayState {
-    let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+    let limits = primary_quota_limits(a);
     let Some(peak) = peak_used_pct(&limits) else {
         return QuotaDisplayState::Unconfirmed;
     };
+    let primary_elapsed = limits
+        .iter()
+        .any(|l| l.reset_at.is_some_and(|r| r > 0 && r <= now));
     if limits.iter().all(|l| l.fresh(now)) {
         QuotaDisplayState::Fresh(peak)
     } else if a.quota_status == "standby_daily"
         && limits.iter().all(|l| !l.unconfirmed)
-        && !trogdor::quota::has_elapsed_reset(&a.limits, now)
+        && !primary_elapsed
     {
         QuotaDisplayState::Standby(peak)
     } else {
         QuotaDisplayState::Stale(peak)
+    }
+}
+
+pub(super) fn tile_badge_label(state: QuotaDisplayState, is_active_role: bool) -> &'static str {
+    match state {
+        QuotaDisplayState::Fresh(p) if p >= 100.0 => "Exhausted",
+        QuotaDisplayState::Fresh(p) if p >= 70.0 => "Low quota",
+        QuotaDisplayState::Fresh(_) => {
+            if is_active_role {
+                "Active"
+            } else {
+                "Standby"
+            }
+        }
+        QuotaDisplayState::Standby(_) => "Standby",
+        QuotaDisplayState::Stale(_) => "Last known",
+        QuotaDisplayState::Unconfirmed => "Unavailable",
     }
 }
 
@@ -273,8 +369,8 @@ pub(super) fn compact_dual_reset(
 /// Reset timing is independent of local activity and observation freshness.
 /// When several windows are exhausted, the last blocking reset matters; an earlier
 /// non-exhausted window must never imply that the account will be usable sooner.
-fn quota_reset_summary(a: &crew::Account, now: i64) -> String {
-    let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+pub(super) fn quota_reset_summary(a: &crew::Account, now: i64) -> String {
+    let limits = primary_quota_limits(a);
     if limits.is_empty() && trogdor::quota::needs_keychain_access(&a.quota_status) {
         return "Keychain access needed · open account".into();
     }
@@ -289,8 +385,11 @@ fn quota_reset_summary(a: &crew::Account, now: i64) -> String {
             .collect();
         return reset(resets.and_then(|r| r.into_iter().max()), now);
     }
-    // Do not conceal an elapsed window behind another window's future reset.
-    if trogdor::quota::has_elapsed_reset(&a.limits, now) {
+    // Do not conceal an elapsed primary window behind another window's future reset.
+    if limits
+        .iter()
+        .any(|l| l.reset_at.is_some_and(|r| r > 0 && r <= now))
+    {
         return "Reset due · awaiting refresh".into();
     }
     compact_dual_reset(&limits, now, &a.harness).unwrap_or_else(|| {
@@ -1125,7 +1224,7 @@ impl App {
     pub(super) fn account_gauge(&self, account: Account<'_>, c: Colors) -> Element<'_, Message> {
         let (percent, fresh) = match account {
             Account::Local(_, a) => {
-                let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
+                let limits = primary_quota_limits(a);
                 (
                     peak_used_pct(&limits),
                     !limits.is_empty() && limits.iter().all(|l| l.fresh(now_ms())),
@@ -1261,6 +1360,20 @@ impl App {
                 }
                 Account::Cloud => Space::new().width(0).into(),
             };
+            let header_sub = match a {
+                Account::Local(_, acc) => match acc
+                    .account_org
+                    .as_deref()
+                    .map(|org| compact(org, 36))
+                    .filter(|org| !org.is_empty())
+                {
+                    Some(org) => {
+                        format!("{} · {} · {org}", provider_name(&a.provider()), a.owner())
+                    }
+                    None => format!("{} · {}", provider_name(&a.provider()), a.owner()),
+                },
+                Account::Cloud => format!("{} · {}", provider_name(&a.provider()), a.owner()),
+            };
             let title = row![
                 container(Space::new().width(3).height(34)).style(move |_| container::Style {
                     background: Some(c.accent.into()),
@@ -1274,7 +1387,7 @@ impl App {
                     text(compact(&a.label(), 64))
                         .size(18)
                         .font(appearance::font_semibold()),
-                    text(format!("{} · {}", provider_name(&a.provider()), a.owner()))
+                    text(header_sub)
                         .size(11)
                         .font(appearance::font_semibold())
                         .color(c.accent)
@@ -1515,6 +1628,51 @@ impl App {
             if let Some(strip) = inline_choice_strip {
                 inspector_header = inspector_header.push(strip);
             }
+            if let Account::Local(_, acc) = a {
+                let full_key = a.key();
+                let dup_siblings = self.duplicate_claude_siblings(&full_key, acc);
+                if !dup_siblings.is_empty() {
+                    let siblings = compact(&dup_siblings.join(", "), 120);
+                    let org_desc = acc
+                        .account_org
+                        .as_deref()
+                        .map(|org| compact(org, 36))
+                        .filter(|org| !org.is_empty())
+                        .map(|org| format!(" ({org})"))
+                        .unwrap_or_default();
+                    let shared_banner = container(
+                        column![
+                            row![
+                                appearance::status_dot(c.warning, 7.0),
+                                text("Shared Anthropic login detected")
+                                    .size(12)
+                                    .font(appearance::font_semibold())
+                                    .color(c.warning),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                            text(format!(
+                                "This profile shares the exact same Anthropic login{org_desc} with {siblings}. Both profiles draw from one quota pool, so Trogdor will not fail over between them. Sign out and re-sign in one profile with a different Anthropic account to separate quota pools."
+                            ))
+                            .size(11)
+                            .color(c.ink),
+                        ]
+                        .spacing(4),
+                    )
+                    .padding([9, 12])
+                    .width(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(appearance::drain_strip_bg(c).into()),
+                        border: iced::Border {
+                            width: 1.0,
+                            color: appearance::mix(c.border_subtle, c.warning, 0.55),
+                            radius: 9.into(),
+                        },
+                        ..Default::default()
+                    });
+                    inspector_header = inspector_header.push(shared_banner);
+                }
+            }
             let detail = match a {
                 Account::Cloud => self.cloud_detail(c),
                 Account::Local(owner, a) => self.local_detail(owner, a, c),
@@ -1631,16 +1789,32 @@ impl App {
             Account::Local(_, acc) => Some(classify_quota(acc, now)),
             Account::Cloud => None,
         };
+        let is_active_role = match a {
+            Account::Local(is_crew, acc) => {
+                let full_key = a.key();
+                let tool = trogdor::shim::ShimTool::parse(&acc.harness);
+                self.is_account_active_role(tool, &full_key, acc, !is_crew, now)
+            }
+            Account::Cloud => false,
+        };
         let (badge_label, badge_color): (String, Color) = match local_quota_state {
-            Some(QuotaDisplayState::Fresh(p)) if p >= 90.0 => (
-                if p == 100.0 { "Exhausted" } else { "Low quota" }.into(),
-                c.negative,
-            ),
-            Some(QuotaDisplayState::Fresh(p)) if p >= 70.0 => ("Low quota".into(), c.warning),
-            Some(QuotaDisplayState::Fresh(_)) => ("Current".into(), c.positive),
-            Some(QuotaDisplayState::Standby(_)) => ("Standby".into(), c.muted),
-            Some(QuotaDisplayState::Stale(_)) => ("Last known".into(), c.warning),
-            Some(QuotaDisplayState::Unconfirmed) => ("Unavailable".into(), c.muted),
+            Some(state) => {
+                let lbl = tile_badge_label(state, is_active_role);
+                let col = match state {
+                    QuotaDisplayState::Fresh(p) if p >= 90.0 => c.negative,
+                    QuotaDisplayState::Fresh(p) if p >= 70.0 => c.warning,
+                    QuotaDisplayState::Fresh(_) => {
+                        if is_active_role {
+                            c.positive
+                        } else {
+                            c.muted
+                        }
+                    }
+                    QuotaDisplayState::Standby(_) | QuotaDisplayState::Unconfirmed => c.muted,
+                    QuotaDisplayState::Stale(_) => c.warning,
+                };
+                (lbl.into(), col)
+            }
             None => {
                 if self.openrouter.fresh(now) {
                     ("Connected".into(), c.positive)
@@ -1684,6 +1858,46 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
         if let Account::Local(_, acc) = a {
+            let full_key = a.key();
+            let dup_siblings = self.duplicate_claude_siblings(&full_key, acc);
+            if !dup_siblings.is_empty() {
+                let siblings = compact(&dup_siblings.join(", "), 96);
+                let org_part = acc
+                    .account_org
+                    .as_deref()
+                    .map(|org| compact(org, 36))
+                    .filter(|org| !org.is_empty())
+                    .map(|org| format!(" ({org})"))
+                    .unwrap_or_default();
+                let tip = format!(
+                    "Shared Anthropic login{org_part} with {siblings}. These profiles draw from the same quota pool; Trogdor will not fail over between them."
+                );
+                row2 = row2.push(tooltip(
+                    row![
+                        appearance::status_dot(c.warning, 6.0),
+                        text("Shared login")
+                            .size(10)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .font(appearance::font_semibold())
+                            .color(c.warning),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                    container(text(tip).size(11).color(c.ink))
+                        .padding([6, 8])
+                        .max_width(340)
+                        .style(move |_| container::Style {
+                            background: Some(c.raised.into()),
+                            border: iced::Border {
+                                width: 1.0,
+                                color: c.warning,
+                                radius: 6.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    tooltip::Position::Top,
+                ));
+            }
             let is_fresh_quota = matches!(local_quota_state, Some(QuotaDisplayState::Fresh(_)));
             if let Some(rc) = &acc.reset_credits {
                 let (n, unexpired) = effective_reset_credits(rc, now);
@@ -3201,15 +3415,12 @@ impl App {
                         c,
                     ));
                 }
+                let primary_limits = primary_quota_limits(a);
                 let healthy_standby = a.quota_status == "standby_daily"
-                    && a.limits.iter().any(|l| !l.local_budget && !l.unconfirmed)
-                    && !trogdor::quota::has_elapsed_reset(&a.limits, now);
-                if !healthy_standby
-                    && !a
-                        .limits
-                        .iter()
-                        .any(|l| !l.local_budget && l.fresh(now_ms()))
-                {
+                    && !primary_limits.is_empty()
+                    && primary_limits.iter().all(|l| !l.unconfirmed)
+                    && !has_elapsed_primary_reset(a, now);
+                if !healthy_standby && !primary_limits.iter().any(|l| l.fresh(now)) {
                     if !owner {
                         body = body
                             .push(
@@ -3736,12 +3947,25 @@ impl App {
             "limited" | "exhausted" | "error" | "blocked" => c.negative,
             _ => c.muted,
         };
-        let active_col = if a.active { c.positive } else { c.muted };
+        let full_key = format!("{}:{}", if owner { "crew" } else { "private" }, a.key);
+        let tool = trogdor::shim::ShimTool::parse(&a.harness);
+        let is_active = self.is_account_active_role(tool, &full_key, a, !owner, now);
+        let active_col = if is_active { c.positive } else { c.muted };
         let strategy_clean = compact(&a.strategy, 32);
         let strategy_label = if strategy_clean.trim().is_empty() {
             "Default strategy"
         } else {
             strategy_clean.as_str()
+        };
+
+        let subtitle = match a.account_org.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(org) => format!(
+                "{} · {} · {}",
+                compact(&a.id, 30),
+                provider_name(&a.harness),
+                compact(org, 36)
+            ),
+            None => format!("{} · {}", compact(&a.id, 36), provider_name(&a.harness)),
         };
 
         // 1. Identity & Readiness Strip
@@ -3754,14 +3978,7 @@ impl App {
                 })
                 .size(16)
                 .font(appearance::font_semibold()),
-                text(format!(
-                    "{} · {}",
-                    compact(&a.id, 36),
-                    provider_name(&a.harness)
-                ))
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(c.muted),
+                text(subtitle).size(11).font(Font::MONOSPACE).color(c.muted),
             ]
             .spacing(2)
             .width(Fill),
@@ -3774,7 +3991,7 @@ impl App {
                 health_col,
                 c,
             ),
-            appearance::status_pill(if a.active { "Active" } else { "Standby" }, active_col, c),
+            appearance::status_pill(if is_active { "Active" } else { "Standby" }, active_col, c),
             appearance::pill(strategy_label, c.ink, c.raised, c.border_subtle),
         ]
         .spacing(6)
@@ -4453,13 +4670,14 @@ impl App {
             }
         };
 
-        let mut stack_col = column![
-            identity_row,
-            kpi_strip,
-            appearance::sub_card(column![viz_header, viz_body].spacing(10), c),
-        ]
-        .spacing(12)
-        .width(Fill);
+        let mut stack_col = column![identity_row]
+            .spacing(12)
+            .width(Fill)
+            .push(kpi_strip)
+            .push(appearance::sub_card(
+                column![viz_header, viz_body].spacing(10),
+                c,
+            ));
 
         if !compact_split {
             let gov_note = if owner {
@@ -4541,7 +4759,7 @@ fn format_usd_compact(v: Option<f64>) -> String {
 fn quota_state(a: &crew::Account, standby_quota_secs: u64, now: i64) -> Option<String> {
     let state: Option<String> = match a.quota_status.as_str() {
         "" | "fresh" => None,
-        "standby_daily" if !trogdor::quota::has_elapsed_reset(&a.limits, now) => {
+        "standby_daily" if !has_elapsed_primary_reset(a, now) => {
             let cadence = monitoring::standby_cadence_label(standby_quota_secs);
             let next = monitoring::next_check(a.quota_checked_at, standby_quota_secs, now)
                 .map(|s| format!(" · {s}"))
@@ -4600,9 +4818,25 @@ fn quota_state(a: &crew::Account, standby_quota_secs: u64, now: i64) -> Option<S
 
 pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
     match classify_quota(a, now) {
-        QuotaDisplayState::Fresh(peak) => format!("{:.1}% remaining", 100.0 - peak),
+        QuotaDisplayState::Fresh(peak) => {
+            let base = format!("{:.1}% remaining", (100.0 - peak).clamp(0.0, 100.0));
+            if peak < 100.0
+                && let Some(suffix) = model_scoped_warning_suffix(a)
+            {
+                format!("{base}{suffix}")
+            } else {
+                base
+            }
+        }
         QuotaDisplayState::Standby(peak) | QuotaDisplayState::Stale(peak) => {
-            format!("{:.1}% remaining · last known", 100.0 - peak)
+            let base = format!("{:.1}% remaining", (100.0 - peak).clamp(0.0, 100.0));
+            if peak < 100.0
+                && let Some(suffix) = model_scoped_warning_suffix(a)
+            {
+                format!("{base}{suffix} · last known")
+            } else {
+                format!("{base} · last known")
+            }
         }
         QuotaDisplayState::Unconfirmed => "Provider quota unavailable".into(),
     }
@@ -5770,5 +6004,315 @@ mod tests {
         let _ = app.update(Message::Inspect("crew:codex:codex-local".into()));
         assert_eq!(app.account_timeframe, trogdor::analytics::Timeframe::Hour1);
         assert!(!app.account_timeframe_manual);
+    }
+
+    #[test]
+    fn claude_model_scoped_cap_never_masks_all_models_quota_or_reset() {
+        let now = 1_800_000_000_000_i64;
+        assert!(is_model_scoped_window("Weekly · Fable"));
+        assert!(is_model_scoped_window("Weekly · Opus"));
+        assert!(is_model_scoped_window("Weekly · Sonnet"));
+        assert!(!is_model_scoped_window("Weekly · All models"));
+        assert!(!is_model_scoped_window("Weekly · OAuth apps"));
+        assert!(!is_model_scoped_window("5-hour · All models"));
+
+        let mut acc = crew::Account {
+            harness: "claude".into(),
+            quota_status: "fresh".into(),
+            limits: vec![
+                trogdor::usage::Limit {
+                    label: "5-hour · All models".into(),
+                    used_pct: 22.0,
+                    reset_at: Some(now + 2 * 3_600_000),
+                    observed_at: now - 5_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                },
+                trogdor::usage::Limit {
+                    label: "Weekly · All models".into(),
+                    used_pct: 71.0,
+                    reset_at: Some(now + 3 * 86_400_000),
+                    observed_at: now - 5_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                },
+                trogdor::usage::Limit {
+                    label: "Weekly · Fable".into(),
+                    used_pct: 100.0,
+                    reset_at: Some(now + 6 * 86_400_000),
+                    observed_at: now - 5_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Primary classification uses All models (71% -> Low quota), NOT Fable (100% -> Exhausted).
+        assert_eq!(classify_quota(&acc, now), QuotaDisplayState::Fresh(71.0));
+        assert_eq!(
+            tile_badge_label(classify_quota(&acc, now), true),
+            "Low quota"
+        );
+        assert_eq!(quota_summary(&acc, now), "29.0% remaining · Fable 0%");
+        assert_eq!(quota_reset_summary(&acc, now), "5h 2h · Wk 3d");
+
+        // When All models itself hits 100%, headline becomes Exhausted with All models reset.
+        acc.limits[1].used_pct = 100.0;
+        assert_eq!(classify_quota(&acc, now), QuotaDisplayState::Fresh(100.0));
+        assert_eq!(
+            tile_badge_label(classify_quota(&acc, now), true),
+            "Exhausted"
+        );
+        assert_eq!(quota_summary(&acc, now), "0.0% remaining");
+        assert_eq!(quota_reset_summary(&acc, now), "Resets in 3d");
+    }
+
+    #[test]
+    fn idle_fresh_backup_renders_standby_and_system_default_deduplicates_crew_and_private() {
+        // Fresh healthy backup that is NOT active/default shows Standby instead of Active.
+        assert_eq!(
+            tile_badge_label(QuotaDisplayState::Fresh(22.0), false),
+            "Standby"
+        );
+        assert_eq!(
+            tile_badge_label(QuotaDisplayState::Fresh(22.0), true),
+            "Active"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = quota_refresh_app(dir.path());
+        let shared_root = dir.path().join(".claude-iquint");
+        std::fs::create_dir_all(&shared_root).unwrap();
+
+        let crew_acc = crew::Account {
+            key: "claude:claude-iquint".into(),
+            id: "claude-iquint".into(),
+            label: "Claude — iquint".into(),
+            harness: "claude".into(),
+            root: shared_root.clone(),
+            account_org: Some("Acme Corp".into()),
+            duplicate_identity_of: vec!["claude-dup".into()],
+            ..Default::default()
+        };
+        let priv_acc = crew::Account {
+            key: "claude:claude-iquint".into(),
+            id: "claude-iquint".into(),
+            label: "Claude — iquint".into(),
+            harness: "claude".into(),
+            root: shared_root.clone(),
+            ..Default::default()
+        };
+        app.crew_inventory = Some(crew::Snapshot {
+            accounts: vec![crew_acc],
+            ..Default::default()
+        });
+        app.private_inventory = Some(crew::Snapshot {
+            accounts: vec![priv_acc],
+            ..Default::default()
+        });
+
+        let mut defaults = trogdor::shim::ActiveDefaults::empty(now_ms());
+        defaults.tools.insert(
+            "claude".into(),
+            trogdor::shim::ToolDefault {
+                account_key: "crew:claude:claude-iquint".into(),
+                label: "Claude — iquint".into(),
+                env_home: shared_root.clone(),
+                config_root: shared_root.clone(),
+                set_at_ms: now_ms(),
+            },
+        );
+        app.shim_status = Some(trogdor::shim::ShimSystemStatus {
+            master: trogdor::shim::MasterShimState::Active,
+            shims_dir: dir.path().join("shims"),
+            path_snippet: String::new(),
+            reload_snippet: String::new(),
+            defaults,
+            defaults_error: None,
+            path_diagnostic: None,
+            tools: Vec::new(),
+        });
+
+        // Crew exact match gets System default; Private row sharing the same config_root does NOT!
+        assert!(app.is_account_system_default(
+            trogdor::shim::ShimTool::Claude,
+            "crew:claude:claude-iquint",
+            &shared_root,
+        ));
+        assert!(!app.is_account_system_default(
+            trogdor::shim::ShimTool::Claude,
+            "private:claude:claude-iquint",
+            &shared_root,
+        ));
+    }
+
+    #[test]
+    fn idle_active_role_is_mutually_exclusive_and_cross_inventory_duplicate_uuids_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let native_root = home.join(".claude");
+        let iquint_root = home.join(".crew-homes/claude-iquint/.claude");
+        let priv_root = dir.path().join("private-claude");
+        std::fs::create_dir_all(&native_root).unwrap();
+        std::fs::create_dir_all(&iquint_root).unwrap();
+        std::fs::create_dir_all(&priv_root).unwrap();
+
+        let mut app = quota_refresh_app(dir.path());
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            home.clone(),
+            home.join(".config/crew"),
+        ));
+        let now = now_ms();
+
+        let claude_local = crew::Account {
+            key: "claude:claude-local".into(),
+            id: "claude-local".into(),
+            label: "Claude Local".into(),
+            harness: "claude".into(),
+            root: native_root.clone(),
+            active: true, // stale Crew active flag!
+            account_uuid: Some("uuid-native".into()),
+            ..Default::default()
+        };
+        let claude_iquint = crew::Account {
+            key: "claude:claude-iquint".into(),
+            id: "claude-iquint".into(),
+            label: "Claude iQuint".into(),
+            harness: "claude".into(),
+            root: iquint_root.clone(),
+            active: false,
+            account_uuid: Some("uuid-shared".into()),
+            ..Default::default()
+        };
+        let private_dup = crew::Account {
+            key: "claude:claude-priv".into(),
+            id: "claude-priv".into(),
+            label: "Private\u{202E}Shared".into(), // contains RLO bidi control char!
+            harness: "claude".into(),
+            root: priv_root.clone(),
+            active: false,
+            account_uuid: Some("uuid-shared".into()),
+            ..Default::default()
+        };
+        app.crew_inventory = Some(crew::Snapshot {
+            accounts: vec![claude_local.clone(), claude_iquint.clone()],
+            ..Default::default()
+        });
+        app.private_inventory = Some(crew::Snapshot {
+            accounts: vec![private_dup.clone()],
+            ..Default::default()
+        });
+
+        // Case 1: explicit active-defaults.json selects claude-iquint while stale Crew acc.active is true on claude-local.
+        // ONLY claude-iquint may render Active!
+        let mut defaults = trogdor::shim::ActiveDefaults::empty(now);
+        defaults.tools.insert(
+            "claude".into(),
+            trogdor::shim::ToolDefault {
+                account_key: "crew:claude:claude-iquint".into(),
+                label: "Claude iQuint".into(),
+                env_home: iquint_root.clone(),
+                config_root: iquint_root.clone(),
+                set_at_ms: now,
+            },
+        );
+        app.shim_status = Some(trogdor::shim::ShimSystemStatus {
+            master: trogdor::shim::MasterShimState::Active,
+            shims_dir: dir.path().join("shims"),
+            path_snippet: String::new(),
+            reload_snippet: String::new(),
+            defaults,
+            defaults_error: None,
+            path_diagnostic: None,
+            tools: Vec::new(),
+        });
+        assert!(app.is_account_active_role(
+            Some(trogdor::shim::ShimTool::Claude),
+            "crew:claude:claude-iquint",
+            &claude_iquint,
+            false,
+            now,
+        ));
+        assert!(
+            !app.is_account_active_role(
+                Some(trogdor::shim::ShimTool::Claude),
+                "crew:claude:claude-local",
+                &claude_local,
+                false,
+                now,
+            ),
+            "stale Crew acc.active on claude-local must NOT create a second Active idle badge when shim default points elsewhere"
+        );
+
+        // Case 2: NO explicit shim default; Crew acc.active is true on claude-iquint while claude-local is native ~/.claude.
+        // ONLY claude-iquint may render Active (do NOT also promote native ~/.claude)!
+        app.shim_status.as_mut().unwrap().defaults.tools.clear();
+        if let Some(inv) = app.crew_inventory.as_mut() {
+            inv.accounts[0].active = false;
+            inv.accounts[1].active = true;
+        }
+        let claude_local_idle = app.crew_inventory.as_ref().unwrap().accounts[0].clone();
+        let claude_iquint_crew_active = app.crew_inventory.as_ref().unwrap().accounts[1].clone();
+        assert!(app.is_account_active_role(
+            Some(trogdor::shim::ShimTool::Claude),
+            "crew:claude:claude-iquint",
+            &claude_iquint_crew_active,
+            false,
+            now,
+        ));
+        assert!(
+            !app.is_account_active_role(
+                Some(trogdor::shim::ShimTool::Claude),
+                "crew:claude:claude-local",
+                &claude_local_idle,
+                false,
+                now,
+            ),
+            "native ~/.claude must NOT also render Active when another Crew account is marked active"
+        );
+
+        // Cross-inventory duplicate UUID detection combines Crew + Private and strips bidi control chars.
+        let siblings = app.duplicate_claude_siblings("crew:claude:claude-iquint", &claude_iquint);
+        assert_eq!(siblings, vec!["Private Shared".to_string()]);
+    }
+
+    #[test]
+    fn standby_quota_state_uses_primary_limits_and_ignores_elapsed_model_scoped_window() {
+        let now = 1_800_000_000_000_i64;
+        let a = crew::Account {
+            key: "claude:claude-backup".into(),
+            id: "claude-backup".into(),
+            harness: "claude".into(),
+            label: "Claude Backup".into(),
+            quota_status: "standby_daily".into(),
+            quota_checked_at: now - 3_600_000,
+            limits: vec![
+                trogdor::usage::Limit {
+                    label: "Weekly · All models".into(),
+                    used_pct: 71.0,
+                    reset_at: Some(now + 3 * 86_400_000),
+                    observed_at: now - 3_600_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                },
+                trogdor::usage::Limit {
+                    label: "Weekly · Fable".into(),
+                    used_pct: 100.0,
+                    reset_at: Some(now - 60_000), // elapsed model-scoped window only!
+                    observed_at: now - 3_600_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(classify_quota(&a, now), QuotaDisplayState::Standby(71.0));
+        assert!(!has_elapsed_primary_reset(&a, now));
+        let note = quota_state(&a, 86_400, now).unwrap();
+        assert!(
+            note.contains("Inactive standby account"),
+            "standby Limits note must match classify_quota Standby state; got: {note}"
+        );
     }
 }

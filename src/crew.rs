@@ -232,6 +232,12 @@ pub struct Account {
     pub reset_credits: Option<crate::quota::ResetCredits>,
     #[serde(default)]
     pub extra_usage: Option<crate::quota::ExtraUsage>,
+    #[serde(default)]
+    pub account_uuid: Option<String>,
+    #[serde(default)]
+    pub account_org: Option<String>,
+    #[serde(default)]
+    pub duplicate_identity_of: Vec<String>,
     pub metrics: Metrics,
     pub coverage: String,
     #[serde(skip)]
@@ -605,6 +611,13 @@ impl Observer {
                         .collect()
                 })
                 .unwrap_or_default();
+            let (account_uuid, account_org) = if h == "claude" {
+                crate::quota::claude_account_identity(&root, false)
+                    .map(|id| (Some(id.account_uuid), id.org_name))
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
             accounts.insert(
                 key.clone(),
                 Account {
@@ -624,6 +637,8 @@ impl Observer {
                             _ => "Local observation".into(),
                         }
                     }),
+                    account_uuid,
+                    account_org,
                     root,
                     coverage: "Private profile logs".into(),
                     ..Default::default()
@@ -891,8 +906,14 @@ impl Observer {
             // Private Claude history, active sessions/*.json, and oauthAccount.accountUuid
             // provide zero-secret per-account attribution even when projects/ is shared.
             if a.harness == "claude" {
-                if let Some(uuid) = claude_account_uuid(&l.home, &a.root) {
-                    uuid_owners.entry(uuid).or_default().insert(a.id.clone());
+                let is_native = is_native_claude_root(&l.home, &a.root);
+                if let Some(identity) = crate::quota::claude_account_identity(&a.root, is_native) {
+                    uuid_owners
+                        .entry(identity.account_uuid.clone())
+                        .or_default()
+                        .insert(a.id.clone());
+                    a.account_uuid = Some(identity.account_uuid);
+                    a.account_org = identity.org_name;
                 }
                 collect_claude_session_files(&a.root, &a.id, &mut assignments);
                 if let Ok(bytes) =
@@ -988,29 +1009,57 @@ impl Observer {
     }
 }
 
-fn read_claude_account_uuid(path: &Path) -> Option<String> {
-    let bytes = profiles::read_bounded(path, 4 * 1024 * 1024).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let uuid = v.pointer("/oauthAccount/accountUuid")?.as_str()?;
-    let cleaned: String = uuid.chars().filter(|c| !c.is_control()).take(80).collect();
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn claude_account_uuid(home: &Path, account_root: &Path) -> Option<String> {
-    if let Some(uuid) = read_claude_account_uuid(&account_root.join(".claude.json")) {
-        return Some(uuid);
-    }
+fn is_native_claude_root(home: &Path, account_root: &Path) -> bool {
     let native_root = home.join(".claude");
-    let is_native = account_root == native_root
+    account_root == native_root
         || fs::canonicalize(account_root)
             .ok()
             .zip(fs::canonicalize(&native_root).ok())
-            .is_some_and(|(a, b)| a == b);
-    if is_native {
-        return read_claude_account_uuid(&home.join(".claude.json"));
+            .is_some_and(|(a, b)| a == b)
+}
+
+const MAX_DUPLICATE_IDENTITY_REFS: usize = 16;
+
+fn mark_duplicate_claude_identities(accounts: &mut [Account]) {
+    let mut by_uuid: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, a) in accounts.iter().enumerate() {
+        if a.harness == "claude"
+            && let Some(uuid) = a.account_uuid.as_deref().filter(|u| !u.is_empty())
+        {
+            by_uuid.entry(uuid.to_string()).or_default().push(idx);
+        }
     }
-    None
+    for a in accounts.iter_mut() {
+        a.duplicate_identity_of.clear();
+    }
+    for indices in by_uuid.into_values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let names: Vec<(usize, String)> = indices
+            .iter()
+            .map(|&idx| {
+                let a = &accounts[idx];
+                let name = if a.label.trim().is_empty() {
+                    a.key.clone()
+                } else {
+                    a.label.clone()
+                };
+                (idx, name)
+            })
+            .collect();
+        for &idx in &indices {
+            let mut others: Vec<String> = names
+                .iter()
+                .filter(|(other_idx, _)| *other_idx != idx)
+                .map(|(_, name)| name.clone())
+                .collect();
+            others.sort();
+            others.dedup();
+            others.truncate(MAX_DUPLICATE_IDENTITY_REFS);
+            accounts[idx].duplicate_identity_of = others;
+        }
+    }
 }
 
 fn collect_claude_session_files(
@@ -1210,6 +1259,7 @@ fn aggregate(
         .min()
         .unwrap_or(if result.providers.is_empty() { now } else { 0 });
     result.accounts = accounts.into_values().collect();
+    mark_duplicate_claude_identities(&mut result.accounts);
 }
 
 /// Optional zero-secret bridge for Crew's otherwise in-memory vendor windows.
@@ -1371,5 +1421,159 @@ mod availability_tests {
             root(home, "claude", "claude-empty"),
             home.join(".claude-claude-empty")
         );
+    }
+
+    #[test]
+    fn observer_populates_claude_identity_detects_duplicates_and_keeps_active_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        let config = home.join(".config/crew");
+        fs::create_dir_all(config.join("active-accounts")).unwrap();
+        let now = 1_800_000_000_000_i64;
+
+        // Native Claude + two isolated Crew Claude slots sharing the SAME Anthropic accountUuid.
+        let native_root = home.join(".claude");
+        let iquint_root = home.join(".claude-claude-iquint");
+        let fyc_root = home.join(".claude-claude-fyc");
+        for p in [&native_root, &iquint_root, &fyc_root] {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-native","organizationName":"Native Org"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            iquint_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-shared","organizationName":"Shared Org"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            fyc_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-shared","organizationName":"Shared Org"}}"#,
+        )
+        .unwrap();
+        // Only claude-iquint is active in state.json; stale telemetry for claude-fyc must NOT mark it active.
+        fs::write(
+            config.join("active-accounts/state.json"),
+            r#"{"claude":"claude-iquint"}"#,
+        )
+        .unwrap();
+
+        let ledger_path = config.join("ledger.db");
+        let db = Connection::open(&ledger_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE account_profiles(
+                profile_id TEXT, harness_type TEXT, slot_label TEXT, health_status TEXT,
+                routing_strategy TEXT, quota_used_pct REAL, reset_at_ms INTEGER,
+                total_tokens_consumed INTEGER, consumption_velocity_per_min REAL,
+                est_api_value_usd REAL, total_vv_produced REAL, updated_at_ms INTEGER
+            );
+            CREATE TABLE account_telemetry_cache(
+                profile_id TEXT, harness_type TEXT, schema_version INTEGER, observed_at_ms INTEGER, body TEXT
+            );",
+        )
+        .unwrap();
+        for (id, label) in [
+            ("claude-local", "Claude Native"),
+            ("claude-iquint", "Claude iQuint"),
+            ("claude-fyc", "Claude FYC"),
+        ] {
+            db.execute(
+                "INSERT INTO account_profiles VALUES (?1,'claude',?2,'healthy','least_used',10.0,?3,0,0.0,0.0,0.0,?4)",
+                rusqlite::params![id, label, now + 3_600_000, now],
+            )
+            .unwrap();
+        }
+        let stale_telemetry = serde_json::json!({
+            "harness": "claude",
+            "profileId": "claude-fyc",
+            "dataSource": "provider_rate_limits",
+            "quotaStatus": "stale",
+            "quotaObservedAtMs": now - 600_000,
+            "planType": "max",
+            "vendorUnitSummary": "Claude windows",
+            "vendorLimits": [{"group": "Weekly", "windowLabel": "All models", "usedPct": 5.0, "resetAtMs": now + 3_600_000}],
+            "tokens1m": 0, "tokensPrev1m": 0, "tokens1h": 0, "tokensPrev1h": 0,
+            "tokens5h": 0, "tokensPrev5h": 0, "tokens24h": 0, "tokensPrev24h": 0,
+            "tokens7d": 0, "dailyBurn7d": [0, 0, 0, 0, 0, 0, 0], "minuteBurn1h": vec![0; 60],
+            "fiveHourAnalysis": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0,
+                "turns": 0, "sessions": 0, "estimatedApiUsd": 0.0, "cacheSavingsUsd": 0.0, "models": []},
+            "burnTokensPerSec": 0.0, "burnVelocityTokensPerMin": 0.0, "estApiValue7dUsd": 0.0,
+            "lastActivityAtMs": null, "observedAtMs": now - 600_000
+        });
+        db.execute(
+            "INSERT INTO account_telemetry_cache VALUES ('claude-fyc','claude',1,?1,?2)",
+            rusqlite::params![now - 600_000, stale_telemetry.to_string()],
+        )
+        .unwrap();
+        drop(db);
+
+        let locs = Locations::new(home, config);
+        let mut observer = Observer::default();
+        let snap = observer.read(&locs, now).unwrap();
+
+        let by_id = |id: &str| snap.accounts.iter().find(|a| a.id == id).unwrap();
+        let native = by_id("claude-local");
+        let iquint = by_id("claude-iquint");
+        let fyc = by_id("claude-fyc");
+
+        assert_eq!(native.account_uuid.as_deref(), Some("uuid-native"));
+        assert_eq!(native.account_org.as_deref(), Some("Native Org"));
+        assert!(native.duplicate_identity_of.is_empty());
+        assert!(!native.active);
+
+        assert_eq!(iquint.account_uuid.as_deref(), Some("uuid-shared"));
+        assert_eq!(iquint.account_org.as_deref(), Some("Shared Org"));
+        assert_eq!(iquint.duplicate_identity_of, vec!["Claude FYC".to_string()]);
+        assert!(iquint.active);
+
+        assert_eq!(fyc.account_uuid.as_deref(), Some("uuid-shared"));
+        assert_eq!(fyc.account_org.as_deref(), Some("Shared Org"));
+        assert_eq!(fyc.duplicate_identity_of, vec!["Claude iQuint".to_string()]);
+        assert!(!fyc.active);
+    }
+
+    #[test]
+    fn standalone_observer_populates_claude_identity_and_detects_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path().join("store")).unwrap();
+        let now = 1_800_000_000_000_i64;
+        for id in ["alpha", "beta", "gamma"] {
+            store.add(crate::model::Provider::Claude, id, None).unwrap();
+        }
+        let alpha_root = store.root.join("profiles/alpha");
+        let beta_root = store.root.join("profiles/beta");
+        let gamma_root = store.root.join("profiles/gamma");
+        fs::write(
+            alpha_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-dup","organizationName":"Org Dup"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            beta_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-dup","organizationName":"Org Dup"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            gamma_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-unique","organizationName":"Org Unique"}}"#,
+        )
+        .unwrap();
+
+        let snap = Observer::default().standalone(&store, now).unwrap();
+        let by_id = |id: &str| snap.accounts.iter().find(|a| a.id == id).unwrap();
+        assert_eq!(by_id("alpha").account_uuid.as_deref(), Some("uuid-dup"));
+        assert_eq!(by_id("alpha").account_org.as_deref(), Some("Org Dup"));
+        assert_eq!(
+            by_id("alpha").duplicate_identity_of,
+            vec!["beta".to_string()]
+        );
+        assert_eq!(
+            by_id("beta").duplicate_identity_of,
+            vec!["alpha".to_string()]
+        );
+        assert_eq!(by_id("gamma").account_uuid.as_deref(), Some("uuid-unique"));
+        assert!(by_id("gamma").duplicate_identity_of.is_empty());
     }
 }

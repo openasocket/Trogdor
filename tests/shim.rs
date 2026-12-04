@@ -398,6 +398,17 @@ fn env_isolation_keychain_rule_bypass_and_corrupt_passthrough_work() {
         envs.iter()
             .any(|(k, v)| k == "GIT_CONFIG_GLOBAL" && v.is_some())
     );
+    #[cfg(target_os = "macos")]
+    {
+        let iso_kc = agy_iso_home.join("Library/Keychains/login.keychain-db");
+        let kc_meta = fs::symlink_metadata(&iso_kc)
+            .expect("isolated Antigravity shim must bootstrap macOS keychain");
+        assert!(!trogdor::profiles::is_link(&kc_meta) && kc_meta.is_file() && kc_meta.len() > 0);
+        assert!(
+            !home.join("Library/Keychains").exists(),
+            "native home Library/Keychains must never be created or touched"
+        );
+    }
     assert!(shell_reload_snippet().starts_with("source ~/"));
 
     // Bypass env skips injection completely.
@@ -499,6 +510,65 @@ fn env_isolation_keychain_rule_bypass_and_corrupt_passthrough_work() {
         k == std::ffi::OsStr::new("ANTIGRAVITY_APP_DATA_DIR")
             && v == Some(expected_prof_app_data.as_os_str())
     }));
+    #[cfg(target_os = "macos")]
+    {
+        let prof_kc = agy_profile_dir.join("Library/Keychains/login.keychain-db");
+        let prof_kc_meta = fs::symlink_metadata(&prof_kc)
+            .expect("profiles::configure must bootstrap macOS keychain for Antigravity");
+        assert!(
+            !trogdor::profiles::is_link(&prof_kc_meta)
+                && prof_kc_meta.is_file()
+                && prof_kc_meta.len() > 0
+        );
+    }
+
+    // Tampered symlink at `<iso_home>/Library/Keychains` fails closed with a warning and never injects HOME.
+    #[cfg(target_os = "macos")]
+    {
+        let tampered_home = home.join(".crew-homes/antigravity-tampered");
+        let tampered_cfg = tampered_home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&tampered_cfg).unwrap();
+        fs::create_dir_all(tampered_home.join("Library")).unwrap();
+        let decoy = root.join("decoy-keychains");
+        fs::create_dir_all(&decoy).unwrap();
+        std::os::unix::fs::symlink(&decoy, tampered_home.join("Library/Keychains")).unwrap();
+        set_default(
+            &data,
+            &home,
+            ShimTool::Antigravity,
+            ToolDefault {
+                account_key: "crew:antigravity:tampered".into(),
+                label: "Tampered".into(),
+                env_home: tampered_home.clone(),
+                config_root: tampered_cfg.clone(),
+                set_at_ms: 205,
+            },
+            None,
+            205,
+        )
+        .unwrap();
+        let (tampered_cmd, tampered_warn) = build_shim_command_with_env(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            fake_bin,
+            &args,
+            0,
+            |k| (k == "HOME").then(|| home.as_os_str().to_os_string()),
+        );
+        assert!(
+            tampered_warn
+                .as_deref()
+                .is_some_and(|w| w.contains("could not initialize isolated profile")),
+            "expected symlink-tampered profile warning, got: {tampered_warn:?}"
+        );
+        assert!(
+            !tampered_cmd
+                .get_envs()
+                .any(|(k, _)| k == std::ffi::OsStr::new("TROGDOR_SHIM_ACCOUNT")),
+            "tampered isolated keychain must fail closed and not pin account"
+        );
+    }
 
     // Native ~/.claude MUST remove CLAUDE_CONFIG_DIR (preserves macOS Keychain default namespace),
     // while non-native ~/.claude-work sets CLAUDE_CONFIG_DIR.

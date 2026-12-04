@@ -281,6 +281,13 @@ pub enum MaestroShimsAction {
     Enable,
     /// Remove Trogdor shim customPath overrides from Maestro.
     Disable,
+    /// Inspect discovered Maestro agents, bound accounts, and turn telemetry.
+    Agents {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear a per-agent Trogdor route override so the agent falls back to the provider default.
+    ClearRoute { agent_id: String },
 }
 
 #[derive(Subcommand, Clone)]
@@ -511,8 +518,28 @@ async fn execute(cli: Cli) -> Result<u8> {
             ShimsAction::Maestro { action } => {
                 check_not_demo(&data_dir)?;
                 let maestro_dir = crate::maestro::default_maestro_dir(&home);
-                let status = maestro_shims_apply(&home, &maestro_dir, action)?;
-                report_maestro_shims(action, &status)?;
+                match action {
+                    MaestroShimsAction::Agents { json } => {
+                        let active_defaults = crate::shim::read_defaults(&data_dir)?
+                            .unwrap_or_else(|| crate::shim::ActiveDefaults::empty(0));
+                        let fleet = crate::maestro::collect_maestro_fleet(
+                            &home,
+                            &data_dir,
+                            &maestro_dir,
+                            &active_defaults,
+                            now_ms(),
+                        );
+                        report_maestro_agents(&fleet, *json)?;
+                    }
+                    MaestroShimsAction::ClearRoute { agent_id } => {
+                        crate::shim::clear_maestro_agent_route(&data_dir, agent_id, now_ms())?;
+                        println!("Cleared Maestro agent route for {agent_id}.");
+                    }
+                    _ => {
+                        let status = maestro_shims_apply(&home, &maestro_dir, action)?;
+                        report_maestro_shims(action, &status)?;
+                    }
+                }
                 return Ok(0);
             }
         }
@@ -1220,7 +1247,54 @@ fn maestro_shims_apply(
         }
         MaestroShimsAction::Enable => crate::maestro::enable_maestro_shims(home, maestro_dir),
         MaestroShimsAction::Disable => crate::maestro::disable_maestro_shims(home, maestro_dir),
+        MaestroShimsAction::Agents { .. } | MaestroShimsAction::ClearRoute { .. } => {
+            anyhow::bail!("Maestro fleet actions do not mutate provider customPath config.")
+        }
     }
+}
+
+fn report_maestro_agents(fleet: &crate::maestro::MaestroFleetSnapshot, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(fleet)?);
+        return Ok(());
+    }
+    println!(
+        "Maestro fleet: installed={} running={} configured={} busy={} active_24h={}",
+        fleet.maestro_installed,
+        fleet.maestro_running,
+        fleet.total_configured,
+        fleet.running_count,
+        fleet.active_recent_count,
+    );
+    for agent in &fleet.agents {
+        let state = match (agent.busy, agent.in_flight_pid) {
+            (true, Some(pid)) => format!("busy(pid={pid})"),
+            (true, None) => "busy".to_string(),
+            (false, _) => "idle".to_string(),
+        };
+        let route = match agent.route_source {
+            crate::maestro::MaestroRouteSource::PinnedAgent => "pinned",
+            crate::maestro::MaestroRouteSource::ProviderDefault => "default",
+            crate::maestro::MaestroRouteSource::NativeProfile => "native",
+            crate::maestro::MaestroRouteSource::Unsupported => "unsupported",
+        };
+        let account = agent.bound_account_label.as_deref().unwrap_or("-");
+        println!(
+            "  {:<24}  {:<12}  {:<14}  {:<8}  {:<20}  turns={}/{} shim={}",
+            agent.name,
+            agent.tool_type,
+            state,
+            route,
+            account,
+            agent.stats.turns_24h,
+            agent.stats.total_turns,
+            agent.shim_turns,
+        );
+    }
+    for warning in &fleet.warnings {
+        println!("Warning: {warning}");
+    }
+    Ok(())
 }
 
 fn maestro_status_json(status: &crate::maestro::MaestroShimStatus) -> serde_json::Value {
@@ -1287,7 +1361,9 @@ fn report_maestro_shims(
         MaestroShimsAction::Disable => {
             println!("Removed Trogdor shim paths from Maestro.");
         }
-        MaestroShimsAction::Status { .. } => {}
+        MaestroShimsAction::Status { .. }
+        | MaestroShimsAction::Agents { .. }
+        | MaestroShimsAction::ClearRoute { .. } => {}
     }
     println!("Maestro directory: {}", status.maestro_dir.display());
     let pill = crate::maestro::connection_pill(status.connection);
@@ -1737,6 +1813,27 @@ mod maestro_cli_tests {
                     action: MaestroShimsAction::Disable
                 }
             }
+        ));
+        let agents =
+            Cli::try_parse_from(["trogdor", "shims", "maestro", "agents", "--json"]).unwrap();
+        assert!(matches!(
+            agents.command,
+            Commands::Shims {
+                action: ShimsAction::Maestro {
+                    action: MaestroShimsAction::Agents { json: true }
+                }
+            }
+        ));
+        let clear_route =
+            Cli::try_parse_from(["trogdor", "shims", "maestro", "clear-route", "agent-123"])
+                .unwrap();
+        assert!(matches!(
+            clear_route.command,
+            Commands::Shims {
+                action: ShimsAction::Maestro {
+                    action: MaestroShimsAction::ClearRoute { agent_id }
+                }
+            } if agent_id == "agent-123"
         ));
     }
 

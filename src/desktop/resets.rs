@@ -525,8 +525,10 @@ impl App {
                     .iter()
                     .filter(|l| !l.local_budget && l.used_pct.is_finite())
                     .collect();
-                let peak = windows
+                let primary_windows = accounts::primary_quota_limits_from_slice(&acc.limits);
+                let peak = primary_windows
                     .iter()
+                    .filter(|l| l.used_pct.is_finite())
                     .map(|l| l.used_pct)
                     .reduce(f64::max)
                     .unwrap_or(0.0);

@@ -667,22 +667,15 @@ impl App {
                 let max_age_ms = i64::try_from(self.policy.stale_after_secs)
                     .unwrap_or(120)
                     .saturating_mul(1_000);
-                let non_local: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
-                let fresh = !non_local.is_empty()
-                    && non_local.iter().all(|l| {
+                let primary = accounts::primary_quota_limits(a);
+                let fresh = !primary.is_empty()
+                    && primary.iter().all(|l| {
                         l.used_pct.is_finite()
                             && (0.0..=100.0).contains(&l.used_pct)
                             && l.fresh(now)
                             && now.saturating_sub(l.observed_at) <= max_age_ms
                     });
-                let mut peak: Option<f64> = None;
-                for l in &non_local {
-                    if !l.used_pct.is_finite() || !(0.0..=100.0).contains(&l.used_pct) {
-                        peak = None;
-                        break;
-                    }
-                    peak = Some(peak.map_or(l.used_pct, |m| m.max(l.used_pct)));
-                }
+                let peak = accounts::peak_used_pct(&primary);
                 let unhealthy = matches!(
                     a.health.to_ascii_lowercase().as_str(),
                     "quota_exhausted" | "auth_required" | "unhealthy" | "error"
@@ -2802,12 +2795,29 @@ impl App {
                     .on_press_maybe((!locked).then_some(Message::MaestroDisconnect)),
             );
         }
-        header_actions = header_actions.push(
-            button(text("Open Continue →").size(12))
-                .padding([6, 10])
-                .style(secondary)
-                .on_press(Message::Navigate(Page::Conversation)),
-        );
+        header_actions = header_actions
+            .push(
+                button(
+                    text("Open Maestro Screen →")
+                        .size(12)
+                        .font(appearance::font_semibold()),
+                )
+                .padding([6, 11])
+                .style(
+                    if matches!(connection, Some(MaestroConnection::Connected)) {
+                        primary
+                    } else {
+                        secondary
+                    },
+                )
+                .on_press(Message::Navigate(Page::Maestro)),
+            )
+            .push(
+                button(text("Open Continue →").size(12))
+                    .padding([6, 10])
+                    .style(secondary)
+                    .on_press(Message::Navigate(Page::Conversation)),
+            );
 
         let top_banner = sub_card(
             column![
@@ -3200,5 +3210,52 @@ mod tests {
         assert!(result.monitor.lock().unwrap().is_some());
         assert!(service::lock(&store).is_err());
         assert_eq!(store.routing_mode().unwrap(), Some(RoutingMode::Standalone));
+    }
+
+    #[test]
+    fn provider_accounts_for_routing_ignores_saturated_model_scoped_fable_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let now = now_ms();
+        let (mut app, _) = App::new(store, Args::parse_from(["trogdor-desktop", "--standalone"]));
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![trogdor::crew::Account {
+                key: "claude:claude-main".into(),
+                id: "claude-main".into(),
+                harness: "claude".into(),
+                label: "Claude Main".into(),
+                health: "healthy".into(),
+                limits: vec![
+                    trogdor::usage::Limit {
+                        label: "Weekly · All models".into(),
+                        used_pct: 71.0,
+                        reset_at: Some(now + 3 * 86_400_000),
+                        observed_at: now - 5_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    },
+                    trogdor::usage::Limit {
+                        label: "Weekly · Fable".into(),
+                        used_pct: 100.0,
+                        reset_at: Some(now + 6 * 86_400_000),
+                        observed_at: now - 5_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let items = app.provider_accounts_for_routing(RoutingProvider::Claude);
+        assert_eq!(items.len(), 1);
+        assert!(
+            !items[0].exhausted,
+            "Weekly · Fable = 100% must not mark account exhausted when Weekly · All models = 71%"
+        );
+        assert!(items[0].ready);
+        assert_eq!(items[0].status_label, "71% used");
     }
 }

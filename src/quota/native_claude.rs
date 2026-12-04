@@ -368,9 +368,33 @@ pub(super) async fn probe(concrete: &Path, native: bool) -> Result<Probe> {
 
 const MAX_STATE_JSON_BYTES: usize = 2 * 1024 * 1024;
 
+/// Zero-secret Claude account identity extracted from `.claude.json`'s `oauthAccount`.
+/// Never contains tokens, credentials, or unrelated profile fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClaudeAccountIdentity {
+    pub account_uuid: String,
+    pub org_name: Option<String>,
+    pub display_name: Option<String>,
+}
+
+fn clean_identity_field(raw: &str, max_bytes: usize) -> Option<String> {
+    let mut cleaned = String::new();
+    for c in raw.chars() {
+        if super::is_unsafe_quota_char(c) {
+            continue;
+        }
+        if cleaned.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        cleaned.push(c);
+    }
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Native Claude Code stores `.claude.json` at `$HOME/.claude.json` (sibling of `$HOME/.claude`),
 /// while isolated profiles with `CLAUDE_CONFIG_DIR` store it inside `concrete/.claude.json`.
-fn claude_state_path(concrete: &Path, native: bool) -> PathBuf {
+pub(crate) fn claude_state_path(concrete: &Path, native: bool) -> PathBuf {
     if native
         && concrete.file_name().and_then(|s| s.to_str()) == Some(".claude")
         && let Some(parent) = concrete.parent()
@@ -383,10 +407,36 @@ fn claude_state_path(concrete: &Path, native: bool) -> PathBuf {
     concrete.join(".claude.json")
 }
 
+/// Read-only, zero-secret extraction of `oauthAccount` identity metadata from `.claude.json`.
+pub fn read_account_identity(concrete: &Path, native: bool) -> Option<ClaudeAccountIdentity> {
+    let path = claude_state_path(concrete, native);
+    profiles::reject_symlink_ancestors(&path, "Claude state file").ok()?;
+    let document = super::http::file_bounded(&path, MAX_STATE_JSON_BYTES).ok()?;
+    let oauth = document.get("oauthAccount")?.as_object()?;
+    let account_uuid = oauth
+        .get("accountUuid")
+        .and_then(Value::as_str)
+        .and_then(|s| clean_identity_field(s, 80))?;
+    let org_name = oauth
+        .get("organizationName")
+        .and_then(Value::as_str)
+        .and_then(|s| clean_identity_field(s, 120));
+    let display_name = oauth
+        .get("displayName")
+        .and_then(Value::as_str)
+        .and_then(|s| clean_identity_field(s, 80));
+    Some(ClaudeAccountIdentity {
+        account_uuid,
+        org_name,
+        display_name,
+    })
+}
+
 /// Recover display-only values without a process or request while the provider is unavailable.
 /// Claude binds this snapshot to its account UUID; reject stale identity bindings and future ages.
 pub(super) fn cached(concrete: &Path, native: bool, now: i64) -> Option<(Probe, i64)> {
     let path = claude_state_path(concrete, native);
+    profiles::reject_symlink_ancestors(&path, "Claude state file").ok()?;
     let document = super::http::file_bounded(&path, MAX_STATE_JSON_BYTES).ok()?;
     let account = document["oauthAccount"]["accountUuid"].as_str()?;
     let snapshot = &document["cachedUsageUtilization"];
@@ -397,21 +447,9 @@ pub(super) fn cached(concrete: &Path, native: bool, now: i64) -> Option<(Probe, 
     if observed <= 0 || observed > now {
         return None;
     }
-    let mut limits = snapshot["utilization"].clone();
-    if limits["model_scoped"].is_null() && limits["limits"].is_array() {
-        let scoped: Vec<_> = limits["limits"]
-            .as_array()?
-            .iter()
-            .filter(|row| row["kind"] == "weekly_scoped")
-            .map(|row| {
-                json!({"display_name":row["scope"]["model"]["display_name"],
-                "utilization":row["percent"], "resets_at":row["resets_at"]})
-            })
-            .collect();
-        limits["model_scoped"] = Value::Array(scoped);
-    }
     let mut probe = super::parse_claude(&json!({
-        "rate_limits_available":true, "rate_limits":limits
+        "rate_limits_available": true,
+        "rate_limits": snapshot["utilization"]
     }))
     .ok()?;
     probe.unconfirmed = true;
@@ -420,6 +458,16 @@ pub(super) fn cached(concrete: &Path, native: bool, now: i64) -> Option<(Probe, 
 }
 
 const FRESH_NATIVE_CONFIRM_WINDOW_MS: i64 = 120_000;
+const WINDOW_PCT_MATCH_TOLERANCE: f64 = 0.6;
+const RESET_JITTER_TOLERANCE_MS: u64 = 5_000;
+
+fn resets_match_with_jitter(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.abs_diff(y) <= RESET_JITTER_TOLERANCE_MS,
+        _ => false,
+    }
+}
 
 fn attach_observed_time(
     probe: &mut Probe,
@@ -433,8 +481,8 @@ fn attach_observed_time(
         && probe.windows.iter().all(|window| {
             snapshot.windows.iter().any(|saved| {
                 saved.label == window.label
-                    && saved.used_pct == window.used_pct
-                    && saved.resets_at_ms == window.resets_at_ms
+                    && (saved.used_pct - window.used_pct).abs() <= WINDOW_PCT_MATCH_TOLERANCE
+                    && resets_match_with_jitter(saved.resets_at_ms, window.resets_at_ms)
             })
         })
     {
@@ -832,5 +880,213 @@ done
         attach_observed_time(&mut wrong_uuid, &cfg, false, started, now);
         assert!(wrong_uuid.unconfirmed);
         assert_eq!(wrong_uuid.observed_at_ms, None);
+    }
+
+    #[test]
+    fn attach_observed_time_tolerates_jitter_and_rounding_but_rejects_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join(".claude-work");
+        std::fs::create_dir(&cfg).unwrap();
+        let now = crate::now_ms();
+        let started = now - 500;
+        let fresh_ts = now - 200;
+
+        // Cached snapshot has precise 21.6% and reset 1796677199824ms (2026-12-07T20:59:59.824Z).
+        let cached_reset_ms = 1_796_677_199_824_i64;
+        let live_reset_ms = 1_796_677_200_203_i64; // +379ms server jitter
+        std::fs::write(
+            cfg.join(".claude.json"),
+            json!({
+                "oauthAccount": {"accountUuid": "acct-jitter"},
+                "cachedUsageUtilization": {
+                    "accountUuid": "acct-jitter",
+                    "fetchedAtMs": fresh_ts,
+                    "utilization": {
+                        "five_hour": {"utilization": 22, "resets_at": "2026-12-07T20:59:59.824Z"},
+                        "limits": [
+                            {
+                                "kind": "five_hour",
+                                "percent": 22,
+                                "percent_precise": 21.6,
+                                "resets_at": "2026-12-07T20:59:59.824Z"
+                            },
+                            {
+                                "kind": "weekly_scoped",
+                                "percent": 37,
+                                "percent_precise": 36.6,
+                                "resets_at": "2026-12-10T14:00:00.000Z",
+                                "scope": {"model": {"display_name": "Fable"}}
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Verify cached() picks up percent_precise for both five_hour and weekly_scoped.
+        let (snap, at) = cached(&cfg, false, now).unwrap();
+        assert_eq!(at, fresh_ts);
+        assert_eq!(snap.windows[0].used_pct, 21.6);
+        assert_eq!(snap.windows[0].resets_at_ms, Some(cached_reset_ms));
+        assert_eq!(snap.windows[1].label, "Weekly · Fable");
+        assert_eq!(snap.windows[1].used_pct, 36.6);
+
+        // 1. Live probe has rounded integer 22.0% and +379ms reset jitter -> MUST confirm!
+        let mut jitter_probe = Probe {
+            windows: vec![crate::model::QuotaWindow {
+                key: "five-hour".into(),
+                label: "5-hour · All models".into(),
+                used_pct: 22.0,
+                resets_at_ms: Some(live_reset_ms),
+            }],
+            unconfirmed: true,
+            ..Default::default()
+        };
+        attach_observed_time(&mut jitter_probe, &cfg, false, started, now);
+        assert!(!jitter_probe.unconfirmed);
+        assert_eq!(jitter_probe.observed_at_ms, Some(fresh_ts));
+
+        // 2. >0.6% divergence (21.6 vs 22.3 -> 0.7) -> MUST NOT confirm!
+        let mut pct_diverged = Probe {
+            windows: vec![crate::model::QuotaWindow {
+                key: "five-hour".into(),
+                label: "5-hour · All models".into(),
+                used_pct: 22.3,
+                resets_at_ms: Some(live_reset_ms),
+            }],
+            unconfirmed: true,
+            ..Default::default()
+        };
+        attach_observed_time(&mut pct_diverged, &cfg, false, started, now);
+        assert!(pct_diverged.unconfirmed);
+        assert_eq!(pct_diverged.observed_at_ms, None);
+
+        // 3. >5000ms reset divergence -> MUST NOT confirm!
+        let mut reset_diverged = Probe {
+            windows: vec![crate::model::QuotaWindow {
+                key: "five-hour".into(),
+                label: "5-hour · All models".into(),
+                used_pct: 22.0,
+                resets_at_ms: Some(cached_reset_ms + 6_000),
+            }],
+            unconfirmed: true,
+            ..Default::default()
+        };
+        attach_observed_time(&mut reset_diverged, &cfg, false, started, now);
+        assert!(reset_diverged.unconfirmed);
+        assert_eq!(reset_diverged.observed_at_ms, None);
+
+        // 4. Some vs None reset mismatch -> MUST NOT confirm!
+        let mut reset_missing = Probe {
+            windows: vec![crate::model::QuotaWindow {
+                key: "five-hour".into(),
+                label: "5-hour · All models".into(),
+                used_pct: 21.6,
+                resets_at_ms: None,
+            }],
+            unconfirmed: true,
+            ..Default::default()
+        };
+        attach_observed_time(&mut reset_missing, &cfg, false, started, now);
+        assert!(reset_missing.unconfirmed);
+        assert_eq!(reset_missing.observed_at_ms, None);
+    }
+
+    #[test]
+    fn read_account_identity_extracts_sanitized_zero_secret_metadata_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let native_root = home.join(".claude");
+        let isolated_root = home.join(".claude-work");
+        std::fs::create_dir(&native_root).unwrap();
+        std::fs::create_dir(&isolated_root).unwrap();
+
+        // Native reads $HOME/.claude.json while ignoring tokens/emails and sanitizing control/bidi chars.
+        let long_org = format!("Acme\n\t\u{202E} {}", "X".repeat(200));
+        let long_display = format!("Dre\x07 {}", "Y".repeat(120));
+        let long_uuid = format!("uuid-\x001234-{}", "a".repeat(100));
+        std::fs::write(
+            home.join(".claude.json"),
+            json!({
+                "oauthAccount": {
+                    "accountUuid": long_uuid,
+                    "organizationName": long_org,
+                    "displayName": long_display,
+                    "emailAddress": "secret@example.com",
+                    "accessToken": "fixture-oauth-token"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(native_root.join(".claude.json"), "{}").unwrap();
+
+        let id = read_account_identity(&native_root, true).expect("native identity must load");
+        assert!(id.account_uuid.starts_with("uuid-1234-"));
+        assert!(id.account_uuid.len() <= 80);
+        assert!(
+            !id.account_uuid
+                .chars()
+                .any(super::super::is_unsafe_quota_char)
+        );
+        let org = id.org_name.as_deref().unwrap();
+        assert!(org.starts_with("Acme "));
+        assert!(org.len() <= 120);
+        assert!(!org.chars().any(super::super::is_unsafe_quota_char));
+        let disp = id.display_name.as_deref().unwrap();
+        assert!(disp.starts_with("Dre "));
+        assert!(disp.len() <= 80);
+        assert!(!disp.chars().any(super::super::is_unsafe_quota_char));
+
+        // Non-native must not cross to $HOME/.claude.json.
+        assert!(read_account_identity(&native_root, false).is_none());
+
+        // Missing or whitespace-only accountUuid returns None.
+        std::fs::write(
+            isolated_root.join(".claude.json"),
+            json!({"oauthAccount": {"accountUuid": "  \n\t  "}}).to_string(),
+        )
+        .unwrap();
+        assert!(read_account_identity(&isolated_root, false).is_none());
+
+        // Symlinked .claude.json fails closed.
+        let real_outside = home.join("outside.json");
+        std::fs::write(
+            &real_outside,
+            json!({"oauthAccount": {"accountUuid": "escaped-uuid"}}).to_string(),
+        )
+        .unwrap();
+        let sym_root = home.join(".claude-sym");
+        std::fs::create_dir(&sym_root).unwrap();
+        std::os::unix::fs::symlink(&real_outside, sym_root.join(".claude.json")).unwrap();
+        assert!(read_account_identity(&sym_root, false).is_none());
+
+        // Symlinked ancestor directory fails closed for both read_account_identity and cached.
+        let now = crate::now_ms();
+        let real_parent = home.join("real-parent");
+        let real_profile = real_parent.join("profile");
+        std::fs::create_dir_all(&real_profile).unwrap();
+        std::fs::write(
+            real_profile.join(".claude.json"),
+            json!({
+                "oauthAccount": {"accountUuid": "ancestor-uuid"},
+                "cachedUsageUtilization": {
+                    "accountUuid": "ancestor-uuid",
+                    "fetchedAtMs": now - 1_000,
+                    "utilization": {"seven_day": {"utilization": 25}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sym_parent = home.join("sym-parent");
+        std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
+        let via_sym_ancestor = sym_parent.join("profile");
+        assert!(read_account_identity(&real_profile, false).is_some());
+        assert!(cached(&real_profile, false, now).is_some());
+        assert!(read_account_identity(&via_sym_ancestor, false).is_none());
+        assert!(cached(&via_sym_ancestor, false, now).is_none());
     }
 }

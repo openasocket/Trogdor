@@ -335,6 +335,9 @@ pub fn launch_login_terminal(store: &Store, account_id: &str) -> Result<LoginLau
     // Verify the provider CLI exists before opening a terminal window.
     profiles::executable(account.provider)?;
     let profile_root = profiles::profile_dir(&store.root, &account)?;
+    if account.provider == Provider::Antigravity {
+        profiles::ensure_isolated_keychain(&profile_root, None)?;
+    }
     let binary = service::cli_binary()?;
     let fallback_command = profiles::cli_command(&binary, &store.root, &["login", &account.id]);
     let env_preview = native_login_preview(account.provider, &profile_root);

@@ -9,6 +9,7 @@ mod fluid;
 mod handoff;
 mod icon;
 mod layout;
+mod maestro_view;
 mod menu;
 mod monitoring;
 mod music;
@@ -180,6 +181,7 @@ enum CaptureView {
     SetupRouting,
     Policy,
     PoliciesMaestro,
+    Maestro,
     HandoffDefaults,
     Activity,
     Accounts,
@@ -197,6 +199,7 @@ enum Page {
     Usage,
     Accounts,
     Resets,
+    Maestro,
     Conversation,
     Routing,
 }
@@ -415,6 +418,7 @@ enum Message {
         u64,
         Result<(String, trogdor::maestro::MaestroShimStatus), String>,
     ),
+    Maestro(maestro_view::MaestroAction),
     UninstallPreview,
     UninstallPreviewLoaded(trogdor::setup_wizard::UninstallPlan),
     UninstallTogglePurgeDefaults(bool),
@@ -622,6 +626,22 @@ struct App {
     maestro_busy: bool,
     maestro_connecting: bool,
     maestro_error: Option<String>,
+    maestro_switch_error_sticky: bool,
+    maestro_fleet: Option<trogdor::maestro::MaestroFleetSnapshot>,
+    maestro_fleet_loading: bool,
+    maestro_fleet_polled: Option<Instant>,
+    maestro_pending_switches: BTreeMap<String, trogdor::maestro::PendingMaestroSwitch>,
+    maestro_failed_switches: BTreeMap<String, String>,
+    maestro_switch_history: Vec<trogdor::maestro::MaestroSwitchHistoryEntry>,
+    maestro_switch_busy: std::collections::BTreeSet<String>,
+    maestro_auto_switch_enabled: bool,
+    maestro_filter: maestro_view::MaestroFilter,
+    maestro_provider_filter: String,
+    maestro_search: String,
+    maestro_sub_tab: maestro_view::MaestroSubTab,
+    maestro_page: usize,
+    maestro_switch_picker_agent: Option<String>,
+    maestro_confirm_cross_switch: Option<(String, trogdor::maestro::PendingMaestroSwitch)>,
     uninstall_plan: Option<trogdor::setup_wizard::UninstallPlan>,
     uninstall_outcome: Option<trogdor::setup_wizard::UninstallOutcome>,
     uninstall_purge_defaults: bool,
@@ -1319,6 +1339,22 @@ impl App {
             maestro_busy: false,
             maestro_connecting: false,
             maestro_error: None,
+            maestro_switch_error_sticky: false,
+            maestro_fleet: None,
+            maestro_fleet_loading: false,
+            maestro_fleet_polled: None,
+            maestro_pending_switches: BTreeMap::new(),
+            maestro_failed_switches: BTreeMap::new(),
+            maestro_switch_history: Vec::new(),
+            maestro_switch_busy: std::collections::BTreeSet::new(),
+            maestro_auto_switch_enabled: true,
+            maestro_filter: maestro_view::MaestroFilter::All,
+            maestro_provider_filter: "All providers".into(),
+            maestro_search: String::new(),
+            maestro_sub_tab: maestro_view::MaestroSubTab::Agents,
+            maestro_page: 0,
+            maestro_switch_picker_agent: None,
+            maestro_confirm_cross_switch: None,
             uninstall_plan: None,
             uninstall_outcome: None,
             uninstall_purge_defaults: false,
@@ -1492,6 +1528,19 @@ impl App {
         // selects an in-memory pill. Live loads stay off the UI thread.
         let maestro_load = if app.args.capture.is_some() {
             app.maestro_status = Some(Self::capture_maestro_fixture(app.args.capture_maestro));
+            if matches!(app.args.capture_view, Some(CaptureView::Maestro)) {
+                let (fleet, history) = maestro_view::demo_maestro_fleet(now_ms());
+                app.maestro_fleet = Some(fleet);
+                app.maestro_switch_history = history;
+            }
+            Task::none()
+        } else if app.args.demo {
+            app.maestro_status = Some(Self::capture_maestro_fixture(Some(
+                CaptureMaestro::Connected,
+            )));
+            let (fleet, history) = maestro_view::demo_maestro_fleet(now_ms());
+            app.maestro_fleet = Some(fleet);
+            app.maestro_switch_history = history;
             Task::none()
         } else {
             app.load_maestro_status()
@@ -1734,6 +1783,7 @@ impl App {
                     | Message::ShimDrainCommitted(_, _)
                     | Message::MaestroStatusLoaded(_, _)
                     | Message::MaestroActionDone(_, _)
+                    | Message::Maestro(_)
                     | Message::UninstallPreviewLoaded(_)
                     | Message::UninstallDone(_)
                     | Message::OllamaDiscovered(_)
@@ -1875,7 +1925,8 @@ impl App {
                 }
                 let next_q = self.resume_quotas();
                 let auto_h = self.evaluate_auto_handoffs();
-                return Task::batch([next_q, auto_h]);
+                let maestro_sw = self.evaluate_maestro_switches();
+                return Task::batch([next_q, auto_h, maestro_sw]);
             }
             Message::PoolQuotasLoaded(loaded) => {
                 self.quota_polling = false;
@@ -1890,7 +1941,8 @@ impl App {
                 }
                 let next_q = self.resume_quotas();
                 let auto_h = self.evaluate_auto_handoffs();
-                return Task::batch([next_q, auto_h]);
+                let maestro_sw = self.evaluate_maestro_switches();
+                return Task::batch([next_q, auto_h, maestro_sw]);
             }
             Message::AuthorizeQuotaAccess(crew_owner, key) => {
                 return self.authorize_account_quota(crew_owner, key);
@@ -2532,6 +2584,15 @@ impl App {
                                     self.policies_tab = routing::PoliciesTab::Maestro;
                                     Page::Routing
                                 }
+                                CaptureView::Maestro => {
+                                    if self.maestro_fleet.is_none() {
+                                        let (fleet, history) =
+                                            maestro_view::demo_maestro_fleet(now_ms());
+                                        self.maestro_fleet = Some(fleet);
+                                        self.maestro_switch_history = history;
+                                    }
+                                    Page::Maestro
+                                }
                                 CaptureView::HandoffDefaults => {
                                     self.policies_tab = routing::PoliciesTab::Defaults;
                                     Page::Routing
@@ -2642,6 +2703,11 @@ impl App {
                     }
                     if page == Page::Resets {
                         return self.refresh_reset_trackers(false);
+                    }
+                    if page == Page::Maestro {
+                        let status = self.load_maestro_status();
+                        let fleet = self.load_maestro_fleet(true);
+                        return Task::batch([status, fleet]);
                     }
                 }
             }
@@ -3555,7 +3621,9 @@ impl App {
                 match result {
                     Ok(status) => {
                         self.maestro_status = Some(status);
-                        self.maestro_error = None;
+                        if !self.maestro_switch_error_sticky {
+                            self.maestro_error = None;
+                        }
                     }
                     Err(error) => {
                         self.maestro_error = Some(error);
@@ -3573,8 +3641,10 @@ impl App {
                 match result {
                     Ok((msg, status)) => {
                         self.maestro_status = Some(status);
+                        self.maestro_switch_error_sticky = false;
                         self.maestro_error = None;
                         self.notice = Some(msg);
+                        return self.load_maestro_fleet(true);
                     }
                     Err(error) => {
                         self.maestro_error = Some(error.clone());
@@ -3582,6 +3652,7 @@ impl App {
                     }
                 }
             }
+            Message::Maestro(action) => return self.handle_maestro_action(action),
             Message::UninstallPreview => {
                 if self.host_mutation_busy() || self.args.demo {
                     return Task::none();
@@ -3934,6 +4005,7 @@ impl App {
                 } else {
                     Task::none()
                 };
+                let maestro_fleet = self.poll_maestro_fleet_if_needed();
                 return Task::batch([
                     load,
                     routes,
@@ -3943,6 +4015,7 @@ impl App {
                     usage,
                     availability,
                     wait_auth,
+                    maestro_fleet,
                 ]);
             }
             Message::NextRoutes(epoch, result) => {
@@ -4123,6 +4196,15 @@ impl App {
                                 CaptureView::PoliciesMaestro => {
                                     self.policies_tab = routing::PoliciesTab::Maestro;
                                     self.page = Page::Routing;
+                                }
+                                CaptureView::Maestro => {
+                                    if self.maestro_fleet.is_none() {
+                                        let (fleet, history) =
+                                            maestro_view::demo_maestro_fleet(now_ms());
+                                        self.maestro_fleet = Some(fleet);
+                                        self.maestro_switch_history = history;
+                                    }
+                                    self.page = Page::Maestro;
                                 }
                                 CaptureView::HandoffDefaults => {
                                     self.policies_tab = routing::PoliciesTab::Defaults;
@@ -5346,6 +5428,7 @@ impl App {
         self.maestro_connecting = enable;
         self.maestro_loading = false;
         self.maestro_generation = self.maestro_generation.wrapping_add(1);
+        self.maestro_switch_error_sticky = false;
         self.maestro_error = None;
         let epoch = self.maestro_generation;
         Task::perform(
@@ -5372,16 +5455,829 @@ impl App {
         )
     }
 
+    fn load_maestro_fleet(&mut self, force: bool) -> Task<Message> {
+        if self.maestro_fleet_loading {
+            return Task::none();
+        }
+        if self.args.demo || self.args.capture.is_some() {
+            if self.maestro_fleet.is_none() || force {
+                let (fleet, history) = maestro_view::demo_maestro_fleet(now_ms());
+                self.maestro_fleet = Some(fleet);
+                self.maestro_switch_history = history;
+                self.maestro_fleet_polled = Some(Instant::now());
+            }
+            return Task::none();
+        }
+        if !force
+            && self
+                .maestro_fleet_polled
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            return Task::none();
+        }
+        let Some(home) = self.shim_home() else {
+            return Task::none();
+        };
+        self.maestro_fleet_loading = true;
+        let data_dir = self.store.root.clone();
+        let maestro_dir = trogdor::maestro::default_maestro_dir(&home);
+        let active_defaults = self
+            .shim_status
+            .as_ref()
+            .map(|s| s.defaults.clone())
+            .unwrap_or_else(|| trogdor::shim::ActiveDefaults::empty(now_ms()));
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let now = now_ms();
+                    let fleet = trogdor::maestro::collect_maestro_fleet(
+                        &home,
+                        &data_dir,
+                        &maestro_dir,
+                        &active_defaults,
+                        now,
+                    );
+                    let history = trogdor::maestro::read_maestro_switch_history(&data_dir);
+                    Ok::<_, anyhow::Error>((fleet, history))
+                })
+                .await
+                .map_err(|_| "Maestro fleet scan stopped.".to_string())
+                .and_then(|inner| inner.map_err(|e| e.to_string()))
+            },
+            |res| Message::Maestro(maestro_view::MaestroAction::FleetLoaded(res)),
+        )
+    }
+
+    fn poll_maestro_fleet_if_needed(&mut self) -> Task<Message> {
+        if self.args.demo || self.args.capture.is_some() || self.maestro_fleet_loading {
+            return Task::none();
+        }
+        let connected = self
+            .maestro_status
+            .as_ref()
+            .is_some_and(|s| s.connection == trogdor::maestro::MaestroConnection::Connected);
+        let active_need = self.page == Page::Maestro
+            || !self.maestro_pending_switches.is_empty()
+            || (self.maestro_auto_switch_enabled && connected);
+        if !active_need {
+            return Task::none();
+        }
+        let min_gap = if self.page == Page::Maestro || !self.maestro_pending_switches.is_empty() {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(15)
+        };
+        if self
+            .maestro_fleet_polled
+            .is_some_and(|t| t.elapsed() < min_gap)
+        {
+            return Task::none();
+        }
+        self.load_maestro_fleet(true)
+    }
+
+    fn dispatch_maestro_switch(
+        &mut self,
+        pending: trogdor::maestro::PendingMaestroSwitch,
+        agent_is_busy: bool,
+    ) -> Task<Message> {
+        let Some(home) = self.shim_home() else {
+            self.maestro_error = Some("Could not locate your home directory.".into());
+            return Task::none();
+        };
+        let agent_id = pending.agent_id.clone();
+        if !self.maestro_switch_busy.insert(agent_id.clone()) {
+            return Task::none();
+        }
+        let data_dir = self.store.root.clone();
+        let maestro_dir = trogdor::maestro::default_maestro_dir(&home);
+        Task::perform(
+            async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    trogdor::maestro::execute_maestro_agent_switch(
+                        &home,
+                        &data_dir,
+                        &maestro_dir,
+                        &pending,
+                        agent_is_busy,
+                        now_ms(),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|_| "Maestro switch task stopped.".to_string())
+                .and_then(|inner| inner);
+                (agent_id, res)
+            },
+            |(id, res)| Message::Maestro(maestro_view::MaestroAction::SwitchDone(id, res)),
+        )
+    }
+
+    fn is_maestro_tool_shimmed(&self, tool: trogdor::shim::ShimTool) -> bool {
+        self.maestro_status.as_ref().is_some_and(|status| {
+            status
+                .tools
+                .iter()
+                .any(|t| t.tool == tool && t.state == trogdor::maestro::ToolWireState::Shimmed)
+        })
+    }
+
+    fn maestro_agent_bound_key(&self, agent: &trogdor::maestro::MaestroAgentInfo) -> String {
+        let local_accounts = self.collect_local_accounts_indexed();
+        if let Some((full_key, _)) = maestro_view::resolve_bound_account(agent, &local_accounts) {
+            return full_key.to_string();
+        }
+        agent.bound_account_key.clone().unwrap_or_default()
+    }
+
+    fn validate_pending_maestro_switch(
+        &self,
+        agent: &trogdor::maestro::MaestroAgentInfo,
+        pending: &trogdor::maestro::PendingMaestroSwitch,
+        local_accounts: &[(String, &trogdor::crew::Account)],
+    ) -> Result<(), String> {
+        let (target_tool, target_account, is_cross) = match &pending.kind {
+            trogdor::maestro::PendingMaestroSwitchKind::SameProviderAccount { target } => {
+                (pending.from_tool, target, false)
+            }
+            trogdor::maestro::PendingMaestroSwitchKind::CrossProvider {
+                target_tool,
+                target_account,
+                ..
+            } => (*target_tool, target_account, true),
+        };
+        if is_cross && !self.is_maestro_tool_shimmed(target_tool) {
+            return Err(format!(
+                "Cancelled queued switch for {}: {} is not shimmed in Maestro.",
+                appearance::compact(&pending.agent_name, 32),
+                target_tool.display_name()
+            ));
+        }
+        let target_match = local_accounts.iter().find(|(full_key, acc)| {
+            acc.harness == target_tool.provider_key()
+                && (full_key == &target_account.account_key
+                    || maestro_view::roots_match(&acc.root, &target_account.config_root))
+        });
+        let Some((target_full_key, target_acc)) = target_match else {
+            return Err(format!(
+                "Cancelled queued switch for {}: target account {} is no longer available.",
+                appearance::compact(&pending.agent_name, 32),
+                appearance::compact(&target_account.label, 32)
+            ));
+        };
+        if !is_cross
+            && target_tool == trogdor::shim::ShimTool::Claude
+            && let Some((bound_key, bound_acc)) =
+                maestro_view::resolve_bound_account(agent, local_accounts)
+        {
+            if target_full_key == bound_key
+                || maestro_view::roots_match(&target_acc.root, &bound_acc.root)
+            {
+                return Err(format!(
+                    "Cancelled queued switch for {}: agent is already bound to {}.",
+                    appearance::compact(&pending.agent_name, 32),
+                    appearance::compact(&target_acc.label, 32)
+                ));
+            }
+            if (target_acc.account_uuid.is_some()
+                && target_acc.account_uuid == bound_acc.account_uuid)
+                || trogdor::handoff::accounts_share_claude_identity(
+                    &bound_acc.root,
+                    &target_acc.root,
+                )
+            {
+                return Err(format!(
+                    "Cancelled queued switch for {}: {} shares the same Anthropic login as {}.",
+                    appearance::compact(&pending.agent_name, 32),
+                    appearance::compact(&target_acc.label, 32),
+                    appearance::compact(&bound_acc.label, 32)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn duplicate_claude_siblings(
+        &self,
+        full_key: &str,
+        acc: &trogdor::crew::Account,
+    ) -> Vec<String> {
+        let mut siblings = std::collections::BTreeSet::new();
+        for raw in &acc.duplicate_identity_of {
+            let cleaned = appearance::compact(raw, 40);
+            if !cleaned.is_empty() {
+                siblings.insert(cleaned);
+            }
+        }
+        if acc.harness == "claude"
+            && let Some(uuid) = acc
+                .account_uuid
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+        {
+            for (prefix, snap) in [
+                (
+                    "crew",
+                    self.crew_inventory.as_ref().or(self.crew_snapshot.as_ref()),
+                ),
+                ("private", self.private_inventory.as_ref()),
+            ] {
+                let Some(snap) = snap else { continue };
+                for other in &snap.accounts {
+                    let other_key = format!("{prefix}:{}", other.key);
+                    if other_key == full_key
+                        || self.removed_accounts.contains(&other_key)
+                        || other.harness != "claude"
+                    {
+                        continue;
+                    }
+                    if other.account_uuid.as_deref().map(str::trim) == Some(uuid) {
+                        let raw_name = if other.label.trim().is_empty() {
+                            other.key.as_str()
+                        } else {
+                            other.label.as_str()
+                        };
+                        let cleaned = appearance::compact(raw_name, 40);
+                        if !cleaned.is_empty() {
+                            siblings.insert(cleaned);
+                        }
+                    }
+                }
+            }
+        }
+        siblings.into_iter().collect()
+    }
+
+    fn evaluate_maestro_switches(&mut self) -> Task<Message> {
+        if self.args.demo || self.args.capture.is_some() {
+            return Task::none();
+        }
+        let Some(fleet) = self.maestro_fleet.clone() else {
+            return Task::none();
+        };
+
+        let mut tasks = Vec::new();
+
+        // 1. Drain any queued between-turns switches once the agent is idle, re-validating
+        //    target existence, Claude UUID distinctness, and Maestro shim wiring first.
+        let queued: Vec<(String, trogdor::maestro::PendingMaestroSwitch)> = self
+            .maestro_pending_switches
+            .iter()
+            .filter(|(id, _)| !self.maestro_switch_busy.contains(*id))
+            .map(|(id, sw)| (id.clone(), sw.clone()))
+            .collect();
+        let mut drain_ready: Vec<trogdor::maestro::PendingMaestroSwitch> = Vec::new();
+        let mut drain_remove_remote: Vec<String> = Vec::new();
+        let mut drain_invalid: Vec<(String, String)> = Vec::new();
+        {
+            let local_accounts = self.collect_local_accounts_indexed();
+            for (agent_id, pending) in queued {
+                let Some(agent) = fleet.agents.iter().find(|a| a.id == agent_id) else {
+                    continue;
+                };
+                if agent.remote {
+                    drain_remove_remote.push(agent_id);
+                    continue;
+                }
+                if !agent.busy {
+                    match self.validate_pending_maestro_switch(agent, &pending, &local_accounts) {
+                        Ok(()) => drain_ready.push(pending),
+                        Err(reason) => drain_invalid.push((agent_id, reason)),
+                    }
+                }
+            }
+        }
+        for agent_id in drain_remove_remote {
+            self.maestro_pending_switches.remove(&agent_id);
+        }
+        let mut drain_cancelled = std::collections::BTreeSet::new();
+        for (agent_id, reason) in drain_invalid {
+            self.maestro_pending_switches.remove(&agent_id);
+            drain_cancelled.insert(agent_id);
+            self.maestro_error = Some(reason);
+            self.maestro_switch_error_sticky = true;
+        }
+        for pending in drain_ready {
+            tasks.push(self.dispatch_maestro_switch(pending, false));
+        }
+
+        // 2. Automatic quota-exhaustion switching (fail-closed: fresh verified quota only).
+        let connected = self
+            .maestro_status
+            .as_ref()
+            .is_some_and(|s| s.connection == trogdor::maestro::MaestroConnection::Connected);
+        if self.maestro_auto_switch_enabled && !self.policy.paused && connected {
+            let now = now_ms();
+            let candidates = self.handoff_candidates();
+            let policy = self.effective_policy();
+            let stale_after_ms = i64::try_from(policy.stale_after_secs)
+                .unwrap_or(180)
+                .saturating_mul(1_000);
+            let mut to_enqueue: Vec<(trogdor::maestro::PendingMaestroSwitch, bool)> = Vec::new();
+            let mut cleared_failed: Vec<String> = Vec::new();
+            {
+                let local_accounts = self.collect_local_accounts_indexed();
+
+                for agent in &fleet.agents {
+                    if agent.remote || !agent.auto_switch || drain_cancelled.contains(&agent.id) {
+                        continue;
+                    }
+                    let Some(from_tool) = agent.shim_tool else {
+                        continue;
+                    };
+                    if self.maestro_pending_switches.contains_key(&agent.id)
+                        || self.maestro_switch_busy.contains(&agent.id)
+                    {
+                        continue;
+                    }
+                    let Some((bound_full_key, bound_acc)) =
+                        maestro_view::resolve_bound_account(agent, &local_accounts)
+                    else {
+                        continue;
+                    };
+                    if let Some(failed_key) = self.maestro_failed_switches.get(&agent.id) {
+                        if failed_key == bound_full_key {
+                            // Never auto-replay a failed switch while the agent stays on the same bound account.
+                            continue;
+                        }
+                        cleared_failed.push(agent.id.clone());
+                    }
+                    let accounts::QuotaDisplayState::Fresh(primary_used) =
+                        accounts::classify_quota(bound_acc, now)
+                    else {
+                        continue;
+                    };
+                    // Enforce policy.stale_after_secs on primary limits (INV-STANDBY-01).
+                    let primary = accounts::primary_quota_limits(bound_acc);
+                    if primary.is_empty()
+                        || !primary.iter().all(|l| {
+                            l.observed_at > 0 && now.saturating_sub(l.observed_at) <= stale_after_ms
+                        })
+                    {
+                        continue;
+                    }
+                    let Some(from_harness) =
+                        trogdor::harvest::Harness::parse(from_tool.provider_key())
+                    else {
+                        continue;
+                    };
+                    let threshold = policy
+                        .effective_provider_threshold(from_harness.into())
+                        .min(trogdor::handoff::HARD_LIMIT_PCT);
+                    if primary_used < threshold {
+                        continue;
+                    }
+                    let Ok(rec) = trogdor::handoff::recommend_destination(
+                        bound_full_key,
+                        Some(&bound_acc.root),
+                        from_harness,
+                        &candidates,
+                        &policy,
+                        now,
+                    ) else {
+                        continue;
+                    };
+                    let Some(dest_cand) =
+                        candidates.iter().find(|c| c.account_key == rec.account_key)
+                    else {
+                        continue;
+                    };
+                    let target_default = trogdor::shim::ToolDefault {
+                        account_key: dest_cand.account_key.clone(),
+                        label: dest_cand.label.clone(),
+                        env_home: dest_cand.env_home.clone(),
+                        config_root: dest_cand.config_root.clone(),
+                        set_at_ms: now,
+                    };
+                    let kind = if !rec.cross_harness {
+                        if from_tool == trogdor::shim::ShimTool::Claude
+                            && let Some(bound_uuid) = bound_acc
+                                .account_uuid
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty())
+                            && local_accounts.iter().any(|(k, acc)| {
+                                k == &dest_cand.account_key
+                                    && acc.account_uuid.as_deref().map(str::trim)
+                                        == Some(bound_uuid)
+                            })
+                        {
+                            continue;
+                        }
+                        trogdor::maestro::PendingMaestroSwitchKind::SameProviderAccount {
+                            target: target_default,
+                        }
+                    } else {
+                        // Never auto-dispatch cross-provider `--convert` when confirmation is required
+                        // or when the target tool is not shimmed in Maestro.
+                        if rec.requires_confirmation {
+                            continue;
+                        }
+                        let provider_pol = policy.provider_policy(from_harness.into());
+                        if matches!(
+                            provider_pol.handoff,
+                            trogdor::model::HandoffScope::SingleProviderOnly
+                        ) {
+                            continue;
+                        }
+                        let Some(target_tool) =
+                            trogdor::shim::ShimTool::parse(rec.harness.as_str())
+                        else {
+                            continue;
+                        };
+                        if !self.is_maestro_tool_shimmed(target_tool) {
+                            continue;
+                        }
+                        trogdor::maestro::PendingMaestroSwitchKind::CrossProvider {
+                            target_tool,
+                            target_account: target_default,
+                            convert_context: true,
+                        }
+                    };
+                    let pending = trogdor::maestro::PendingMaestroSwitch {
+                        agent_id: agent.id.clone(),
+                        agent_name: agent.name.clone(),
+                        from_tool,
+                        from_account_label: bound_acc.label.clone(),
+                        kind,
+                        reason: format!(
+                            "Auto-switch: {} reached {:.0}% used (threshold {:.0}%).",
+                            bound_acc.label, primary_used, threshold
+                        ),
+                        queued_at_ms: now,
+                        auto_triggered: true,
+                    };
+                    to_enqueue.push((pending, agent.busy));
+                }
+            }
+            for id in cleared_failed {
+                self.maestro_failed_switches.remove(&id);
+            }
+            for (pending, is_busy) in to_enqueue {
+                let id = pending.agent_id.clone();
+                self.maestro_pending_switches.insert(id, pending.clone());
+                if !is_busy {
+                    tasks.push(self.dispatch_maestro_switch(pending, false));
+                }
+            }
+        }
+
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
+    }
+
+    fn handle_maestro_action(&mut self, action: maestro_view::MaestroAction) -> Task<Message> {
+        use maestro_view::MaestroAction;
+        match action {
+            MaestroAction::RefreshFleet => {
+                self.maestro_switch_error_sticky = false;
+                self.maestro_error = None;
+                return self.load_maestro_fleet(true);
+            }
+            MaestroAction::FleetLoaded(result) => {
+                self.maestro_fleet_loading = false;
+                self.maestro_fleet_polled = Some(Instant::now());
+                match result {
+                    Ok((fleet, history)) => {
+                        self.maestro_fleet = Some(fleet);
+                        self.maestro_switch_history = history;
+                        if !self.maestro_switch_error_sticky {
+                            self.maestro_error = None;
+                        }
+                        return self.evaluate_maestro_switches();
+                    }
+                    Err(e) => {
+                        self.maestro_error = Some(e);
+                    }
+                }
+            }
+            MaestroAction::SelectSubTab(tab) => {
+                self.maestro_sub_tab = tab;
+            }
+            MaestroAction::SelectFilter(filter) => {
+                self.maestro_filter = filter;
+                self.maestro_page = 0;
+            }
+            MaestroAction::SelectProvider(provider) => {
+                self.maestro_provider_filter = provider;
+                self.maestro_page = 0;
+            }
+            MaestroAction::SearchChanged(search) => {
+                self.maestro_search = search;
+                self.maestro_page = 0;
+            }
+            MaestroAction::ClearFilters => {
+                self.maestro_filter = maestro_view::MaestroFilter::All;
+                self.maestro_provider_filter = "All providers".into();
+                self.maestro_search.clear();
+                self.maestro_page = 0;
+            }
+            MaestroAction::PageDelta(delta) => {
+                if delta < 0 {
+                    self.maestro_page = self.maestro_page.saturating_sub(delta.unsigned_abs());
+                } else {
+                    self.maestro_page = self.maestro_page.saturating_add(delta as usize);
+                }
+            }
+            MaestroAction::ToggleGlobalAutoSwitch(enabled) => {
+                self.maestro_auto_switch_enabled = enabled;
+                if enabled {
+                    return self.evaluate_maestro_switches();
+                }
+            }
+            MaestroAction::ToggleAgentAutoSwitch(agent_id, enabled) => {
+                if let Some(fleet) = &mut self.maestro_fleet
+                    && let Some(agent) = fleet.agents.iter_mut().find(|a| a.id == agent_id)
+                {
+                    agent.auto_switch = enabled;
+                }
+                if self.args.demo || self.args.capture.is_some() {
+                    return Task::none();
+                }
+                let data_dir = self.store.root.clone();
+                let id_for_task = agent_id.clone();
+                return Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let now = now_ms();
+                            trogdor::shim::set_maestro_agent_auto_switch(
+                                &data_dir,
+                                &id_for_task,
+                                enabled,
+                                now,
+                            )?;
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await
+                        .map_err(|_| "Maestro auto-switch update stopped.".to_string())
+                        .and_then(|inner| inner.map_err(|e| e.to_string()));
+                        (agent_id, res)
+                    },
+                    |(id, res)| Message::Maestro(MaestroAction::AgentAutoSwitchDone(id, res)),
+                );
+            }
+            MaestroAction::AgentAutoSwitchDone(_agent_id, result) => match result {
+                Ok(()) => {
+                    return self.load_maestro_fleet(true);
+                }
+                Err(e) => {
+                    self.maestro_error = Some(e.clone());
+                    self.maestro_switch_error_sticky = true;
+                    self.error = Some(e);
+                    return self.load_maestro_fleet(true);
+                }
+            },
+            MaestroAction::OpenSwitchPicker(agent_id) => {
+                self.maestro_switch_picker_agent = agent_id;
+                self.maestro_confirm_cross_switch = None;
+            }
+            MaestroAction::PromptCrossSwitch(confirm) => {
+                self.maestro_confirm_cross_switch = confirm;
+            }
+            MaestroAction::QueueOrApplySwitch(pending) => {
+                self.maestro_switch_picker_agent = None;
+                self.maestro_confirm_cross_switch = None;
+                let id = pending.agent_id.clone();
+                let name = pending.agent_name.clone();
+                self.maestro_failed_switches.remove(&id);
+                self.maestro_switch_error_sticky = false;
+                self.maestro_error = None;
+                if let trogdor::maestro::PendingMaestroSwitchKind::CrossProvider {
+                    target_tool, ..
+                } = &pending.kind
+                    && !self.is_maestro_tool_shimmed(*target_tool)
+                {
+                    self.maestro_error = Some(format!(
+                        "{} is not shimmed in Maestro yet. Connect Maestro or wire its shim in Provider Shims before converting.",
+                        target_tool.display_name()
+                    ));
+                    self.maestro_switch_error_sticky = true;
+                    return Task::none();
+                }
+                let Some(agent_snapshot) = self
+                    .maestro_fleet
+                    .as_ref()
+                    .and_then(|f| f.agents.iter().find(|a| a.id == id))
+                    .map(|a| (a.remote, a.busy))
+                else {
+                    // Fail closed when live fleet is unknown or does not contain this agent.
+                    self.maestro_pending_switches.insert(id, pending);
+                    self.notice = Some(format!(
+                        "Queued switch for {name} — waiting for live Maestro fleet verification."
+                    ));
+                    return self.load_maestro_fleet(true);
+                };
+                let (is_remote, is_busy) = agent_snapshot;
+                if is_remote {
+                    self.maestro_error =
+                        Some("Remote SSH Maestro agents cannot be switched locally.".into());
+                    self.maestro_switch_error_sticky = true;
+                    return Task::none();
+                }
+                self.maestro_pending_switches
+                    .insert(id.clone(), pending.clone());
+                if self.args.demo || self.args.capture.is_some() {
+                    if !is_busy {
+                        self.maestro_pending_switches.remove(&id);
+                        if let Some(fleet) = &mut self.maestro_fleet
+                            && let Some(agent) = fleet.agents.iter_mut().find(|a| a.id == id)
+                        {
+                            match &pending.kind {
+                                trogdor::maestro::PendingMaestroSwitchKind::SameProviderAccount {
+                                    target,
+                                } => {
+                                    agent.route_source =
+                                        trogdor::maestro::MaestroRouteSource::PinnedAgent;
+                                    agent.bound_account_key = Some(target.account_key.clone());
+                                    agent.bound_account_label = Some(target.label.clone());
+                                    agent.bound_config_root = Some(target.config_root.clone());
+                                }
+                                trogdor::maestro::PendingMaestroSwitchKind::CrossProvider {
+                                    target_tool,
+                                    target_account,
+                                    ..
+                                } => {
+                                    agent.shim_tool = Some(*target_tool);
+                                    agent.tool_type =
+                                        trogdor::maestro::maestro_tool_type(*target_tool).into();
+                                    agent.route_source =
+                                        trogdor::maestro::MaestroRouteSource::PinnedAgent;
+                                    agent.bound_account_key =
+                                        Some(target_account.account_key.clone());
+                                    agent.bound_account_label = Some(target_account.label.clone());
+                                    agent.bound_config_root =
+                                        Some(target_account.config_root.clone());
+                                }
+                            }
+                        }
+                        self.notice = Some(format!("Switched {name} for next turn."));
+                    } else {
+                        self.notice = Some(format!(
+                            "Queued between-turns switch for {name} (waiting for active turn to finish)."
+                        ));
+                    }
+                    return Task::none();
+                }
+                if !is_busy && !self.maestro_switch_busy.contains(&id) {
+                    return self.dispatch_maestro_switch(pending, false);
+                }
+                self.notice = Some(format!(
+                    "Queued between-turns switch for {name} — will apply automatically once the active turn finishes."
+                ));
+            }
+            MaestroAction::CancelPendingSwitch(agent_id) => {
+                if let Some(removed) = self.maestro_pending_switches.remove(&agent_id) {
+                    self.notice = Some(format!(
+                        "Cancelled queued Maestro switch for {}.",
+                        removed.agent_name
+                    ));
+                }
+            }
+            MaestroAction::ClearAgentRoute(agent_id) => {
+                self.maestro_switch_picker_agent = None;
+                self.maestro_confirm_cross_switch = None;
+                self.maestro_failed_switches.remove(&agent_id);
+                if self.args.demo || self.args.capture.is_some() {
+                    if let Some(fleet) = &mut self.maestro_fleet
+                        && let Some(agent) = fleet.agents.iter_mut().find(|a| a.id == agent_id)
+                    {
+                        agent.route_source = trogdor::maestro::MaestroRouteSource::ProviderDefault;
+                    }
+                    self.notice = Some("Agent now follows provider default.".into());
+                    return Task::none();
+                }
+                let data_dir = self.store.root.clone();
+                let id_for_task = agent_id.clone();
+                return Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            trogdor::shim::clear_maestro_agent_route(
+                                &data_dir,
+                                &id_for_task,
+                                now_ms(),
+                            )?;
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await
+                        .map_err(|_| "Clear Maestro route stopped.".to_string())
+                        .and_then(|inner| inner.map_err(|e| e.to_string()));
+                        (agent_id, res)
+                    },
+                    |(id, res)| Message::Maestro(MaestroAction::RouteCleared(id, res)),
+                );
+            }
+            MaestroAction::RouteCleared(_agent_id, result) => match result {
+                Ok(()) => {
+                    self.maestro_switch_error_sticky = false;
+                    self.maestro_error = None;
+                    self.notice = Some(
+                        "Cleared pinned Maestro route. Next turn uses the provider default.".into(),
+                    );
+                    return self.load_maestro_fleet(true);
+                }
+                Err(e) => {
+                    self.maestro_error = Some(e.clone());
+                    self.maestro_switch_error_sticky = true;
+                    self.error = Some(e);
+                }
+            },
+            MaestroAction::SwitchDone(agent_id, result) => {
+                self.maestro_switch_busy.remove(&agent_id);
+                match result {
+                    Ok(trogdor::maestro::MaestroSwitchOutcome::Applied { summary, .. }) => {
+                        self.maestro_pending_switches.remove(&agent_id);
+                        self.maestro_failed_switches.remove(&agent_id);
+                        self.maestro_switch_error_sticky = false;
+                        self.maestro_error = None;
+                        self.notice = Some(summary);
+                        return self.load_maestro_fleet(true);
+                    }
+                    Ok(trogdor::maestro::MaestroSwitchOutcome::DeferredBusy { reason }) => {
+                        self.notice = Some(reason);
+                    }
+                    Err(e) => {
+                        // Never auto-replay failed mutations while the agent stays on the same bound account.
+                        let current_bound_key = self
+                            .maestro_fleet
+                            .as_ref()
+                            .and_then(|f| f.agents.iter().find(|a| a.id == agent_id))
+                            .map(|a| self.maestro_agent_bound_key(a))
+                            .unwrap_or_default();
+                        self.maestro_failed_switches
+                            .insert(agent_id.clone(), current_bound_key);
+                        self.maestro_pending_switches.remove(&agent_id);
+                        self.maestro_error = Some(e.clone());
+                        self.maestro_switch_error_sticky = true;
+                        self.error = Some(e);
+                        return self.load_maestro_fleet(true);
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
     fn is_account_system_default(
         &self,
         tool: trogdor::shim::ShimTool,
         full_key: &str,
         config_root: &std::path::Path,
     ) -> bool {
-        self.shim_status
-            .as_ref()
-            .and_then(|s| s.defaults.get(tool))
-            .is_some_and(|d| d.account_key == full_key || d.config_root == config_root)
+        let Some(default) = self.shim_status.as_ref().and_then(|s| s.defaults.get(tool)) else {
+            return false;
+        };
+        if default.account_key == full_key {
+            return true;
+        }
+        // Only fall back to `config_root` matching when NO visible account in the inventories
+        // matches `default.account_key`. This guarantees Crew + Private rows sharing a canonical
+        // `config_root` never both display `System default`.
+        let has_exact_match = [
+            ("crew", self.crew_inventory.as_ref()),
+            ("private", self.private_inventory.as_ref()),
+        ]
+        .into_iter()
+        .any(|(prefix, snap)| {
+            snap.is_some_and(|s| {
+                s.accounts.iter().any(|a| {
+                    let key = format!("{prefix}:{}", a.key);
+                    !self.removed_accounts.contains(&key) && key == default.account_key
+                })
+            })
+        });
+        if has_exact_match {
+            return false;
+        }
+        let roots_equal = |a: &std::path::Path, b: &std::path::Path| -> bool {
+            if a == b {
+                return true;
+            }
+            match (a.canonicalize(), b.canonicalize()) {
+                (Ok(ca), Ok(cb)) => ca == cb,
+                _ => false,
+            }
+        };
+        if !roots_equal(&default.config_root, config_root) {
+            return false;
+        }
+        // If no exact key match exists and BOTH Crew and Private contain this root,
+        // let the Crew row carry the single `System default` badge.
+        if full_key.starts_with("private:")
+            && self.crew_inventory.as_ref().is_some_and(|s| {
+                s.accounts.iter().any(|a| {
+                    let key = format!("crew:{}", a.key);
+                    !self.removed_accounts.contains(&key)
+                        && roots_equal(&a.root, &default.config_root)
+                })
+            })
+        {
+            return false;
+        }
+        true
     }
 
     /// True when `full_key` is either the explicit system default in `active-defaults.json`
@@ -5416,6 +6312,63 @@ impl App {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         }
+    }
+
+    fn any_account_marked_active(&self, harness: &str) -> bool {
+        [
+            (
+                "crew",
+                self.crew_inventory.as_ref().or(self.crew_snapshot.as_ref()),
+            ),
+            ("private", self.private_inventory.as_ref()),
+        ]
+        .into_iter()
+        .any(|(prefix, snap)| {
+            snap.is_some_and(|s| {
+                s.accounts.iter().any(|a| {
+                    let key = format!("{prefix}:{}", a.key);
+                    !self.removed_accounts.contains(&key) && a.harness == harness && a.active
+                })
+            })
+        })
+    }
+
+    /// Single source of truth for whether an account should display the `Active` role badge
+    /// across account tiles, the account details overview, and the status menu dashboard.
+    ///
+    /// Live work always makes an account active. For idle accounts, default authority is
+    /// strictly mutually exclusive per provider so stale Crew `active` flags never collide
+    /// with an explicit `active-defaults.json` override or native profile fallback.
+    fn is_account_active_role(
+        &self,
+        tool: Option<trogdor::shim::ShimTool>,
+        full_key: &str,
+        acc: &trogdor::crew::Account,
+        is_private: bool,
+        now: i64,
+    ) -> bool {
+        if acc.active_sessions > 0
+            || (acc.metrics.fresh(now)
+                && acc.metrics.velocity.is_finite()
+                && acc.metrics.velocity > 0.0)
+        {
+            return true;
+        }
+        if let Some(t) = tool
+            && self
+                .shim_status
+                .as_ref()
+                .and_then(|s| s.defaults.get(t))
+                .is_some()
+        {
+            return self.is_account_system_default(t, full_key, &acc.root);
+        }
+        if self.any_account_marked_active(&acc.harness) {
+            return acc.active;
+        }
+        tool.is_some_and(|t| {
+            self.is_account_effective_system_default(t, full_key, &acc.root, is_private)
+        })
     }
 
     fn provider_active_work(&self, tool: trogdor::shim::ShimTool) -> (usize, bool) {
@@ -6308,8 +7261,13 @@ mod ux_tests {
         );
         app.crew_inventory.as_mut().unwrap().accounts[0].limits[0].used_pct = f64::NAN;
         let changed = app.menu_dashboard();
+        let mutated_provider = &app.crew_inventory.as_ref().unwrap().accounts[0].harness;
         assert!(
-            changed.accounts[0]
+            changed
+                .accounts
+                .iter()
+                .find(|a| a.provider == *mutated_provider)
+                .unwrap()
                 .gauges
                 .iter()
                 .all(|g| g.percent.is_none())
@@ -8556,5 +9514,479 @@ mod ux_tests {
         app.page = Page::Routing;
         app.policies_tab = routing::PoliciesTab::Maestro;
         let _ = app.window_view(app.main_window);
+    }
+
+    #[test]
+    fn maestro_failed_switch_suppresses_auto_replay_and_keeps_error_across_fleet_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let claude_a = home.join(".claude");
+        let claude_b = home.join(".crew-homes/claude-backup/.claude");
+        std::fs::create_dir_all(&claude_a).unwrap();
+        std::fs::create_dir_all(&claude_b).unwrap();
+
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let now = now_ms();
+        let mut app = app(store);
+        app.args.capture = None;
+        app.args.demo = false;
+        app.cli_installed = [true; 4];
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            home.clone(),
+            home.join(".config/crew"),
+        ));
+        app.maestro_status = Some(App::capture_maestro_fixture(Some(
+            CaptureMaestro::Connected,
+        )));
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "claude:claude-local".into(),
+                    id: "claude-local".into(),
+                    harness: "claude".into(),
+                    label: "Claude Local".into(),
+                    root: claude_a.clone(),
+                    health: "healthy".into(),
+                    account_uuid: Some("uuid-a".into()),
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly · All models".into(),
+                        used_pct: 96.0,
+                        reset_at: Some(now + 48 * 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "claude:claude-backup".into(),
+                    id: "claude-backup".into(),
+                    harness: "claude".into(),
+                    label: "Claude Backup".into(),
+                    root: claude_b.clone(),
+                    health: "healthy".into(),
+                    account_uuid: Some("uuid-b".into()),
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly · All models".into(),
+                        used_pct: 12.0,
+                        reset_at: Some(now + 48 * 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        let agent = trogdor::maestro::MaestroAgentInfo {
+            id: "agent-claude-1".into(),
+            name: "Claude Worker".into(),
+            tool_type: "claude-code".into(),
+            shim_tool: Some(trogdor::shim::ShimTool::Claude),
+            cwd: home.display().to_string(),
+            group_id: None,
+            group_name: None,
+            group_emoji: None,
+            bookmarked: false,
+            remote: false,
+            busy: true, // keep queued so we can observe pending enqueue without spawning real I/O
+            in_flight_pid: Some(99999),
+            open_tabs: 1,
+            active_tab_title: None,
+            last_activity_at_ms: Some(now),
+            route_source: trogdor::maestro::MaestroRouteSource::ProviderDefault,
+            bound_account_key: Some("crew:claude:claude-local".into()),
+            bound_account_label: Some("Claude Local".into()),
+            bound_config_root: Some(claude_a.clone()),
+            auto_switch: true,
+            shim_turns: 4,
+            stats: Default::default(),
+        };
+        let fleet = trogdor::maestro::MaestroFleetSnapshot {
+            captured_at_ms: now,
+            maestro_installed: true,
+            maestro_running: true,
+            total_configured: 1,
+            running_count: 1,
+            active_recent_count: 1,
+            agents: vec![agent],
+            warnings: Vec::new(),
+        };
+        app.maestro_fleet = Some(fleet.clone());
+
+        // Simulate a failed switch mutation for agent-claude-1.
+        let _ = app.handle_maestro_action(maestro_view::MaestroAction::SwitchDone(
+            "agent-claude-1".into(),
+            Err("simulated switch failure".into()),
+        ));
+        assert_eq!(
+            app.maestro_failed_switches
+                .get("agent-claude-1")
+                .map(String::as_str),
+            Some("crew:claude:claude-local")
+        );
+        assert_eq!(
+            app.maestro_error.as_deref(),
+            Some("simulated switch failure")
+        );
+        assert!(app.maestro_switch_error_sticky);
+
+        // Next FleetLoaded(Ok) with the same bound account MUST NOT re-enqueue or wipe maestro_error.
+        let _ = app.handle_maestro_action(maestro_view::MaestroAction::FleetLoaded(Ok((
+            fleet.clone(),
+            Vec::new(),
+        ))));
+        assert!(
+            app.maestro_pending_switches.is_empty(),
+            "failed auto-switch must suppress immediate re-enqueue while agent stays on same bound account"
+        );
+        assert_eq!(
+            app.maestro_error.as_deref(),
+            Some("simulated switch failure"),
+            "FleetLoaded(Ok) must not wipe sticky switch error"
+        );
+
+        // Explicit RefreshFleet clears the sticky error.
+        let _ = app.handle_maestro_action(maestro_view::MaestroAction::RefreshFleet);
+        assert!(app.maestro_error.is_none());
+        assert!(!app.maestro_switch_error_sticky);
+
+        // ClearAgentRoute clears failure suppression for that agent.
+        let _ = app.handle_maestro_action(maestro_view::MaestroAction::ClearAgentRoute(
+            "agent-claude-1".into(),
+        ));
+        assert!(!app.maestro_failed_switches.contains_key("agent-claude-1"));
+    }
+
+    #[test]
+    fn maestro_cross_provider_auto_switch_respects_confirmation_and_shim_wire_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let claude_a = home.join(".claude");
+        let codex_b = home.join(".codex");
+        std::fs::create_dir_all(&claude_a).unwrap();
+        std::fs::create_dir_all(&codex_b).unwrap();
+
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let now = now_ms();
+        let mut app = app(store);
+        app.args.capture = None;
+        app.args.demo = false;
+        app.cli_installed = [true; 4];
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            home.clone(),
+            home.join(".config/crew"),
+        ));
+        app.policy.multi_provider_policies = vec![MultiProviderPolicy {
+            id: "claude-to-codex".into(),
+            name: "Claude to Codex".into(),
+            stages: vec![
+                ProviderStage {
+                    provider: RoutingProvider::Claude,
+                    exhaustion: ExhaustionRule::AllAccounts,
+                },
+                ProviderStage {
+                    provider: RoutingProvider::Codex,
+                    exhaustion: ExhaustionRule::AllAccounts,
+                },
+            ],
+            require_confirmation: true,
+            fallback: ExhaustionFallback::None,
+        }];
+        app.policy.provider_policies.insert(
+            RoutingProvider::Claude,
+            ProviderRotationPolicy {
+                threshold_pct: 90.0,
+                strategy: Strategy::FillThenSwitch,
+                account_order: Vec::new(),
+                handoff: HandoffScope::MultiProvider {
+                    policy_id: "claude-to-codex".into(),
+                },
+            },
+        );
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "claude:claude-local".into(),
+                    id: "claude-local".into(),
+                    harness: "claude".into(),
+                    label: "Claude Local".into(),
+                    root: claude_a.clone(),
+                    health: "healthy".into(),
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly · All models".into(),
+                        used_pct: 97.0,
+                        reset_at: Some(now + 48 * 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "codex:codex-local".into(),
+                    id: "codex-local".into(),
+                    harness: "codex".into(),
+                    label: "Codex Local".into(),
+                    root: codex_b.clone(),
+                    health: "healthy".into(),
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly".into(),
+                        used_pct: 10.0,
+                        reset_at: Some(now + 48 * 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        app.maestro_status = Some(App::capture_maestro_fixture(Some(
+            CaptureMaestro::Connected,
+        )));
+        app.maestro_fleet = Some(trogdor::maestro::MaestroFleetSnapshot {
+            captured_at_ms: now,
+            maestro_installed: true,
+            maestro_running: true,
+            total_configured: 1,
+            running_count: 1,
+            active_recent_count: 1,
+            agents: vec![trogdor::maestro::MaestroAgentInfo {
+                id: "agent-cross-1".into(),
+                name: "Cross Agent".into(),
+                tool_type: "claude-code".into(),
+                shim_tool: Some(trogdor::shim::ShimTool::Claude),
+                cwd: home.display().to_string(),
+                group_id: None,
+                group_name: None,
+                group_emoji: None,
+                bookmarked: false,
+                remote: false,
+                busy: true,
+                in_flight_pid: Some(42424),
+                open_tabs: 1,
+                active_tab_title: None,
+                last_activity_at_ms: Some(now),
+                route_source: trogdor::maestro::MaestroRouteSource::ProviderDefault,
+                bound_account_key: Some("crew:claude:claude-local".into()),
+                bound_account_label: Some("Claude Local".into()),
+                bound_config_root: Some(claude_a),
+                auto_switch: true,
+                shim_turns: 2,
+                stats: Default::default(),
+            }],
+            warnings: Vec::new(),
+        });
+
+        // 1. require_confirmation = true => NEVER auto-dispatch cross-provider convert!
+        let _ = app.evaluate_maestro_switches();
+        assert!(
+            app.maestro_pending_switches.is_empty(),
+            "cross-provider auto-switch must be blocked when requires_confirmation is true"
+        );
+
+        // 2. Even with require_confirmation = false, unshimmed target tool MUST block auto-dispatch!
+        app.policy.multi_provider_policies[0].require_confirmation = false;
+        if let Some(status) = app.maestro_status.as_mut() {
+            for t in &mut status.tools {
+                if t.tool == trogdor::shim::ShimTool::Codex {
+                    t.state = trogdor::maestro::ToolWireState::Unset;
+                }
+            }
+        }
+        let _ = app.evaluate_maestro_switches();
+        assert!(
+            app.maestro_pending_switches.is_empty(),
+            "cross-provider auto-switch must be blocked when target tool is not ToolWireState::Shimmed"
+        );
+
+        // 3. With require_confirmation = false AND target tool Shimmed, auto-switch queues cleanly!
+        if let Some(status) = app.maestro_status.as_mut() {
+            for t in &mut status.tools {
+                if t.tool == trogdor::shim::ShimTool::Codex {
+                    t.state = trogdor::maestro::ToolWireState::Shimmed;
+                }
+            }
+        }
+        let _ = app.evaluate_maestro_switches();
+        assert!(matches!(
+            app.maestro_pending_switches
+                .get("agent-cross-1")
+                .map(|p| &p.kind),
+            Some(trogdor::maestro::PendingMaestroSwitchKind::CrossProvider {
+                target_tool: trogdor::shim::ShimTool::Codex,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn maestro_unknown_fleet_fails_closed_policy_staleness_and_drain_revalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let claude_a = home.join(".claude");
+        let claude_b = home.join(".crew-homes/claude-dup/.claude");
+        std::fs::create_dir_all(&claude_a).unwrap();
+        std::fs::create_dir_all(&claude_b).unwrap();
+
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let now = now_ms();
+        let mut app = app(store);
+        app.args.capture = None;
+        app.args.demo = false;
+        app.cli_installed = [true; 4];
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            home.clone(),
+            home.join(".config/crew"),
+        ));
+        app.maestro_status = Some(App::capture_maestro_fixture(Some(
+            CaptureMaestro::Connected,
+        )));
+
+        // 1. QueueOrApplySwitch with unknown fleet (maestro_fleet == None) fails closed:
+        //    queues the switch and triggers fleet load without dispatching immediately.
+        let pending = trogdor::maestro::PendingMaestroSwitch {
+            agent_id: "agent-unknown".into(),
+            agent_name: "Unknown Agent".into(),
+            from_tool: trogdor::shim::ShimTool::Claude,
+            from_account_label: "Claude Local".into(),
+            kind: trogdor::maestro::PendingMaestroSwitchKind::SameProviderAccount {
+                target: trogdor::shim::ToolDefault {
+                    account_key: "crew:claude:claude-dup".into(),
+                    label: "Claude Dup".into(),
+                    env_home: claude_b.clone(),
+                    config_root: claude_b.clone(),
+                    set_at_ms: now,
+                },
+            },
+            reason: "Manual switch".into(),
+            queued_at_ms: now,
+            auto_triggered: false,
+        };
+        let _ = app.handle_maestro_action(maestro_view::MaestroAction::QueueOrApplySwitch(
+            pending.clone(),
+        ));
+        assert!(app.maestro_pending_switches.contains_key("agent-unknown"));
+        assert!(app.maestro_switch_busy.is_empty());
+        assert!(app.maestro_fleet_loading);
+        app.maestro_fleet_loading = false;
+
+        // 2. Drain re-validation cancels queued same-provider Claude switch if target shares accountUuid.
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "claude:claude-local".into(),
+                    id: "claude-local".into(),
+                    harness: "claude".into(),
+                    label: "Claude Local".into(),
+                    root: claude_a.clone(),
+                    health: "healthy".into(),
+                    account_uuid: Some("same-uuid".into()),
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly · All models".into(),
+                        used_pct: 95.0,
+                        reset_at: Some(now + 48 * 3_600_000),
+                        observed_at: now - 45_000, // 45s old (fresh under 120s default, stale under 30s policy)
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "claude:claude-dup".into(),
+                    id: "claude-dup".into(),
+                    harness: "claude".into(),
+                    label: "Claude Dup".into(),
+                    root: claude_b.clone(),
+                    health: "healthy".into(),
+                    account_uuid: Some("same-uuid".into()),
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly · All models".into(),
+                        used_pct: 10.0,
+                        reset_at: Some(now + 48 * 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        app.maestro_fleet = Some(trogdor::maestro::MaestroFleetSnapshot {
+            captured_at_ms: now,
+            maestro_installed: true,
+            maestro_running: true,
+            total_configured: 1,
+            running_count: 0,
+            active_recent_count: 1,
+            agents: vec![trogdor::maestro::MaestroAgentInfo {
+                id: "agent-unknown".into(),
+                name: "Unknown Agent".into(),
+                tool_type: "claude-code".into(),
+                shim_tool: Some(trogdor::shim::ShimTool::Claude),
+                cwd: home.display().to_string(),
+                group_id: None,
+                group_name: None,
+                group_emoji: None,
+                bookmarked: false,
+                remote: false,
+                busy: false,
+                in_flight_pid: None,
+                open_tabs: 0,
+                active_tab_title: None,
+                last_activity_at_ms: Some(now),
+                route_source: trogdor::maestro::MaestroRouteSource::ProviderDefault,
+                bound_account_key: Some("crew:claude:claude-local".into()),
+                bound_account_label: Some("Claude Local".into()),
+                bound_config_root: Some(claude_a),
+                auto_switch: true,
+                shim_turns: 1,
+                stats: Default::default(),
+            }],
+            warnings: Vec::new(),
+        });
+        let _ = app.evaluate_maestro_switches();
+        assert!(
+            !app.maestro_pending_switches.contains_key("agent-unknown"),
+            "drain re-validation must cancel queued switch to duplicate-UUID Claude target"
+        );
+        assert!(app.maestro_switch_busy.is_empty());
+        assert!(
+            app.maestro_error
+                .as_deref()
+                .is_some_and(|e| e.contains("same Anthropic login"))
+        );
+
+        // 3. policy.stale_after_secs blocks auto-switch even when Limit::fresh(now) is true.
+        app.maestro_error = None;
+        app.maestro_switch_error_sticky = false;
+        app.policy.stale_after_secs = 30;
+        if let Some(inv) = app.crew_inventory.as_mut() {
+            inv.accounts[1].account_uuid = Some("distinct-uuid".into());
+        }
+        let _ = app.evaluate_maestro_switches();
+        assert!(
+            app.maestro_pending_switches.is_empty(),
+            "45s-old quota must not trigger auto-switch when policy.stale_after_secs = 30"
+        );
+
+        // 4. ClearFilters resets all Maestro filter state.
+        app.maestro_filter = maestro_view::MaestroFilter::NearLimit;
+        app.maestro_provider_filter = "Claude".into();
+        app.maestro_search = "worker".into();
+        app.maestro_page = 3;
+        let _ = app.handle_maestro_action(maestro_view::MaestroAction::ClearFilters);
+        assert_eq!(app.maestro_filter, maestro_view::MaestroFilter::All);
+        assert_eq!(app.maestro_provider_filter, "All providers");
+        assert!(app.maestro_search.is_empty());
+        assert_eq!(app.maestro_page, 0);
     }
 }

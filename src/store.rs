@@ -111,7 +111,10 @@ impl Store {
             params![id, provider.as_str(), daily_limit.map(|n| n as i64)],
         )
         .context("That account name already exists. Choose another name.")?;
-        profiles::profile_dir(&self.root, &account)?;
+        let profile_root = profiles::profile_dir(&self.root, &account)?;
+        if provider == Provider::Antigravity {
+            profiles::ensure_isolated_keychain(&profile_root, None)?;
+        }
         tx.commit()?;
         Ok(account)
     }

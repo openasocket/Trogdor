@@ -137,7 +137,7 @@ fn cli_command(
     cmd.env("HOME", &home).env("USERPROFILE", &home);
     shim::configure_profile_environment(&mut cmd, tool, &target.env_home, &home, &|key| {
         std::env::var_os(key)
-    });
+    })?;
     cmd.env("TROGDOR_SHIM_PINNED_TOOL", tool.provider_key())
         .env("TROGDOR_SHIM_ACCOUNT", &target.account_key)
         .env_remove("TROGDOR_BYPASS_SHIM")
@@ -281,6 +281,7 @@ fn desktop_command(
     ] {
         profiles::private_dir(dir)?;
     }
+    profiles::ensure_isolated_keychain(&desktop_home, Some(home))?;
     let mut cmd = cli_command(store, home, tool, &target, executable)?;
     // Launch the app executable directly. OS application openers can reuse a running
     // default instance and discard the selected environment.
@@ -310,7 +311,7 @@ fn desktop_command(
             &desktop_home,
             &home.canonicalize()?,
             &|key| std::env::var_os(key),
-        );
+        )?;
     }
     Ok(cmd)
 }
@@ -403,6 +404,15 @@ mod tests {
             );
             assert_ne!(env(&cmd, "HOME"), home.as_os_str());
             assert_ne!(env(&cmd, "HOME"), env(&other, "HOME"));
+            #[cfg(target_os = "macos")]
+            {
+                let desktop_home = PathBuf::from(env(&cmd, "HOME"));
+                let kc_path = desktop_home.join("Library/Keychains/login.keychain-db");
+                let kc_meta = fs::symlink_metadata(&kc_path)
+                    .expect("isolated desktop launch must bootstrap macOS keychain");
+                assert!(!profiles::is_link(&kc_meta) && kc_meta.is_file() && kc_meta.len() > 0);
+                assert!(!home.join("Library/Keychains").exists());
+            }
             if tool == ShimTool::Claude {
                 assert_ne!(
                     env(&cmd, "CLAUDE_CONFIG_DIR"),

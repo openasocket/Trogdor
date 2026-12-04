@@ -6,9 +6,11 @@
 //! no `gemini` key). Each mutation saves a mode `0600` pre-edit backup under
 //! the Trogdor data directory's `maestro-backups/`, then replaces the config
 //! with a temp file, `fsync`, and `rename` while holding an exclusive lock in
-//! that backup directory. This module never restarts Maestro, never signals a
-//! running PID, and never opens `maestro-sessions.json` or
-//! `maestro-settings.json`.
+//! that backup directory. `enable_maestro_shims` and `disable_maestro_shims`
+//! never restart Maestro, never signal a running PID, and never open
+//! `maestro-sessions.json` or `maestro-settings.json`. Read-only fleet
+//! discovery (`collect_maestro_fleet`) may stream `maestro-sessions.json` only
+//! as a fallback when `maestro-cli` is unavailable, never mutating it.
 //!
 //! `trogdor shims maestro status|enable|disable` and Settings → System shims
 //! call the three functions below. Neither path restarts Maestro.
@@ -82,13 +84,25 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
+    collections::HashMap,
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{BufReader, Read, Write},
     path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 pub const AGENT_CONFIGS_FILE: &str = "maestro-agent-configs.json";
 pub const MAX_MAESTRO_CONFIG_BYTES: usize = 1024 * 1024;
+const MAX_MAESTRO_GROUPS_BYTES: usize = 256 * 1024;
+const MAX_MAESTRO_SESSIONS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MAESTRO_DISCOVERY_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MAESTRO_UPDATE_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_MAESTRO_SWITCH_HISTORY: usize = 200;
+const MAX_MAESTRO_SWITCH_HISTORY_BYTES: usize = 512 * 1024;
+const MAESTRO_FLEET_CLI_TIMEOUT: Duration = Duration::from_secs(4);
+const MAESTRO_UPDATE_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKUP_VERSION: u32 = 1;
 const MAX_BACKUP_BYTES: usize = MAX_MAESTRO_CONFIG_BYTES * 2 + 4096;
 
@@ -101,6 +115,39 @@ pub fn maestro_tool_type(tool: ShimTool) -> &'static str {
         ShimTool::Grok => "grok",
         ShimTool::Gemini => "gemini-cli",
     }
+}
+
+/// Map a Maestro `toolType` string back to a Trogdor `ShimTool`.
+pub fn shim_tool_from_maestro_type(tool_type: &str) -> Option<ShimTool> {
+    match tool_type.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => Some(ShimTool::Antigravity),
+        "claude-code" | "claude" => Some(ShimTool::Claude),
+        "codex" => Some(ShimTool::Codex),
+        "grok" => Some(ShimTool::Grok),
+        "gemini-cli" | "gemini" => Some(ShimTool::Gemini),
+        _ => None,
+    }
+}
+
+/// Locate Maestro's bundled CLI script (`/Applications/Maestro.app/Contents/Resources/maestro-cli.js`
+/// on macOS; `TROGDOR_MAESTRO_CLI_PATH` override is strictly gated to `#[cfg(test)]`).
+pub fn default_maestro_cli_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(override_path) = std::env::var_os("TROGDOR_MAESTRO_CLI_PATH") {
+        if override_path.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(override_path);
+        return path.is_file().then_some(path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bundled = PathBuf::from("/Applications/Maestro.app/Contents/Resources/maestro-cli.js");
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    None
 }
 
 /// Platform data directory for `home`, matching `ProjectDirs::from("dev", "Trogdor", "Trogdor")`.
@@ -953,6 +1000,1710 @@ fn acquire_maestro_lock(home: &Path) -> Result<File> {
     );
     file.lock_exclusive()?;
     Ok(file)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaestroRouteSource {
+    PinnedAgent,
+    ProviderDefault,
+    #[default]
+    NativeProfile,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MaestroAgentStats {
+    pub total_turns: u64,
+    pub turns_24h: u64,
+    pub user_turns: u64,
+    pub auto_turns: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cost_usd: f64,
+    pub avg_duration_ms: u64,
+    pub last_turn_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MaestroAgentInfo {
+    pub id: String,
+    pub name: String,
+    pub tool_type: String,
+    pub shim_tool: Option<ShimTool>,
+    pub cwd: String,
+    pub group_id: Option<String>,
+    pub group_name: Option<String>,
+    pub group_emoji: Option<String>,
+    pub bookmarked: bool,
+    pub remote: bool,
+    pub busy: bool,
+    pub in_flight_pid: Option<u32>,
+    pub open_tabs: usize,
+    pub active_tab_title: Option<String>,
+    pub last_activity_at_ms: Option<i64>,
+    pub route_source: MaestroRouteSource,
+    pub bound_account_key: Option<String>,
+    pub bound_account_label: Option<String>,
+    pub bound_config_root: Option<PathBuf>,
+    pub auto_switch: bool,
+    pub shim_turns: u64,
+    pub stats: MaestroAgentStats,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MaestroFleetSnapshot {
+    pub captured_at_ms: i64,
+    pub maestro_installed: bool,
+    pub maestro_running: bool,
+    pub agents: Vec<MaestroAgentInfo>,
+    pub total_configured: usize,
+    pub running_count: usize,
+    pub active_recent_count: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingMaestroSwitchKind {
+    SameProviderAccount {
+        target: shim::ToolDefault,
+    },
+    CrossProvider {
+        target_tool: ShimTool,
+        target_account: shim::ToolDefault,
+        convert_context: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMaestroSwitch {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub from_tool: ShimTool,
+    pub from_account_label: String,
+    pub kind: PendingMaestroSwitchKind,
+    pub reason: String,
+    pub queued_at_ms: i64,
+    pub auto_triggered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaestroSwitchOutcome {
+    Applied {
+        summary: String,
+        cross_provider: bool,
+    },
+    DeferredBusy {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaestroSwitchHistoryEntry {
+    pub at_ms: i64,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub from_tool: String,
+    pub from_account: String,
+    pub to_tool: String,
+    pub to_account: String,
+    pub cross_provider: bool,
+    pub mode: String,
+    pub reason: String,
+    pub success: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MaestroGroupEntry {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    emoji: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MaestroGroupsDoc {
+    Wrapped { groups: Vec<MaestroGroupEntry> },
+    List(Vec<MaestroGroupEntry>),
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SshRemoteConfig {
+    #[serde(default)]
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliAgentEntry {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default, alias = "tool_type")]
+    tool_type: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default, alias = "group_id")]
+    group_id: Option<String>,
+    #[serde(default, alias = "group_name")]
+    group_name: Option<String>,
+    #[serde(default)]
+    bookmarked: bool,
+    #[serde(default)]
+    session_ssh_remote_config: Option<SshRemoteConfig>,
+    #[serde(default)]
+    remote: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CliAgentsDoc {
+    List(Vec<CliAgentEntry>),
+    WrappedAgents { agents: Vec<CliAgentEntry> },
+    WrappedSessions { sessions: Vec<CliAgentEntry> },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CliSessionEntry {
+    #[serde(default, alias = "agent_id")]
+    agent_id: Option<String>,
+    #[serde(default, alias = "session_id")]
+    session_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    active: bool,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default, alias = "created_at")]
+    created_at: Option<i64>,
+    #[serde(default, alias = "last_activity_at")]
+    last_activity_at: Option<i64>,
+    #[serde(default, alias = "updated_at")]
+    updated_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CliSessionsDoc {
+    Wrapped { sessions: Vec<CliSessionEntry> },
+    List(Vec<CliSessionEntry>),
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SessionUsageFallback {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    total_cost_usd: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionFileEntry {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default, alias = "tool_type")]
+    tool_type: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default, alias = "group_id")]
+    group_id: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    bookmarked: bool,
+    #[serde(default)]
+    session_ssh_remote_config: Option<SshRemoteConfig>,
+    #[serde(default)]
+    active_time_ms: Option<i64>,
+    #[serde(default)]
+    last_activity_at: Option<i64>,
+    #[serde(default)]
+    usage_stats: Option<SessionUsageFallback>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionsFileDoc {
+    #[serde(default)]
+    sessions: Vec<SessionFileEntry>,
+}
+
+#[derive(Default)]
+struct SessionRuntimeSummary {
+    busy: bool,
+    open_tabs: usize,
+    active_tab_title: Option<String>,
+    active_tab_is_primary: bool,
+    last_activity_at_ms: Option<i64>,
+}
+
+struct DiscoveredAgentRaw {
+    id: String,
+    name: String,
+    tool_type: String,
+    cwd: String,
+    group_id: Option<String>,
+    group_name: Option<String>,
+    bookmarked: bool,
+    remote: bool,
+    fallback_busy: bool,
+    fallback_last_activity_ms: Option<i64>,
+    fallback_usage: Option<SessionUsageFallback>,
+}
+
+fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if shim::is_unsafe_shim_char(ch) {
+            if ch.is_control() {
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn is_secret_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=' | '~')
+}
+
+fn scrub_secrets(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if rest.len() >= 7 && rest.is_char_boundary(7) && rest[..7].eq_ignore_ascii_case("bearer ")
+        {
+            let prefix = &rest[..7];
+            let after = &rest[7..];
+            let ws_len = after
+                .find(|c: char| !c.is_ascii_whitespace())
+                .unwrap_or(after.len());
+            let token_start = &after[ws_len..];
+            let tok_len = token_start
+                .find(|c: char| !is_secret_token_char(c))
+                .unwrap_or(token_start.len());
+            if tok_len > 0 {
+                out.push_str(prefix);
+                out.push_str("[REDACTED]");
+                rest = &token_start[tok_len..];
+                continue;
+            }
+        }
+        let at_boundary = out
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if at_boundary {
+            const PREFIXES: &[(&str, usize)] = &[
+                ("sk-", 4),
+                ("ghp_", 6),
+                ("gho_", 6),
+                ("ghu_", 6),
+                ("ghs_", 6),
+                ("ghr_", 6),
+                ("github_pat_", 8),
+                ("AKIA", 12),
+                ("xai-", 4),
+                ("AIza", 8),
+            ];
+            let mut matched = false;
+            for &(pfx, min_tail) in PREFIXES {
+                if let Some(after) = rest.strip_prefix(pfx) {
+                    let tail_len = after
+                        .find(|c: char| !is_secret_token_char(c))
+                        .unwrap_or(after.len());
+                    if tail_len >= min_tail {
+                        out.push_str("[REDACTED]");
+                        rest = &after[tail_len..];
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn state_is_busy(state: Option<&str>) -> bool {
+    state.is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "busy" | "running" | "streaming" | "working" | "thinking" | "in_progress" | "active"
+        )
+    })
+}
+
+fn find_node_binary() -> Option<PathBuf> {
+    let is_exec = |p: &Path| -> bool {
+        let Ok(meta) = fs::metadata(p) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            meta.is_file()
+        }
+    };
+
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    dirs.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+    ]);
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    for dir in dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if is_exec(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn clean_maestro_cli_path(node_bin: Option<&Path>) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.is_absolute() && !dirs.iter().any(|existing| existing == &p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(parent) = node_bin.and_then(Path::parent) {
+        push_unique(parent.to_path_buf());
+    }
+    if let Some(raw_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&raw_path) {
+            push_unique(dir);
+        }
+    }
+    #[cfg(unix)]
+    for std_dir in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        push_unique(PathBuf::from(std_dir));
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+fn build_maestro_cli_command(cli_path: &Path, args: &[&str]) -> Result<Command> {
+    ensure!(
+        cli_path.is_file(),
+        "Maestro CLI is unavailable at {}.",
+        cli_path.display()
+    );
+    let is_js = cli_path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"));
+    let (mut cmd, node_path) = if is_js {
+        let node = find_node_binary()
+            .context("Node.js runtime not found on PATH, /opt/homebrew/bin, or /usr/local/bin.")?;
+        let mut c = Command::new(&node);
+        c.arg(cli_path);
+        (c, Some(node))
+    } else {
+        (Command::new(cli_path), None)
+    };
+    cmd.env_clear();
+    for key in [
+        "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("PATH", clean_maestro_cli_path(node_path.as_deref()));
+    cmd.args(args);
+    Ok(cmd)
+}
+
+struct CliCommandOutput {
+    status_code: Option<i32>,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+struct ChildProcessGuard {
+    child: std::process::Child,
+    reaped: bool,
+}
+
+impl ChildProcessGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn kill_process_group(&self) {
+        #[cfg(unix)]
+        if let Ok(pgid) = libc::pid_t::try_from(self.child.id())
+            && pgid > 1
+        {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn reap_now(&mut self) {
+        self.kill_process_group();
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.reap_now();
+        }
+    }
+}
+
+fn run_command_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<CliCommandOutput> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn().context("Could not spawn maestro-cli.")?;
+    let mut guard = ChildProcessGuard::new(child);
+    let mut stdout_pipe = guard.child.stdout.take();
+    let mut stderr_pipe = guard.child.stderr.take();
+
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.take(max_output_bytes as u64 + 1).read_to_end(&mut buf);
+        }
+        let _ = stdout_tx.send(buf);
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.take(16 * 1024).read_to_end(&mut buf);
+        }
+        let _ = stderr_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match guard.child.try_wait()? {
+            Some(status) => {
+                guard.reaped = true;
+                break status;
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    guard.reap_now();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    bail!("maestro-cli timed out after {}s.", timeout.as_secs());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+
+    let recv_until = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Option<Vec<u8>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        rx.recv_timeout(remaining).ok()
+    };
+    let stdout = match recv_until(stdout_rx) {
+        Some(buf) => buf,
+        None => {
+            guard.kill_process_group();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            bail!("maestro-cli timed out after {}s.", timeout.as_secs());
+        }
+    };
+    let stderr = match recv_until(stderr_rx) {
+        Some(buf) => buf,
+        None => {
+            guard.kill_process_group();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            bail!("maestro-cli timed out after {}s.", timeout.as_secs());
+        }
+    };
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
+    ensure!(
+        stdout.len() <= max_output_bytes,
+        "maestro-cli output exceeded size limit."
+    );
+    Ok(CliCommandOutput {
+        status_code: status.code(),
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+fn read_maestro_groups(
+    maestro_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> HashMap<String, (String, Option<String>)> {
+    let mut map = HashMap::new();
+    let path = maestro_dir.join("maestro-groups.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return map,
+        Err(e) => {
+            warnings.push(format!(
+                "Could not inspect maestro-groups.json: {}",
+                sanitize_single_line(&e.to_string(), 160)
+            ));
+            return map;
+        }
+        Ok(m) => m,
+    };
+    if profiles::is_link(&meta) || !meta.is_file() {
+        warnings.push("Skipped maestro-groups.json because it is not a regular file.".into());
+        return map;
+    }
+    if profiles::reject_symlink_ancestors(&path, "maestro-groups.json").is_err() {
+        warnings.push("Skipped maestro-groups.json because it traverses a symlink.".into());
+        return map;
+    }
+    let Ok(bytes) = profiles::read_bounded(&path, MAX_MAESTRO_GROUPS_BYTES) else {
+        warnings.push("Could not read maestro-groups.json within size limit.".into());
+        return map;
+    };
+    let parsed: Result<MaestroGroupsDoc, _> = serde_json::from_slice(&bytes);
+    match parsed {
+        Ok(doc) => {
+            let groups = match doc {
+                MaestroGroupsDoc::Wrapped { groups } => groups,
+                MaestroGroupsDoc::List(groups) => groups,
+            };
+            for group in groups {
+                let gid = sanitize_single_line(&group.id, 80);
+                if gid.is_empty() {
+                    continue;
+                }
+                let emoji = group
+                    .emoji
+                    .map(|e| sanitize_single_line(&e, 16))
+                    .filter(|e| !e.is_empty());
+                map.insert(gid, (sanitize_single_line(&group.name, 80), emoji));
+            }
+        }
+        Err(_) => {
+            warnings.push("maestro-groups.json could not be parsed.".into());
+        }
+    }
+    map
+}
+
+fn read_maestro_stats_db(
+    maestro_dir: &Path,
+    now_ms: i64,
+    warnings: &mut Vec<String>,
+) -> HashMap<String, MaestroAgentStats> {
+    let mut stats = HashMap::new();
+    let path = maestro_dir.join("stats.db");
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warnings.push("Maestro stats.db not found; turn telemetry unavailable.".into());
+            return stats;
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "Could not inspect Maestro stats.db: {}",
+                sanitize_single_line(&e.to_string(), 160)
+            ));
+            return stats;
+        }
+        Ok(m) => m,
+    };
+    if profiles::is_link(&meta) || !meta.is_file() {
+        warnings.push("Skipped Maestro stats.db because it is not a regular file.".into());
+        return stats;
+    }
+    if profiles::reject_symlink_ancestors(&path, "Maestro stats.db").is_err() {
+        warnings.push("Skipped Maestro stats.db because it traverses a symlink.".into());
+        return stats;
+    }
+    let ledger = match crate::crew::connect(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            warnings.push(format!(
+                "Could not open private snapshot of Maestro stats.db: {}",
+                sanitize_single_line(&e.to_string(), 160)
+            ));
+            return stats;
+        }
+    };
+    let conn = &ledger.connection;
+    let cutoff_24h = now_ms.saturating_sub(24 * 60 * 60 * 1000);
+    let sql = "
+        SELECT
+            session_id,
+            COUNT(*) AS total_turns,
+            SUM(CASE WHEN start_time >= ?1 THEN 1 ELSE 0 END) AS turns_24h,
+            SUM(CASE WHEN source = 'user' THEN 1 ELSE 0 END) AS user_turns,
+            SUM(CASE WHEN source = 'auto' THEN 1 ELSE 0 END) AS auto_turns,
+            COALESCE(SUM(input_tokens), 0) AS total_input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS total_output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS total_cache_read_tokens,
+            COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd,
+            COALESCE(AVG(duration), 0.0) AS avg_duration_ms,
+            MAX(start_time) AS last_turn_at_ms
+        FROM query_events
+        GROUP BY session_id
+        ORDER BY MAX(start_time) DESC
+        LIMIT 2000
+    ";
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => {
+            warnings.push(format!(
+                "Could not query Maestro stats.db query_events: {}",
+                sanitize_single_line(&e.to_string(), 160)
+            ));
+            return stats;
+        }
+    };
+    let rows = match stmt.query_map([cutoff_24h], |row| {
+        let session_id: String = row.get(0)?;
+        let total_turns: i64 = row.get(1)?;
+        let turns_24h: i64 = row.get(2)?;
+        let user_turns: i64 = row.get(3)?;
+        let auto_turns: i64 = row.get(4)?;
+        let total_input_tokens: i64 = row.get(5)?;
+        let total_output_tokens: i64 = row.get(6)?;
+        let total_cache_read_tokens: i64 = row.get(7)?;
+        let total_cost_usd: f64 = row.get(8)?;
+        let avg_duration_ms: f64 = row.get(9)?;
+        let last_turn_at_ms: Option<i64> = row.get(10)?;
+        Ok((
+            session_id,
+            MaestroAgentStats {
+                total_turns: u64::try_from(total_turns.max(0)).unwrap_or(0),
+                turns_24h: u64::try_from(turns_24h.max(0)).unwrap_or(0),
+                user_turns: u64::try_from(user_turns.max(0)).unwrap_or(0),
+                auto_turns: u64::try_from(auto_turns.max(0)).unwrap_or(0),
+                total_input_tokens: u64::try_from(total_input_tokens.max(0)).unwrap_or(0),
+                total_output_tokens: u64::try_from(total_output_tokens.max(0)).unwrap_or(0),
+                total_cache_read_tokens: u64::try_from(total_cache_read_tokens.max(0)).unwrap_or(0),
+                total_cost_usd: if total_cost_usd.is_finite() && total_cost_usd >= 0.0 {
+                    total_cost_usd
+                } else {
+                    0.0
+                },
+                avg_duration_ms: if avg_duration_ms.is_finite() && avg_duration_ms >= 0.0 {
+                    avg_duration_ms.round() as u64
+                } else {
+                    0
+                },
+                last_turn_at_ms,
+            },
+        ))
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            warnings.push(format!(
+                "Could not iterate Maestro stats.db rows: {}",
+                sanitize_single_line(&e.to_string(), 160)
+            ));
+            return stats;
+        }
+    };
+    for row in rows.flatten() {
+        stats.insert(row.0, row.1);
+    }
+    stats
+}
+
+fn read_maestro_sessions_fallback(
+    maestro_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Vec<DiscoveredAgentRaw> {
+    let path = maestro_dir.join("maestro-sessions.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            warnings.push(format!(
+                "Could not inspect maestro-sessions.json: {}",
+                sanitize_single_line(&e.to_string(), 160)
+            ));
+            return Vec::new();
+        }
+        Ok(m) => m,
+    };
+    if profiles::is_link(&meta) || !meta.is_file() {
+        warnings.push("Skipped maestro-sessions.json because it is not a regular file.".into());
+        return Vec::new();
+    }
+    if profiles::reject_symlink_ancestors(&path, "maestro-sessions.json").is_err() {
+        warnings.push("Skipped maestro-sessions.json because it traverses a symlink.".into());
+        return Vec::new();
+    }
+    if meta.len() > MAX_MAESTRO_SESSIONS_BYTES as u64 {
+        warnings.push("Skipped maestro-sessions.json because it exceeds the 64 MB limit.".into());
+        return Vec::new();
+    }
+    let file = match profiles::read_file(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            warnings.push(format!(
+                "Could not open maestro-sessions.json read-only: {}",
+                sanitize_single_line(&e.to_string(), 160)
+            ));
+            return Vec::new();
+        }
+    };
+    let reader = BufReader::new(file.take(MAX_MAESTRO_SESSIONS_BYTES as u64));
+    let parsed: Result<SessionsFileDoc, _> = serde_json::from_reader(reader);
+    match parsed {
+        Ok(doc) => {
+            let mut out = Vec::new();
+            let mut skipped_invalid = 0usize;
+            let mut truncated = false;
+            for s in doc.sessions {
+                if shim::validate_maestro_agent_id(&s.id).is_err() {
+                    skipped_invalid += 1;
+                    continue;
+                }
+                if out.len() >= shim::MAX_MAESTRO_AGENT_ROUTES {
+                    truncated = true;
+                    break;
+                }
+                out.push(DiscoveredAgentRaw {
+                    id: s.id,
+                    name: s.name,
+                    tool_type: sanitize_single_line(&s.tool_type, 40),
+                    cwd: s.cwd,
+                    group_id: s
+                        .group_id
+                        .as_deref()
+                        .map(|g| sanitize_single_line(g, 80))
+                        .filter(|g| !g.is_empty()),
+                    group_name: None,
+                    bookmarked: s.bookmarked,
+                    remote: s.session_ssh_remote_config.is_some_and(|r| r.enabled),
+                    fallback_busy: state_is_busy(s.state.as_deref()),
+                    fallback_last_activity_ms: s.last_activity_at.or(s.active_time_ms),
+                    fallback_usage: s.usage_stats,
+                });
+            }
+            if skipped_invalid > 0 {
+                warnings.push(format!(
+                    "Skipped {skipped_invalid} Maestro session(s) with invalid agent IDs."
+                ));
+            }
+            if truncated {
+                warnings.push(format!(
+                    "Capped Maestro fallback fleet discovery at {} agents.",
+                    shim::MAX_MAESTRO_AGENT_ROUTES
+                ));
+            }
+            out
+        }
+        Err(_) => {
+            warnings.push("maestro-sessions.json could not be parsed in fallback mode.".into());
+            Vec::new()
+        }
+    }
+}
+
+fn parse_maestro_sessions_json(bytes: &[u8]) -> Result<HashMap<String, SessionRuntimeSummary>> {
+    let sess_doc: CliSessionsDoc =
+        serde_json::from_slice(bytes).context("maestro-cli session list returned invalid JSON.")?;
+    let sessions = match sess_doc {
+        CliSessionsDoc::Wrapped { sessions } => sessions,
+        CliSessionsDoc::List(sessions) => sessions,
+    };
+    let mut sessions_map: HashMap<String, SessionRuntimeSummary> = HashMap::new();
+    for s in sessions {
+        let Some(agent_id) = s
+            .agent_id
+            .or(s.session_id)
+            .filter(|id| shim::validate_maestro_agent_id(id).is_ok())
+        else {
+            continue;
+        };
+        let summary = sessions_map.entry(agent_id).or_default();
+        if !s.hidden {
+            summary.open_tabs = summary.open_tabs.saturating_add(1);
+        }
+        if state_is_busy(s.state.as_deref()) {
+            summary.busy = true;
+        }
+        let ts = s.last_activity_at.or(s.updated_at).or(s.created_at);
+        if let Some(t) = ts {
+            summary.last_activity_at_ms = Some(
+                summary
+                    .last_activity_at_ms
+                    .map_or(t, |existing| existing.max(t)),
+            );
+        }
+        let title = s
+            .name
+            .or(s.title)
+            .map(|t| sanitize_single_line(&t, 120))
+            .filter(|t| !t.is_empty());
+        if let Some(title) = title {
+            if s.active && !summary.active_tab_is_primary {
+                summary.active_tab_title = Some(title);
+                summary.active_tab_is_primary = true;
+            } else if summary.active_tab_title.is_none() {
+                summary.active_tab_title = Some(title);
+            }
+        }
+    }
+    Ok(sessions_map)
+}
+
+fn fetch_live_maestro_sessions(cli_path: &Path) -> Result<HashMap<String, SessionRuntimeSummary>> {
+    let sess_cmd = build_maestro_cli_command(cli_path, &["session", "list", "--json"])?;
+    let sess_out = run_command_bounded(
+        sess_cmd,
+        MAESTRO_FLEET_CLI_TIMEOUT,
+        MAX_MAESTRO_DISCOVERY_OUTPUT_BYTES,
+    )?;
+    ensure!(
+        sess_out.success,
+        "maestro-cli session list exited with {:?}",
+        sess_out.status_code
+    );
+    parse_maestro_sessions_json(&sess_out.stdout)
+}
+
+fn discover_via_maestro_cli(
+    cli_path: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<(
+    Vec<DiscoveredAgentRaw>,
+    HashMap<String, SessionRuntimeSummary>,
+    bool,
+)> {
+    let agents_cmd = build_maestro_cli_command(cli_path, &["list", "agents", "--json"])?;
+    let agents_out = run_command_bounded(
+        agents_cmd,
+        MAESTRO_FLEET_CLI_TIMEOUT,
+        MAX_MAESTRO_DISCOVERY_OUTPUT_BYTES,
+    )?;
+    ensure!(
+        agents_out.success,
+        "maestro-cli list agents exited with {:?}",
+        agents_out.status_code
+    );
+    let agents_doc: CliAgentsDoc = serde_json::from_slice(&agents_out.stdout)
+        .context("maestro-cli list agents returned invalid JSON.")?;
+    let entries = match agents_doc {
+        CliAgentsDoc::List(v) => v,
+        CliAgentsDoc::WrappedAgents { agents } => agents,
+        CliAgentsDoc::WrappedSessions { sessions } => sessions,
+    };
+    let mut discovered: Vec<DiscoveredAgentRaw> = Vec::new();
+    let mut skipped_invalid = 0usize;
+    let mut truncated = false;
+    for a in entries {
+        if shim::validate_maestro_agent_id(&a.id).is_err() {
+            skipped_invalid += 1;
+            continue;
+        }
+        if discovered.len() >= shim::MAX_MAESTRO_AGENT_ROUTES {
+            truncated = true;
+            break;
+        }
+        discovered.push(DiscoveredAgentRaw {
+            id: a.id,
+            name: a.name,
+            tool_type: sanitize_single_line(&a.tool_type, 40),
+            cwd: a.cwd,
+            group_id: a
+                .group_id
+                .as_deref()
+                .map(|g| sanitize_single_line(g, 80))
+                .filter(|g| !g.is_empty()),
+            group_name: a.group_name,
+            bookmarked: a.bookmarked,
+            remote: a.remote || a.session_ssh_remote_config.is_some_and(|r| r.enabled),
+            fallback_busy: false,
+            fallback_last_activity_ms: None,
+            fallback_usage: None,
+        });
+    }
+    if skipped_invalid > 0 {
+        warnings.push(format!(
+            "Skipped {skipped_invalid} Maestro agent(s) with invalid agent IDs."
+        ));
+    }
+    if truncated {
+        warnings.push(format!(
+            "Capped Maestro fleet discovery at {} agents.",
+            shim::MAX_MAESTRO_AGENT_ROUTES
+        ));
+    }
+
+    let (sessions_map, session_state_unconfirmed) = match fetch_live_maestro_sessions(cli_path) {
+        Ok(map) => (map, false),
+        Err(err) => {
+            warnings.push(format!(
+                "Could not confirm live Maestro session state ({}); marking agents busy fail-closed.",
+                sanitize_single_line(&scrub_secrets(&err.to_string()), 160)
+            ));
+            (HashMap::new(), true)
+        }
+    };
+
+    Ok((discovered, sessions_map, session_state_unconfirmed))
+}
+
+/// Collect a read-only snapshot of Maestro agents, live session/PID busy state,
+/// turn statistics from `stats.db`, and bound Trogdor accounts.
+pub fn collect_maestro_fleet(
+    home: &Path,
+    data_dir: &Path,
+    maestro_dir: &Path,
+    active_defaults: &shim::ActiveDefaults,
+    now_ms: i64,
+) -> MaestroFleetSnapshot {
+    let cli = default_maestro_cli_path();
+    collect_maestro_fleet_with_cli(
+        home,
+        data_dir,
+        maestro_dir,
+        cli.as_deref(),
+        active_defaults,
+        now_ms,
+    )
+}
+
+/// Testable fleet collector accepting an explicit `maestro-cli` path (`.js` via Node or direct executable).
+pub fn collect_maestro_fleet_with_cli(
+    home: &Path,
+    data_dir: &Path,
+    maestro_dir: &Path,
+    cli_path: Option<&Path>,
+    active_defaults: &shim::ActiveDefaults,
+    now_ms: i64,
+) -> MaestroFleetSnapshot {
+    let mut warnings = Vec::new();
+    let maestro_installed = match maestro_dir_state(maestro_dir) {
+        Ok(MaestroDir::Present) => true,
+        Ok(MaestroDir::Absent) => false,
+        Err(e) => {
+            warnings.push(format!(
+                "Could not inspect Maestro directory: {}",
+                sanitize_single_line(&e.to_string(), 160)
+            ));
+            false
+        }
+    };
+
+    if !maestro_installed {
+        return MaestroFleetSnapshot {
+            captured_at_ms: now_ms,
+            maestro_installed: false,
+            maestro_running: false,
+            agents: Vec::new(),
+            total_configured: 0,
+            running_count: 0,
+            active_recent_count: 0,
+            warnings,
+        };
+    }
+
+    let groups = read_maestro_groups(maestro_dir, &mut warnings);
+
+    let (maestro_running, raw_agents, session_summaries, session_state_unconfirmed) = match cli_path
+    {
+        Some(cli) if cli.is_file() => match discover_via_maestro_cli(cli, &mut warnings) {
+            Ok((agents, sessions, unconfirmed)) => (true, agents, sessions, unconfirmed),
+            Err(_) => {
+                let fallback = read_maestro_sessions_fallback(maestro_dir, &mut warnings);
+                (false, fallback, HashMap::new(), false)
+            }
+        },
+        _ => {
+            let fallback = read_maestro_sessions_fallback(maestro_dir, &mut warnings);
+            (false, fallback, HashMap::new(), false)
+        }
+    };
+
+    let stats_by_agent = read_maestro_stats_db(maestro_dir, now_ms, &mut warnings);
+
+    let (routes, auto_switch_opt_out) = match shim::read_maestro_agent_routes(data_dir) {
+        Ok(Some(r)) => (r.agents, r.auto_switch_opt_out),
+        Ok(None) => (
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeSet::new(),
+        ),
+        Err(e) => {
+            warnings.push(format!(
+                "Could not read maestro-agent-routes.json: {}",
+                sanitize_single_line(&e.to_string(), 160)
+            ));
+            (
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeSet::new(),
+            )
+        }
+    };
+
+    let turns_by_agent: HashMap<String, shim::MaestroTurnRecord> =
+        shim::read_maestro_turn_records(data_dir)
+            .into_iter()
+            .map(|rec| (rec.agent_id.clone(), rec))
+            .collect();
+
+    let mut agents = Vec::with_capacity(raw_agents.len());
+    for raw in raw_agents {
+        let shim_tool = shim_tool_from_maestro_type(&raw.tool_type);
+        let group_entry = raw.group_id.as_deref().and_then(|gid| groups.get(gid));
+        let group_name = group_entry.map(|(name, _)| name.clone()).or_else(|| {
+            raw.group_name
+                .as_deref()
+                .map(|s| sanitize_single_line(s, 80))
+        });
+        let group_emoji = group_entry.and_then(|(_, emoji)| emoji.clone());
+
+        let sess = session_summaries.get(&raw.id);
+        let turn_rec = turns_by_agent.get(&raw.id);
+        let in_flight_pid = turn_rec.and_then(|r| shim::is_turn_pid_alive(r).then_some(r.pid));
+        let shim_turns = turn_rec.map_or(0, |r| r.turn_count);
+        let maestro_session_busy = sess.map_or(raw.fallback_busy, |s| s.busy);
+        let busy = session_state_unconfirmed || maestro_session_busy || in_flight_pid.is_some();
+
+        let mut agent_stats = stats_by_agent.get(&raw.id).cloned().unwrap_or_default();
+        if agent_stats.total_turns == 0
+            && let Some(usage) = &raw.fallback_usage
+        {
+            agent_stats.total_input_tokens = usage.input_tokens;
+            agent_stats.total_output_tokens = usage.output_tokens;
+            agent_stats.total_cache_read_tokens = usage.cache_read_input_tokens;
+            if usage.total_cost_usd.is_finite() && usage.total_cost_usd >= 0.0 {
+                agent_stats.total_cost_usd = usage.total_cost_usd;
+            }
+        }
+
+        let last_activity_at_ms = [
+            sess.and_then(|s| s.last_activity_at_ms),
+            raw.fallback_last_activity_ms,
+            agent_stats.last_turn_at_ms,
+            turn_rec.map(|r| r.turn_started_at_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+
+        let default_auto_switch = !auto_switch_opt_out.contains(&raw.id);
+        let (route_source, bound_account_key, bound_account_label, bound_config_root, auto_switch) =
+            match shim_tool {
+                None => (MaestroRouteSource::Unsupported, None, None, None, false),
+                Some(tool) => {
+                    if let Some(route) = routes.get(&raw.id).filter(|r| r.tool == tool) {
+                        (
+                            MaestroRouteSource::PinnedAgent,
+                            Some(route.target.account_key.clone()),
+                            Some(route.target.label.clone()),
+                            Some(route.target.config_root.clone()),
+                            route.auto_switch,
+                        )
+                    } else if let Some(def) = active_defaults.get(tool) {
+                        (
+                            MaestroRouteSource::ProviderDefault,
+                            Some(def.account_key.clone()),
+                            Some(def.label.clone()),
+                            Some(def.config_root.clone()),
+                            default_auto_switch,
+                        )
+                    } else if let Some(rec) = turn_rec.filter(|r| r.tool == tool)
+                        && (rec.account_key.is_some()
+                            || rec.account_label.is_some()
+                            || rec.config_root.is_some())
+                    {
+                        (
+                            MaestroRouteSource::NativeProfile,
+                            rec.account_key
+                                .clone()
+                                .or_else(|| Some(format!("native:{}", tool.provider_key()))),
+                            rec.account_label
+                                .clone()
+                                .or_else(|| Some("Native profile".to_string())),
+                            rec.config_root
+                                .clone()
+                                .or_else(|| Some(home.join(tool.native_rel()))),
+                            default_auto_switch,
+                        )
+                    } else {
+                        (
+                            MaestroRouteSource::NativeProfile,
+                            Some(format!("native:{}", tool.provider_key())),
+                            Some("Native profile".to_string()),
+                            Some(home.join(tool.native_rel())),
+                            default_auto_switch,
+                        )
+                    }
+                }
+            };
+
+        agents.push(MaestroAgentInfo {
+            id: raw.id,
+            name: sanitize_single_line(&raw.name, 120),
+            tool_type: raw.tool_type,
+            shim_tool,
+            cwd: sanitize_single_line(&raw.cwd, 512),
+            group_id: raw.group_id,
+            group_name,
+            group_emoji,
+            bookmarked: raw.bookmarked,
+            remote: raw.remote,
+            busy,
+            in_flight_pid,
+            open_tabs: sess.map_or(0, |s| s.open_tabs),
+            active_tab_title: sess.and_then(|s| s.active_tab_title.clone()),
+            last_activity_at_ms,
+            route_source,
+            bound_account_key,
+            bound_account_label,
+            bound_config_root,
+            auto_switch,
+            shim_turns,
+            stats: agent_stats,
+        });
+    }
+
+    agents.sort_by(|a, b| {
+        b.busy
+            .cmp(&a.busy)
+            .then_with(|| b.last_activity_at_ms.cmp(&a.last_activity_at_ms))
+            .then_with(|| b.bookmarked.cmp(&a.bookmarked))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let total_configured = agents.len();
+    let running_count = agents.iter().filter(|a| a.busy).count();
+    let recent_cutoff = now_ms.saturating_sub(24 * 60 * 60 * 1000);
+    let active_recent_count = agents
+        .iter()
+        .filter(|a| {
+            a.busy
+                || a.stats.turns_24h > 0
+                || a.last_activity_at_ms.is_some_and(|t| t >= recent_cutoff)
+        })
+        .count();
+
+    MaestroFleetSnapshot {
+        captured_at_ms: now_ms,
+        maestro_installed: true,
+        maestro_running,
+        agents,
+        total_configured,
+        running_count,
+        active_recent_count,
+        warnings,
+    }
+}
+
+fn switch_history_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("maestro-switch-history.json")
+}
+
+fn switch_history_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("maestro-switch-history.lock")
+}
+
+fn acquire_switch_history_lock(data_dir: &Path) -> Result<File> {
+    profiles::private_dir(data_dir)?;
+    let lock_path = switch_history_lock_path(data_dir);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        ensure!(
+            !profiles::is_link(&meta) && meta.is_file(),
+            "maestro-switch-history.lock must not be a symbolic link."
+        );
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&lock_path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "maestro-switch-history.lock must be a regular file."
+    );
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+fn sanitize_switch_history_entry(
+    mut entry: MaestroSwitchHistoryEntry,
+) -> MaestroSwitchHistoryEntry {
+    entry.agent_id = sanitize_single_line(&entry.agent_id, 128);
+    entry.agent_name = sanitize_single_line(&entry.agent_name, 120);
+    entry.from_tool = sanitize_single_line(&entry.from_tool, 40);
+    entry.from_account = sanitize_single_line(&entry.from_account, 120);
+    entry.to_tool = sanitize_single_line(&entry.to_tool, 40);
+    entry.to_account = sanitize_single_line(&entry.to_account, 120);
+    entry.mode = sanitize_single_line(&entry.mode, 32);
+    entry.reason = sanitize_single_line(&scrub_secrets(&entry.reason), 240);
+    entry.detail = sanitize_single_line(&scrub_secrets(&entry.detail), 400);
+    entry
+}
+
+/// Read persisted Maestro switch history entries (up to 200). Returns empty if absent/unreadable.
+pub fn read_maestro_switch_history(data_dir: &Path) -> Vec<MaestroSwitchHistoryEntry> {
+    let path = switch_history_path(data_dir);
+    if profiles::reject_symlink_ancestors(&path, "maestro-switch-history.json").is_err() {
+        return Vec::new();
+    }
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if profiles::is_link(&meta) || !meta.is_file() {
+        return Vec::new();
+    }
+    let Ok(bytes) = profiles::read_bounded(&path, MAX_MAESTRO_SWITCH_HISTORY_BYTES) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<MaestroSwitchHistoryEntry> =
+        serde_json::from_slice(&bytes).unwrap_or_default();
+    if entries.len() > MAX_MAESTRO_SWITCH_HISTORY {
+        let excess = entries.len() - MAX_MAESTRO_SWITCH_HISTORY;
+        entries.drain(..excess);
+    }
+    entries
+        .into_iter()
+        .map(sanitize_switch_history_entry)
+        .collect()
+}
+
+/// Atomically append a switch history entry to `maestro-switch-history.json` (mode `0600`, max 200).
+pub fn append_maestro_switch_history(
+    data_dir: &Path,
+    entry: MaestroSwitchHistoryEntry,
+) -> Result<Vec<MaestroSwitchHistoryEntry>> {
+    let _lock = acquire_switch_history_lock(data_dir)?;
+    let dst = switch_history_path(data_dir);
+    profiles::reject_symlink_ancestors(&dst, "maestro-switch-history.json")?;
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        ensure!(
+            !profiles::is_link(&meta) && meta.is_file(),
+            "maestro-switch-history.json must be a regular file."
+        );
+    }
+    let mut entries = read_maestro_switch_history(data_dir);
+    entries.push(sanitize_switch_history_entry(entry));
+    if entries.len() > MAX_MAESTRO_SWITCH_HISTORY {
+        let excess = entries.len() - MAX_MAESTRO_SWITCH_HISTORY;
+        entries.drain(..excess);
+    }
+    let bytes = loop {
+        let encoded = serde_json::to_vec_pretty(&entries)?;
+        if encoded.len() <= MAX_MAESTRO_SWITCH_HISTORY_BYTES {
+            break encoded;
+        }
+        if entries.len() <= 1 {
+            bail!("maestro-switch-history.json exceeds size limit.");
+        }
+        entries.remove(0);
+    };
+    let tmp = data_dir.join(format!(
+        ".maestro-switch-history.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    profiles::write_private_new(&tmp, &bytes)?;
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(entries)
+}
+
+/// Execute a seamless between-turns Maestro agent switch (same-provider route flip or
+/// cross-provider `maestro-cli update-agent --convert`). Never interrupts an in-flight turn.
+pub fn execute_maestro_agent_switch(
+    home: &Path,
+    data_dir: &Path,
+    maestro_dir: &Path,
+    switch: &PendingMaestroSwitch,
+    agent_is_busy: bool,
+    now_ms: i64,
+) -> Result<MaestroSwitchOutcome> {
+    let cli = default_maestro_cli_path();
+    execute_maestro_agent_switch_with_cli(
+        home,
+        data_dir,
+        maestro_dir,
+        cli.as_deref(),
+        switch,
+        agent_is_busy,
+        now_ms,
+    )
+}
+
+/// Testable between-turns Maestro agent switch accepting an explicit `maestro-cli` path.
+pub fn execute_maestro_agent_switch_with_cli(
+    home: &Path,
+    data_dir: &Path,
+    maestro_dir: &Path,
+    cli_path: Option<&Path>,
+    switch: &PendingMaestroSwitch,
+    agent_is_busy: bool,
+    now_ms: i64,
+) -> Result<MaestroSwitchOutcome> {
+    shim::validate_maestro_agent_id(&switch.agent_id)?;
+    let _ = maestro_dir;
+
+    // HARD MID-TURN SAFETY GATE: check BOTH caller busy signal AND direct live turn PID telemetry.
+    let live_pid = shim::read_maestro_turn_record(data_dir, &switch.agent_id)
+        .filter(shim::is_turn_pid_alive)
+        .map(|rec| rec.pid);
+
+    if agent_is_busy || live_pid.is_some() {
+        let reason = match (agent_is_busy, live_pid) {
+            (_, Some(pid)) => format!(
+                "Deferred switch for {}: turn process PID {} is still in flight.",
+                sanitize_single_line(&switch.agent_name, 80),
+                pid
+            ),
+            (true, None) => format!(
+                "Deferred switch for {}: Maestro reports an active turn in progress.",
+                sanitize_single_line(&switch.agent_name, 80)
+            ),
+            _ => unreachable!(),
+        };
+        return Ok(MaestroSwitchOutcome::DeferredBusy { reason });
+    }
+
+    let mode = if switch.auto_triggered {
+        "auto".to_string()
+    } else {
+        "manual".to_string()
+    };
+    let clean_name = sanitize_single_line(&switch.agent_name, 120);
+    let clean_from = sanitize_single_line(&switch.from_account_label, 120);
+    let clean_reason = sanitize_single_line(&scrub_secrets(&switch.reason), 240);
+
+    match &switch.kind {
+        PendingMaestroSwitchKind::SameProviderAccount { target } => {
+            shim::set_maestro_agent_route_returning_prior(
+                data_dir,
+                home,
+                &switch.agent_id,
+                switch.from_tool,
+                target.clone(),
+                None,
+                now_ms,
+            )?;
+            let summary = format!(
+                "Switched {} ({}) from {} to {} for next turn.",
+                clean_name,
+                switch.from_tool.display_name(),
+                clean_from,
+                sanitize_single_line(&target.label, 80),
+            );
+            let _ = append_maestro_switch_history(
+                data_dir,
+                MaestroSwitchHistoryEntry {
+                    at_ms: now_ms,
+                    agent_id: switch.agent_id.clone(),
+                    agent_name: clean_name,
+                    from_tool: switch.from_tool.provider_key().to_string(),
+                    from_account: clean_from,
+                    to_tool: switch.from_tool.provider_key().to_string(),
+                    to_account: sanitize_single_line(&target.label, 80),
+                    cross_provider: false,
+                    mode,
+                    reason: clean_reason,
+                    success: true,
+                    detail: summary.clone(),
+                },
+            );
+            Ok(MaestroSwitchOutcome::Applied {
+                summary,
+                cross_provider: false,
+            })
+        }
+        PendingMaestroSwitchKind::CrossProvider {
+            target_tool,
+            target_account,
+            convert_context,
+        } => {
+            let clean_to = sanitize_single_line(&target_account.label, 80);
+            let Some(cli) = cli_path.filter(|p| p.is_file()) else {
+                let detail =
+                    "Maestro CLI is unavailable for cross-provider conversion.".to_string();
+                let _ = append_maestro_switch_history(
+                    data_dir,
+                    MaestroSwitchHistoryEntry {
+                        at_ms: now_ms,
+                        agent_id: switch.agent_id.clone(),
+                        agent_name: clean_name,
+                        from_tool: switch.from_tool.provider_key().to_string(),
+                        from_account: clean_from,
+                        to_tool: target_tool.provider_key().to_string(),
+                        to_account: clean_to,
+                        cross_provider: true,
+                        mode,
+                        reason: clean_reason,
+                        success: false,
+                        detail: detail.clone(),
+                    },
+                );
+                bail!("{detail}");
+            };
+
+            // Fresh fail-closed live session check right before mutating Maestro's provider.
+            match fetch_live_maestro_sessions(cli) {
+                Ok(sessions) => {
+                    if sessions.get(&switch.agent_id).is_some_and(|s| s.busy) {
+                        return Ok(MaestroSwitchOutcome::DeferredBusy {
+                            reason: format!(
+                                "Deferred cross-provider switch for {}: Maestro reports an active turn in progress.",
+                                sanitize_single_line(&switch.agent_name, 80)
+                            ),
+                        });
+                    }
+                }
+                Err(_) => {
+                    return Ok(MaestroSwitchOutcome::DeferredBusy {
+                        reason: format!(
+                            "Deferred cross-provider switch for {}: could not confirm live Maestro session state.",
+                            sanitize_single_line(&switch.agent_name, 80)
+                        ),
+                    });
+                }
+            }
+
+            // Atomically capture prior route & preserve auto_switch inside the routes lock,
+            // pre-writing the destination route so the next turn under the new provider binds immediately.
+            let (_routes, prior_route) = shim::set_maestro_agent_route_returning_prior(
+                data_dir,
+                home,
+                &switch.agent_id,
+                *target_tool,
+                target_account.clone(),
+                None,
+                now_ms,
+            )?;
+
+            let target_type = maestro_tool_type(*target_tool);
+            let mut argv: Vec<&str> =
+                vec!["update-agent", &switch.agent_id, "--provider", target_type];
+            if *convert_context {
+                argv.push("--convert");
+                argv.push("--accept-translation-limitations");
+            }
+            argv.push("--json");
+
+            let cli_result = build_maestro_cli_command(cli, &argv).and_then(|cmd| {
+                let out = run_command_bounded(
+                    cmd,
+                    MAESTRO_UPDATE_CLI_TIMEOUT,
+                    MAX_MAESTRO_UPDATE_OUTPUT_BYTES,
+                )?;
+                if !out.success {
+                    let stderr_text = String::from_utf8_lossy(&out.stderr);
+                    let stdout_text = String::from_utf8_lossy(&out.stdout);
+                    let snippet = if !stderr_text.trim().is_empty() {
+                        sanitize_single_line(&scrub_secrets(&stderr_text), 200)
+                    } else if !stdout_text.trim().is_empty() {
+                        sanitize_single_line(&scrub_secrets(&stdout_text), 200)
+                    } else {
+                        format!("exit status {:?}", out.status_code)
+                    };
+                    bail!("maestro-cli update-agent failed: {snippet}");
+                }
+                let json_val: Value = serde_json::from_slice(&out.stdout)
+                    .context("maestro-cli update-agent returned invalid JSON.")?;
+                let Some(obj) = json_val.as_object() else {
+                    bail!("maestro-cli update-agent returned non-object JSON.");
+                };
+                let failed_flag = obj.get("success").and_then(Value::as_bool) == Some(false);
+                let error_field = obj
+                    .get("error")
+                    .filter(|v| !v.is_null() && v.as_str() != Some(""));
+                if failed_flag || error_field.is_some() {
+                    let err_msg = error_field
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| Some(v.to_string()))
+                        })
+                        .or_else(|| {
+                            obj.get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "Maestro rejected update-agent request.".to_string());
+                    bail!(
+                        "maestro-cli update-agent failed: {}",
+                        sanitize_single_line(&scrub_secrets(&err_msg), 200)
+                    );
+                }
+                Ok(())
+            });
+
+            if let Err(err) = cli_result {
+                // Roll back the pre-written destination route so the agent stays on its prior route.
+                let rollback_ts = now_ms.saturating_add(1);
+                let rollback_res = match &prior_route {
+                    Some(prev) => shim::set_maestro_agent_route(
+                        data_dir,
+                        home,
+                        &switch.agent_id,
+                        prev.tool,
+                        prev.target.clone(),
+                        prev.auto_switch,
+                        rollback_ts,
+                    )
+                    .map(|_| ()),
+                    None => {
+                        shim::clear_maestro_agent_route(data_dir, &switch.agent_id, rollback_ts)
+                            .map(|_| ())
+                    }
+                };
+
+                let base_err = sanitize_single_line(&scrub_secrets(&err.to_string()), 240);
+                let detail = match rollback_res {
+                    Ok(()) => base_err,
+                    Err(rb_err) => sanitize_single_line(
+                        &format!(
+                            "{base_err} (rollback failed: {}; run `trogdor shims maestro clear-route {}` to recover)",
+                            scrub_secrets(&rb_err.to_string()),
+                            switch.agent_id
+                        ),
+                        400,
+                    ),
+                };
+                let _ = append_maestro_switch_history(
+                    data_dir,
+                    MaestroSwitchHistoryEntry {
+                        at_ms: now_ms,
+                        agent_id: switch.agent_id.clone(),
+                        agent_name: clean_name,
+                        from_tool: switch.from_tool.provider_key().to_string(),
+                        from_account: clean_from,
+                        to_tool: target_tool.provider_key().to_string(),
+                        to_account: clean_to,
+                        cross_provider: true,
+                        mode,
+                        reason: clean_reason,
+                        success: false,
+                        detail: detail.clone(),
+                    },
+                );
+                bail!("{detail}");
+            }
+
+            let summary = format!(
+                "Converted {} from {} ({}) to {} ({}) for next turn.",
+                clean_name,
+                switch.from_tool.display_name(),
+                clean_from,
+                target_tool.display_name(),
+                clean_to,
+            );
+            let _ = append_maestro_switch_history(
+                data_dir,
+                MaestroSwitchHistoryEntry {
+                    at_ms: now_ms,
+                    agent_id: switch.agent_id.clone(),
+                    agent_name: clean_name,
+                    from_tool: switch.from_tool.provider_key().to_string(),
+                    from_account: clean_from,
+                    to_tool: target_tool.provider_key().to_string(),
+                    to_account: clean_to,
+                    cross_provider: true,
+                    mode,
+                    reason: clean_reason,
+                    success: true,
+                    detail: summary.clone(),
+                },
+            );
+            Ok(MaestroSwitchOutcome::Applied {
+                summary,
+                cross_provider: true,
+            })
+        }
+    }
 }
 
 #[cfg(test)]

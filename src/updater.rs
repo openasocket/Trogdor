@@ -2107,7 +2107,10 @@ mod tests {
         let config = UpdateConfig::builtin();
         assert_eq!(config.owner(), "openasocket");
         assert_eq!(config.repo(), "Trogdor");
-        assert_eq!(config.current(), &SemVer::parse("0.1.0").unwrap());
+        assert_eq!(
+            config.current(),
+            &SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap()
+        );
         let url = releases_latest_url(&config).unwrap();
         assert_eq!(
             url.as_str(),

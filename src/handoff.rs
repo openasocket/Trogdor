@@ -16,10 +16,12 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::UNIX_EPOCH,
+    sync::{Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const HARD_LIMIT_PCT: f64 = 95.0;
@@ -247,6 +249,91 @@ fn same_profile_root(a: &Path, b: &Path) -> bool {
     }
 }
 
+const MAX_CLAUDE_UUID_CACHE_ENTRIES: usize = 256;
+
+type ClaudeUuidCache = HashMap<PathBuf, (Option<SystemTime>, Option<String>)>;
+
+static CLAUDE_UUID_CACHE: OnceLock<Mutex<ClaudeUuidCache>> = OnceLock::new();
+
+fn is_native_claude_root_for_home(root: &Path, home: &Path) -> bool {
+    if profiles::reject_symlink_ancestors(root, "Claude profile root").is_err() {
+        return false;
+    }
+    let native = home.join(".claude");
+    match (root.canonicalize(), native.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => root == native,
+    }
+}
+
+fn is_native_claude_root(root: &Path) -> bool {
+    crate::shim::os_home_dir().is_some_and(|h| is_native_claude_root_for_home(root, &h))
+}
+
+fn claude_uuid_for_root(root: &Path) -> Option<String> {
+    let native = is_native_claude_root(root);
+    let state_path = crate::quota::native_claude::claude_state_path(root, native);
+    if profiles::reject_symlink_ancestors(&state_path, "Claude state file").is_err() {
+        return None;
+    }
+    let mtime = match fs::symlink_metadata(&state_path) {
+        Ok(meta) if !profiles::is_link(&meta) && meta.is_file() => meta.modified().ok(),
+        _ => {
+            if let Some(cache) = CLAUDE_UUID_CACHE.get() {
+                let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(&state_path);
+            }
+            return None;
+        }
+    };
+    let cache = CLAUDE_UUID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_mtime, cached_uuid)) = map.get(&state_path)
+            && mtime.is_some()
+            && *cached_mtime == mtime
+        {
+            return cached_uuid.clone();
+        }
+    }
+    // Parse .claude.json outside the cache mutex to avoid blocking concurrent readers.
+    let uuid = crate::quota::claude_account_identity(root, native)
+        .map(|id| id.account_uuid)
+        .filter(|u| !u.is_empty());
+    {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_CLAUDE_UUID_CACHE_ENTRIES && !map.contains_key(&state_path) {
+            map.clear();
+        }
+        map.insert(state_path, (mtime, uuid.clone()));
+    }
+    uuid
+}
+
+fn resolve_candidate_claude_uuids(candidates: &[CandidateAccount]) -> Vec<Option<String>> {
+    candidates
+        .iter()
+        .map(|c| {
+            if c.harness == Harness::Claude {
+                claude_uuid_for_root(&c.config_root)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// True iff both Claude profile roots resolve to the same non-empty Anthropic `accountUuid`.
+pub fn accounts_share_claude_identity(root_a: &Path, root_b: &Path) -> bool {
+    let Some(uuid_a) = claude_uuid_for_root(root_a) else {
+        return false;
+    };
+    let Some(uuid_b) = claude_uuid_for_root(root_b) else {
+        return false;
+    };
+    uuid_a == uuid_b
+}
+
 fn candidate_is_unhealthy(c: &CandidateAccount) -> bool {
     matches!(
         c.health.to_ascii_lowercase().as_str(),
@@ -267,8 +354,11 @@ fn candidate_has_non_depleted_known_limits(c: &CandidateAccount, threshold: f64)
 /// depleted, or an alias to `source`'s own profile root, returns false so the alert still fires.
 fn is_covered_by_system_default(
     source: &CandidateAccount,
+    source_claude_uuid: Option<&str>,
     candidates: &[CandidateAccount],
+    candidate_uuids: &[Option<String>],
     active_defaults: Option<&crate::shim::ActiveDefaults>,
+    default_claude_uuid: Option<&str>,
     threshold: f64,
 ) -> bool {
     let Some(defaults) = active_defaults else {
@@ -282,16 +372,25 @@ fn is_covered_by_system_default(
     };
     if entry.account_key == source.account_key
         || same_profile_root(&entry.config_root, &source.config_root)
+        || (source.harness == Harness::Claude
+            && source_claude_uuid.is_some()
+            && source_claude_uuid == default_claude_uuid)
     {
         return false;
     }
-    let Some(target) = candidates.iter().find(|c| {
+    let Some((target_idx, target)) = candidates.iter().enumerate().find(|(_, c)| {
         c.harness == source.harness
             && (c.account_key == entry.account_key
                 || same_profile_root(&c.config_root, &entry.config_root))
     }) else {
         return false;
     };
+    if source.harness == Harness::Claude
+        && source_claude_uuid.is_some()
+        && candidate_uuids.get(target_idx).and_then(|u| u.as_deref()) == source_claude_uuid
+    {
+        return false;
+    }
     if !target.enabled || target.removed || candidate_is_unhealthy(target) {
         return false;
     }
@@ -306,15 +405,20 @@ fn is_covered_by_system_default(
 
 fn has_same_harness_needing_refresh(
     source: &CandidateAccount,
+    source_claude_uuid: Option<&str>,
     candidates: &[CandidateAccount],
+    candidate_uuids: &[Option<String>],
     policy: &Policy,
     now_ms: i64,
     threshold: f64,
 ) -> bool {
-    candidates.iter().any(|c| {
+    candidates.iter().enumerate().any(|(idx, c)| {
         c.harness == source.harness
             && c.account_key != source.account_key
             && !same_profile_root(&c.config_root, &source.config_root)
+            && !(source.harness == Harness::Claude
+                && source_claude_uuid.is_some()
+                && candidate_uuids.get(idx).and_then(|u| u.as_deref()) == source_claude_uuid)
             && c.enabled
             && !c.removed
             && c.cli_installed
@@ -349,8 +453,21 @@ pub fn evaluate_alerts_with_defaults(
     if policy.paused {
         return vec![];
     }
+    let candidate_uuids = resolve_candidate_claude_uuids(candidates);
+    let default_claude_uuid = active_defaults
+        .and_then(|d| d.get(crate::shim::ShimTool::Claude))
+        .and_then(|e| {
+            candidates
+                .iter()
+                .position(|c| {
+                    c.harness == Harness::Claude
+                        && same_profile_root(&c.config_root, &e.config_root)
+                })
+                .map(|idx| candidate_uuids[idx].clone())
+                .unwrap_or_else(|| claude_uuid_for_root(&e.config_root))
+        });
     let mut alerts = Vec::new();
-    for source in candidates {
+    for (src_idx, source) in candidates.iter().enumerate() {
         if !source.enabled || source.removed || !source.active {
             continue;
         }
@@ -368,17 +485,28 @@ pub fn evaluate_alerts_with_defaults(
         if !limited {
             continue;
         }
-        if is_covered_by_system_default(source, candidates, active_defaults, threshold) {
+        let source_uuid = candidate_uuids[src_idx].as_deref();
+        if is_covered_by_system_default(
+            source,
+            source_uuid,
+            candidates,
+            &candidate_uuids,
+            active_defaults,
+            default_claude_uuid.as_deref(),
+            threshold,
+        ) {
             continue;
         }
         let (window, peak) = source
             .triggering_window()
             .unwrap_or_else(|| ("Allowance".into(), 100.0));
-        match recommend_destination(
+        match recommend_destination_with_uuids(
             &source.account_key,
             Some(&source.config_root),
             source.harness,
+            source_uuid,
             candidates,
+            &candidate_uuids,
             policy,
             now_ms,
         ) {
@@ -393,8 +521,15 @@ pub fn evaluate_alerts_with_defaults(
                 same_harness_needs_refresh: false,
             }),
             Err(reason) => {
-                let needs_refresh =
-                    has_same_harness_needing_refresh(source, candidates, policy, now_ms, threshold);
+                let needs_refresh = has_same_harness_needing_refresh(
+                    source,
+                    source_uuid,
+                    candidates,
+                    &candidate_uuids,
+                    policy,
+                    now_ms,
+                    threshold,
+                );
                 alerts.push(LimitAlert {
                     source_account_key: source.account_key.clone(),
                     source_label: source.label.clone(),
@@ -417,11 +552,20 @@ fn canonical_root_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Count distinct canonical profile roots for `provider` that are confirmed exhausted.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ExhaustedIdentity {
+    ClaudeUuid(String),
+    Root(PathBuf),
+}
+
+/// Count distinct accounts for `provider` that are confirmed exhausted.
+/// Deduplicates Claude profiles sharing the same Anthropic `accountUuid`, falling back to
+/// canonical profile root when no UUID is available.
 /// Stale, unknown, or healthy accounts (including an unconfirmed source) are NEVER counted.
-fn confirmed_exhausted_count(
+fn confirmed_exhausted_count_with_uuids(
     provider: RoutingProvider,
     candidates: &[CandidateAccount],
+    candidate_uuids: &[Option<String>],
     policy: &Policy,
     now_ms: i64,
 ) -> usize {
@@ -429,8 +573,8 @@ fn confirmed_exhausted_count(
     let threshold = policy
         .effective_provider_threshold(provider)
         .min(HARD_LIMIT_PCT);
-    let mut roots = std::collections::BTreeSet::new();
-    for c in candidates {
+    let mut identities = std::collections::BTreeSet::new();
+    for (idx, c) in candidates.iter().enumerate() {
         if c.harness != target_harness || !c.enabled || c.removed {
             continue;
         }
@@ -439,10 +583,31 @@ fn confirmed_exhausted_count(
             || (c.has_fresh_quota(policy, now_ms)
                 && c.peak_used_pct().is_some_and(|p| p >= threshold));
         if exhausted {
-            roots.insert(canonical_root_key(&c.config_root));
+            let key = if c.harness == Harness::Claude
+                && let Some(uuid) = candidate_uuids
+                    .get(idx)
+                    .and_then(|u| u.as_deref())
+                    .filter(|u| !u.is_empty())
+            {
+                ExhaustedIdentity::ClaudeUuid(uuid.to_string())
+            } else {
+                ExhaustedIdentity::Root(canonical_root_key(&c.config_root))
+            };
+            identities.insert(key);
         }
     }
-    roots.len()
+    identities.len()
+}
+
+#[cfg(test)]
+fn confirmed_exhausted_count(
+    provider: RoutingProvider,
+    candidates: &[CandidateAccount],
+    policy: &Policy,
+    now_ms: i64,
+) -> usize {
+    let candidate_uuids = resolve_candidate_claude_uuids(candidates);
+    confirmed_exhausted_count_with_uuids(provider, candidates, &candidate_uuids, policy, now_ms)
 }
 
 fn pick_stage_candidate<'a>(
@@ -499,10 +664,53 @@ pub fn recommend_destination(
     policy: &Policy,
     now_ms: i64,
 ) -> std::result::Result<RecommendedDestination, String> {
+    let candidate_uuids = resolve_candidate_claude_uuids(candidates);
+    let source_claude_uuid = if source_harness == Harness::Claude {
+        if let Some(src_root) = source_config_root {
+            candidates
+                .iter()
+                .position(|c| {
+                    c.harness == Harness::Claude && same_profile_root(&c.config_root, src_root)
+                })
+                .map(|idx| candidate_uuids[idx].clone())
+                .unwrap_or_else(|| claude_uuid_for_root(src_root))
+        } else {
+            candidates
+                .iter()
+                .position(|c| c.harness == Harness::Claude && c.account_key == source_key)
+                .and_then(|idx| candidate_uuids[idx].clone())
+        }
+    } else {
+        None
+    };
+    recommend_destination_with_uuids(
+        source_key,
+        source_config_root,
+        source_harness,
+        source_claude_uuid.as_deref(),
+        candidates,
+        &candidate_uuids,
+        policy,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recommend_destination_with_uuids(
+    source_key: &str,
+    source_config_root: Option<&Path>,
+    source_harness: Harness,
+    source_claude_uuid: Option<&str>,
+    candidates: &[CandidateAccount],
+    candidate_uuids: &[Option<String>],
+    policy: &Policy,
+    now_ms: i64,
+) -> std::result::Result<RecommendedDestination, String> {
     let source_root_canon = source_config_root.and_then(|p| p.canonicalize().ok());
     let mut eligible: Vec<&CandidateAccount> = candidates
         .iter()
-        .filter(|c| {
+        .enumerate()
+        .filter(|(idx, c)| {
             if c.account_key == source_key
                 || !c.is_verified_ready_for_source(Some(source_harness), policy, now_ms)
             {
@@ -513,8 +721,15 @@ pub fn recommend_destination(
             {
                 return false;
             }
+            if c.harness == Harness::Claude
+                && let Some(src_uuid) = source_claude_uuid
+                && candidate_uuids.get(*idx).and_then(|u| u.as_deref()) == Some(src_uuid)
+            {
+                return false;
+            }
             true
         })
+        .map(|(_, c)| c)
         .collect();
 
     let source_rp = RoutingProvider::from(source_harness);
@@ -555,8 +770,13 @@ pub fn recommend_destination(
                 };
                 if let Some(idx) = chain.stages.iter().position(|s| s.provider == source_rp) {
                     let stage = &chain.stages[idx];
-                    let exhausted =
-                        confirmed_exhausted_count(source_rp, candidates, policy, now_ms);
+                    let exhausted = confirmed_exhausted_count_with_uuids(
+                        source_rp,
+                        candidates,
+                        candidate_uuids,
+                        policy,
+                        now_ms,
+                    );
                     let skip_same_provider = matches!(
                         stage.exhaustion,
                         ExhaustionRule::MaxAccounts(limit) if exhausted >= limit as usize
@@ -960,6 +1180,9 @@ fn build_destination_command(
         }
         Harness::Antigravity => {
             let native_home = crate::shim::os_home_dir().and_then(|d| d.canonicalize().ok());
+            if native_home.as_deref() != Some(env_home_canon) {
+                profiles::ensure_isolated_keychain(env_home_canon, native_home.as_deref())?;
+            }
             cmd.env("HOME", env_home_canon)
                 .env("USERPROFILE", env_home_canon)
                 .env("AGY_CONFIG_DIR", env_home_canon.join(".gemini/config"))
@@ -975,6 +1198,10 @@ fn build_destination_command(
             cmd.arg("-i").arg(bootstrap);
         }
         Harness::Grok => {
+            let native_home = crate::shim::os_home_dir().and_then(|d| d.canonicalize().ok());
+            if native_home.as_deref() != Some(env_home_canon) {
+                profiles::ensure_isolated_keychain(env_home_canon, native_home.as_deref())?;
+            }
             cmd.env("HOME", env_home_canon)
                 .env("USERPROFILE", env_home_canon);
             cmd.arg(bootstrap);
@@ -1508,7 +1735,10 @@ pub async fn summarize_handoff_context(
         && supports_safe_cli_summary(dst.harness)
     {
         let same_as_source = source.is_some_and(|src| {
-            src.harness == dst.harness && same_profile_root(&src.env_home, &dst.env_home)
+            src.harness == dst.harness
+                && (same_profile_root(&src.env_home, &dst.env_home)
+                    || (src.harness == Harness::Claude
+                        && accounts_share_claude_identity(&src.env_home, &dst.env_home)))
         });
         if !same_as_source {
             match run_safe_cli_summary(dst, &prompt).await {
@@ -1869,6 +2099,38 @@ mod tests {
             *k == std::ffi::OsStr::new("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
                 && *v == Some(std::ffi::OsStr::new("1"))
         }));
+        #[cfg(target_os = "macos")]
+        {
+            let kc_path = fake_iso.join("Library/Keychains/login.keychain-db");
+            let kc_meta = fs::symlink_metadata(&kc_path)
+                .expect("handoff isolated Antigravity home should bootstrap macOS keychain");
+            assert!(!profiles::is_link(&kc_meta) && kc_meta.is_file() && kc_meta.len() > 0);
+            assert!(
+                !fake_native.join("Library/Keychains").exists(),
+                "native home must never be modified during isolated handoff"
+            );
+        }
+
+        let fake_grok_iso = dir.path().join("grok-iso-home");
+        fs::create_dir_all(&fake_grok_iso).unwrap();
+        let grok_cmd = build_destination_command(
+            Harness::Grok,
+            &fake_grok_iso,
+            &manifest.workspace,
+            &manifest.context_path,
+            Path::new("/usr/bin/env"),
+        )
+        .unwrap();
+        assert!(grok_cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("HOME") && v == Some(fake_grok_iso.as_os_str())
+        }));
+        #[cfg(target_os = "macos")]
+        {
+            let grok_kc = fake_grok_iso.join("Library/Keychains/login.keychain-db");
+            let grok_meta = fs::symlink_metadata(&grok_kc)
+                .expect("handoff isolated Grok home should bootstrap macOS keychain");
+            assert!(!profiles::is_link(&grok_meta) && grok_meta.is_file() && grok_meta.len() > 0);
+        }
 
         // Ancestor workspace containing store.root gives actionable guidance.
         let err = prepare_handoff(&store, &ctx, &dest, dir.path(), crate::now_ms())
@@ -2113,5 +2375,391 @@ mod tests {
         let alerts_disabled_target =
             evaluate_alerts_with_defaults(&[native, alt_disabled], &policy, Some(&defaults), now);
         assert_eq!(alerts_disabled_target.len(), 1);
+    }
+
+    #[test]
+    fn claude_duplicate_uuid_profiles_are_excluded_from_failover_and_suppression() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let native_root = home.join(".claude");
+        let iquint_root = home.join(".claude-claude-iquint");
+        let fyc_root = home.join(".claude-claude-fyc");
+        let distinct_root = home.join(".claude-claude-other");
+        let codex_root = home.join(".codex-backup");
+        for p in [
+            &native_root,
+            &iquint_root,
+            &fyc_root,
+            &distinct_root,
+            &codex_root,
+        ] {
+            fs::create_dir_all(p).unwrap();
+        }
+        // Native ($HOME/.claude.json) and iquint/fyc share uuid-same; distinct has uuid-other.
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-same"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            iquint_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-same"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            fyc_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-same"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            distinct_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-other"}}"#,
+        )
+        .unwrap();
+
+        // An arbitrary tempdir named `.claude` MUST NOT be treated as native `$HOME/.claude`
+        // and MUST NEVER traverse upward to read its parent's `.claude.json`.
+        assert!(!is_native_claude_root(&native_root));
+        assert!(is_native_claude_root_for_home(&native_root, home));
+        assert!(!is_native_claude_root_for_home(&iquint_root, home));
+        #[cfg(unix)]
+        {
+            let sym_dot_claude = home.join("sym-alias").join(".claude");
+            fs::create_dir_all(sym_dot_claude.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&native_root, &sym_dot_claude).unwrap();
+            assert!(!is_native_claude_root_for_home(&sym_dot_claude, home));
+        }
+
+        assert!(accounts_share_claude_identity(&iquint_root, &fyc_root));
+        assert!(!accounts_share_claude_identity(&native_root, &fyc_root));
+        assert!(!accounts_share_claude_identity(
+            &iquint_root,
+            &distinct_root
+        ));
+        assert!(!accounts_share_claude_identity(&iquint_root, &codex_root));
+
+        let now = 20_000_000_i64;
+        let policy = Policy {
+            provider_order: vec![Provider::Claude, Provider::Codex],
+            ..Default::default()
+        };
+
+        let iquint = cand(
+            "crew:claude:claude-iquint",
+            Harness::Claude,
+            true,
+            99.0,
+            now,
+            false,
+            iquint_root.clone(),
+        );
+        // Duplicate-UUID profile appears to have 5% used, but MUST be skipped!
+        let fyc_dup = cand(
+            "crew:claude:claude-fyc",
+            Harness::Claude,
+            false,
+            5.0,
+            now,
+            false,
+            fyc_root.clone(),
+        );
+        let distinct_claude = cand(
+            "crew:claude:claude-other",
+            Harness::Claude,
+            false,
+            40.0,
+            now,
+            false,
+            distinct_root.clone(),
+        );
+        let codex_backup = cand(
+            "crew:codex:backup",
+            Harness::Codex,
+            false,
+            10.0,
+            now,
+            false,
+            codex_root.clone(),
+        );
+
+        // 1. With duplicate Claude + distinct Claude -> picks distinct Claude, skipping fyc_dup.
+        let dest = recommend_destination(
+            &iquint.account_key,
+            Some(&iquint.config_root),
+            Harness::Claude,
+            &[
+                iquint.clone(),
+                fyc_dup.clone(),
+                distinct_claude,
+                codex_backup.clone(),
+            ],
+            &policy,
+            now,
+        )
+        .unwrap();
+        assert_eq!(dest.account_key, "crew:claude:claude-other");
+        assert!(!dest.cross_harness);
+
+        // 2. With only duplicate Claude + Codex backup -> skips duplicate Claude, falls back to Codex.
+        let dest_cross = recommend_destination(
+            &iquint.account_key,
+            Some(&iquint.config_root),
+            Harness::Claude,
+            &[iquint.clone(), fyc_dup.clone(), codex_backup],
+            &policy,
+            now,
+        )
+        .unwrap();
+        assert_eq!(dest_cross.account_key, "crew:codex:backup");
+        assert!(dest_cross.cross_harness);
+
+        // 3. With ONLY duplicate Claude candidate -> fails closed!
+        assert!(
+            recommend_destination(
+                &iquint.account_key,
+                Some(&iquint.config_root),
+                Harness::Claude,
+                &[iquint.clone(), fyc_dup.clone()],
+                &policy,
+                now,
+            )
+            .is_err()
+        );
+
+        // 4. Swinging system default to a duplicate-UUID Claude profile MUST NOT suppress the alert,
+        //    and a stale duplicate-UUID profile MUST NOT set same_harness_needs_refresh.
+        let fyc_dup_stale = cand(
+            "crew:claude:claude-fyc",
+            Harness::Claude,
+            false,
+            5.0,
+            now - 600_000,
+            false,
+            fyc_root.clone(),
+        );
+        let mut dup_defaults = crate::shim::ActiveDefaults::empty(now);
+        dup_defaults.tools.insert(
+            "claude".into(),
+            crate::shim::ToolDefault {
+                account_key: "crew:claude:claude-fyc".into(),
+                label: "Claude FYC".into(),
+                env_home: fyc_root.clone(),
+                config_root: fyc_root,
+                set_at_ms: now,
+            },
+        );
+        let alerts = evaluate_alerts_with_defaults(
+            &[iquint, fyc_dup_stale],
+            &policy,
+            Some(&dup_defaults),
+            now,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].destination.is_none());
+        assert!(!alerts[0].same_harness_needs_refresh);
+    }
+
+    #[test]
+    fn confirmed_exhausted_count_deduplicates_duplicate_claude_uuids_for_max_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let dup_a_root = home.join(".claude-dup-a");
+        let dup_b_root = home.join(".claude-dup-b");
+        let healthy_distinct_root = home.join(".claude-distinct-healthy");
+        let exhausted_distinct_root = home.join(".claude-distinct-exhausted");
+        let codex_root = home.join(".codex-backup");
+        for p in [
+            &dup_a_root,
+            &dup_b_root,
+            &healthy_distinct_root,
+            &exhausted_distinct_root,
+            &codex_root,
+        ] {
+            fs::create_dir_all(p).unwrap();
+        }
+        // Two profiles sharing the SAME Anthropic accountUuid (both exhausted) +
+        // one distinct healthy Claude profile + one distinct exhausted Claude profile.
+        fs::write(
+            dup_a_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-shared-exhausted"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dup_b_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-shared-exhausted"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            healthy_distinct_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-distinct-healthy"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            exhausted_distinct_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-distinct-exhausted"}}"#,
+        )
+        .unwrap();
+
+        let now = 25_000_000_i64;
+        let mut policy = Policy::default();
+        policy
+            .multi_provider_policies
+            .push(crate::model::MultiProviderPolicy {
+                id: "claude-to-codex".into(),
+                name: "Claude -> Codex".into(),
+                stages: vec![
+                    crate::model::ProviderStage {
+                        provider: RoutingProvider::Claude,
+                        exhaustion: ExhaustionRule::MaxAccounts(2),
+                    },
+                    crate::model::ProviderStage {
+                        provider: RoutingProvider::Codex,
+                        exhaustion: ExhaustionRule::AllAccounts,
+                    },
+                ],
+                require_confirmation: true,
+                fallback: ExhaustionFallback::None,
+            });
+        policy.provider_policies.insert(
+            RoutingProvider::Claude,
+            crate::model::ProviderRotationPolicy {
+                handoff: HandoffScope::MultiProvider {
+                    policy_id: "claude-to-codex".into(),
+                },
+                ..Default::default()
+            },
+        );
+
+        let dup_a = cand(
+            "crew:claude:dup-a",
+            Harness::Claude,
+            true,
+            99.0,
+            now,
+            false,
+            dup_a_root.clone(),
+        );
+        let dup_b = cand(
+            "crew:claude:dup-b",
+            Harness::Claude,
+            false,
+            99.0,
+            now,
+            false,
+            dup_b_root,
+        );
+        let healthy_distinct = cand(
+            "crew:claude:distinct-healthy",
+            Harness::Claude,
+            false,
+            20.0,
+            now,
+            false,
+            healthy_distinct_root,
+        );
+        let codex_backup = cand(
+            "crew:codex:backup",
+            Harness::Codex,
+            false,
+            10.0,
+            now,
+            false,
+            codex_root,
+        );
+
+        // 2 exhausted duplicate-UUID Claude profiles MUST count as only 1 exhausted Claude account,
+        // so ExhaustionRule::MaxAccounts(2) does NOT skip same-provider and picks healthy_distinct.
+        let candidates_one_distinct = vec![
+            dup_a.clone(),
+            dup_b.clone(),
+            healthy_distinct.clone(),
+            codex_backup.clone(),
+        ];
+        assert_eq!(
+            confirmed_exhausted_count(
+                RoutingProvider::Claude,
+                &candidates_one_distinct,
+                &policy,
+                now
+            ),
+            1
+        );
+        let dest = recommend_destination(
+            &dup_a.account_key,
+            Some(&dup_a.config_root),
+            Harness::Claude,
+            &candidates_one_distinct,
+            &policy,
+            now,
+        )
+        .unwrap();
+        assert_eq!(dest.account_key, "crew:claude:distinct-healthy");
+        assert!(!dest.cross_harness);
+
+        // Adding a second DISTINCT exhausted Claude UUID reaches MaxAccounts(2) and advances to Codex.
+        let exhausted_distinct = cand(
+            "crew:claude:distinct-exhausted",
+            Harness::Claude,
+            false,
+            99.0,
+            now,
+            false,
+            exhausted_distinct_root,
+        );
+        let candidates_two_distinct = vec![
+            dup_a.clone(),
+            dup_b,
+            exhausted_distinct,
+            healthy_distinct,
+            codex_backup,
+        ];
+        assert_eq!(
+            confirmed_exhausted_count(
+                RoutingProvider::Claude,
+                &candidates_two_distinct,
+                &policy,
+                now
+            ),
+            2
+        );
+        let dest_cross = recommend_destination(
+            &dup_a.account_key,
+            Some(&dup_a.config_root),
+            Harness::Claude,
+            &candidates_two_distinct,
+            &policy,
+            now,
+        )
+        .unwrap();
+        assert_eq!(dest_cross.account_key, "crew:codex:backup");
+        assert!(dest_cross.cross_harness);
+    }
+
+    #[test]
+    fn claude_uuid_cache_refreshes_on_mtime_change_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".claude-cache-test");
+        fs::create_dir_all(&root).unwrap();
+        let state = root.join(".claude.json");
+
+        fs::write(&state, r#"{"oauthAccount":{"accountUuid":"uuid-v1"}}"#).unwrap();
+        assert_eq!(claude_uuid_for_root(&root).as_deref(), Some("uuid-v1"));
+        // Second read hits cache cleanly.
+        assert_eq!(claude_uuid_for_root(&root).as_deref(), Some("uuid-v1"));
+
+        // Overwrite with distinct mtime -> cache MUST refresh to uuid-v2.
+        fs::write(&state, r#"{"oauthAccount":{"accountUuid":"uuid-v2"}}"#).unwrap();
+        let future_mtime = SystemTime::now() + std::time::Duration::from_secs(10);
+        fs::File::options()
+            .write(true)
+            .open(&state)
+            .unwrap()
+            .set_modified(future_mtime)
+            .unwrap();
+        assert_eq!(claude_uuid_for_root(&root).as_deref(), Some("uuid-v2"));
+
+        // Removing the state file invalidates the cache and returns None.
+        fs::remove_file(&state).unwrap();
+        assert_eq!(claude_uuid_for_root(&root), None);
     }
 }

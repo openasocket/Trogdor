@@ -174,7 +174,8 @@ impl App {
                     let fresh = snap_fresh && a.metrics.fresh(now);
                     let velocity = trogdor::analytics::finite_non_neg(a.metrics.velocity);
                     let burning = fresh && velocity > 0.0;
-                    card.active = a.active || a.active_sessions > 0;
+                    let tool = trogdor::shim::ShimTool::parse(&a.harness);
+                    card.active = self.is_account_active_role(tool, &card.key, a, !is_crew, now);
                     card.burning = burning;
                     if burning {
                         card.live_rate = format!("{}/m", rate(velocity));

@@ -811,7 +811,7 @@ impl App {
             };
             nav_items = nav_items.push(
                 button(self.nav_button_content(page, label, active))
-                    .padding([7, 13])
+                    .padding([7, 10])
                     .style(appearance::nav_button(active))
                     .on_press(target),
             );
@@ -853,6 +853,8 @@ impl App {
             self.providers_view(c)
         } else if self.page == Page::Resets {
             self.resets_view(c)
+        } else if self.page == Page::Maestro {
+            self.maestro_view(c)
         } else if self.page == Page::Routing {
             self.crew_routing(snap, c)
         } else {
@@ -863,6 +865,7 @@ impl App {
                     Page::Accounts => self.account_tiles(c),
                     Page::Providers => self.providers_view(c),
                     Page::Resets => self.resets_view(c),
+                    Page::Maestro => self.maestro_view(c),
                     Page::Routing | Page::Conversation => self.crew_routing(Some(s), c),
                 },
                 None => panel(

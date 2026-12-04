@@ -5,6 +5,7 @@ pub(crate) mod native_claude;
 mod other;
 use crate::credentials::KeychainAccess;
 pub use http::CredentialMetadata;
+pub use native_claude::{ClaudeAccountIdentity, read_account_identity as claude_account_identity};
 
 /// Recognize current and pre-upgrade access errors without exposing secret data.
 pub fn needs_keychain_access(status: &str) -> bool {
@@ -399,6 +400,54 @@ fn push(
     });
     Ok(())
 }
+fn claude_pct(v: &Value, precise_key: &str, coarse_key: &str) -> Result<Option<(f64, bool)>> {
+    if let Some(raw) = v.get(precise_key).filter(|val| !val.is_null()) {
+        let p = raw.as_f64().context("Invalid quota percentage.")?;
+        ensure!(
+            p.is_finite() && (0.0..=100.0).contains(&p),
+            "Invalid quota percentage."
+        );
+        return Ok(Some((normalize_zero(p), true)));
+    }
+    if let Some(raw) = v.get(coarse_key).filter(|val| !val.is_null()) {
+        let p = raw.as_f64().context("Invalid quota percentage.")?;
+        ensure!(
+            p.is_finite() && (0.0..=100.0).contains(&p),
+            "Invalid quota percentage."
+        );
+        return Ok(Some((normalize_zero(p), false)));
+    }
+    Ok(None)
+}
+
+fn upsert_claude_window(
+    windows: &mut Vec<QuotaWindow>,
+    is_precise: &mut Vec<bool>,
+    key: String,
+    name: String,
+    used: f64,
+    precise: bool,
+    reset_ms: Option<i64>,
+) -> Result<()> {
+    ensure!(
+        used.is_finite() && (0.0..=100.0).contains(&used),
+        "Invalid quota percentage."
+    );
+    if let Some(idx) = windows.iter().position(|w| w.key == key || w.label == name) {
+        if precise && !is_precise[idx] {
+            windows[idx].used_pct = used;
+            is_precise[idx] = true;
+        }
+        if windows[idx].resets_at_ms.is_none() && reset_ms.is_some() {
+            windows[idx].resets_at_ms = reset_ms;
+        }
+        return Ok(());
+    }
+    push(windows, key, name, used, reset_ms)?;
+    is_precise.push(precise);
+    Ok(())
+}
+
 pub fn parse_claude(value: &Value) -> Result<Probe> {
     ensure!(
         value["rate_limits_available"] == true,
@@ -409,6 +458,7 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
         plan: value["subscription_type"].as_str().map(label).transpose()?,
         ..Default::default()
     };
+    let mut is_precise: Vec<bool> = Vec::new();
     for (field, key, name) in [
         ("five_hour", "five-hour", "5-hour · All models"),
         ("seven_day", "weekly", "Weekly · All models"),
@@ -421,15 +471,20 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
         ("seven_day_sonnet", "weekly-sonnet", "Weekly · Sonnet"),
     ] {
         if let Some(v) = limits.get(field).filter(|v| !v.is_null()) {
-            push(
+            let (used, precise) = claude_pct(v, "utilization_precise", "utilization")?
+                .context("Invalid Claude quota.")?;
+            upsert_claude_window(
                 &mut probe.windows,
+                &mut is_precise,
                 key.into(),
                 name.into(),
-                v["utilization"].as_f64().context("Invalid Claude quota.")?,
-                reset(v["resets_at"].as_str()),
+                used,
+                precise,
+                parse_timestamp_ms(&v["resets_at"]),
             )?;
         }
     }
+    let mut next_scoped_idx: usize = 0;
     for (i, v) in limits["model_scoped"]
         .as_array()
         .into_iter()
@@ -437,12 +492,64 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
         .enumerate()
     {
         let name = label(v["display_name"].as_str().context("Missing model name.")?)?;
-        push(
+        let (used, precise) =
+            claude_pct(v, "utilization_precise", "utilization")?.context("Invalid model quota.")?;
+        upsert_claude_window(
             &mut probe.windows,
+            &mut is_precise,
             format!("weekly-model-{i}"),
             format!("Weekly · {name}"),
-            v["utilization"].as_f64().context("Invalid model quota.")?,
-            reset(v["resets_at"].as_str()),
+            used,
+            precise,
+            parse_timestamp_ms(&v["resets_at"]),
+        )?;
+        next_scoped_idx = i + 1;
+    }
+    for row in limits["limits"].as_array().into_iter().flatten() {
+        let Some(kind) = row["kind"].as_str() else {
+            continue;
+        };
+        let (key, name) = match kind {
+            "five_hour" => ("five-hour".to_string(), "5-hour · All models".to_string()),
+            "weekly_all" => ("weekly".to_string(), "Weekly · All models".to_string()),
+            "weekly_scoped" => {
+                let model = label(
+                    row["scope"]["model"]["display_name"]
+                        .as_str()
+                        .context("Missing model name.")?,
+                )?;
+                let lbl = format!("Weekly · {model}");
+                let key = if let Some(existing) = probe.windows.iter().find(|w| w.label == lbl) {
+                    existing.key.clone()
+                } else {
+                    while probe
+                        .windows
+                        .iter()
+                        .any(|w| w.key == format!("weekly-model-{next_scoped_idx}"))
+                    {
+                        next_scoped_idx += 1;
+                    }
+                    let k = format!("weekly-model-{next_scoped_idx}");
+                    next_scoped_idx += 1;
+                    k
+                };
+                (key, lbl)
+            }
+            _ => continue,
+        };
+        let (used, precise) = match claude_pct(row, "percent_precise", "percent")? {
+            Some(pair) => pair,
+            None => claude_pct(row, "utilization_precise", "utilization")?
+                .context("Invalid Claude quota.")?,
+        };
+        upsert_claude_window(
+            &mut probe.windows,
+            &mut is_precise,
+            key,
+            name,
+            used,
+            precise,
+            parse_timestamp_ms(&row["resets_at"]),
         )?;
     }
     ensure!(!probe.windows.is_empty(), "Claude did not report windows.");
@@ -457,10 +564,10 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
             .as_f64()
             .filter(|v| v.is_finite() && (0.0..=1_000_000_000.0).contains(v))
             .map(normalize_zero);
-        let utilization_pct = extra["utilization"]
-            .as_f64()
-            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-            .map(normalize_zero);
+        let utilization_pct = claude_pct(extra, "utilization_precise", "utilization")
+            .ok()
+            .flatten()
+            .map(|(v, _)| v);
         probe.extra_usage = Some(ExtraUsage {
             is_enabled,
             used_credits,
@@ -3050,5 +3157,162 @@ Gemini Models\tFive Hour Limit Remaining\tdisabled\t\n";
 Gemini Models\tWeekly Limit Remaining\tdisabled\t\n\
 Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
         assert!(parse_antigravity(disabled_weekly).is_err());
+    }
+
+    #[test]
+    fn parse_claude_prefers_precise_values_and_deduplicates_limits_array() {
+        // 1. Legacy fields with utilization_precise override rounded integer utilization.
+        let legacy_precise = parse_claude(&json!({
+            "rate_limits_available": true,
+            "subscription_type": "max",
+            "rate_limits": {
+                "five_hour": {
+                    "utilization": 22,
+                    "utilization_precise": 21.6,
+                    "resets_at": "2026-12-07T14:00:00Z"
+                },
+                "seven_day": {
+                    "utilization": 82,
+                    "utilization_precise": 81.4,
+                    "resets_at": "2026-12-10T14:00:00Z"
+                },
+                "seven_day_opus": {
+                    "utilization": 15,
+                    "utilization_precise": 14.25
+                },
+                "seven_day_sonnet": {
+                    "utilization": 9,
+                    "utilization_precise": null
+                },
+                "model_scoped": [
+                    {
+                        "display_name": "Fable",
+                        "utilization": 37,
+                        "utilization_precise": 36.8,
+                        "resets_at": "2026-12-10T14:00:00Z"
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy_precise.windows.len(), 5);
+        assert_eq!(legacy_precise.windows[0].used_pct, 21.6);
+        assert_eq!(legacy_precise.windows[1].used_pct, 81.4);
+        assert_eq!(legacy_precise.windows[2].used_pct, 14.25);
+        // Null utilization_precise falls back to valid coarse utilization.
+        assert_eq!(legacy_precise.windows[3].used_pct, 9.0);
+        assert_eq!(legacy_precise.windows[4].label, "Weekly · Fable");
+        assert_eq!(legacy_precise.windows[4].used_pct, 36.8);
+
+        // 2. Pure limits[] payload (no legacy five_hour/seven_day/model_scoped fields).
+        let limits_only = parse_claude(&json!({
+            "rate_limits_available": true,
+            "rate_limits": {
+                "limits": [
+                    {
+                        "kind": "five_hour",
+                        "percent": 12,
+                        "percent_precise": 11.7,
+                        "resets_at": "2026-12-07T14:00:00Z"
+                    },
+                    {
+                        "kind": "weekly_all",
+                        "percent": 55,
+                        "percent_precise": 54.3,
+                        "resets_at": "2026-12-10T14:00:00Z"
+                    },
+                    {
+                        "kind": "weekly_scoped",
+                        "percent": 31,
+                        "percent_precise": 30.9,
+                        "resets_at": "2026-12-10T14:00:00Z",
+                        "scope": {"model": {"display_name": "Fable"}}
+                    },
+                    {
+                        "kind": "future_unknown_kind",
+                        "percent": 99
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(limits_only.windows.len(), 3);
+        assert_eq!(limits_only.windows[0].key, "five-hour");
+        assert_eq!(limits_only.windows[0].label, "5-hour · All models");
+        assert_eq!(limits_only.windows[0].used_pct, 11.7);
+        assert_eq!(limits_only.windows[1].key, "weekly");
+        assert_eq!(limits_only.windows[1].label, "Weekly · All models");
+        assert_eq!(limits_only.windows[1].used_pct, 54.3);
+        assert_eq!(limits_only.windows[2].key, "weekly-model-0");
+        assert_eq!(limits_only.windows[2].label, "Weekly · Fable");
+        assert_eq!(limits_only.windows[2].used_pct, 30.9);
+
+        // 3. Combined legacy + limits[] deduplicates by key/label and upgrades coarse to precise.
+        let combined = parse_claude(&json!({
+            "rate_limits_available": true,
+            "rate_limits": {
+                "five_hour": {"utilization": 22, "resets_at": "2026-12-07T14:00:00Z"},
+                "seven_day": {"utilization": 82},
+                "model_scoped": [{"display_name": "Fable", "utilization": 37}],
+                "limits": [
+                    {"kind": "five_hour", "percent": 22, "percent_precise": 21.6, "resets_at": "2026-12-07T14:00:00.203Z"},
+                    {"kind": "weekly_all", "percent": 82, "percent_precise": 81.9, "resets_at": "2026-12-10T14:00:00Z"},
+                    {"kind": "weekly_scoped", "percent": 37, "percent_precise": 36.7, "scope": {"model": {"display_name": "Fable"}}},
+                    {"kind": "weekly_scoped", "percent": 19, "scope": {"model": {"display_name": "Sonnet"}}}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(combined.windows.len(), 4);
+        assert_eq!(combined.windows[0].used_pct, 21.6);
+        assert_eq!(combined.windows[1].used_pct, 81.9);
+        assert!(combined.windows[1].resets_at_ms.is_some());
+        assert_eq!(combined.windows[2].label, "Weekly · Fable");
+        assert_eq!(combined.windows[2].used_pct, 36.7);
+        assert_eq!(combined.windows[3].label, "Weekly · Sonnet");
+        assert_eq!(combined.windows[3].used_pct, 19.0);
+
+        // 4. limits[] falls back to utilization_precise / utilization when percent* absent or null.
+        let limits_util_fallback = parse_claude(&json!({
+            "rate_limits_available": true,
+            "rate_limits": {
+                "limits": [
+                    {
+                        "kind": "five_hour",
+                        "utilization": 42,
+                        "utilization_precise": 41.75
+                    },
+                    {
+                        "kind": "weekly_all",
+                        "percent": null,
+                        "utilization": 63
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(limits_util_fallback.windows.len(), 2);
+        assert_eq!(limits_util_fallback.windows[0].used_pct, 41.75);
+        assert_eq!(limits_util_fallback.windows[1].used_pct, 63.0);
+
+        // 5. Hostile out-of-range or non-numeric precise_key MUST FAIL CLOSED (never fall back to coarse).
+        for bad in [
+            json!({"seven_day": {"utilization": 9, "utilization_precise": 105.0}}),
+            json!({"seven_day": {"utilization": 9, "utilization_precise": -0.5}}),
+            json!({"seven_day": {"utilization": 9, "utilization_precise": "12.3"}}),
+            json!({"limits": [{"kind": "weekly_all", "percent": 101}]}),
+            json!({"limits": [{"kind": "weekly_all", "percent": 9, "percent_precise": 105.0}]}),
+            json!({"limits": [{"kind": "weekly_all", "percent": 9, "percent_precise": "bad"}]}),
+            json!({"limits": [{"kind": "weekly_all", "utilization": 9, "utilization_precise": 105.0}]}),
+        ] {
+            assert!(
+                parse_claude(&json!({
+                    "rate_limits_available": true,
+                    "rate_limits": bad
+                }))
+                .is_err(),
+                "expected fail-closed error for {bad}"
+            );
+        }
     }
 }

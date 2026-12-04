@@ -258,6 +258,7 @@ def main() -> int:
             ("flame-fullscreen-wind-toward", ["--capture-flame-fullscreen", "--capture-wind", "toward"]),
             ("flame-fullscreen-blow", ["--capture-flame-fullscreen", "--capture-stick", "blow"]),
             ("resets-tracker", ["--capture-view", "resets"]),
+            ("maestro-fleet", ["--capture-view", "maestro", "--capture-maestro", "connected"]),
             ("policies-maestro", ["--capture-view", "policies-maestro", "--capture-maestro", "connected"]),
             ("settings", ["--capture-view", "settings"]),
         ]
