@@ -75,6 +75,8 @@ struct Args {
     #[arg(long, hide = true, requires = "capture")]
     capture_account_page: Option<usize>,
     #[arg(long, hide = true, requires = "capture")]
+    capture_status_view: Option<String>,
+    #[arg(long, hide = true, requires = "capture")]
     capture_provider: Option<String>,
     #[arg(long, hide = true, requires = "capture")]
     capture_provider_page: Option<usize>,
@@ -138,7 +140,7 @@ struct Args {
     capture_handoff_modal: bool,
     #[arg(long, value_enum)]
     theme: Option<DesktopTheme>,
-    #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(980..=3840))]
+    #[arg(long, requires = "capture", default_value_t = 1100, value_parser = clap::value_parser!(u16).range(480..=3840))]
     capture_width: u16,
     #[arg(long, requires = "capture", default_value_t = 720, value_parser = clap::value_parser!(u16).range(640..=2160))]
     capture_height: u16,
@@ -444,6 +446,8 @@ enum Message {
     Icon,
     MenuTick,
     TrayAction(menu::Action),
+    TrayView(trogdor::model::StatusBarView),
+    StatusBarDefault(trogdor::model::StatusBarView),
     TrayPage(usize),
     CloseTrayPanel,
     NextRoutes(u64, Result<menu::NextRoutes, String>),
@@ -512,6 +516,7 @@ struct App {
     private_quotas: Option<trogdor::crew::Snapshot>,
     activity_polled: Option<Instant>,
     menu_bar_enabled: bool,
+    status_bar_view: trogdor::model::StatusBarView,
     burnination_splash: bool,
     auto_check_updates: bool,
     update_channel: trogdor::updater::UpdateChannel,
@@ -556,6 +561,7 @@ struct App {
     dock_heat: Option<(u8, DesktopTheme)>,
     main_window: iced::window::Id,
     tray_window: Option<iced::window::Id>,
+    tray_view: trogdor::model::StatusBarView,
     tray_page: usize,
     capture_status_panel: bool,
     next_routes: Option<menu::NextRoutes>,
@@ -993,6 +999,8 @@ impl App {
         if let Some(id) = self.tray_window.take() {
             return iced::window::close(id);
         }
+        self.tray_view = self.status_bar_view;
+        self.tray_page = 0;
         let (id, open) = iced::window::open(tray_panel_settings());
         self.tray_window = Some(id);
         Task::batch([open.discard(), iced::window::gain_focus(id)])
@@ -1139,6 +1147,7 @@ impl App {
             private_quotas: None,
             activity_polled: None,
             menu_bar_enabled: preferences.menu_bar,
+            status_bar_view: preferences.status_bar_view,
             burnination_splash: preferences.burnination_splash,
             auto_check_updates: preferences.auto_check_updates,
             update_channel: preferences.update_channel,
@@ -1263,6 +1272,11 @@ impl App {
             dock_heat: None,
             main_window,
             tray_window: None,
+            tray_view: args
+                .capture_status_view
+                .as_deref()
+                .and_then(trogdor::model::StatusBarView::parse)
+                .unwrap_or(preferences.status_bar_view),
             tray_page: 0,
             capture_status_panel,
             next_routes: None,
@@ -1765,6 +1779,8 @@ impl App {
                     | Message::Icon
                     | Message::MenuTick
                     | Message::TrayAction(_)
+                    | Message::TrayView(_)
+                    | Message::StatusBarDefault(_)
                     | Message::TrayPage(_)
                     | Message::CloseTrayPanel
                     | Message::NextRoutes(_, _)
@@ -2418,6 +2434,12 @@ impl App {
                     self.close_tray_panel()
                 };
                 return Task::batch([close, self.music_changed()]);
+            }
+            Message::StatusBarDefault(v) => {
+                self.status_bar_view = v;
+                self.tray_view = v;
+                self.tray_page = 0;
+                return self.persist_preferences();
             }
             Message::BurninationSplash(v) => {
                 self.burnination_splash = v;
@@ -4042,6 +4064,10 @@ impl App {
             }
             Message::MenuTick => return self.menu_tick(),
             Message::TrayAction(action) => return self.handle_tray_action(action),
+            Message::TrayView(view) => {
+                self.tray_view = view;
+                self.tray_page = 0;
+            }
             Message::TrayPage(page) => self.tray_page = page,
             Message::CloseTrayPanel => return self.close_tray_panel(),
             Message::Frame => {
@@ -4256,7 +4282,34 @@ impl App {
                                     setup.set_capture_env(Self::capture_setup_env_fixture());
                                     self.setup = Some(setup);
                                 }
-                                CaptureView::StatusPanel => {}
+                                CaptureView::StatusPanel => {
+                                    if let Some(v) = self
+                                        .args
+                                        .capture_status_view
+                                        .as_deref()
+                                        .and_then(trogdor::model::StatusBarView::parse)
+                                    {
+                                        self.tray_view = v;
+                                    }
+                                    if self.args.demo {
+                                        if self.reset_tracker_cache.events.is_empty() {
+                                            self.reset_tracker_cache =
+                                                trogdor::resets::demo_cache(now_ms());
+                                        }
+                                        if self.maestro_fleet.is_none() {
+                                            let (fleet, history) =
+                                                maestro_view::demo_maestro_fleet(now_ms());
+                                            self.maestro_fleet = Some(fleet);
+                                            self.maestro_switch_history = history;
+                                        }
+                                        if self.maestro_status.is_none() {
+                                            self.maestro_status =
+                                                Some(Self::capture_maestro_fixture(Some(
+                                                    CaptureMaestro::Connected,
+                                                )));
+                                        }
+                                    }
+                                }
                                 CaptureView::Burnination => {
                                     self.page = Page::Usage;
                                     let t = self
@@ -5517,6 +5570,8 @@ impl App {
             .as_ref()
             .is_some_and(|s| s.connection == trogdor::maestro::MaestroConnection::Connected);
         let active_need = self.page == Page::Maestro
+            || self.status_bar_view == trogdor::model::StatusBarView::Maestro
+            || self.tray_view == trogdor::model::StatusBarView::Maestro
             || !self.maestro_pending_switches.is_empty()
             || (self.maestro_auto_switch_enabled && connected);
         if !active_need {
@@ -7149,6 +7204,7 @@ impl App {
             music: self.music,
             fire: self.fire,
             menu_bar: self.menu_bar_enabled,
+            status_bar_view: self.status_bar_view,
             burnination_splash: self.burnination_splash,
             auto_check_updates: self.auto_check_updates,
             update_channel: self.update_channel,
@@ -9988,5 +10044,58 @@ mod ux_tests {
         assert_eq!(app.maestro_provider_filter, "All providers");
         assert!(app.maestro_search.is_empty());
         assert_eq!(app.maestro_page, 0);
+    }
+
+    #[test]
+    fn status_bar_dashboard_populates_resets_maestro_and_respects_default_view_selection() {
+        use trogdor::model::StatusBarView;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut app = app(store);
+        let now = now_ms();
+
+        // Normal default is TokenBurn.
+        assert_eq!(app.status_bar_view, StatusBarView::TokenBurn);
+        assert_eq!(app.tray_view, StatusBarView::TokenBurn);
+
+        // Populate Resets & Maestro demo state and verify menu_dashboard projection.
+        app.reset_tracker_cache = trogdor::resets::demo_cache(now);
+        let (fleet, history) = maestro_view::demo_maestro_fleet(now);
+        app.maestro_fleet = Some(fleet);
+        app.maestro_switch_history = history;
+
+        let dash = app.menu_dashboard();
+        assert_eq!(dash.default_view, StatusBarView::TokenBurn);
+        assert!(!dash.resets.global_waves.is_empty());
+        assert!(dash.maestro.total_configured > 0);
+        assert!(!dash.maestro.agents.is_empty());
+
+        // Transient view switch updates tray_view without changing default.
+        let _ = app.update(Message::TrayView(StatusBarView::Maestro));
+        assert_eq!(app.tray_view, StatusBarView::Maestro);
+        assert_eq!(app.status_bar_view, StatusBarView::TokenBurn);
+
+        // Setting default from the tray action updates both default and active view.
+        let _ = app.handle_tray_action(menu::Action::SetStatusBarDefault(StatusBarView::Resets));
+        assert_eq!(app.status_bar_view, StatusBarView::Resets);
+        assert_eq!(app.tray_view, StatusBarView::Resets);
+        assert_eq!(app.menu_dashboard().default_view, StatusBarView::Resets);
+
+        // Switching via Settings message updates default cleanly back to Maestro.
+        let _ = app.update(Message::StatusBarDefault(StatusBarView::Maestro));
+        assert_eq!(app.status_bar_view, StatusBarView::Maestro);
+        assert_eq!(app.tray_view, StatusBarView::Maestro);
+
+        // Opening the tray panel resets transient view to the saved default display.
+        let _ = app.update(Message::TrayView(StatusBarView::Accounts));
+        assert_eq!(app.tray_view, StatusBarView::Accounts);
+        let _ = app.handle_tray_action(menu::Action::TogglePanel);
+        assert_eq!(app.tray_view, StatusBarView::Maestro);
+
+        // Resets & Maestro tray navigation actions route to their dedicated main pages.
+        let _ = app.handle_tray_action(menu::Action::Resets);
+        assert_eq!(app.page, Page::Resets);
+        let _ = app.handle_tray_action(menu::Action::Maestro);
+        assert_eq!(app.page, Page::Maestro);
     }
 }

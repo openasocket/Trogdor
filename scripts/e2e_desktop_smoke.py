@@ -261,10 +261,16 @@ def main() -> int:
             ("maestro-fleet", ["--capture-view", "maestro", "--capture-maestro", "connected"]),
             ("policies-maestro", ["--capture-view", "policies-maestro", "--capture-maestro", "connected"]),
             ("settings", ["--capture-view", "settings"]),
+            ("status-panel-burn", ["--demo", "--capture-view", "status-panel", "--capture-status-view", "burn"]),
+            ("status-panel-resets", ["--demo", "--capture-view", "status-panel", "--capture-status-view", "resets"]),
+            ("status-panel-maestro", ["--demo", "--capture-view", "status-panel", "--capture-status-view", "maestro", "--capture-maestro", "connected"]),
+            ("status-panel-accounts", ["--demo", "--capture-view", "status-panel", "--capture-status-view", "accounts"]),
         ]
 
         for name, extra in scenarios:
             png = out_dir / f"{name}.png"
+            is_status_panel = name.startswith("status-panel-")
+            exp_w, exp_h = (480, 680) if is_status_panel else (1100, 720)
             cmd = [
                 str(binary),
                 "--data-dir",
@@ -274,9 +280,9 @@ def main() -> int:
                 "--capture",
                 str(png),
                 "--capture-width",
-                "1100",
+                str(exp_w),
                 "--capture-height",
-                "720",
+                str(exp_h),
                 *extra,
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
@@ -287,7 +293,7 @@ def main() -> int:
             if "0 outside viewport" not in combined:
                 print(f"FAIL [{name}]: layout overflow or missing viewport report\n{combined}", file=sys.stderr)
                 return 1
-            w, h = _verify_png(png, 1100, 720)
+            w, h = _verify_png(png, exp_w, exp_h)
             print(f"PASS [{name}]: {w}x{h}, 0 outside viewport")
 
     print(f"All {len(scenarios)} end-to-end rendered desktop smoke checks passed.")

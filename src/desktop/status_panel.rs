@@ -72,6 +72,8 @@ struct Panel {
     buttons: Vec<Retained<NSButton>>,
     button_keys: BTreeMap<isize, String>,
     model: Dashboard,
+    active_view: trogdor::model::StatusBarView,
+    last_default_view: trogdor::model::StatusBarView,
     page: usize,
     height: f64,
     pending_focus: Option<Focus>,
@@ -472,10 +474,17 @@ fn focused_control(panel: &Panel) -> Option<Focus> {
         let tag: isize = msg_send![&*responder, tag];
         if tag >= 100 {
             panel
-                .model
-                .accounts
-                .get((tag - 100) as usize)
-                .map(|a| Focus::Account(a.key.clone()))
+                .button_keys
+                .get(&tag)
+                .cloned()
+                .or_else(|| {
+                    panel
+                        .model
+                        .accounts
+                        .get((tag - 100) as usize)
+                        .map(|a| a.key.clone())
+                })
+                .map(Focus::Account)
         } else {
             Some(Focus::Button(tag))
         }
@@ -546,35 +555,9 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     label(
         &root,
         &panel.model.summary,
-        rect(20., 72., 440., 24.),
-        15.,
+        rect(20., 72., 440., 22.),
+        14.,
         true,
-        c.ink,
-        main,
-    );
-    label(
-        &root,
-        &panel.model.next_label,
-        rect(20., 102., 440., 18.),
-        10.,
-        true,
-        c.muted,
-        main,
-    );
-    let next_lines = panel.model.next.lines().count().clamp(1, 3) as f64;
-    let next_h = if next_lines <= 1. {
-        20.
-    } else if next_lines <= 2. {
-        36.
-    } else {
-        54.
-    };
-    label(
-        &root,
-        &panel.model.next,
-        rect(20., 121., 440., next_h),
-        12.,
-        false,
         c.ink,
         main,
     );
@@ -586,10 +569,96 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
         &panel.target,
         main,
     )];
+    // 4-view display switcher + "Set default" / "Default ★" control.
+    for (i, (view_kind, tag)) in [
+        (trogdor::model::StatusBarView::TokenBurn, 20isize),
+        (trogdor::model::StatusBarView::Resets, 21),
+        (trogdor::model::StatusBarView::Maestro, 22),
+        (trogdor::model::StatusBarView::Accounts, 23),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let is_selected = panel.active_view == view_kind;
+        let is_default = panel.model.default_view == view_kind;
+        let title = if is_default {
+            format!("{} ★", view_kind.short_label())
+        } else {
+            view_kind.short_label().to_string()
+        };
+        let bx = 14. + i as f64 * 86.;
+        buttons.push(button(
+            &root,
+            &title,
+            rect(bx, 96., 82., 26.),
+            tag,
+            &panel.target,
+            main,
+        ));
+        if is_selected {
+            let underline = view(
+                rect(bx + 6., 123., 70., 2.5),
+                Some(Paint::Surface(c.accent, 1.25)),
+                main,
+            );
+            unsafe {
+                root.addSubview(&underline);
+            }
+        }
+    }
+    let is_current_default = panel.active_view == panel.model.default_view;
+    let default_btn = button(
+        &root,
+        if is_current_default {
+            "Default ★"
+        } else {
+            "Set default"
+        },
+        rect(362., 96., 104., 26.),
+        24,
+        &panel.target,
+        main,
+    );
+    default_btn.setEnabled(!is_current_default);
+    buttons.push(default_btn);
+
+    let scroll_y = if panel.active_view == trogdor::model::StatusBarView::TokenBurn {
+        label(
+            &root,
+            &panel.model.next_label,
+            rect(20., 130., 440., 16.),
+            10.,
+            true,
+            c.muted,
+            main,
+        );
+        let next_lines = panel.model.next.lines().count().clamp(1, 3) as f64;
+        let next_h = if next_lines <= 1. {
+            18.
+        } else if next_lines <= 2. {
+            34.
+        } else {
+            50.
+        };
+        label(
+            &root,
+            &panel.model.next,
+            rect(20., 147., 440., next_h),
+            12.,
+            false,
+            c.ink,
+            main,
+        );
+        147. + next_h + 6.
+    } else {
+        130.
+    };
     let mut button_keys = BTreeMap::new();
-    let paged = panel.model.accounts.len() > PAGE_SIZE;
+    let paged = matches!(
+        panel.active_view,
+        trogdor::model::StatusBarView::TokenBurn | trogdor::model::StatusBarView::Accounts
+    ) && panel.model.accounts.len() > PAGE_SIZE;
     let footer_h = if paged { 90. } else { 54. };
-    let scroll_y = 121. + next_h + 8.;
     let scroll_h = (panel.height - scroll_y - footer_h).max(40.);
     let scroll =
         unsafe { NSScrollView::initWithFrame(main.alloc(), rect(12., scroll_y, 456., scroll_h)) };
@@ -600,410 +669,1049 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     }
     let document = view(rect(0., 0., 438., 0.), None, main);
     let mut y = 6.;
-    if panel.page == 0 && !panel.model.accounts.is_empty() {
-        let burn = &panel.model.burn_breakdown;
-        let acct_rows = burn.accounts.len().min(6);
-        let burn_height = 108.
-            + if burn.providers.is_empty() { 0. } else { 22. }
-            + if acct_rows == 0 {
-                26.
-            } else {
-                20. + acct_rows as f64 * 24.
-            };
-        let burn_card = view(
-            rect(6., y, 424., burn_height),
-            Some(Paint::Card {
-                fill: c.surface,
-                border: c.border_subtle,
-                radius: 10.,
-                rail: None,
-            }),
-            main,
-        );
-        label(
-            &burn_card,
-            "AGGREGATE TOKEN BURN",
-            rect(12., 10., 230., 15.),
-            10.,
-            true,
-            c.muted,
-            main,
-        );
-        label_right(
-            &burn_card,
-            &burn.status_pill,
-            rect(246., 10., 166., 15.),
-            10.,
-            true,
-            if burn.mode == crate::projections::BurnAttributionMode::LivePace {
-                c.accent
-            } else {
-                c.muted
-            },
-            main,
-        );
-        label(
-            &burn_card,
-            &burn.headline,
-            rect(12., 26., 400., 24.),
-            17.,
-            true,
-            c.ink,
-            main,
-        );
-        label(
-            &burn_card,
-            &burn.provider_heading,
-            rect(12., 54., 400., 15.),
-            10.,
-            true,
-            c.muted,
-            main,
-        );
-        let segs: Vec<(Color, f64)> = burn
-            .providers
-            .iter()
-            .map(|p| (appearance::provider_colors(&p.provider, c).accent, p.share))
-            .collect();
-        let prov_desc = if burn.providers.is_empty() {
-            "No provider token burn observed".into()
-        } else {
-            burn.providers
-                .iter()
-                .map(|p| format!("{} {:.0}%", p.label, p.share * 100.))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        };
-        graphic(
-            &burn_card,
-            rect(12., 72., 400., 10.),
-            Paint::StackedBar {
-                segments: segs,
-                track: c.raised,
-                line: c.line,
-            },
-            &prov_desc,
-            main,
-        );
-        let mut by = 88.;
-        if !burn.providers.is_empty() {
-            let shown = burn.providers.len().min(4);
-            let col_w = 400. / shown as f64;
-            for (i, p) in burn.providers.iter().take(shown).enumerate() {
-                let pc = appearance::provider_colors(&p.provider, c).accent;
-                let px = 12. + i as f64 * col_w;
-                let dot = view(
-                    rect(px, by + 3., 8., 8.),
-                    Some(Paint::Surface(pc, 2.5)),
+    match panel.active_view {
+        trogdor::model::StatusBarView::TokenBurn => {
+            if panel.page == 0 && !panel.model.accounts.is_empty() {
+                let burn = &panel.model.burn_breakdown;
+                let acct_rows = burn.accounts.len().min(6);
+                let burn_height = 108.
+                    + if burn.providers.is_empty() { 0. } else { 22. }
+                    + if acct_rows == 0 {
+                        26.
+                    } else {
+                        20. + acct_rows as f64 * 24.
+                    };
+                let burn_card = view(
+                    rect(6., y, 424., burn_height),
+                    Some(Paint::Card {
+                        fill: c.surface,
+                        border: c.border_subtle,
+                        radius: 10.,
+                        rail: None,
+                    }),
                     main,
                 );
-                unsafe {
-                    burn_card.addSubview(&dot);
-                }
                 label(
                     &burn_card,
-                    &format!("{} {:.0}%", p.label, p.share * 100.),
-                    rect(px + 12., by, (col_w - 14.).max(20.), 16.),
+                    "AGGREGATE TOKEN BURN",
+                    rect(12., 10., 230., 15.),
                     10.,
-                    false,
-                    c.ink,
-                    main,
-                );
-            }
-            by += 22.;
-        }
-        label(
-            &burn_card,
-            &burn.account_heading,
-            rect(12., by, 400., 15.),
-            10.,
-            true,
-            c.muted,
-            main,
-        );
-        by += 18.;
-        if burn.accounts.is_empty() {
-            label(
-                &burn_card,
-                "No token burn recorded across monitored accounts yet.",
-                rect(12., by, 400., 18.),
-                11.,
-                false,
-                c.muted,
-                main,
-            );
-        } else {
-            for row in burn.accounts.iter().take(6) {
-                let pc = appearance::provider_colors(&row.provider, c).accent;
-                let dot = view(
-                    rect(12., by + 6., 7., 7.),
-                    Some(Paint::Surface(if row.live { pc } else { c.muted }, 3.5)),
-                    main,
-                );
-                unsafe {
-                    burn_card.addSubview(&dot);
-                }
-                label(
-                    &burn_card,
-                    &appearance::compact(&row.label, 18),
-                    rect(24., by + 1., 122., 18.),
-                    11.,
-                    row.live,
-                    c.ink,
-                    main,
-                );
-                graphic(
-                    &burn_card,
-                    rect(150., by + 6., 162., 7.),
-                    Paint::RankBar {
-                        ink: pc,
-                        track: c.raised,
-                        line: c.line,
-                        ratio: Some(row.bar_ratio),
-                    },
-                    &format!(
-                        "{} ({}) · {} ({:.0}%)",
-                        row.label,
-                        appearance::provider_name(&row.provider),
-                        row.rate_label,
-                        row.share * 100.
-                    ),
+                    true,
+                    c.muted,
                     main,
                 );
                 label_right(
                     &burn_card,
-                    &format!("{} · {:.0}%", row.rate_label, row.share * 100.),
-                    rect(316., by + 1., 96., 18.),
+                    &burn.status_pill,
+                    rect(246., 10., 166., 15.),
                     10.,
-                    row.live,
-                    if row.live { c.ink } else { c.muted },
+                    true,
+                    if burn.mode == crate::projections::BurnAttributionMode::LivePace {
+                        c.accent
+                    } else {
+                        c.muted
+                    },
                     main,
                 );
-                by += 24.;
+                label(
+                    &burn_card,
+                    &burn.headline,
+                    rect(12., 26., 400., 24.),
+                    17.,
+                    true,
+                    c.ink,
+                    main,
+                );
+                label(
+                    &burn_card,
+                    &burn.provider_heading,
+                    rect(12., 54., 400., 15.),
+                    10.,
+                    true,
+                    c.muted,
+                    main,
+                );
+                let segs: Vec<(Color, f64)> = burn
+                    .providers
+                    .iter()
+                    .map(|p| (appearance::provider_colors(&p.provider, c).accent, p.share))
+                    .collect();
+                let prov_desc = if burn.providers.is_empty() {
+                    "No provider token burn observed".into()
+                } else {
+                    burn.providers
+                        .iter()
+                        .map(|p| format!("{} {:.0}%", p.label, p.share * 100.))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                };
+                graphic(
+                    &burn_card,
+                    rect(12., 72., 400., 10.),
+                    Paint::StackedBar {
+                        segments: segs,
+                        track: c.raised,
+                        line: c.line,
+                    },
+                    &prov_desc,
+                    main,
+                );
+                let mut by = 88.;
+                if !burn.providers.is_empty() {
+                    let shown = burn.providers.len().min(4);
+                    let col_w = 400. / shown as f64;
+                    for (i, p) in burn.providers.iter().take(shown).enumerate() {
+                        let pc = appearance::provider_colors(&p.provider, c).accent;
+                        let px = 12. + i as f64 * col_w;
+                        let dot = view(
+                            rect(px, by + 3., 8., 8.),
+                            Some(Paint::Surface(pc, 2.5)),
+                            main,
+                        );
+                        unsafe {
+                            burn_card.addSubview(&dot);
+                        }
+                        label(
+                            &burn_card,
+                            &format!("{} {:.0}%", p.label, p.share * 100.),
+                            rect(px + 12., by, (col_w - 14.).max(20.), 16.),
+                            10.,
+                            false,
+                            c.ink,
+                            main,
+                        );
+                    }
+                    by += 22.;
+                }
+                label(
+                    &burn_card,
+                    &burn.account_heading,
+                    rect(12., by, 400., 15.),
+                    10.,
+                    true,
+                    c.muted,
+                    main,
+                );
+                by += 18.;
+                if burn.accounts.is_empty() {
+                    label(
+                        &burn_card,
+                        "No token burn recorded across monitored accounts yet.",
+                        rect(12., by, 400., 18.),
+                        11.,
+                        false,
+                        c.muted,
+                        main,
+                    );
+                } else {
+                    for row in burn.accounts.iter().take(6) {
+                        let pc = appearance::provider_colors(&row.provider, c).accent;
+                        let dot = view(
+                            rect(12., by + 6., 7., 7.),
+                            Some(Paint::Surface(if row.live { pc } else { c.muted }, 3.5)),
+                            main,
+                        );
+                        unsafe {
+                            burn_card.addSubview(&dot);
+                        }
+                        label(
+                            &burn_card,
+                            &appearance::compact(&row.label, 18),
+                            rect(24., by + 1., 122., 18.),
+                            11.,
+                            row.live,
+                            c.ink,
+                            main,
+                        );
+                        graphic(
+                            &burn_card,
+                            rect(150., by + 6., 162., 7.),
+                            Paint::RankBar {
+                                ink: pc,
+                                track: c.raised,
+                                line: c.line,
+                                ratio: Some(row.bar_ratio),
+                            },
+                            &format!(
+                                "{} ({}) · {} ({:.0}%)",
+                                row.label,
+                                appearance::provider_name(&row.provider),
+                                row.rate_label,
+                                row.share * 100.
+                            ),
+                            main,
+                        );
+                        label_right(
+                            &burn_card,
+                            &format!("{} · {:.0}%", row.rate_label, row.share * 100.),
+                            rect(316., by + 1., 96., 18.),
+                            10.,
+                            row.live,
+                            if row.live { c.ink } else { c.muted },
+                            main,
+                        );
+                        by += 24.;
+                    }
+                }
+                unsafe {
+                    document.addSubview(&burn_card);
+                }
+                y += burn_height + 10.;
+            }
+            for (index, a) in panel
+                .model
+                .accounts
+                .iter()
+                .enumerate()
+                .take(end)
+                .skip(start)
+            {
+                let colors = appearance::provider_colors(&a.provider, c);
+                let rows = a.gauges.len().min(4).div_ceil(2);
+                let height = 196. + rows as f64 * 58.;
+                let card = view(
+                    rect(6., y, 424., height),
+                    Some(Paint::Card {
+                        fill: colors.surface,
+                        border: colors.border_subtle,
+                        radius: 10.,
+                        rail: Some(colors.accent),
+                    }),
+                    main,
+                );
+                label(
+                    &card,
+                    &a.name,
+                    rect(12., 10., 340., 23.),
+                    15.,
+                    true,
+                    colors.ink,
+                    main,
+                );
+                label(
+                    &card,
+                    &format!(
+                        "{} · {}{}{}",
+                        appearance::provider_name(&a.provider),
+                        a.owner,
+                        if a.burning {
+                            format!(" · BURNING {}", a.live_rate)
+                        } else if a.active {
+                            " · ACTIVE".into()
+                        } else {
+                            String::new()
+                        },
+                        if a.shared_login {
+                            " · SHARED LOGIN"
+                        } else {
+                            ""
+                        }
+                    ),
+                    rect(12., 34., 400., 18.),
+                    11.,
+                    true,
+                    colors.accent,
+                    main,
+                );
+                label(
+                    &card,
+                    &a.headline,
+                    rect(12., 56., 400., 25.),
+                    18.,
+                    true,
+                    colors.ink,
+                    main,
+                );
+                label(
+                    &card,
+                    &a.detail,
+                    rect(12., 82., 400., 18.),
+                    12.,
+                    false,
+                    colors.muted,
+                    main,
+                );
+                let values: Vec<_> = a
+                    .history
+                    .iter()
+                    .rev()
+                    .take(60)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|n| if n.is_finite() && n >= 0. { n } else { 0. })
+                    .collect();
+                let peak = values.iter().copied().fold(0., f64::max);
+                let description = if a.history_known {
+                    format!("{} · peak {peak:.2}", a.history_label)
+                } else {
+                    format!("{} · no data to plot", a.history_label)
+                };
+                graphic(
+                    &card,
+                    rect(12., 106., 400., 28.),
+                    Paint::Bars {
+                        ink: colors.accent,
+                        line: colors.line,
+                        values,
+                        known: a.history_known,
+                    },
+                    &description,
+                    main,
+                );
+                label(
+                    &card,
+                    &description,
+                    rect(12., 135., 400., 16.),
+                    10.,
+                    false,
+                    colors.muted,
+                    main,
+                );
+                for (i, g) in a.gauges.iter().take(4).enumerate() {
+                    let x = 12. + (i % 2) as f64 * 204.;
+                    let gy = 156. + (i / 2) as f64 * 58.;
+                    label(
+                        &card,
+                        &g.label,
+                        rect(x, gy, 196., 15.),
+                        10.,
+                        true,
+                        colors.muted,
+                        main,
+                    );
+                    label(
+                        &card,
+                        &g.value,
+                        rect(x, gy + 16., 196., 19.),
+                        13.,
+                        true,
+                        if g.fresh { colors.ink } else { colors.muted },
+                        main,
+                    );
+                    graphic(
+                        &card,
+                        rect(x, gy + 37., 196., 7.),
+                        Paint::Gauge {
+                            ink: if g.fresh { colors.accent } else { colors.muted },
+                            line: colors.line,
+                            percent: g.percent.and_then(super::valid_percent),
+                        },
+                        &format!("{}: {} · {}", g.label, g.value, g.note),
+                        main,
+                    );
+                    // Always distinguish stale/unknown graph values without relying on hover or color.
+                    label(
+                        &card,
+                        if g.percent.is_none() {
+                            if g.value == "No key cap" {
+                                if g.fresh {
+                                    "Uncapped"
+                                } else {
+                                    "Last known · uncapped"
+                                }
+                            } else {
+                                "No reported capacity"
+                            }
+                        } else if a.provider == "openrouter" {
+                            if g.fresh {
+                                "Spent share · current"
+                            } else {
+                                "Spent share · last known"
+                            }
+                        } else if g.fresh {
+                            "Current"
+                        } else {
+                            "Last known · refresh needed"
+                        },
+                        rect(x, gy + 45., 196., 14.),
+                        10.,
+                        false,
+                        colors.muted,
+                        main,
+                    );
+                }
+                let title = if a.gauges.len() > 4 {
+                    format!("Open account · {} more limits", a.gauges.len() - 4)
+                } else {
+                    "Open account details".into()
+                };
+                let tag = 100 + index as isize;
+                button_keys.insert(tag, a.key.clone());
+                buttons.push(button(
+                    &card,
+                    &title,
+                    rect(10., height - 33., 404., 25.),
+                    tag,
+                    &panel.target,
+                    main,
+                ));
+                unsafe {
+                    document.addSubview(&card);
+                }
+                y += height + 10.;
+            }
+            if panel.model.accounts.is_empty() {
+                label(
+                    &document,
+                    "No monitored accounts yet. Open Accounts to connect one.",
+                    rect(12., y, 410., 60.),
+                    14.,
+                    false,
+                    c.muted,
+                    main,
+                );
+                y += 76.;
+            }
+            for e in &panel.model.sections {
+                let mut lines = vec![];
+                section_lines(e, 0, &mut lines);
+                for (line, bold) in lines {
+                    label(
+                        &document,
+                        &line,
+                        rect(12., y, 412., 36.),
+                        12.,
+                        bold,
+                        if bold { c.accent } else { c.muted },
+                        main,
+                    );
+                    y += 38.;
+                }
+                y += 8.;
             }
         }
-        unsafe {
-            document.addSubview(&burn_card);
-        }
-        y += burn_height + 10.;
-    }
-    for (index, a) in panel
-        .model
-        .accounts
-        .iter()
-        .enumerate()
-        .take(end)
-        .skip(start)
-    {
-        let colors = appearance::provider_colors(&a.provider, c);
-        let rows = a.gauges.len().min(4).div_ceil(2);
-        let height = 196. + rows as f64 * 58.;
-        let card = view(
-            rect(6., y, 424., height),
-            Some(Paint::Card {
-                fill: colors.surface,
-                border: colors.border_subtle,
-                radius: 10.,
-                rail: Some(colors.accent),
-            }),
-            main,
-        );
-        label(
-            &card,
-            &a.name,
-            rect(12., 10., 340., 23.),
-            15.,
-            true,
-            colors.ink,
-            main,
-        );
-        label(
-            &card,
-            &format!(
-                "{} · {}{}",
-                appearance::provider_name(&a.provider),
-                a.owner,
-                if a.burning {
-                    format!(" · BURNING {}", a.live_rate)
-                } else if a.active {
-                    " · ACTIVE".into()
-                } else {
-                    String::new()
-                }
-            ),
-            rect(12., 34., 400., 18.),
-            11.,
-            true,
-            colors.accent,
-            main,
-        );
-        label(
-            &card,
-            &a.headline,
-            rect(12., 56., 400., 25.),
-            18.,
-            true,
-            colors.ink,
-            main,
-        );
-        label(
-            &card,
-            &a.detail,
-            rect(12., 82., 400., 18.),
-            12.,
-            false,
-            colors.muted,
-            main,
-        );
-        let values: Vec<_> = a
-            .history
-            .iter()
-            .rev()
-            .take(60)
-            .copied()
-            .collect::<Vec<_>>()
+        trogdor::model::StatusBarView::Resets => {
+            let r = &panel.model.resets;
+            let kpi_card = view(
+                rect(6., y, 424., 74.),
+                Some(Paint::Card {
+                    fill: c.surface,
+                    border: c.border_subtle,
+                    radius: 10.,
+                    rail: None,
+                }),
+                main,
+            );
+            label(
+                &kpi_card,
+                "RESET TRACKER & PREDICTOR",
+                rect(12., 10., 260., 15.),
+                10.,
+                true,
+                c.muted,
+                main,
+            );
+            buttons.push(button(
+                &kpi_card,
+                "Open Resets →",
+                rect(306., 6., 108., 24.),
+                8,
+                &panel.target,
+                main,
+            ));
+            for (i, (lbl, val, col)) in [
+                (
+                    "Imminent <=12h",
+                    r.imminent_count.to_string(),
+                    if r.imminent_count > 0 {
+                        c.warning
+                    } else {
+                        c.ink
+                    },
+                ),
+                (
+                    "Banked credits",
+                    r.banked_credits.to_string(),
+                    if r.banked_credits > 0 {
+                        c.positive
+                    } else {
+                        c.ink
+                    },
+                ),
+                (
+                    "Harvest ready",
+                    r.harvest_candidates.to_string(),
+                    if r.harvest_candidates > 0 {
+                        c.accent
+                    } else {
+                        c.ink
+                    },
+                ),
+            ]
             .into_iter()
-            .rev()
-            .map(|n| if n.is_finite() && n >= 0. { n } else { 0. })
-            .collect();
-        let peak = values.iter().copied().fold(0., f64::max);
-        let description = if a.history_known {
-            format!("{} · peak {peak:.2}", a.history_label)
-        } else {
-            format!("{} · no data to plot", a.history_label)
-        };
-        graphic(
-            &card,
-            rect(12., 106., 400., 28.),
-            Paint::Bars {
-                ink: colors.accent,
-                line: colors.line,
-                values,
-                known: a.history_known,
-            },
-            &description,
-            main,
-        );
-        label(
-            &card,
-            &description,
-            rect(12., 135., 400., 16.),
-            10.,
-            false,
-            colors.muted,
-            main,
-        );
-        for (i, g) in a.gauges.iter().take(4).enumerate() {
-            let x = 12. + (i % 2) as f64 * 204.;
-            let gy = 156. + (i / 2) as f64 * 58.;
+            .enumerate()
+            {
+                let x = 12. + i as f64 * 136.;
+                label(
+                    &kpi_card,
+                    &val,
+                    rect(x, 30., 128., 22.),
+                    16.,
+                    true,
+                    col,
+                    main,
+                );
+                label(
+                    &kpi_card,
+                    lbl,
+                    rect(x, 52., 128., 15.),
+                    10.,
+                    false,
+                    c.muted,
+                    main,
+                );
+            }
+            unsafe {
+                document.addSubview(&kpi_card);
+            }
+            y += 84.;
+
+            if !r.global_waves.is_empty() {
+                let wave_h = 34. + r.global_waves.len() as f64 * 34.;
+                let wave_card = view(
+                    rect(6., y, 424., wave_h),
+                    Some(Paint::Card {
+                        fill: c.surface,
+                        border: c.border_subtle,
+                        radius: 10.,
+                        rail: None,
+                    }),
+                    main,
+                );
+                label(
+                    &wave_card,
+                    "GLOBAL PROVIDER RESET WAVES (24H / 48H)",
+                    rect(12., 10., 400., 15.),
+                    10.,
+                    true,
+                    c.muted,
+                    main,
+                );
+                let mut wy = 30.;
+                for w in &r.global_waves {
+                    let pc = appearance::provider_colors(&w.provider, c).accent;
+                    let dot = view(
+                        rect(12., wy + 5., 7., 7.),
+                        Some(Paint::Surface(pc, 3.5)),
+                        main,
+                    );
+                    unsafe {
+                        wave_card.addSubview(&dot);
+                    }
+                    label(
+                        &wave_card,
+                        &format!(
+                            "{} · {}",
+                            appearance::compact(&w.name, 14),
+                            appearance::compact(&w.trend, 16)
+                        ),
+                        rect(24., wy, 150., 16.),
+                        11.,
+                        true,
+                        c.ink,
+                        main,
+                    );
+                    graphic(
+                        &wave_card,
+                        rect(178., wy + 5., 120., 7.),
+                        Paint::RankBar {
+                            ink: pc,
+                            track: c.raised,
+                            line: c.line,
+                            ratio: Some((w.prob_48h / 100.0).clamp(0.0, 1.0)),
+                        },
+                        &format!(
+                            "{}: {:.0}% 24h / {:.0}% 48h",
+                            w.name, w.prob_24h, w.prob_48h
+                        ),
+                        main,
+                    );
+                    label_right(
+                        &wave_card,
+                        &format!("{:.0}% / {:.0}%", w.prob_24h, w.prob_48h),
+                        rect(302., wy, 110., 16.),
+                        10.,
+                        true,
+                        c.ink,
+                        main,
+                    );
+                    label(
+                        &wave_card,
+                        &w.next_window,
+                        rect(24., wy + 16., 388., 14.),
+                        10.,
+                        false,
+                        c.muted,
+                        main,
+                    );
+                    wy += 34.;
+                }
+                unsafe {
+                    document.addSubview(&wave_card);
+                }
+                y += wave_h + 10.;
+            }
+
+            if r.personal.is_empty() {
+                label(
+                    &document,
+                    "No connected accounts with quota reset windows yet.",
+                    rect(12., y, 410., 40.),
+                    13.,
+                    false,
+                    c.muted,
+                    main,
+                );
+                y += 48.;
+            } else {
+                for (i, item) in r.personal.iter().enumerate() {
+                    let pc = appearance::provider_colors(&item.provider, c);
+                    let card_h = 104.;
+                    let card = view(
+                        rect(6., y, 424., card_h),
+                        Some(Paint::Card {
+                            fill: pc.surface,
+                            border: pc.border_subtle,
+                            radius: 10.,
+                            rail: Some(pc.accent),
+                        }),
+                        main,
+                    );
+                    label(
+                        &card,
+                        &appearance::compact(&item.label, 28),
+                        rect(12., 10., 264., 19.),
+                        13.,
+                        true,
+                        pc.ink,
+                        main,
+                    );
+                    label_right(
+                        &card,
+                        &item.countdown,
+                        rect(280., 10., 132., 18.),
+                        12.,
+                        true,
+                        pc.accent,
+                        main,
+                    );
+                    let mut tags = vec![appearance::provider_name(&item.provider).to_string()];
+                    if item.is_active_default {
+                        tags.push("Active default".into());
+                    }
+                    if let Some(h) = &item.harvest_tag {
+                        tags.push(h.clone());
+                    }
+                    if item.banked_credits > 0 {
+                        tags.push(format!("{} banked", item.banked_credits));
+                    }
+                    label(
+                        &card,
+                        &tags.join(" · "),
+                        rect(12., 30., 400., 15.),
+                        10.,
+                        true,
+                        pc.muted,
+                        main,
+                    );
+                    let rem_pct = item.primary_used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
+                    graphic(
+                        &card,
+                        rect(12., 50., 400., 8.),
+                        Paint::Gauge {
+                            ink: if item.fresh { pc.accent } else { pc.muted },
+                            line: pc.line,
+                            percent: rem_pct,
+                        },
+                        &item.reset_detail,
+                        main,
+                    );
+                    label(
+                        &card,
+                        &item.reset_detail,
+                        rect(12., 62., 300., 15.),
+                        10.,
+                        false,
+                        pc.muted,
+                        main,
+                    );
+                    let tag = 10_000 + i as isize;
+                    button_keys.insert(tag, item.key.clone());
+                    buttons.push(button(
+                        &card,
+                        "Inspect",
+                        rect(334., 74., 78., 23.),
+                        tag,
+                        &panel.target,
+                        main,
+                    ));
+                    unsafe {
+                        document.addSubview(&card);
+                    }
+                    y += card_h + 8.;
+                }
+            }
+        }
+        trogdor::model::StatusBarView::Maestro => {
+            let m = &panel.model.maestro;
+            let kpi_card = view(
+                rect(6., y, 424., 90.),
+                Some(Paint::Card {
+                    fill: c.surface,
+                    border: c.border_subtle,
+                    radius: 10.,
+                    rail: Some(if m.connected { c.positive } else { c.warning }),
+                }),
+                main,
+            );
             label(
-                &card,
-                &g.label,
-                rect(x, gy, 196., 15.),
+                &kpi_card,
+                &format!(
+                    "MAESTRO FLEET · {} · Auto-switch {}",
+                    m.connection_label,
+                    if m.auto_switch { "On" } else { "Off" }
+                ),
+                rect(12., 10., 290., 15.),
                 10.,
                 true,
-                colors.muted,
+                if m.connected { c.positive } else { c.warning },
                 main,
             );
-            label(
-                &card,
-                &g.value,
-                rect(x, gy + 16., 196., 19.),
-                13.,
-                true,
-                if g.fresh { colors.ink } else { colors.muted },
+            buttons.push(button(
+                &kpi_card,
+                "Open Maestro →",
+                rect(304., 6., 110., 24.),
+                9,
+                &panel.target,
                 main,
-            );
-            graphic(
-                &card,
-                rect(x, gy + 37., 196., 7.),
-                Paint::Gauge {
-                    ink: if g.fresh { colors.accent } else { colors.muted },
-                    line: colors.line,
-                    percent: g.percent.and_then(super::valid_percent),
-                },
-                &format!("{}: {} · {}", g.label, g.value, g.note),
-                main,
-            );
-            // Always distinguish stale/unknown graph values without relying on hover or color.
-            label(
-                &card,
-                if g.percent.is_none() {
-                    if g.value == "No key cap" {
-                        if g.fresh {
-                            "Uncapped"
-                        } else {
-                            "Last known · uncapped"
-                        }
+            ));
+            for (i, (lbl, val, col)) in [
+                ("Configured", m.total_configured.to_string(), c.ink),
+                (
+                    "Running",
+                    m.running_count.to_string(),
+                    if m.running_count > 0 {
+                        c.positive
                     } else {
-                        "No reported capacity"
-                    }
-                } else if a.provider == "openrouter" {
-                    if g.fresh {
-                        "Spent share · current"
+                        c.ink
+                    },
+                ),
+                (
+                    "Near limit",
+                    m.near_limit_count.to_string(),
+                    if m.near_limit_count > 0 {
+                        c.warning
                     } else {
-                        "Spent share · last known"
+                        c.ink
+                    },
+                ),
+                (
+                    "Queued / Done",
+                    format!("{} / {}", m.queued_switches, m.completed_switches),
+                    if m.queued_switches > 0 {
+                        c.accent
+                    } else {
+                        c.ink
+                    },
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 12. + i as f64 * 101.;
+                label(
+                    &kpi_card,
+                    &val,
+                    rect(x, 38., 96., 22.),
+                    15.,
+                    true,
+                    col,
+                    main,
+                );
+                label(
+                    &kpi_card,
+                    lbl,
+                    rect(x, 62., 96., 15.),
+                    10.,
+                    false,
+                    c.muted,
+                    main,
+                );
+            }
+            unsafe {
+                document.addSubview(&kpi_card);
+            }
+            y += 100.;
+
+            if m.agents.is_empty() {
+                label(
+                    &document,
+                    "No Maestro agents discovered yet. Open Maestro to connect shims or refresh.",
+                    rect(12., y, 410., 46.),
+                    12.,
+                    false,
+                    c.muted,
+                    main,
+                );
+                y += 54.;
+            } else {
+                for agent in &m.agents {
+                    let pc = appearance::provider_colors(&agent.provider, c);
+                    let has_queue = agent.queued_summary.is_some();
+                    let card_h = if has_queue { 114. } else { 96. };
+                    let status_col = if has_queue {
+                        c.warning
+                    } else if agent.running {
+                        c.positive
+                    } else {
+                        pc.muted
+                    };
+                    let card = view(
+                        rect(6., y, 424., card_h),
+                        Some(Paint::Card {
+                            fill: pc.surface,
+                            border: pc.border_subtle,
+                            radius: 10.,
+                            rail: Some(pc.accent),
+                        }),
+                        main,
+                    );
+                    let name_line = match &agent.group {
+                        Some(g) => format!(
+                            "{} · {}",
+                            appearance::compact(&agent.name, 24),
+                            appearance::compact(g, 14)
+                        ),
+                        None => appearance::compact(&agent.name, 34),
+                    };
+                    label(
+                        &card,
+                        &name_line,
+                        rect(12., 10., 296., 19.),
+                        13.,
+                        true,
+                        pc.ink,
+                        main,
+                    );
+                    label_right(
+                        &card,
+                        &agent.status_label,
+                        rect(310., 11., 102., 16.),
+                        10.,
+                        true,
+                        status_col,
+                        main,
+                    );
+                    label(
+                        &card,
+                        &format!(
+                            "{} → {}{}",
+                            appearance::provider_name(&agent.provider),
+                            appearance::compact(&agent.bound_account, 24),
+                            if agent.shared_login {
+                                " · Shared login"
+                            } else {
+                                ""
+                            }
+                        ),
+                        rect(12., 30., 400., 16.),
+                        11.,
+                        true,
+                        pc.accent,
+                        main,
+                    );
+                    let rem_pct = agent.quota_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
+                    graphic(
+                        &card,
+                        rect(12., 50., 250., 8.),
+                        Paint::Gauge {
+                            ink: if agent.quota_fresh {
+                                pc.accent
+                            } else {
+                                pc.muted
+                            },
+                            line: pc.line,
+                            percent: rem_pct,
+                        },
+                        &agent.quota_label,
+                        main,
+                    );
+                    label_right(
+                        &card,
+                        &appearance::compact(&agent.quota_label, 24),
+                        rect(266., 46., 146., 16.),
+                        10.,
+                        agent.quota_fresh,
+                        if agent.quota_fresh { pc.ink } else { pc.muted },
+                        main,
+                    );
+                    label(
+                        &card,
+                        &agent.turns_summary,
+                        rect(12., 66., 400., 16.),
+                        10.,
+                        false,
+                        pc.muted,
+                        main,
+                    );
+                    if let Some(q) = &agent.queued_summary {
+                        label(
+                            &card,
+                            q,
+                            rect(12., 86., 400., 16.),
+                            10.,
+                            true,
+                            c.warning,
+                            main,
+                        );
                     }
-                } else if g.fresh {
-                    "Current"
+                    unsafe {
+                        document.addSubview(&card);
+                    }
+                    y += card_h + 8.;
+                }
+            }
+        }
+        trogdor::model::StatusBarView::Accounts => {
+            for (index, a) in panel
+                .model
+                .accounts
+                .iter()
+                .enumerate()
+                .take(end)
+                .skip(start)
+            {
+                let colors = appearance::provider_colors(&a.provider, c);
+                let card_h = 108.;
+                let card = view(
+                    rect(6., y, 424., card_h),
+                    Some(Paint::Card {
+                        fill: colors.surface,
+                        border: colors.border_subtle,
+                        radius: 10.,
+                        rail: Some(colors.accent),
+                    }),
+                    main,
+                );
+                label(
+                    &card,
+                    &appearance::compact(&a.name, 28),
+                    rect(12., 10., 280., 19.),
+                    13.,
+                    true,
+                    colors.ink,
+                    main,
+                );
+                let role_lbl = if a.burning {
+                    format!("BURNING {}", a.live_rate)
+                } else if a.active {
+                    "ACTIVE".into()
                 } else {
-                    "Last known · refresh needed"
-                },
-                rect(x, gy + 45., 196., 14.),
-                10.,
-                false,
-                colors.muted,
-                main,
-            );
+                    "STANDBY".into()
+                };
+                label_right(
+                    &card,
+                    &role_lbl,
+                    rect(296., 11., 116., 16.),
+                    10.,
+                    true,
+                    if a.burning || a.active {
+                        c.positive
+                    } else {
+                        colors.muted
+                    },
+                    main,
+                );
+                label(
+                    &card,
+                    &format!(
+                        "{} · {}{}",
+                        appearance::provider_name(&a.provider),
+                        a.owner,
+                        if a.shared_login {
+                            " · Shared login"
+                        } else {
+                            ""
+                        }
+                    ),
+                    rect(12., 30., 400., 15.),
+                    10.,
+                    true,
+                    if a.shared_login {
+                        c.warning
+                    } else {
+                        colors.accent
+                    },
+                    main,
+                );
+                label(
+                    &card,
+                    &appearance::compact(&a.quota_summary, 42),
+                    rect(12., 48., 280., 17.),
+                    12.,
+                    true,
+                    if a.quota_fresh {
+                        colors.ink
+                    } else {
+                        colors.muted
+                    },
+                    main,
+                );
+                let rem_pct = a.primary_used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
+                graphic(
+                    &card,
+                    rect(12., 68., 294., 8.),
+                    Paint::Gauge {
+                        ink: if a.quota_fresh {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        },
+                        line: colors.line,
+                        percent: rem_pct,
+                    },
+                    &a.quota_summary,
+                    main,
+                );
+                label(
+                    &card,
+                    &appearance::compact(&a.reset_summary, 42),
+                    rect(12., 81., 294., 15.),
+                    10.,
+                    false,
+                    colors.muted,
+                    main,
+                );
+                let tag = 100 + index as isize;
+                button_keys.insert(tag, a.key.clone());
+                buttons.push(button(
+                    &card,
+                    "Details",
+                    rect(322., 72., 90., 25.),
+                    tag,
+                    &panel.target,
+                    main,
+                ));
+                unsafe {
+                    document.addSubview(&card);
+                }
+                y += card_h + 8.;
+            }
+            if panel.model.accounts.is_empty() {
+                label(
+                    &document,
+                    "No monitored accounts yet. Open Accounts to connect one.",
+                    rect(12., y, 410., 60.),
+                    14.,
+                    false,
+                    c.muted,
+                    main,
+                );
+                y += 76.;
+            }
         }
-        let title = if a.gauges.len() > 4 {
-            format!("Open account · {} more limits", a.gauges.len() - 4)
-        } else {
-            "Open account details".into()
-        };
-        let tag = 100 + index as isize;
-        button_keys.insert(tag, a.key.clone());
-        buttons.push(button(
-            &card,
-            &title,
-            rect(10., height - 33., 404., 25.),
-            tag,
-            &panel.target,
-            main,
-        ));
-        unsafe {
-            document.addSubview(&card);
-        }
-        y += height + 10.;
-    }
-    if panel.model.accounts.is_empty() {
-        label(
-            &document,
-            "No monitored accounts yet. Open Accounts to connect one.",
-            rect(12., y, 410., 60.),
-            14.,
-            false,
-            c.muted,
-            main,
-        );
-        y += 76.;
-    }
-    for e in &panel.model.sections {
-        let mut lines = vec![];
-        section_lines(e, 0, &mut lines);
-        for (line, bold) in lines {
-            label(
-                &document,
-                &line,
-                rect(12., y, 412., 36.),
-                12.,
-                bold,
-                if bold { c.accent } else { c.muted },
-                main,
-            );
-            y += 38.;
-        }
-        y += 8.;
     }
     unsafe {
         document.setFrameSize(NSSize::new(438., y.max(1.)));
@@ -1056,9 +1764,10 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
         );
     }
     for (i, (title, tag)) in [
-        ("All accounts", 1),
+        ("Accounts", 1),
+        ("Resets", 8),
+        ("Maestro", 9),
         ("Policies", 2),
-        ("Continue", 3),
         ("Settings", 4),
     ]
     .into_iter()
@@ -1067,7 +1776,7 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
         buttons.push(button(
             &root,
             title,
-            rect(14. + i as f64 * 115., panel.height - 44., 107., 30.),
+            rect(14. + i as f64 * 91., panel.height - 44., 87., 30.),
             tag,
             &panel.target,
             main,
@@ -1082,12 +1791,17 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     if let Some(focus) = focus {
         let tag = match focus {
             Focus::Button(tag) => Some(tag),
-            Focus::Account(key) => panel
-                .model
-                .accounts
+            Focus::Account(key) => button_keys
                 .iter()
-                .position(|a| a.key == key)
-                .map(|i| 100 + i as isize),
+                .find_map(|(&t, k)| (*k == key).then_some(t))
+                .or_else(|| {
+                    panel
+                        .model
+                        .accounts
+                        .iter()
+                        .position(|a| a.key == key)
+                        .map(|i| 100 + i as isize)
+                }),
         };
         if let Some(b) = buttons.iter().find(|b| Some(unsafe { b.tag() }) == tag)
             && let Some(window) = root.window()
@@ -1124,6 +1838,8 @@ extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
                     if panel.popover.isShown() {
                         panel.popover.close();
                     } else if let Some(b) = panel.item.button(main) {
+                        panel.active_view = panel.model.default_view;
+                        panel.page = 0;
                         panel.height = b
                             .window()
                             .and_then(|w| w.screen())
@@ -1131,7 +1847,7 @@ extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
                             .map_or(720., |s| {
                                 (s.visibleFrame().size.height - 60.).clamp(360., 720.)
                             });
-                        rebuild(panel, main, true);
+                        rebuild(panel, main, false);
                         panel.popover.showRelativeToRect_ofView_preferredEdge(
                             b.bounds(),
                             &b,
@@ -1139,6 +1855,29 @@ extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
                         );
                     }
                 }
+                return;
+            }
+            if (20..=23).contains(&tag) {
+                panel.active_view = match tag {
+                    21 => trogdor::model::StatusBarView::Resets,
+                    22 => trogdor::model::StatusBarView::Maestro,
+                    23 => trogdor::model::StatusBarView::Accounts,
+                    _ => trogdor::model::StatusBarView::TokenBurn,
+                };
+                panel.page = 0;
+                rebuild(panel, main, false);
+                return;
+            }
+            if tag == 24 {
+                let chosen = panel.active_view;
+                panel.model.default_view = chosen;
+                panel.last_default_view = chosen;
+                rebuild(panel, main, true);
+                ACTION.with(|a| {
+                    if let Ok(mut a) = a.try_borrow_mut() {
+                        *a = Some(Action::SetStatusBarDefault(chosen));
+                    }
+                });
                 return;
             }
             if tag == 6 || tag == 7 {
@@ -1156,6 +1895,8 @@ extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
                 3 => Some(Action::Handoffs),
                 4 => Some(Action::Settings),
                 5 => Some(Action::Refresh),
+                8 => Some(Action::Resets),
+                9 => Some(Action::Maestro),
                 n if n >= 100 => panel
                     .button_keys
                     .get(&n)
@@ -1171,7 +1912,7 @@ extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
                 _ => None,
             };
             if let Some(action) = action {
-                if action != Action::Refresh {
+                if !matches!(action, Action::Refresh | Action::SetStatusBarDefault(_)) {
                     unsafe {
                         panel.popover.close();
                     }
@@ -1230,13 +1971,19 @@ pub(super) fn update(enabled: bool, model: &Dashboard, hidden: bool) {
                     })
                     .flatten();
                 panel.pending_focus = focused_control(panel);
+                let default_changed = panel.last_default_view != model.default_view;
                 panel.model = model.clone();
-                if let Some(i) = anchor.and_then(|k| model.accounts.iter().position(|a| a.key == k))
+                if default_changed {
+                    panel.active_view = model.default_view;
+                    panel.last_default_view = model.default_view;
+                    panel.page = 0;
+                } else if let Some(i) =
+                    anchor.and_then(|k| model.accounts.iter().position(|a| a.key == k))
                 {
                     panel.page = i / PAGE_SIZE;
                 }
                 if unsafe { panel.popover.isShown() } {
-                    rebuild(panel, main, true);
+                    rebuild(panel, main, !default_changed);
                 }
             }
             return;
@@ -1273,6 +2020,8 @@ pub(super) fn update(enabled: bool, model: &Dashboard, hidden: bool) {
                 buttons: vec![],
                 button_keys: BTreeMap::new(),
                 model: model.clone(),
+                active_view: model.default_view,
+                last_default_view: model.default_view,
                 page: 0,
                 height,
                 pending_focus: None,
@@ -1351,6 +2100,74 @@ pub(crate) fn verify(model: &Dashboard, path: &Path) {
         settings.performClick(None);
     }
     assert_eq!(take_action(), Some(Action::Settings));
+    // Exercise 4-tab view switching and "Set default" in the real AppKit popover.
+    for (tab_tag, expected_view, suffix) in [
+        (
+            21isize,
+            trogdor::model::StatusBarView::Resets,
+            "menu-resets.png",
+        ),
+        (
+            22isize,
+            trogdor::model::StatusBarView::Maestro,
+            "menu-maestro.png",
+        ),
+        (
+            23isize,
+            trogdor::model::StatusBarView::Accounts,
+            "menu-accounts.png",
+        ),
+    ] {
+        let tab_btn = PANEL.with(|state| {
+            let state = state.borrow();
+            let p = state.as_ref().unwrap();
+            p.buttons
+                .iter()
+                .find(|b| unsafe { b.tag() == tab_tag })
+                .unwrap()
+                .clone()
+        });
+        unsafe {
+            tab_btn.performClick(None);
+        }
+        PANEL.with(|state| {
+            let state = state.borrow();
+            let p = state.as_ref().unwrap();
+            assert_eq!(p.active_view, expected_view);
+            capture(&p.root, &path.with_extension(suffix));
+        });
+    }
+    let set_default_btn = PANEL.with(|state| {
+        let state = state.borrow();
+        let p = state.as_ref().unwrap();
+        p.buttons
+            .iter()
+            .find(|b| unsafe { b.tag() == 24 })
+            .unwrap()
+            .clone()
+    });
+    unsafe {
+        set_default_btn.performClick(None);
+    }
+    assert_eq!(
+        take_action(),
+        Some(Action::SetStatusBarDefault(
+            trogdor::model::StatusBarView::Accounts
+        ))
+    );
+    // Switch back to TokenBurn for subsequent pagination & compact checks.
+    let burn_btn = PANEL.with(|state| {
+        let state = state.borrow();
+        let p = state.as_ref().unwrap();
+        p.buttons
+            .iter()
+            .find(|b| unsafe { b.tag() == 20 })
+            .unwrap()
+            .clone()
+    });
+    unsafe {
+        burn_btn.performClick(None);
+    }
     PANEL.with(|state| {
         let mut state = state.borrow_mut();
         let p = state.as_mut().unwrap();

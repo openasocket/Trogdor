@@ -1585,6 +1585,31 @@ impl App {
                             "Show top-bar status icon"
                         })
                         .on_toggle(Message::MenuBar),
+                    row![
+                        column![
+                            text(if cfg!(target_os = "macos") {
+                                "Default menu-bar display"
+                            } else {
+                                "Default system-bar display"
+                            })
+                            .size(12)
+                            .font(appearance::font_semibold()),
+                            text("Screen shown first when you open the status bar icon (normal default: Token burn).")
+                                .size(11)
+                                .color(c.muted),
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        pick_list(
+                            trogdor::model::StatusBarView::ALL,
+                            Some(self.status_bar_view),
+                            Message::StatusBarDefault,
+                        )
+                        .width(142)
+                        .padding([6, 10]),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(9),
                 c,

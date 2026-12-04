@@ -43,6 +43,8 @@ const TRAY_ID: u32 = 1;
 
 const CMD_TOGGLE: usize = 1001;
 const CMD_ACCOUNTS: usize = 1002;
+const CMD_RESETS: usize = 1007;
+const CMD_MAESTRO: usize = 1008;
 const CMD_ROUTING: usize = 1003;
 const CMD_HANDOFFS: usize = 1004;
 const CMD_SETTINGS: usize = 1005;
@@ -288,6 +290,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
         (CMD_TOGGLE, "Show / Hide Status Panel"),
         (0, ""),
         (CMD_ACCOUNTS, "Open Accounts"),
+        (CMD_RESETS, "Resets"),
+        (CMD_MAESTRO, "Maestro"),
         (CMD_ROUTING, "Policies"),
         (CMD_HANDOFFS, "Continue handoff"),
         (CMD_SETTINGS, "Settings"),
@@ -327,6 +331,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let action = match chosen {
         CMD_TOGGLE => Some(Action::TogglePanel),
         CMD_ACCOUNTS => Some(Action::Accounts),
+        CMD_RESETS => Some(Action::Resets),
+        CMD_MAESTRO => Some(Action::Maestro),
         CMD_ROUTING => Some(Action::Routing),
         CMD_HANDOFFS => Some(Action::Handoffs),
         CMD_SETTINGS => Some(Action::Settings),

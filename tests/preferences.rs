@@ -512,3 +512,45 @@ fn auto_check_updates_migrates_true_persists_false_and_stays_off_for_demo_or_cap
     .unwrap();
     assert!(!store.desktop_preferences().unwrap().auto_check_updates);
 }
+
+#[test]
+fn status_bar_view_defaults_to_token_burn_persists_all_variants_and_rejects_invalid() {
+    use trogdor::model::StatusBarView;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+
+    // Missing field migrates cleanly to TokenBurn (normal default).
+    db.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+        [r#"{"theme":"graphite","motion":true}"#],
+    )
+    .unwrap();
+    let mut prefs = store.desktop_preferences().unwrap();
+    assert_eq!(prefs.status_bar_view, StatusBarView::TokenBurn);
+
+    // Every variant persists and reloads accurately.
+    for view in StatusBarView::ALL {
+        prefs.status_bar_view = view;
+        store.save_desktop_preferences(&prefs).unwrap();
+        let reloaded = Store::open(dir.path())
+            .unwrap()
+            .desktop_preferences()
+            .unwrap();
+        assert_eq!(reloaded.status_bar_view, view);
+    }
+
+    // Unknown/hostile values fail closed.
+    for bad in [
+        r#"{"theme":"graphite","motion":true,"status_bar_view":"invalid"}"#,
+        r#"{"theme":"graphite","motion":true,"status_bar_view":42}"#,
+        r#"{"theme":"graphite","motion":true,"status_bar_view":null}"#,
+    ] {
+        db.execute(
+            "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+            [bad],
+        )
+        .unwrap();
+        assert!(store.desktop_preferences().is_err(), "{bad}");
+    }
+}

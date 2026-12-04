@@ -142,6 +142,60 @@ fn is_default_standby_quota_secs(secs: &u64) -> bool {
     *secs == DEFAULT_STANDBY_QUOTA_SECS
 }
 
+/// Default screen displayed when opening the system bar / tray dropdown.
+/// `TokenBurn` is the standard default showing aggregate token burn and live account cards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusBarView {
+    #[default]
+    TokenBurn,
+    Resets,
+    Maestro,
+    Accounts,
+}
+
+impl StatusBarView {
+    pub const ALL: [Self; 4] = [Self::TokenBurn, Self::Resets, Self::Maestro, Self::Accounts];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TokenBurn => "Token burn",
+            Self::Resets => "Resets",
+            Self::Maestro => "Maestro",
+            Self::Accounts => "Accounts",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::TokenBurn => "Burn",
+            Self::Resets => "Resets",
+            Self::Maestro => "Maestro",
+            Self::Accounts => "Accounts",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "burn" | "token_burn" | "token-burn" | "tokenburn" | "usage" => Some(Self::TokenBurn),
+            "resets" | "reset" => Some(Self::Resets),
+            "maestro" | "agents" => Some(Self::Maestro),
+            "accounts" | "quota" | "quotas" => Some(Self::Accounts),
+            _ => None,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::TokenBurn
+    }
+}
+
+impl std::fmt::Display for StatusBarView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPreferences {
     pub theme: DesktopTheme,
@@ -152,6 +206,8 @@ pub struct DesktopPreferences {
     pub fire: FirePreferences,
     #[serde(default = "enabled")]
     pub menu_bar: bool,
+    #[serde(default, skip_serializing_if = "StatusBarView::is_default")]
+    pub status_bar_view: StatusBarView,
     #[serde(default = "enabled")]
     pub burnination_splash: bool,
     /// Saved launch-check preference. `--demo` and `--capture` do not rewrite
@@ -178,6 +234,7 @@ impl Default for DesktopPreferences {
             music: MusicPreferences::default(),
             fire: FirePreferences::default(),
             menu_bar: true,
+            status_bar_view: StatusBarView::default(),
             burnination_splash: true,
             auto_check_updates: true,
             update_channel: crate::updater::UpdateChannel::default(),

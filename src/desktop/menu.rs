@@ -163,6 +163,11 @@ impl App {
                 history: vec![],
                 history_known: false,
                 gauges: vec![],
+                primary_used_pct: None,
+                quota_fresh: false,
+                quota_summary: String::new(),
+                reset_summary: String::new(),
+                shared_login: false,
             };
             let sort_input = match account {
                 Account::Local(is_crew, a) => {
@@ -180,6 +185,17 @@ impl App {
                     if burning {
                         card.live_rate = format!("{}/m", rate(velocity));
                     }
+                    let qstate = accounts::classify_quota(a, now);
+                    card.primary_used_pct = match qstate {
+                        accounts::QuotaDisplayState::Fresh(p)
+                        | accounts::QuotaDisplayState::Standby(p)
+                        | accounts::QuotaDisplayState::Stale(p) => valid_percent(p),
+                        accounts::QuotaDisplayState::Unconfirmed => None,
+                    };
+                    card.quota_fresh = matches!(qstate, accounts::QuotaDisplayState::Fresh(_));
+                    card.quota_summary = accounts::quota_summary(a, now);
+                    card.reset_summary = accounts::quota_reset_summary(a, now);
+                    card.shared_login = !self.duplicate_claude_siblings(&card.key, a).is_empty();
                     card.headline = if burning {
                         format!(
                             "{} tok/min · {} / 24h",
@@ -327,6 +343,16 @@ impl App {
                     if !o.configured {
                         card.detail = "No accessible OpenRouter key · open account".into();
                     }
+                    card.primary_used_pct =
+                        accounts::capacity_percent(o.total_usage, o.total_credits)
+                            .and_then(valid_percent);
+                    card.quota_fresh = credit_fresh;
+                    card.quota_summary = format!("{} credit", dollars(o.balance()));
+                    card.reset_summary = if o.configured {
+                        format!("{} spent today", dollars(o.daily))
+                    } else {
+                        "Not linked".into()
+                    };
                     projections::SortInput {
                         key: card.key.clone(),
                         provider: card.provider.clone(),
@@ -368,8 +394,11 @@ impl App {
             "Checking the next eligible accounts…".into()
         };
         let live_burn = burn_breakdown.total_live_velocity;
+        let resets = self.menu_resets_summary(now);
+        let maestro = self.menu_maestro_summary(now);
         Dashboard {
             theme: self.theme,
+            default_view: self.status_bar_view,
             heading: self.routing_header(),
             summary: format!(
                 "{} active · {} account{} · {} tok/min",
@@ -387,13 +416,305 @@ impl App {
             .into(),
             burn_breakdown,
             accounts: cards,
+            resets,
+            maestro,
             sections: entries,
+        }
+    }
+    fn menu_resets_summary(&self, now: i64) -> ResetsSummary {
+        let forecasts = trogdor::resets::compute_forecasts(&self.reset_tracker_cache, now);
+        let mut inputs = self.collect_account_reset_inputs(now);
+        let signals = trogdor::resets::evaluate_reset_predictor(&inputs, &forecasts, now);
+
+        let harvest_by_key: std::collections::BTreeMap<&str, String> = signals
+            .iter()
+            .filter(|s| s.kind == trogdor::resets::PredictorKind::HarvestBeforeReset)
+            .map(|s| (s.account_key.as_str(), "Harvest".into()))
+            .collect();
+
+        inputs.sort_by_key(|a| {
+            accounts::primary_quota_limits_from_slice(&a.limits)
+                .into_iter()
+                .filter_map(|l| l.reset_at.filter(|&r| r > now))
+                .min()
+                .unwrap_or(i64::MAX)
+        });
+
+        let imminent_cutoff = now.saturating_add(12 * 3_600 * 1_000);
+        let mut imminent_count = 0usize;
+        let mut banked_credits = 0u32;
+        let mut personal = Vec::new();
+        for acc in inputs.iter().take(12) {
+            let primary = accounts::primary_quota_limits_from_slice(&acc.limits);
+            let peak = accounts::peak_used_pct(&primary).and_then(valid_percent);
+            let soonest_reset = primary
+                .iter()
+                .filter_map(|l| l.reset_at.filter(|&r| r > now))
+                .min();
+            if soonest_reset.is_some_and(|r| r <= imminent_cutoff) {
+                imminent_count += 1;
+            }
+            let acc_credits = acc
+                .reset_credits
+                .as_ref()
+                .map_or(0, |rc| rc.available_count);
+            banked_credits = banked_credits.saturating_add(acc_credits);
+
+            let countdown = soonest_reset
+                .map(|r| resets::format_countdown(r - now))
+                .unwrap_or_else(|| "No reset date".into());
+            let mut detail_parts = Vec::new();
+            for l in primary.iter().take(2) {
+                if let Some(p) = valid_percent(l.used_pct) {
+                    let cd = l
+                        .reset_at
+                        .filter(|&r| r > now)
+                        .map(|r| resets::format_countdown(r - now))
+                        .unwrap_or_else(|| "—".into());
+                    detail_parts.push(format!(
+                        "{}: {:.0}% left ({cd})",
+                        appearance::compact(&l.label, 18),
+                        (100.0 - p).clamp(0.0, 100.0)
+                    ));
+                }
+            }
+            let reset_detail = if detail_parts.is_empty() {
+                "Quota not checked yet".into()
+            } else {
+                detail_parts.join(" · ")
+            };
+            personal.push(ResetCard {
+                key: acc.account_key.clone(),
+                provider: acc.provider.as_str().into(),
+                label: acc.label.clone(),
+                is_active_default: acc.is_active_default,
+                primary_used_pct: peak,
+                fresh: acc.has_fresh_quota,
+                countdown,
+                reset_detail,
+                banked_credits: acc_credits,
+                harvest_tag: harvest_by_key.get(acc.account_key.as_str()).cloned(),
+            });
+        }
+
+        let global_waves: Vec<GlobalWaveCard> = forecasts
+            .iter()
+            .take(5)
+            .map(|fc| {
+                let next_window = fc
+                    .predicted_next_at_ms
+                    .map(|at| {
+                        if at > now {
+                            format!("Est. {}", resets::format_countdown(at - now))
+                        } else {
+                            "Window active".into()
+                        }
+                    })
+                    .unwrap_or_else(|| "Insufficient history".into());
+                GlobalWaveCard {
+                    provider: fc.provider.as_str().into(),
+                    name: fc.provider.display_name().into(),
+                    prob_24h: f64::from(fc.prob_24h_pct).clamp(0.0, 100.0),
+                    prob_48h: f64::from(fc.prob_48h_pct).clamp(0.0, 100.0),
+                    trend: fc.trend.label().into(),
+                    next_window,
+                }
+            })
+            .collect();
+
+        ResetsSummary {
+            total_accounts: inputs.len(),
+            imminent_count,
+            banked_credits,
+            harvest_candidates: harvest_by_key.len(),
+            personal,
+            global_waves,
+        }
+    }
+    fn menu_maestro_summary(&self, now: i64) -> MaestroSummary {
+        use trogdor::maestro::{MaestroConnection, connection_pill};
+
+        let (connection_label, connected) = match self.maestro_status.as_ref().map(|s| s.connection)
+        {
+            Some(conn) => (
+                connection_pill(conn).into(),
+                conn == MaestroConnection::Connected,
+            ),
+            None if self.maestro_loading => ("Checking…".into(), false),
+            None => ("Not connected".into(), false),
+        };
+
+        let local_accounts: Vec<(String, &trogdor::crew::Account)> = self
+            .all_accounts()
+            .into_iter()
+            .filter_map(|a| match a {
+                Account::Local(_, acc) => Some((a.key(), acc)),
+                Account::Cloud => None,
+            })
+            .collect();
+        let threshold_pct = self.effective_policy().threshold_pct;
+
+        let Some(fleet) = self.maestro_fleet.as_ref() else {
+            return MaestroSummary {
+                connection_label,
+                connected,
+                total_configured: 0,
+                running_count: 0,
+                near_limit_count: 0,
+                queued_switches: self.maestro_pending_switches.len(),
+                completed_switches: self
+                    .maestro_switch_history
+                    .iter()
+                    .filter(|h| h.success)
+                    .count(),
+                auto_switch: self.maestro_auto_switch_enabled,
+                agents: vec![],
+            };
+        };
+
+        let near_limit_count = fleet
+            .agents
+            .iter()
+            .filter(|a| maestro_view::agent_is_near_limit(a, &local_accounts, threshold_pct, now))
+            .count();
+
+        let recent_cutoff = now.saturating_sub(24 * 60 * 60 * 1_000);
+        let mut ranked: Vec<&trogdor::maestro::MaestroAgentInfo> = fleet.agents.iter().collect();
+        ranked.sort_by(|a, b| {
+            let a_queued = self.maestro_pending_switches.contains_key(&a.id);
+            let b_queued = self.maestro_pending_switches.contains_key(&b.id);
+            let a_near = maestro_view::agent_is_near_limit(a, &local_accounts, threshold_pct, now);
+            let b_near = maestro_view::agent_is_near_limit(b, &local_accounts, threshold_pct, now);
+            b.busy
+                .cmp(&a.busy)
+                .then_with(|| b_queued.cmp(&a_queued))
+                .then_with(|| b_near.cmp(&a_near))
+                .then_with(|| b.last_activity_at_ms.cmp(&a.last_activity_at_ms))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        let agents = ranked
+            .into_iter()
+            .take(12)
+            .map(|agent| {
+                let provider = agent
+                    .shim_tool
+                    .map(|t| t.provider_key().to_string())
+                    .unwrap_or_else(|| agent.tool_type.clone());
+                let pending = self.maestro_pending_switches.get(&agent.id);
+                let status_label = if agent.remote {
+                    "REMOTE".into()
+                } else if pending.is_some() {
+                    "SWITCH QUEUED".into()
+                } else if agent.busy {
+                    "RUNNING".into()
+                } else if agent.open_tabs > 0
+                    || agent.stats.turns_24h > 0
+                    || agent
+                        .last_activity_at_ms
+                        .is_some_and(|t| t >= recent_cutoff)
+                {
+                    "ACTIVE".into()
+                } else {
+                    "IDLE".into()
+                };
+                let queued_summary = pending.map(|p| match &p.kind {
+                    trogdor::maestro::PendingMaestroSwitchKind::SameProviderAccount { target } => {
+                        format!("Next turn → {}", appearance::compact(&target.label, 24))
+                    }
+                    trogdor::maestro::PendingMaestroSwitchKind::CrossProvider {
+                        target_tool,
+                        target_account,
+                        ..
+                    } => format!(
+                        "Convert → {} ({})",
+                        target_tool.display_name(),
+                        appearance::compact(&target_account.label, 18)
+                    ),
+                });
+                let bound = maestro_view::resolve_bound_account(agent, &local_accounts);
+                let bound_account = bound
+                    .map(|(_, acc)| acc.label.clone())
+                    .or_else(|| agent.bound_account_label.clone())
+                    .unwrap_or_else(|| "Native profile".into());
+                let (quota_pct, quota_fresh, quota_label, shared_login) = match bound {
+                    Some((full_key, acc)) => {
+                        let q = accounts::classify_quota(acc, now);
+                        let pct = match q {
+                            accounts::QuotaDisplayState::Fresh(p)
+                            | accounts::QuotaDisplayState::Standby(p)
+                            | accounts::QuotaDisplayState::Stale(p) => valid_percent(p),
+                            accounts::QuotaDisplayState::Unconfirmed => None,
+                        };
+                        (
+                            pct,
+                            matches!(q, accounts::QuotaDisplayState::Fresh(_)),
+                            accounts::quota_summary(acc, now),
+                            !self.duplicate_claude_siblings(full_key, acc).is_empty(),
+                        )
+                    }
+                    None => (None, false, "Quota unverified".into(), false),
+                };
+                let total_tokens = agent
+                    .stats
+                    .total_input_tokens
+                    .saturating_add(agent.stats.total_output_tokens)
+                    .saturating_add(agent.stats.total_cache_read_tokens);
+                let turns_summary = format!(
+                    "{} turns ({} / 24h) · {} tok · ${:.2}",
+                    agent.stats.total_turns,
+                    agent.stats.turns_24h,
+                    amount(total_tokens),
+                    if agent.stats.total_cost_usd.is_finite() && agent.stats.total_cost_usd >= 0.0 {
+                        agent.stats.total_cost_usd
+                    } else {
+                        0.0
+                    }
+                );
+                MaestroMenuCard {
+                    id: agent.id.clone(),
+                    name: agent.name.clone(),
+                    group: agent.group_name.clone(),
+                    provider,
+                    status_label,
+                    running: agent.busy,
+                    queued_summary,
+                    bound_account,
+                    quota_pct,
+                    quota_fresh,
+                    quota_label,
+                    turns_summary,
+                    shared_login,
+                }
+            })
+            .collect();
+
+        MaestroSummary {
+            connection_label,
+            connected,
+            total_configured: fleet.total_configured,
+            running_count: fleet.running_count,
+            near_limit_count,
+            queued_switches: self.maestro_pending_switches.len(),
+            completed_switches: self
+                .maestro_switch_history
+                .iter()
+                .filter(|h| h.success)
+                .count(),
+            auto_switch: self.maestro_auto_switch_enabled,
+            agents,
         }
     }
     pub(super) fn handle_tray_action(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::TogglePanel => return self.toggle_tray_panel(),
             Action::Refresh => return self.update(Message::Refresh),
+            Action::SetStatusBarDefault(view) => {
+                self.status_bar_view = view;
+                self.tray_view = view;
+                self.tray_page = 0;
+                return self.persist_preferences();
+            }
             _ => {}
         }
         let close = self.close_tray_panel();
@@ -405,13 +726,17 @@ impl App {
         }
         let nav = match action {
             Action::Accounts | Action::Account(_) => self.update(Message::Navigate(Page::Accounts)),
+            Action::Resets => self.update(Message::Navigate(Page::Resets)),
+            Action::Maestro => self.update(Message::Navigate(Page::Maestro)),
             Action::Routing => {
                 self.policies_tab = routing::PoliciesTab::Rules;
                 self.update(Message::Navigate(Page::Routing))
             }
             Action::Handoffs => self.update(Message::OpenChat),
             Action::Settings => self.update(Message::Navigate(Page::Settings)),
-            Action::Refresh | Action::TogglePanel => unreachable!(),
+            Action::Refresh | Action::TogglePanel | Action::SetStatusBarDefault(_) => {
+                unreachable!()
+            }
         };
         if let Action::Account(key) = action {
             self.show_removed = false;
@@ -486,16 +811,83 @@ pub(super) struct AccountCard {
     pub(super) history: Vec<f64>,
     pub(super) history_known: bool,
     pub(super) gauges: Vec<Gauge>,
+    pub(super) primary_used_pct: Option<f64>,
+    pub(super) quota_fresh: bool,
+    pub(super) quota_summary: String,
+    pub(super) reset_summary: String,
+    pub(super) shared_login: bool,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(super) struct ResetCard {
+    pub(super) key: String,
+    pub(super) provider: String,
+    pub(super) label: String,
+    pub(super) is_active_default: bool,
+    pub(super) primary_used_pct: Option<f64>,
+    pub(super) fresh: bool,
+    pub(super) countdown: String,
+    pub(super) reset_detail: String,
+    pub(super) banked_credits: u32,
+    pub(super) harvest_tag: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(super) struct GlobalWaveCard {
+    pub(super) provider: String,
+    pub(super) name: String,
+    pub(super) prob_24h: f64,
+    pub(super) prob_48h: f64,
+    pub(super) trend: String,
+    pub(super) next_window: String,
+}
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub(super) struct ResetsSummary {
+    pub(super) total_accounts: usize,
+    pub(super) imminent_count: usize,
+    pub(super) banked_credits: u32,
+    pub(super) harvest_candidates: usize,
+    pub(super) personal: Vec<ResetCard>,
+    pub(super) global_waves: Vec<GlobalWaveCard>,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(super) struct MaestroMenuCard {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) group: Option<String>,
+    pub(super) provider: String,
+    pub(super) status_label: String,
+    pub(super) running: bool,
+    pub(super) queued_summary: Option<String>,
+    pub(super) bound_account: String,
+    pub(super) quota_pct: Option<f64>,
+    pub(super) quota_fresh: bool,
+    pub(super) quota_label: String,
+    pub(super) turns_summary: String,
+    pub(super) shared_login: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub(super) struct MaestroSummary {
+    pub(super) connection_label: String,
+    pub(super) connected: bool,
+    pub(super) total_configured: usize,
+    pub(super) running_count: usize,
+    pub(super) near_limit_count: usize,
+    pub(super) queued_switches: usize,
+    pub(super) completed_switches: usize,
+    pub(super) auto_switch: bool,
+    pub(super) agents: Vec<MaestroMenuCard>,
 }
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(super) struct Dashboard {
     pub(super) theme: DesktopTheme,
+    pub(super) default_view: trogdor::model::StatusBarView,
     pub(super) heading: String,
     pub(super) summary: String,
     pub(super) next: String,
     pub(super) next_label: String,
     pub(super) burn_breakdown: projections::BurnBreakdown,
     pub(super) accounts: Vec<AccountCard>,
+    pub(super) resets: ResetsSummary,
+    pub(super) maestro: MaestroSummary,
     pub(super) sections: Vec<Entry>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -503,11 +895,14 @@ pub(super) enum Action {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     TogglePanel,
     Accounts,
+    Resets,
+    Maestro,
     Routing,
     Handoffs,
     Settings,
     Refresh,
     Account(String),
+    SetStatusBarDefault(trogdor::model::StatusBarView),
 }
 
 #[cfg(target_os = "macos")]

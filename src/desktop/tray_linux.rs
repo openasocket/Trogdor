@@ -24,6 +24,8 @@ const ID_TOGGLE: i32 = 1;
 const ID_SUMMARY: i32 = 2;
 const ID_SEP_1: i32 = 3;
 const ID_ACCOUNTS: i32 = 4;
+const ID_RESETS: i32 = 10;
+const ID_MAESTRO: i32 = 11;
 const ID_ROUTING: i32 = 5;
 const ID_HANDOFFS: i32 = 6;
 const ID_SETTINGS: i32 = 7;
@@ -229,6 +231,14 @@ fn item_props(id: i32, summary: &str) -> HashMap<String, OwnedValue> {
             m.insert("label".into(), owned_str("Open Accounts"));
             m.insert("enabled".into(), owned_bool(true));
         }
+        ID_RESETS => {
+            m.insert("label".into(), owned_str("Resets"));
+            m.insert("enabled".into(), owned_bool(true));
+        }
+        ID_MAESTRO => {
+            m.insert("label".into(), owned_str("Maestro"));
+            m.insert("enabled".into(), owned_bool(true));
+        }
         ID_ROUTING => {
             m.insert("label".into(), owned_str("Policies"));
             m.insert("enabled".into(), owned_bool(true));
@@ -297,6 +307,8 @@ impl DbusMenu {
             ID_SUMMARY,
             ID_SEP_1,
             ID_ACCOUNTS,
+            ID_RESETS,
+            ID_MAESTRO,
             ID_ROUTING,
             ID_HANDOFFS,
             ID_SETTINGS,
@@ -344,6 +356,8 @@ impl DbusMenu {
         let action = match id {
             ID_TOGGLE => Some(Action::TogglePanel),
             ID_ACCOUNTS => Some(Action::Accounts),
+            ID_RESETS => Some(Action::Resets),
+            ID_MAESTRO => Some(Action::Maestro),
             ID_ROUTING => Some(Action::Routing),
             ID_HANDOFFS => Some(Action::Handoffs),
             ID_SETTINGS => Some(Action::Settings),

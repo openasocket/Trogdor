@@ -16,7 +16,7 @@ use trogdor::resets::{
     ResetTrend, compute_forecasts, evaluate_reset_predictor,
 };
 
-fn format_countdown(ms_until: i64) -> String {
+pub(super) fn format_countdown(ms_until: i64) -> String {
     if ms_until <= 0 {
         return "due now".into();
     }
