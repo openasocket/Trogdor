@@ -1974,6 +1974,33 @@ impl App {
                     .spacing(2),
                     c,
                 ),
+                appearance::well_box(
+                    row![
+                        column![
+                            appearance::kicker("Burnination celebration", c),
+                            text("Trigger the full-screen 1M+ tok/min dragon animation.")
+                                .size(11)
+                                .color(c.muted),
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        button(
+                            text("Test celebration")
+                                .size(11)
+                                .font(appearance::font_semibold())
+                        )
+                        .padding([6, 12])
+                        .style(secondary)
+                        .on_press_maybe(
+                            self.routing_target
+                                .is_none()
+                                .then_some(Message::PreviewBurnination),
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    c,
+                ),
                 text("Keep the fire burning — and burninate responsibly.")
                     .size(12)
                     .color(c.muted),

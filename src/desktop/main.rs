@@ -1839,7 +1839,9 @@ impl App {
                     }
                     Err(error) => self.error = Some(error),
                 }
-                return self.resume_quotas();
+                let next_q = self.resume_quotas();
+                let auto_h = self.evaluate_auto_handoffs();
+                return Task::batch([next_q, auto_h]);
             }
             Message::PoolQuotasLoaded(loaded) => {
                 self.quota_polling = false;
@@ -1852,7 +1854,9 @@ impl App {
                     self.apply_quotas(false, &quotas);
                     self.private_quotas = Some(quotas);
                 }
-                return self.resume_quotas();
+                let next_q = self.resume_quotas();
+                let auto_h = self.evaluate_auto_handoffs();
+                return Task::batch([next_q, auto_h]);
             }
             Message::AuthorizeQuotaAccess(crew_owner, key) => {
                 return self.authorize_account_quota(crew_owner, key);
@@ -3157,14 +3161,16 @@ impl App {
                     if probed_path.is_some() {
                         self.shim_inherited_path = probed_path;
                     }
+                    let auto_h = self.evaluate_auto_handoffs();
                     if has_defaults
                         && !had_defaults
                         && self.routing_target.is_none()
                         && !self.args.demo
                         && self.args.capture.is_none()
                     {
-                        return self.load_quotas(false);
+                        return Task::batch([self.load_quotas(false), auto_h]);
                     }
+                    return auto_h;
                 }
             }
             Message::ShimInstall => {
@@ -5471,8 +5477,11 @@ impl App {
     }
 
     fn evaluate_pending_drains(&mut self) -> Task<Message> {
-        if self.pending_drains.is_empty() || self.host_mutation_busy() || self.args.demo {
+        if self.host_mutation_busy() || self.args.demo {
             return Task::none();
+        }
+        if self.pending_drains.is_empty() {
+            return self.evaluate_auto_handoffs();
         }
         let now = now_ms();
         let tools: Vec<trogdor::shim::ShimTool> = self.pending_drains.keys().copied().collect();
@@ -5516,6 +5525,97 @@ impl App {
             return self.commit_shim_default(tool, target, Some(baseline));
         }
 
+        self.evaluate_auto_handoffs()
+    }
+
+    /// Fail-closed automatic same-provider failover for Standalone mode:
+    /// when an active account reaches its configured threshold on fresh, confirmed quota
+    /// and a distinct same-provider destination has fresh, confirmed remaining capacity,
+    /// either flips `active-defaults.json` immediately (when idle) or queues a drain-then-flip
+    /// so running processes keep their concrete profile paths and future launches switch automatically.
+    fn evaluate_auto_handoffs(&mut self) -> Task<Message> {
+        if self.routing_mode() != RoutingMode::Standalone
+            || self.policy.paused
+            || self.host_mutation_busy()
+            || self.args.demo
+            || self.args.capture.is_some()
+        {
+            return Task::none();
+        }
+        let Some(shim_status) = self.shim_status.as_ref() else {
+            return Task::none();
+        };
+        let now = now_ms();
+        let candidates = self.handoff_candidates();
+        let policy = self.effective_policy();
+        let alerts = trogdor::handoff::evaluate_alerts_with_defaults(
+            &candidates,
+            &policy,
+            Some(&shim_status.defaults),
+            now,
+        );
+        for alert in alerts {
+            let Some(dest) = alert.destination else {
+                continue;
+            };
+            // Cross-provider handoffs require explicit user confirmation + context transfer.
+            if dest.cross_harness {
+                continue;
+            }
+            let Some(tool) = trogdor::shim::ShimTool::parse(alert.source_harness.as_str()) else {
+                continue;
+            };
+            if self.pending_drains.contains_key(&tool) {
+                continue;
+            }
+            let Some(cand) = candidates
+                .iter()
+                .find(|c| c.account_key == dest.account_key)
+            else {
+                continue;
+            };
+            let entry = trogdor::shim::ToolDefault {
+                account_key: cand.account_key.clone(),
+                label: cand.label.clone(),
+                env_home: cand.env_home.clone(),
+                config_root: cand.config_root.clone(),
+                set_at_ms: now,
+            };
+            let baseline = shim_status.defaults.get(tool).map(|d| d.set_at_ms);
+            let (active_sessions, burning) = self.provider_active_work(tool);
+            if active_sessions == 0 && !burning {
+                self.notice = Some(format!(
+                    "Auto-handoff: {} hit {:.0}% ({}) — switching {} default → {} ({:.0}%). Running sessions stay pinned.",
+                    appearance::compact(&alert.source_label, 28),
+                    alert.max_used_pct,
+                    alert.triggering_window,
+                    tool.binary_name(),
+                    appearance::compact(&entry.label, 28),
+                    dest.max_used_pct,
+                ));
+                return self.commit_shim_default(tool, entry, Some(baseline));
+            }
+            self.pending_drains.insert(
+                tool,
+                trogdor::shim::PendingDrain::new(
+                    tool,
+                    entry.clone(),
+                    baseline,
+                    now,
+                    active_sessions,
+                    burning,
+                ),
+            );
+            self.notice = Some(format!(
+                "Auto-handoff queued: {} hit {:.0}% ({}) — will switch {} default → {} ({:.0}%) once active work settles.",
+                appearance::compact(&alert.source_label, 28),
+                alert.max_used_pct,
+                alert.triggering_window,
+                tool.binary_name(),
+                appearance::compact(&entry.label, 28),
+                dest.max_used_pct,
+            ));
+        }
         Task::none()
     }
 
@@ -7935,5 +8035,111 @@ mod ux_tests {
         let _ = app.update(Message::Event(app.main_window, esc));
         assert!(!app.flame_fullscreen);
         let _ = app.window_view(app.main_window);
+    }
+
+    #[test]
+    fn auto_handoff_queues_drain_on_confirmed_claude_exhaustion_and_blocks_unconfirmed_or_excluded()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let local_root = base.join(".claude");
+        let fyc_root = base.join(".claude-fyc");
+        std::fs::create_dir_all(&local_root).unwrap();
+        std::fs::create_dir_all(&fyc_root).unwrap();
+
+        let store = Store::open(base.join("data")).unwrap();
+        let _ = trogdor::setup_wizard::mark_completed(&store, 4, false, false);
+        let mut app = app(store);
+        app.args.capture = None;
+        app.mode = RoutingMode::Standalone;
+        app.cli_installed = [true, true, true, true];
+        app.shim_status = Some(trogdor::shim::inspect_status(
+            &base.join("data"),
+            &base,
+            None,
+        ));
+
+        let now = now_ms();
+        let make_claude = |id: &str, root: PathBuf, used_pct: f64, unconfirmed: bool, vel: f64| {
+            let m = trogdor::analytics::Metrics {
+                velocity: vel,
+                observed_at: now,
+                ..Default::default()
+            };
+            trogdor::crew::Account {
+                key: format!("claude:{id}"),
+                id: id.into(),
+                label: format!("Claude {id}"),
+                harness: "claude".into(),
+                root,
+                health: "healthy".into(),
+                active: vel > 0.0,
+                metrics: m,
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly · Fable".into(),
+                    used_pct,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now - 500,
+                    local_budget: false,
+                    unconfirmed,
+                }],
+                ..Default::default()
+            }
+        };
+
+        // Configure Claude rotation policy, initially with legacy excluded_providers containing Claude.
+        app.policy.excluded_providers = vec![Provider::Claude];
+        app.policy.provider_policies.insert(
+            trogdor::model::RoutingProvider::Claude,
+            trogdor::model::ProviderRotationPolicy {
+                account_order: vec![
+                    "crew:claude:claude-local".into(),
+                    "crew:claude:claude-fyc".into(),
+                ],
+                strategy: Strategy::LeastUsed,
+                threshold_pct: 95.0,
+                handoff: trogdor::model::HandoffScope::SingleProviderOnly,
+            },
+        );
+
+        // 1. Unconfirmed Claude quota must NEVER trigger auto-handoff (fail-closed).
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                make_claude("claude-local", local_root.clone(), 100.0, true, 1_200.0),
+                make_claude("claude-fyc", fyc_root.clone(), 4.0, true, 0.0),
+            ],
+            ..Default::default()
+        });
+        let _ = app.evaluate_auto_handoffs();
+        assert!(app.pending_drains.is_empty());
+
+        // 2. Confirmed fresh quota, but Claude still in excluded_providers -> still blocked.
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                make_claude("claude-local", local_root.clone(), 100.0, false, 1_200.0),
+                make_claude("claude-fyc", fyc_root.clone(), 4.0, false, 0.0),
+            ],
+            ..Default::default()
+        });
+        let _ = app.evaluate_auto_handoffs();
+        assert!(app.pending_drains.is_empty());
+
+        // 3. Confirmed fresh quota + Claude un-excluded + active burn -> queues drain-then-flip to claude-fyc!
+        app.policy.excluded_providers.clear();
+        let _ = app.evaluate_auto_handoffs();
+        let drain = app
+            .pending_drains
+            .get(&trogdor::shim::ShimTool::Claude)
+            .expect("auto-handoff must queue drain for exhausted active Claude account");
+        assert_eq!(drain.target.account_key, "crew:claude:claude-fyc");
+
+        // 4. Settings -> About renders cleanly and Test celebration triggers Burnination splash.
+        app.page = Page::Settings;
+        app.settings_tab = settings::SettingsTab::About;
+        let _ = app.window_view(app.main_window);
+        let _ = app.update(Message::PreviewBurnination);
+        assert!(app.burnination.is_active());
     }
 }

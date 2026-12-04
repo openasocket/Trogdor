@@ -152,6 +152,7 @@ async fn probe_with_bin(
     native: bool,
     timeout: Duration,
 ) -> Result<Probe> {
+    let probe_started_ms = crate::now_ms();
     let cwd = ephemeral_cwd()?;
     let mut cmd = prepare_command(bin, cwd.path());
     cmd.args([
@@ -289,7 +290,13 @@ async fn probe_with_bin(
     match outcome {
         Ok(res) => res.map(|mut probe| {
             // Read after shutdown so the client's final cache write is visible.
-            attach_observed_time(&mut probe, concrete, native, crate::now_ms());
+            attach_observed_time(
+                &mut probe,
+                concrete,
+                native,
+                probe_started_ms,
+                crate::now_ms(),
+            );
             probe
         }),
         Err(_) => anyhow::bail!("Claude quota probe timed out."),
@@ -412,8 +419,17 @@ pub(super) fn cached(concrete: &Path, native: bool, now: i64) -> Option<(Probe, 
     Some((probe, observed))
 }
 
-fn attach_observed_time(probe: &mut Probe, concrete: &Path, native: bool, now: i64) {
+const FRESH_NATIVE_CONFIRM_WINDOW_MS: i64 = 120_000;
+
+fn attach_observed_time(
+    probe: &mut Probe,
+    concrete: &Path,
+    native: bool,
+    probe_started_ms: i64,
+    now: i64,
+) {
     if let Some((snapshot, observed)) = cached(concrete, native, now)
+        && !probe.windows.is_empty()
         && probe.windows.iter().all(|window| {
             snapshot.windows.iter().any(|saved| {
                 saved.label == window.label
@@ -423,6 +439,15 @@ fn attach_observed_time(probe: &mut Probe, concrete: &Path, native: bool, now: i
         })
     {
         probe.observed_at_ms = Some(observed);
+        // Only promote to confirmed when the UUID-bound cache timestamp proves Claude CLI
+        // fetched fresh quota from Anthropic within the live probe freshness window
+        // (stale persisted cache after a failed API read stays unconfirmed).
+        if observed <= now
+            && observed >= probe_started_ms.saturating_sub(FRESH_NATIVE_CONFIRM_WINDOW_MS)
+            && now.saturating_sub(observed) <= FRESH_NATIVE_CONFIRM_WINDOW_MS
+        {
+            probe.unconfirmed = false;
+        }
     }
 }
 
@@ -482,12 +507,15 @@ mod tests {
         let value = json!({"oauthAccount":{"accountUuid":"fyc"},"cachedUsageUtilization":{"accountUuid":"fyc","fetchedAtMs":observed,"utilization":{"seven_day":{"utilization":82},"limits":[{"kind":"weekly_scoped","percent":37,"scope":{"model":{"display_name":"Fable"}}}]}}});
         std::fs::write(dir.path().join(".claude.json"), value.to_string()).unwrap();
         let mut probe = super::super::parse_claude(&json!({"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":82},"model_scoped":[{"display_name":"Fable","utilization":37}]}})).unwrap();
-        attach_observed_time(&mut probe, dir.path(), false, now);
+        attach_observed_time(&mut probe, dir.path(), false, now - 500, now);
         assert_eq!(probe.observed_at_ms, Some(observed));
+        assert!(!probe.unconfirmed);
         probe.observed_at_ms = None;
+        probe.unconfirmed = true;
         probe.windows[0].used_pct = 12.;
-        attach_observed_time(&mut probe, dir.path(), false, now);
+        attach_observed_time(&mut probe, dir.path(), false, now - 500, now);
         assert_eq!(probe.observed_at_ms, None);
+        assert!(probe.unconfirmed);
     }
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -720,5 +748,89 @@ done
         assert_eq!(probe.windows.len(), 2);
         assert_eq!(probe.windows[0].used_pct, 14.5);
         assert_eq!(probe.windows[1].used_pct, 82.0);
+    }
+
+    #[test]
+    fn attach_observed_time_confirms_only_fresh_uuid_bound_matching_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join(".claude-work");
+        std::fs::create_dir(&cfg).unwrap();
+        let now = crate::now_ms();
+        let started = now - 500;
+        let reset = "2026-12-07T14:00:00Z";
+        let reset_ms = crate::quota::parse_timestamp_ms(&json!(reset));
+
+        let make_probe = || Probe {
+            windows: vec![crate::model::QuotaWindow {
+                key: "weekly".into(),
+                label: "Weekly · All models".into(),
+                used_pct: 100.0,
+                resets_at_ms: reset_ms,
+            }],
+            plan: Some("max".into()),
+            unconfirmed: true,
+            observed_at_ms: None,
+            reset_credits: None,
+            extra_usage: None,
+        };
+
+        // 1. Fresh UUID-bound cache written during this probe confirms the live reading.
+        let fresh_ts = now - 300;
+        std::fs::write(
+            cfg.join(".claude.json"),
+            json!({
+                "oauthAccount": {"accountUuid": "acct-1"},
+                "cachedUsageUtilization": {
+                    "accountUuid": "acct-1",
+                    "fetchedAtMs": fresh_ts,
+                    "utilization": {"seven_day": {"utilization": 100, "resets_at": reset}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut fresh_probe = make_probe();
+        attach_observed_time(&mut fresh_probe, &cfg, false, started, now);
+        assert!(!fresh_probe.unconfirmed);
+        assert_eq!(fresh_probe.observed_at_ms, Some(fresh_ts));
+
+        // 2. Stale (>120s old) cache attaches its historical timestamp but stays unconfirmed.
+        let stale_ts = now - 300_000;
+        std::fs::write(
+            cfg.join(".claude.json"),
+            json!({
+                "oauthAccount": {"accountUuid": "acct-1"},
+                "cachedUsageUtilization": {
+                    "accountUuid": "acct-1",
+                    "fetchedAtMs": stale_ts,
+                    "utilization": {"seven_day": {"utilization": 100, "resets_at": reset}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut stale_probe = make_probe();
+        attach_observed_time(&mut stale_probe, &cfg, false, started, now);
+        assert!(stale_probe.unconfirmed);
+        assert_eq!(stale_probe.observed_at_ms, Some(stale_ts));
+
+        // 3. Mismatched accountUuid refuses to confirm.
+        std::fs::write(
+            cfg.join(".claude.json"),
+            json!({
+                "oauthAccount": {"accountUuid": "acct-1"},
+                "cachedUsageUtilization": {
+                    "accountUuid": "acct-other",
+                    "fetchedAtMs": fresh_ts,
+                    "utilization": {"seven_day": {"utilization": 100, "resets_at": reset}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut wrong_uuid = make_probe();
+        attach_observed_time(&mut wrong_uuid, &cfg, false, started, now);
+        assert!(wrong_uuid.unconfirmed);
+        assert_eq!(wrong_uuid.observed_at_ms, None);
     }
 }

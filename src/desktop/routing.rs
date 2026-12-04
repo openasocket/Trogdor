@@ -923,6 +923,9 @@ impl App {
                 let msg = format!("Saved {} rotation policy.", provider.display_name());
                 return self.spawn_policy_update(
                     move |p| {
+                        if let Ok(mp) = provider.as_str().parse::<Provider>() {
+                            p.excluded_providers.retain(|x| *x != mp);
+                        }
                         p.provider_policies.insert(provider, new_cfg);
                         Ok(())
                     },
@@ -1115,6 +1118,8 @@ impl App {
                             require_confirmation,
                             fallback,
                         };
+                        let stage_providers: Vec<RoutingProvider> =
+                            chain.stages.iter().map(|s| s.provider).collect();
                         if let Some(slot) = policy
                             .multi_provider_policies
                             .iter_mut()
@@ -1123,6 +1128,11 @@ impl App {
                             *slot = chain;
                         } else {
                             policy.multi_provider_policies.push(chain);
+                        }
+                        for sp in stage_providers.into_iter().chain(apply_to.iter().copied()) {
+                            if let Ok(mp) = sp.as_str().parse::<Provider>() {
+                                policy.excluded_providers.retain(|x| *x != mp);
+                            }
                         }
                         for p in RoutingProvider::ALL {
                             if apply_to.contains(&p) {
@@ -1808,7 +1818,38 @@ impl App {
                     appearance::pill("Single provider only", c.muted, c.surface, c.border_subtle)
                 };
 
-                let card_body = column![
+                let is_excluded = self.policy.is_globally_excluded(provider);
+                let excluded_banner: Option<Element<'_, Message>> = is_excluded.then(|| {
+                    let reenable_btn: Element<'_, Message> = if let Ok(mp) =
+                        provider.as_str().parse::<Provider>()
+                        && self.routing_mode() == RoutingMode::Standalone
+                    {
+                        button(text("Re-enable").size(11).font(appearance::font_semibold()))
+                            .padding([3, 9])
+                            .style(secondary)
+                            .on_press_maybe(
+                                (!self.busy).then_some(Message::ProviderIncluded(mp, true)),
+                            )
+                            .into()
+                    } else {
+                        Space::new().width(0).into()
+                    };
+                    row![
+                        appearance::pill(
+                            "Excluded · handoffs blocked",
+                            c.warning,
+                            appearance::mix(c.surface, c.warning, 0.14),
+                            c.warning,
+                        ),
+                        Space::new().width(Fill),
+                        reenable_btn,
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into()
+                });
+
+                let mut card_body = column![
                     row![
                         text(provider.display_name())
                             .size(14)
@@ -1842,39 +1883,38 @@ impl App {
                         tooltip::Position::Top,
                     ),
                     handoff_badge,
-                    Space::new().height(Fill),
-                    row![
-                        button(
-                            text("Account rotation")
-                                .size(11)
-                                .font(appearance::font_semibold())
-                        )
-                        .padding([6, 11])
-                        .style(secondary)
-                        .on_press(Message::RoutingModal(
-                            RoutingModalAction::OpenRotation(provider)
-                        )),
-                        button(text("Failover chain").size(11))
+                ]
+                .spacing(8);
+                if let Some(banner) = excluded_banner {
+                    card_body = card_body.push(banner);
+                }
+                let card_body = card_body
+                    .push(Space::new().height(Fill))
+                    .push(
+                        row![
+                            button(
+                                text("Account rotation")
+                                    .size(11)
+                                    .font(appearance::font_semibold())
+                            )
                             .padding([6, 11])
                             .style(secondary)
-                            .on_press(Message::RoutingModal(
-                                RoutingModalAction::OpenHandoffChains(Some(provider))
-                            )),
-                        Space::new().width(Fill),
-                        text(if self.policy.is_globally_excluded(provider) {
-                            "Excluded"
-                        } else {
-                            ""
-                        })
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(c.negative),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(6)
-                .height(Fill);
+                            .on_press(Message::RoutingModal(RoutingModalAction::OpenRotation(
+                                provider
+                            ))),
+                            button(text("Failover chain").size(11))
+                                .padding([6, 11])
+                                .style(secondary)
+                                .on_press(Message::RoutingModal(
+                                    RoutingModalAction::OpenHandoffChains(Some(provider))
+                                )),
+                            Space::new().width(Fill),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .spacing(6)
+                    .height(Fill);
 
                 let card = rail_card(card_body, pc.accent, pc)
                     .padding([10, 12])
