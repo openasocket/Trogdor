@@ -54,6 +54,147 @@ pub struct SimParams {
     pub blow_radius: f32,
     pub _pad0: f32,
     pub _pad1: f32,
+
+    // Bytes 128..144: 3D ambient wind airflow vector (direction breeze blows TOWARD, scaled by strength)
+    pub wind_x: f32,
+    pub wind_y: f32,
+    pub wind_z: f32,
+    pub wind_strength: f32,
+}
+
+/// 3D spherical ambient wind setting for the hearth fire.
+///
+/// `azimuth_deg` and `elevation_deg` specify the 3D direction the wind blows **FROM**:
+/// - `azimuth_deg = 0°` (Behind / North): breeze blows **toward the viewer** (`+Z`).
+/// - `azimuth_deg = 90°` (Right / East): breeze blows **from right to left** (`-X`).
+/// - `azimuth_deg = 180°` (Front / South): breeze blows **away from the viewer** (`-Z`).
+/// - `azimuth_deg = 270°` (Left / West): breeze blows **from left to right** (`+X`).
+/// - `elevation_deg > 0°`: breeze blows from above (gently pressing tongues down, `-Y`).
+/// - `elevation_deg < 0°`: breeze blows from below (gentle updraft lifting tongues, `+Y`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wind3D {
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    pub strength: f32,
+}
+
+impl Default for Wind3D {
+    fn default() -> Self {
+        Self::CALM
+    }
+}
+
+impl Wind3D {
+    pub const CALM: Self = Self {
+        azimuth_deg: 270.0,
+        elevation_deg: 0.0,
+        strength: 0.0,
+    };
+
+    pub fn from_direction(azimuth_deg: f32, elevation_deg: f32, strength: f32) -> Self {
+        Self {
+            azimuth_deg,
+            elevation_deg,
+            strength,
+        }
+        .sanitized()
+    }
+
+    pub fn sanitized(self) -> Self {
+        let az = if self.azimuth_deg.is_finite() {
+            self.azimuth_deg.rem_euclid(360.0)
+        } else {
+            270.0
+        };
+        let el = if self.elevation_deg.is_finite() {
+            self.elevation_deg.clamp(-45.0, 45.0)
+        } else {
+            0.0
+        };
+        let s = if self.strength.is_finite() {
+            self.strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            azimuth_deg: az,
+            elevation_deg: el,
+            strength: s,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self.sanitized().strength > 0.01
+    }
+
+    /// 3D airflow vector `(wx, wy, wz)` in the direction the breeze travels (scaled by `strength`):
+    /// `+x` right, `+y` up, `+z` toward viewer (`-z` away into depth).
+    pub fn flow_vector(self) -> (f32, f32, f32) {
+        let w = self.sanitized();
+        if w.strength <= 0.001 {
+            return (0.0, 0.0, 0.0);
+        }
+        let az = w.azimuth_deg.to_radians();
+        let el = w.elevation_deg.to_radians();
+        let cos_el = el.cos();
+        let wx = -az.sin() * cos_el * w.strength;
+        let wy = -el.sin() * w.strength;
+        let wz = az.cos() * cos_el * w.strength;
+        (wx, wy, wz)
+    }
+
+    pub fn cardinal_label(self) -> &'static str {
+        let az = self.sanitized().azimuth_deg;
+        match ((az + 22.5).rem_euclid(360.0) / 45.0) as u32 {
+            0 => "Behind",
+            1 => "Back-Right",
+            2 => "Right",
+            3 => "Front-Right",
+            4 => "Front",
+            5 => "Front-Left",
+            6 => "Left",
+            _ => "Back-Left",
+        }
+    }
+
+    pub fn short_summary(self) -> String {
+        let w = self.sanitized();
+        if w.strength <= 0.01 {
+            return "Calm".into();
+        }
+        let pace = if w.strength < 0.35 {
+            "light"
+        } else if w.strength < 0.72 {
+            "gentle"
+        } else {
+            "steady"
+        };
+        let dir = w.cardinal_label();
+        let depth_hint = match dir {
+            "Behind" => " · toward you",
+            "Front" => " · away",
+            _ => "",
+        };
+        if w.elevation_deg.abs() >= 8.0 {
+            let pitch = if w.elevation_deg > 0.0 {
+                format!(" · +{:.0}° down", w.elevation_deg)
+            } else {
+                format!(" · {:.0}° up", w.elevation_deg.abs())
+            };
+            format!("From {dir}{depth_hint}{pitch} ({pace})")
+        } else {
+            format!("From {dir}{depth_hint} ({pace})")
+        }
+    }
+
+    pub fn bits_key(self) -> (u32, u32, u32) {
+        let w = self.sanitized();
+        (
+            w.azimuth_deg.to_bits(),
+            w.elevation_deg.to_bits(),
+            w.strength.to_bits(),
+        )
+    }
 }
 
 /// Interactive pointer capsule parameters (hover parting + click/hold-drag blowing) for one substep.
@@ -393,6 +534,21 @@ impl SimConfig {
         curl_noise: 34.0,
     };
 
+    /// Higher-resolution 16:9 hearth grid lazily allocated only when fullscreen mode is opened
+    /// (~1.7 MiB VRAM, 10 Jacobi iterations -> locked 60 FPS even on 4K/5K Retina displays).
+    pub const HEARTH_FULLSCREEN: Self = Self {
+        width: 256,
+        height: 144,
+        mode: 0,
+        jacobi_iters: 10,
+        buoyancy: 235.0,
+        vorticity_eps: 42.0,
+        cooling_k: 1.90,
+        fuel_burn: 2.85,
+        vel_damping: 0.994,
+        curl_noise: 40.0,
+    };
+
     pub const FLAMETHROWER: Self = Self {
         width: 288,
         height: 168,
@@ -420,14 +576,21 @@ pub struct StepInput {
     pub jet_radius: f32,
     pub shockwave: f32,
     pub stick: StickInput,
+    pub wind: Wind3D,
 }
 
 impl StepInput {
     pub fn hearth(dt: f32, time: f32, intensity: f32) -> Self {
-        Self::hearth_with_stick(dt, time, intensity, StickInput::default())
+        Self::hearth_with_stick_and_wind(dt, time, intensity, StickInput::default(), Wind3D::CALM)
     }
 
-    pub fn hearth_with_stick(dt: f32, time: f32, intensity: f32, stick: StickInput) -> Self {
+    pub fn hearth_with_stick_and_wind(
+        dt: f32,
+        time: f32,
+        intensity: f32,
+        stick: StickInput,
+        wind: Wind3D,
+    ) -> Self {
         Self {
             dt,
             time,
@@ -440,6 +603,7 @@ impl StepInput {
             jet_radius: 0.0,
             shockwave: 0.0,
             stick,
+            wind,
         }
     }
 }
@@ -908,6 +1072,10 @@ impl FluidSim {
             blow_radius: safe(s.blow_radius, 0.155).clamp(0.05, 0.30),
             _pad0: 0.0,
             _pad1: 0.0,
+            wind_x: input.wind.flow_vector().0,
+            wind_y: input.wind.flow_vector().1,
+            wind_z: input.wind.flow_vector().2,
+            wind_strength: input.wind.sanitized().strength,
         }
     }
 
@@ -970,15 +1138,57 @@ mod tests {
 
     #[test]
     fn sim_params_layout_and_grid_vram_stay_bounded() {
-        assert_eq!(std::mem::size_of::<SimParams>(), 128);
+        assert_eq!(std::mem::size_of::<SimParams>(), 144);
         let hearth_bytes = SimConfig::HEARTH.width as u64 * SimConfig::HEARTH.height as u64 * 48;
+        let hearth_fs_bytes = SimConfig::HEARTH_FULLSCREEN.width as u64
+            * SimConfig::HEARTH_FULLSCREEN.height as u64
+            * 48;
         let flame_bytes =
             SimConfig::FLAMETHROWER.width as u64 * SimConfig::FLAMETHROWER.height as u64 * 48;
         assert!(hearth_bytes + flame_bytes < 3_500_000);
+        assert!(hearth_fs_bytes < 2_000_000);
         assert_eq!(SimConfig::HEARTH.width % 8, 0);
         assert_eq!(SimConfig::HEARTH.height % 8, 0);
+        assert_eq!(SimConfig::HEARTH_FULLSCREEN.width % 8, 0);
+        assert_eq!(SimConfig::HEARTH_FULLSCREEN.height % 8, 0);
         assert_eq!(SimConfig::FLAMETHROWER.width % 8, 0);
         assert_eq!(SimConfig::FLAMETHROWER.height % 8, 0);
+    }
+
+    #[test]
+    fn wind3d_flow_vectors_orient_in_3d_and_sanitize_hostile_values() {
+        assert_eq!(Wind3D::CALM.flow_vector(), (0.0, 0.0, 0.0));
+        assert!(!Wind3D::CALM.is_active());
+
+        // From Left (270°) -> blows Right (+x).
+        let (wx, wy, wz) = Wind3D::from_direction(270.0, 0.0, 0.5).flow_vector();
+        assert!((wx - 0.5).abs() < 1e-4 && wy.abs() < 1e-4 && wz.abs() < 1e-4);
+
+        // From Right (90°) -> blows Left (-x).
+        let (wx, _, _) = Wind3D::from_direction(90.0, 0.0, 0.6).flow_vector();
+        assert!((wx + 0.6).abs() < 1e-4);
+
+        // From Behind (0°) -> blows Toward viewer (+z).
+        let (wx, wy, wz) = Wind3D::from_direction(0.0, 0.0, 0.7).flow_vector();
+        assert!(wx.abs() < 1e-4 && wy.abs() < 1e-4 && (wz - 0.7).abs() < 1e-4);
+
+        // From Front (180°) -> blows Away from viewer (-z).
+        let (_, _, wz) = Wind3D::from_direction(180.0, 0.0, 0.8).flow_vector();
+        assert!((wz + 0.8).abs() < 1e-4);
+
+        // Positive elevation (+30° from above) -> downward draft (-y).
+        let (_, wy_down, _) = Wind3D::from_direction(270.0, 30.0, 1.0).flow_vector();
+        assert!((wy_down + 0.5).abs() < 1e-4);
+
+        // Negative elevation (-30° from below) -> upward draft (+y).
+        let (_, wy_up, _) = Wind3D::from_direction(270.0, -30.0, 1.0).flow_vector();
+        assert!((wy_up - 0.5).abs() < 1e-4);
+
+        // Hostile NaN/Inf inputs sanitize safely to finite bounded values.
+        let hostile = Wind3D::from_direction(f32::NAN, f32::INFINITY, f32::INFINITY);
+        let (hx, hy, hz) = hostile.flow_vector();
+        assert!(hx.is_finite() && hy.is_finite() && hz.is_finite());
+        assert_eq!(hostile.strength, 0.0);
     }
 
     #[test]

@@ -113,6 +113,10 @@ impl App {
         }
     }
     pub fn view(&self) -> Element<'_, Message> {
+        if self.flame_fullscreen {
+            let c = appearance::colors(self.theme);
+            return self.with_burnination_overlay(self.fullscreen_flame_view(c), c);
+        }
         if self.routing_mode() == RoutingMode::Crew {
             return self.monitoring_view();
         }

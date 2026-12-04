@@ -772,6 +772,7 @@ fn splash_step_input(t: f32, width: f32, height: f32, stick: StickInput) -> Step
         jet_radius: 0.025,
         shockwave: ch.shockwave,
         stick,
+        wind: super::fluid::Wind3D::CALM,
     }
 }
 

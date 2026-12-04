@@ -504,6 +504,255 @@ fn change_opt(now: u64, prior: Option<u64>, c: Colors) -> (String, Color) {
 }
 
 impl App {
+    pub(super) fn fullscreen_flame_view(&self, c: Colors) -> Element<'_, Message> {
+        let now = now_ms();
+        let live_burn = self.cached_live_burn.filter(|&v| v > 0.0).or_else(|| {
+            self.usage_snapshot()
+                .map(|s| s.burn(now))
+                .filter(|&v| v.is_finite() && v > 0.0)
+        });
+        let pace_fresh = live_burn.is_some();
+        let pace_velocity = live_burn.unwrap_or(0.0);
+        let live_intensity = if pace_fresh {
+            self.fire.intensity(pace_velocity)
+        } else {
+            0.0
+        };
+        // Keep fullscreen hearth alive with warm embers even during a quiet idle minute.
+        let fs_intensity = if live_intensity > 0.01 {
+            live_intensity
+        } else {
+            0.42
+        };
+        let fire_time = if self.motion { self.elapsed } else { 2.7 };
+        let stage_label = if live_intensity > 0.01 {
+            format!(
+                "{} tok/m · {}",
+                rate(pace_velocity),
+                fire_stage_name(live_intensity, true)
+            )
+        } else {
+            "Idle · Hearth embers".into()
+        };
+
+        let hearth_bg = if self.theme == DesktopTheme::Paper {
+            c.raised
+        } else {
+            c.background
+        };
+        let hud_bg = Color { a: 0.88, ..c.well };
+        let hud_border = Color {
+            a: 0.72,
+            ..c.border_subtle
+        };
+
+        let w = self.flame_wind.sanitized();
+        let active_strength = if w.is_active() { w.strength } else { 0.45 };
+
+        let preset_btn = |label: &'static str, active: bool, target: super::fluid::Wind3D| {
+            button(text(label).size(11).font(if active {
+                appearance::font_semibold()
+            } else {
+                Font::DEFAULT
+            }))
+            .padding([4, 9])
+            .style(appearance::segment_button(active))
+            .on_press(Message::FlameWind(target))
+        };
+
+        let dir_is = |az: f32| {
+            w.is_active() && {
+                let d = (w.azimuth_deg - az).rem_euclid(360.0);
+                d < 22.5 || d > 337.5
+            }
+        };
+
+        let direction_row = appearance::segmented_track(
+            row![
+                preset_btn("Calm", !w.is_active(), super::fluid::Wind3D::CALM),
+                preset_btn(
+                    "Left →",
+                    dir_is(270.0),
+                    super::fluid::Wind3D::from_direction(270.0, w.elevation_deg, active_strength),
+                ),
+                preset_btn(
+                    "Right ←",
+                    dir_is(90.0),
+                    super::fluid::Wind3D::from_direction(90.0, w.elevation_deg, active_strength),
+                ),
+                preset_btn(
+                    "Toward",
+                    dir_is(0.0),
+                    super::fluid::Wind3D::from_direction(0.0, w.elevation_deg, active_strength),
+                ),
+                preset_btn(
+                    "Away",
+                    dir_is(180.0),
+                    super::fluid::Wind3D::from_direction(180.0, w.elevation_deg, active_strength),
+                ),
+            ]
+            .spacing(2),
+            c,
+        );
+
+        let pitch_is = |target: f32| w.is_active() && (w.elevation_deg - target).abs() < 12.5;
+        let pitch_row = appearance::segmented_track(
+            row![
+                preset_btn(
+                    "Above ↓",
+                    pitch_is(25.0),
+                    super::fluid::Wind3D::from_direction(w.azimuth_deg, 25.0, active_strength),
+                ),
+                preset_btn(
+                    "Level",
+                    w.is_active() && w.elevation_deg.abs() < 12.5,
+                    super::fluid::Wind3D::from_direction(w.azimuth_deg, 0.0, active_strength),
+                ),
+                preset_btn(
+                    "Below ↑",
+                    pitch_is(-25.0),
+                    super::fluid::Wind3D::from_direction(w.azimuth_deg, -25.0, active_strength),
+                ),
+            ]
+            .spacing(2),
+            c,
+        );
+
+        let pace_row = appearance::segmented_track(
+            row![
+                preset_btn(
+                    "Slow",
+                    w.is_active() && w.strength < 0.40,
+                    super::fluid::Wind3D::from_direction(w.azimuth_deg, w.elevation_deg, 0.28),
+                ),
+                preset_btn(
+                    "Gentle",
+                    w.is_active() && (0.40..0.68).contains(&w.strength),
+                    super::fluid::Wind3D::from_direction(w.azimuth_deg, w.elevation_deg, 0.52),
+                ),
+                preset_btn(
+                    "Steady",
+                    w.is_active() && w.strength >= 0.68,
+                    super::fluid::Wind3D::from_direction(w.azimuth_deg, w.elevation_deg, 0.80),
+                ),
+            ]
+            .spacing(2),
+            c,
+        );
+
+        let top_left = container(
+            row![
+                appearance::status_dot(c.accent, 7.0),
+                text(stage_label)
+                    .size(12)
+                    .font(appearance::font_semibold())
+                    .color(c.ink),
+                text("· Click & drag flame to blow").size(11).color(c.muted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 12])
+        .style(move |_| container::Style {
+            background: Some(hud_bg.into()),
+            border: Border {
+                width: 1.0,
+                color: hud_border,
+                radius: 999.into(),
+            },
+            ..Default::default()
+        });
+
+        let exit_btn = button(
+            text("Exit full screen (Esc)")
+                .size(12)
+                .font(appearance::font_semibold()),
+        )
+        .padding([7, 13])
+        .style(secondary)
+        .on_press(Message::FlameFullscreen(false));
+
+        let top_bar = row![top_left, Space::new().width(Fill), exit_btn]
+            .align_y(Alignment::Center)
+            .width(Fill);
+
+        let wind_dock = container(
+            row![
+                flame::wind_compass(
+                    w,
+                    c.accent,
+                    c.muted,
+                    c.border_subtle,
+                    c.well,
+                    78.0,
+                    Message::FlameWind,
+                ),
+                column![
+                    row![
+                        appearance::kicker("3D wind", c),
+                        text(w.short_summary())
+                            .size(11)
+                            .font(appearance::font_semibold())
+                            .color(c.ink),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    direction_row,
+                    row![pitch_row, pace_row]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                ]
+                .spacing(6),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .style(move |_| container::Style {
+            background: Some(hud_bg.into()),
+            border: Border {
+                width: 1.0,
+                color: hud_border,
+                radius: 14.into(),
+            },
+            ..Default::default()
+        });
+
+        // Float the 3D Wind Dock cleanly across the upper sky so 100% of the lower hearth
+        // bed and soaring flame tongues remain unobstructed for interactive blowing!
+        let hud = column![
+            top_bar,
+            container(wind_dock).width(Fill).center_x(Fill),
+            Space::new().height(Fill),
+        ]
+        .spacing(10)
+        .padding(16)
+        .width(Fill)
+        .height(Fill);
+
+        let flame_layer = shader(
+            flame::Flame::fullscreen_hearth(
+                fire_time,
+                fs_intensity,
+                self.theme,
+                !self.motion || self.args.capture.is_some(),
+            )
+            .with_wind(w)
+            .with_capture_stick(self.args.capture_stick),
+        )
+        .width(Fill)
+        .height(Fill);
+
+        container(stack![flame_layer, hud].width(Fill).height(Fill))
+            .id("viewport")
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| container::Style {
+                background: Some(hearth_bg.into()),
+                ..Default::default()
+            })
+            .into()
+    }
     pub fn monitoring_view(&self) -> Element<'_, Message> {
         let c = appearance::colors(self.theme);
         let snap = self.crew_snapshot.as_ref();
@@ -1737,7 +1986,16 @@ impl App {
                         appearance::kicker("15-min pace", c),
                         Space::new().width(Fill),
                         stage_pill,
+                        button(
+                            text("Full screen")
+                                .size(10)
+                                .font(appearance::font_semibold())
+                        )
+                        .padding([3, 8])
+                        .style(secondary)
+                        .on_press(Message::FlameFullscreen(true)),
                     ]
+                    .spacing(6)
                     .align_y(Alignment::Center),
                     row![
                         text(if pace_fresh {
@@ -1759,11 +2017,15 @@ impl App {
                     })
                     .size(11)
                     .color(c.muted),
-                    text(format!(
-                        "Active {} · 5h {}",
-                        m.last_activity.map_or("None".into(), |t| age(t, now)),
-                        amount(m.tokens_5h)
-                    ))
+                    text(if self.flame_wind.is_active() {
+                        format!("Wind · {}", self.flame_wind.short_summary())
+                    } else {
+                        format!(
+                            "Active {} · 5h {}",
+                            m.last_activity.map_or("None".into(), |t| age(t, now)),
+                            amount(m.tokens_5h)
+                        )
+                    })
                     .size(10)
                     .color(c.muted),
                 ]
@@ -1786,6 +2048,7 @@ impl App {
                             self.theme,
                             !self.motion || self.args.capture.is_some(),
                         )
+                        .with_wind(self.flame_wind)
                         .with_capture_stick(self.args.capture_stick),
                     )
                     .width(Fill)

@@ -100,6 +100,10 @@ struct Args {
     #[arg(long, value_enum, requires = "capture", hide = true)]
     capture_stick: Option<fluid::CaptureStick>,
     #[arg(long, requires = "capture", hide = true)]
+    capture_flame_fullscreen: bool,
+    #[arg(long, requires = "capture", hide = true)]
+    capture_wind: Option<String>,
+    #[arg(long, requires = "capture", hide = true)]
     capture_handoff_dest: Option<String>,
     #[arg(long, requires = "capture", hide = true)]
     capture_reset_credits: bool,
@@ -246,6 +250,8 @@ enum Message {
     UpdateInstalled(u64, Result<trogdor::updater::InstallOutcome, String>),
     UpdateRelaunched(Result<(), String>),
     FirePreviewStage(Option<usize>),
+    FlameFullscreen(bool),
+    FlameWind(fluid::Wind3D),
     MusicScrub(f32),
     MusicSeekCommit,
     MusicResetPosition,
@@ -471,6 +477,8 @@ struct App {
     fire: FirePreferences,
     fire_draft: [String; 4],
     fire_preview_stage: Option<usize>,
+    flame_fullscreen: bool,
+    flame_wind: fluid::Wind3D,
     settings_tab: settings::SettingsTab,
     refresh: refresh::Settings,
     standby_quota_secs: u64,
@@ -636,6 +644,18 @@ enum Pending {
     Budget,
     Save,
 }
+fn parse_capture_wind(raw: Option<&str>) -> fluid::Wind3D {
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        Some("left") => fluid::Wind3D::from_direction(270.0, 0.0, 0.55),
+        Some("right") => fluid::Wind3D::from_direction(90.0, 0.0, 0.55),
+        Some("toward") => fluid::Wind3D::from_direction(0.0, 0.0, 0.65),
+        Some("away") => fluid::Wind3D::from_direction(180.0, 0.0, 0.65),
+        Some("nw-down") => fluid::Wind3D::from_direction(315.0, 25.0, 0.55),
+        Some("se-up") => fluid::Wind3D::from_direction(135.0, -25.0, 0.55),
+        _ => fluid::Wind3D::CALM,
+    }
+}
+
 fn main_window_settings(args: &Args) -> iced::window::Settings {
     let hidden = args.capture.is_some();
     let status_capture = matches!(args.capture_view, Some(CaptureView::StatusPanel));
@@ -1040,6 +1060,8 @@ impl App {
             fire: preferences.fire,
             fire_draft: preferences.fire.thresholds.map(|n| n.to_string()),
             fire_preview_stage: args.capture_fire_stage.filter(|&i| i < 4),
+            flame_fullscreen: args.capture_flame_fullscreen,
+            flame_wind: parse_capture_wind(args.capture_wind.as_deref()),
             settings_tab: if args.capture_refresh_provider.is_some() {
                 settings::SettingsTab::Refresh
             } else if matches!(
@@ -1196,7 +1218,11 @@ impl App {
             next_routes: None,
             routes_polling: false,
             route_warning_keys: Default::default(),
-            page: Page::Accounts,
+            page: if args.capture_flame_fullscreen {
+                Page::Usage
+            } else {
+                Page::Accounts
+            },
             theme: args.theme.unwrap_or(preferences.theme),
             preferences_saving: false,
             preferences_dirty: false,
@@ -2057,6 +2083,26 @@ impl App {
             },
             Message::FirePreviewStage(stage) => {
                 self.fire_preview_stage = stage.filter(|&i| i < 4);
+            }
+            Message::FlameFullscreen(enter) => {
+                let changed = self.flame_fullscreen != enter;
+                self.flame_fullscreen = enter;
+                if enter {
+                    self.page = Page::Usage;
+                    self.inspected = None;
+                    self.provider_selected = None;
+                }
+                if changed && self.args.capture.is_none() {
+                    let mode = if enter {
+                        iced::window::Mode::Fullscreen
+                    } else {
+                        iced::window::Mode::Windowed
+                    };
+                    return iced::window::set_mode(self.main_window, mode);
+                }
+            }
+            Message::FlameWind(wind) => {
+                self.flame_wind = wind.sanitized();
             }
             Message::UsageTimeframe(tf) => {
                 self.usage_timeframe = tf;
@@ -4506,6 +4552,16 @@ impl App {
                     self.burnination.dismiss(Instant::now());
                     return Task::none();
                 }
+                if id == self.main_window && self.flame_fullscreen {
+                    self.flame_fullscreen = false;
+                    if self.args.capture.is_none() {
+                        return iced::window::set_mode(
+                            self.main_window,
+                            iced::window::Mode::Windowed,
+                        );
+                    }
+                    return Task::none();
+                }
                 if id == self.main_window && self.routing_modal.is_some() {
                     self.routing_modal = None;
                     return Task::none();
@@ -5486,7 +5542,7 @@ impl App {
         if !self.motion || !self.focused || self.args.capture.is_some() {
             return None;
         }
-        if self.burnination.is_animating() {
+        if self.burnination.is_animating() || self.flame_fullscreen {
             return Some(Duration::from_millis(16));
         }
         if self.page == Page::Usage
@@ -7829,6 +7885,55 @@ mod ux_tests {
         app.mode = RoutingMode::Standalone;
         let _ = app.update(Message::OpenSetup);
         assert!(app.setup.is_some());
+        let _ = app.window_view(app.main_window);
+    }
+
+    #[test]
+    fn fullscreen_flame_toggle_escape_and_3d_wind_controls_render_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let _ = trogdor::setup_wizard::mark_completed(&store, 4, false, false);
+        let mut app = app(store);
+        app.args.capture = None;
+        app.focused = true;
+        app.motion = true;
+        app.cached_live_burn = Some(42_000.0);
+
+        assert!(!app.flame_fullscreen);
+        assert!(!app.flame_wind.is_active());
+
+        // Enter fullscreen flame mode from Usage page.
+        let _ = app.update(Message::FlameFullscreen(true));
+        assert!(app.flame_fullscreen);
+        assert_eq!(app.page, Page::Usage);
+        assert_eq!(app.frame_interval(), Some(Duration::from_millis(16)));
+        let _ = app.window_view(app.main_window);
+
+        // Exercise 3D wind orientations (Left, Right, Toward viewer +Z, Away -Z, Above/Below pitch, Calm).
+        for wind in [
+            fluid::Wind3D::from_direction(270.0, 0.0, 0.52),
+            fluid::Wind3D::from_direction(90.0, 25.0, 0.52),
+            fluid::Wind3D::from_direction(0.0, 0.0, 0.65),
+            fluid::Wind3D::from_direction(180.0, -25.0, 0.65),
+            fluid::Wind3D::CALM,
+        ] {
+            let _ = app.update(Message::FlameWind(wind));
+            assert_eq!(app.flame_wind, wind.sanitized());
+            let _ = app.window_view(app.main_window);
+        }
+
+        // Pressing Escape exits fullscreen cleanly without disrupting Usage state.
+        let esc = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let _ = app.update(Message::Event(app.main_window, esc));
+        assert!(!app.flame_fullscreen);
         let _ = app.window_view(app.main_window);
     }
 }

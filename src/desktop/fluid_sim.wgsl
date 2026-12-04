@@ -49,6 +49,12 @@ struct SimParams {
     blow_radius: f32,
     _pad0: f32,
     _pad1: f32,
+
+    // Bytes 128..144: 3D ambient wind airflow vector (direction breeze blows TOWARD, scaled by strength)
+    wind_x: f32,
+    wind_y: f32,
+    wind_z: f32,
+    wind_strength: f32,
 }
 
 @group(0) @binding(0) var<uniform> p: SimParams;
@@ -182,7 +188,9 @@ fn emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dy = (uv.y - bed_y) / 0.055;
             if (dy > -1.4 && dy < 2.2) {
                 let x_span = mix(0.24, 0.42, safe_pow(inten, 0.55));
-                let dx = (uv.x - 0.5) / max(x_span, 0.08);
+                // Gently counter-offset burner bed against crosswind so drifting tongues stay framed.
+                let bed_x = clamp(0.5 - p.wind_x * 0.11, 0.34, 0.66);
+                let dx = (uv.x - bed_x) / max(x_span, 0.08);
                 let bed_env = exp(-dx * dx * 1.65) * exp(-dy * dy * 1.60);
 
                 // Smooth, natural rolling ignition tongues along the hearth bed (realistic wood/hearth pace).
@@ -196,8 +204,9 @@ fn emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
                 temp = max(temp, emit_temp);
 
                 // Controlled upward jet + gentle lateral sway forms organic curling flame tongues inside the card.
-                let flutter = (fbm2(vec2f(uv.x * 11.0 + 3.1, t * 5.2)) - 0.5) * 78.0;
-                let up_kick = (34.0 + 58.0 * inten) * bed_env * (0.45 + 0.85 * pulse);
+                let grid_scale = f32(p.height) / 112.0;
+                let flutter = (fbm2(vec2f(uv.x * 11.0 + 3.1, t * 5.2)) - 0.5) * 78.0 * grid_scale;
+                let up_kick = (34.0 + 58.0 * inten) * grid_scale * bed_env * (0.45 + 0.85 * pulse);
                 vel.x = vel.x + flutter * bed_env * dt * 5.8;
                 vel.y = vel.y + up_kick * dt * 5.6;
             }
@@ -239,6 +248,30 @@ fn emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
     // 3. Thermal buoyancy (+y is UP!): hot pockets accelerate upward!
     let buoy_force = p.buoyancy * temp - 0.12 * soot;
     vel.y = vel.y + buoy_force * dt;
+
+    // 3b. Gentle 3D ambient breeze (hearth mode): slow undulating directional wind with boundary-layer
+    //     height shear so coals stay grounded while upper flame tongues lean naturally in 3D.
+    if (p.mode == 0u && p.wind_strength > 0.001) {
+        let grid_scale = f32(p.height) / 112.0;
+        let gust_field = fbm2(vec2f(uv.x * 2.6 - t * 0.55 * p.wind_x, uv.y * 2.2 - t * 0.45));
+        let slow_wave = 0.78 + 0.22 * sin(t * 0.95 + uv.y * 1.8) + 0.24 * (gust_field - 0.5);
+        let height_shear = smoothstep(0.03, 0.42, uv.y);
+        let wind_profile = (0.28 + 0.96 * height_shear) * slow_wave * grid_scale;
+
+        // Horizontal crosswind (+x right, -x left) and vertical pitch draft (+y updraft, -y downdraft).
+        vel.x = vel.x + p.wind_x * 74.0 * wind_profile * dt;
+        vel.y = vel.y + p.wind_y * 48.0 * wind_profile * dt;
+
+        // 3D depth breeze (+z toward viewer fans flames outward & stokes face; -z away narrows & tucks back).
+        let center_offset = uv.x - clamp(0.5 - p.wind_x * 0.08, 0.36, 0.64);
+        vel.x = vel.x + center_offset * p.wind_z * 38.0 * height_shear * slow_wave * grid_scale * dt;
+        // Slight buoyancy shift with depth lean so forward-blown fire billows broader while receding fire stretches back.
+        vel.y = vel.y - max(p.wind_z, 0.0) * 16.0 * height_shear * grid_scale * dt + max(-p.wind_z, 0.0) * 12.0 * height_shear * grid_scale * dt;
+        if (p.wind_z > 0.05 && temp > 0.16) {
+            let oxy = p.wind_z * 0.11 * smoothstep(0.16, 0.55, temp) * height_shear * dt;
+            temp = min(temp + oxy, 1.44);
+        }
+    }
 
     // 4. Subtle divergence-free curl-noise micro-turbulence inside hot gas keeps tongues lively.
     if (temp > 0.06 && p.curl_noise > 0.001) {

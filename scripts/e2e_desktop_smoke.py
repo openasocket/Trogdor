@@ -253,6 +253,10 @@ def main() -> int:
             ("acct-grok-usage", ["--capture-account", "crew:grok:grok-local", "--capture-account-detail", "usage"]),
             ("acct-codex-usage", ["--capture-account", "crew:codex:codex-local", "--capture-account-detail", "usage"]),
             ("acct-antigravity-usage", ["--capture-account", "crew:antigravity:antigravity-local", "--capture-account-detail", "usage"]),
+            ("flame-fullscreen-calm", ["--capture-flame-fullscreen"]),
+            ("flame-fullscreen-wind-left", ["--capture-flame-fullscreen", "--capture-wind", "left"]),
+            ("flame-fullscreen-wind-toward", ["--capture-flame-fullscreen", "--capture-wind", "toward"]),
+            ("flame-fullscreen-blow", ["--capture-flame-fullscreen", "--capture-stick", "blow"]),
             ("settings", ["--capture-view", "settings"]),
         ]
 
