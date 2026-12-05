@@ -5667,11 +5667,13 @@ impl App {
                                 title: "Full reset (Weekly + 5 hr)".into(),
                                 status: "available".into(),
                                 expires_at_ms: Some(now + 14 * 86_400_000),
+                                remaining_count: None,
                             },
                             trogdor::quota::ResetCreditItem {
                                 title: "Full reset (Weekly + 5 hr)".into(),
                                 status: "available".into(),
                                 expires_at_ms: Some(now + 28 * 86_400_000),
+                                remaining_count: None,
                             },
                         ],
                     });

@@ -72,7 +72,8 @@ pub fn is_trogdor_source(source: &str) -> bool {
 /// authorize automatic routing without a fresh check.
 pub const INACTIVE_QUOTA_SECS: u64 = crate::model::DEFAULT_STANDBY_QUOTA_SECS;
 
-/// Single banked quota-reset credit (e.g., Codex `/backend-api/wham/rate-limit-reset-credits`).
+/// Single banked quota-reset credit (e.g., Claude `cedar_ember`, Codex
+/// `/backend-api/wham/rate-limit-reset-credits`, Antigravity `bankedResets`).
 /// Strictly read-only observational metadata; Trogdor never redeems reset credits automatically.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResetCreditItem {
@@ -80,9 +81,11 @@ pub struct ResetCreditItem {
     pub status: String,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_count: Option<u32>,
 }
 
-/// Server-reported banked quota reset credits for an account (currently Codex).
+/// Server-reported banked quota reset credits for an account (Claude, Codex, Antigravity).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResetCredits {
     pub available_count: u32,
@@ -127,6 +130,9 @@ pub fn valid_reset_credits(rc: &ResetCredits) -> bool {
                 && item
                     .expires_at_ms
                     .is_none_or(|t| t > 86_400_000 && t <= MAX_REASONABLE_TIMESTAMP_MS)
+                && item
+                    .remaining_count
+                    .is_none_or(|c| (1..=1_000).contains(&c))
         })
 }
 
@@ -156,6 +162,25 @@ fn clean_credit_text(raw: &str, max_bytes: usize) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn format_reset_type_title(raw: &str) -> Option<String> {
+    let cleaned = clean_credit_text(raw, 64)?;
+    let lower = cleaned.to_ascii_lowercase();
+    let label = match lower.as_str() {
+        "five_hour" | "five-hour" | "5h" | "5_hour" | "session" => "5-hour reset".to_string(),
+        "weekly" | "seven_day" | "seven-day" | "7d" => "Weekly reset".to_string(),
+        "daily" => "Daily reset".to_string(),
+        "full" | "all" => "Full reset".to_string(),
+        "rate_limit" | "rate-limit" => "Rate limit reset".to_string(),
+        _ => {
+            let spaced = cleaned.replace(['_', '-'], " ");
+            let mut chars = spaced.chars();
+            let first = chars.next()?;
+            format!("{}{}", first.to_uppercase(), chars.as_str())
+        }
+    };
+    clean_credit_text(&label, 80)
+}
+
 /// Strictly read-only parser for provider reset-credit objects (e.g., Codex
 /// `/backend-api/wham/rate-limit-reset-credits` or embedded provider reset-credit blocks).
 pub(super) fn parse_reset_credits(data: &Value, now_ms: i64) -> Result<ResetCredits> {
@@ -172,30 +197,77 @@ pub(super) fn parse_reset_credits(data: &Value, now_ms: i64) -> Result<ResetCred
             if !item.is_object() {
                 continue;
             }
-            let status = item
+            let expires_at_ms = ["expires_at", "expiresAt", "usable_until", "usableUntil"]
+                .iter()
+                .find_map(|k| item.get(*k).and_then(parse_timestamp_ms));
+            let explicit_status = item
                 .get("status")
                 .or_else(|| item.get("state"))
                 .and_then(Value::as_str)
                 .and_then(|s| clean_credit_text(s, 32))
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "unknown".into());
+                .map(|s| s.to_ascii_lowercase());
+            let status = match explicit_status {
+                Some(s) => s,
+                None => {
+                    let was_used = [
+                        "redeemed_at",
+                        "redeemedAt",
+                        "used_at",
+                        "usedAt",
+                        "consumed_at",
+                        "consumedAt",
+                    ]
+                    .iter()
+                    .any(|k| item.get(*k).is_some_and(|v| !v.is_null()));
+                    if was_used {
+                        "redeemed".into()
+                    } else if expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+                        "expired".into()
+                    } else {
+                        "available".into()
+                    }
+                }
+            };
             let title = ["title", "name", "label", "description"]
                 .iter()
                 .find_map(|k| item.get(*k).and_then(Value::as_str))
                 .and_then(|s| clean_credit_text(s, 80))
+                .or_else(|| {
+                    ["reset_type", "resetType"]
+                        .iter()
+                        .find_map(|k| item.get(*k).and_then(Value::as_str))
+                        .and_then(format_reset_type_title)
+                })
                 .unwrap_or_else(|| "Quota reset credit".into());
-            let expires_at_ms = ["expires_at", "expiresAt", "usable_until", "usableUntil"]
-                .iter()
-                .find_map(|k| item.get(*k).and_then(parse_timestamp_ms));
-            let is_unexpired_avail =
-                status == "available" && expires_at_ms.is_none_or(|exp| exp > now_ms);
+            let item_count_raw = [
+                "remaining_count",
+                "remainingCount",
+                "resets_left",
+                "resetsLeft",
+            ]
+            .iter()
+            .find_map(|k| item.get(*k).filter(|v| !v.is_null()));
+            let item_weight = match item_count_raw {
+                Some(v) => {
+                    let n = v.as_u64().context("Invalid reset credit item count.")?;
+                    u32::try_from(n)
+                        .ok()
+                        .filter(|&c| c <= 1_000)
+                        .context("Out-of-range reset credit item count.")?
+                }
+                None => 1,
+            };
+            let is_unexpired_avail = status == "available"
+                && item_weight > 0
+                && expires_at_ms.is_none_or(|exp| exp > now_ms);
             let parsed = ResetCreditItem {
                 title,
                 status,
                 expires_at_ms,
+                remaining_count: (item_weight > 1).then_some(item_weight),
             };
             if is_unexpired_avail {
-                counted_available = counted_available.saturating_add(1);
+                counted_available = counted_available.saturating_add(item_weight);
                 if avail_items.len() < 16 {
                     avail_items.push(parsed);
                 }
@@ -211,6 +283,8 @@ pub(super) fn parse_reset_credits(data: &Value, now_ms: i64) -> Result<ResetCred
     let count_field = [
         "available_count",
         "availableCount",
+        "applicable_available_count",
+        "applicableAvailableCount",
         "remaining_count",
         "remainingCount",
         "resets_available",
@@ -218,7 +292,7 @@ pub(super) fn parse_reset_credits(data: &Value, now_ms: i64) -> Result<ResetCred
         "count",
     ]
     .iter()
-    .find_map(|k| data.get(*k));
+    .find_map(|k| data.get(*k).filter(|v| !v.is_null()));
     let available_count = match count_field {
         Some(v) => {
             let n = v
@@ -237,6 +311,231 @@ pub(super) fn parse_reset_credits(data: &Value, now_ms: i64) -> Result<ResetCred
         items,
     };
     ensure!(valid_reset_credits(&rc), "Invalid reset credits.");
+    Ok(rc)
+}
+
+/// Strictly read-only parser for Claude's `cedar_ember` reset-grant block returned by
+/// `GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1`.
+pub(super) fn parse_claude_cedar_ember(data: &Value, now_ms: i64) -> Option<ResetCredits> {
+    let ember = data.get("cedar_ember")?.as_object()?;
+    if ember.get("eligible").and_then(Value::as_bool) == Some(false) {
+        return Some(ResetCredits {
+            available_count: 0,
+            items: Vec::new(),
+        });
+    }
+    let grants = match ember.get("grants") {
+        Some(Value::Array(arr)) => arr,
+        Some(Value::Null) | None => {
+            return Some(ResetCredits {
+                available_count: 0,
+                items: Vec::new(),
+            });
+        }
+        Some(_) => return None,
+    };
+    if grants.len() > 64 {
+        return None;
+    }
+    let mut avail_items = Vec::new();
+    let mut other_items = Vec::new();
+    let mut total_available: u32 = 0;
+    for grant in grants {
+        let Some(obj) = grant.as_object() else {
+            continue;
+        };
+        let paused = obj.get("paused").and_then(Value::as_bool).unwrap_or(false);
+        let resets_left_u64 = match obj
+            .get("resets_left")
+            .or_else(|| obj.get("resetsLeft"))
+            .filter(|v| !v.is_null())
+        {
+            Some(v) => v.as_u64()?,
+            None => 0,
+        };
+        if resets_left_u64 > 1_000 {
+            return None;
+        }
+        let resets_left = resets_left_u64 as u32;
+        let ends_at_ms = obj
+            .get("ends_at")
+            .or_else(|| obj.get("endsAt"))
+            .and_then(parse_timestamp_ms);
+        let is_unexpired = ends_at_ms.is_none_or(|t| t > now_ms);
+        let is_active = !paused && resets_left > 0 && is_unexpired;
+
+        let title = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .and_then(|s| clean_credit_text(s, 80))
+            .unwrap_or_else(|| {
+                if obj
+                    .get("gives_back_weekly")
+                    .or_else(|| obj.get("givesBackWeekly"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    return "Fable reset".into();
+                }
+                match obj.get("type").and_then(Value::as_str) {
+                    Some("session") => "5-hour reset".into(),
+                    Some("weekly") => "Weekly reset".into(),
+                    Some("full") => "Full reset".into(),
+                    _ => {
+                        let clears = obj.get("clears").and_then(Value::as_array);
+                        let has_5h = clears
+                            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("five_hour")));
+                        let has_7d = clears
+                            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("seven_day")));
+                        match (has_5h, has_7d) {
+                            (true, true) => "Full reset".into(),
+                            (true, false) => "5-hour reset".into(),
+                            (false, true) => "Weekly reset".into(),
+                            (false, false) => "Claude reset".into(),
+                        }
+                    }
+                }
+            });
+        let status = if is_active {
+            "available"
+        } else if paused {
+            "paused"
+        } else if !is_unexpired {
+            "expired"
+        } else {
+            "used"
+        };
+        let parsed = ResetCreditItem {
+            title,
+            status: status.into(),
+            expires_at_ms: ends_at_ms,
+            remaining_count: (is_active && resets_left > 1).then_some(resets_left),
+        };
+        if is_active {
+            total_available = total_available.checked_add(resets_left)?;
+            if total_available > 1_000 {
+                return None;
+            }
+            if avail_items.len() < 16 {
+                avail_items.push(parsed);
+            }
+        } else if other_items.len() < 16 {
+            other_items.push(parsed);
+        }
+    }
+    let mut items = avail_items;
+    let remaining_slots = 16usize.saturating_sub(items.len());
+    items.extend(other_items.into_iter().take(remaining_slots));
+    let rc = ResetCredits {
+        available_count: total_available,
+        items,
+    };
+    valid_reset_credits(&rc).then_some(rc)
+}
+
+/// Strictly read-only parser for Antigravity `RetrieveUserQuotaSummaryResponse.bankedResets`
+/// (`repeated QuotaSummaryBankedReset`). Proto3 JSON omits empty repeated fields, so an
+/// absent or null `bankedResets` on a valid summary response represents 0 banked resets.
+pub(super) fn parse_antigravity_banked_resets(data: &Value, now_ms: i64) -> Result<ResetCredits> {
+    let raw = data
+        .get("bankedResets")
+        .or_else(|| data.get("banked_resets"));
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(ResetCredits {
+            available_count: 0,
+            items: Vec::new(),
+        });
+    };
+    if val.is_object() {
+        return parse_reset_credits(val, now_ms);
+    }
+    let arr = val
+        .as_array()
+        .context("Invalid Antigravity bankedResets payload.")?;
+    ensure!(arr.len() <= 64, "Too many banked resets reported.");
+    let mut avail_items = Vec::new();
+    let mut other_items = Vec::new();
+    let mut total_available: u32 = 0;
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let title = ["displayLabel", "display_label", "title", "label"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .and_then(|s| clean_credit_text(s, 80))
+            .unwrap_or_else(|| "Banked quota reset".into());
+        let expires_at_ms = ["expireTime", "expire_time", "expiresAt", "expires_at"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(parse_timestamp_ms));
+        let claimable = obj
+            .get("claimable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ineligible_reason = obj
+            .get("ineligibleReason")
+            .or_else(|| obj.get("ineligible_reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_plan_manager_only = ineligible_reason.ends_with("PLAN_MANAGER_ONLY");
+        let is_below_threshold = ineligible_reason.ends_with("USAGE_BELOW_THRESHOLD");
+        let count: u32 = match obj
+            .get("remainingCount")
+            .or_else(|| obj.get("remaining_count"))
+            .filter(|v| !v.is_null())
+        {
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .context("Invalid Antigravity banked reset remainingCount.")?;
+                u32::try_from(n)
+                    .ok()
+                    .filter(|&c| c <= 1_000)
+                    .context("Out-of-range Antigravity banked reset remainingCount.")?
+            }
+            None if claimable || is_below_threshold => 1,
+            None => 0,
+        };
+        let is_unexpired = expires_at_ms.is_none_or(|t| t > now_ms);
+        let is_active = !is_plan_manager_only && count > 0 && is_unexpired;
+        let status = if is_active {
+            "available"
+        } else if is_plan_manager_only {
+            "plan_manager_only"
+        } else if !is_unexpired {
+            "expired"
+        } else {
+            "unavailable"
+        };
+        let parsed = ResetCreditItem {
+            title,
+            status: status.into(),
+            expires_at_ms,
+            remaining_count: (is_active && count > 1).then_some(count),
+        };
+        if is_active {
+            total_available = total_available
+                .checked_add(count)
+                .filter(|&c| c <= 1_000)
+                .context("Out-of-range Antigravity banked reset total.")?;
+            if avail_items.len() < 16 {
+                avail_items.push(parsed);
+            }
+        } else if other_items.len() < 16 {
+            other_items.push(parsed);
+        }
+    }
+    let mut items = avail_items;
+    let remaining_slots = 16usize.saturating_sub(items.len());
+    items.extend(other_items.into_iter().take(remaining_slots));
+    let rc = ResetCredits {
+        available_count: total_available,
+        items,
+    };
+    ensure!(
+        valid_reset_credits(&rc),
+        "Invalid Antigravity banked resets."
+    );
     Ok(rc)
 }
 
@@ -752,7 +1051,9 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
     }
     ensure!(!probe.windows.is_empty(), "Claude did not report windows.");
     let now_ms = crate::now_ms();
-    probe.reset_credits = parse_embedded_reset_credits(limits, now_ms)
+    probe.reset_credits = parse_claude_cedar_ember(limits, now_ms)
+        .or_else(|| parse_claude_cedar_ember(value, now_ms))
+        .or_else(|| parse_embedded_reset_credits(limits, now_ms))
         .or_else(|| parse_embedded_reset_credits(value, now_ms));
     if let Some(extra) = limits.get("extra_usage").filter(|v| v.is_object())
         && let Some(is_enabled) = extra["is_enabled"].as_bool()
@@ -2744,6 +3045,7 @@ mod tests {
                         title: "Full reset (Weekly + 5 hr)".into(),
                         status: "available".into(),
                         expires_at_ms: Some(now + 86_400_000),
+                        remaining_count: None,
                     }],
                 }),
                 extra_usage: Some(ExtraUsage {
@@ -3833,5 +4135,189 @@ Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
             "{}",
             snapshot.accounts[0].quota_status
         );
+    }
+
+    #[test]
+    fn claude_cedar_ember_and_antigravity_banked_resets_parse_accurately_and_reject_hostile() {
+        let now = 1_796_000_000_000_i64; // 2026-11-30 UTC
+        // 1. Claude cedar_ember with active grants (multi-count + Fable + paused + expired + bidi label)
+        let ember_payload = json!({
+            "cedar_ember": {
+                "eligible": true,
+                "grants": [
+                    {
+                        "id": "g1",
+                        "label": "5-hour reset\u{0007}\u{202E}",
+                        "resets_left": 2,
+                        "ends_at": "2026-12-20T00:00:00Z",
+                        "paused": false,
+                        "usable_now": false,
+                        "use_requires_limit": true,
+                        "type": "session"
+                    },
+                    {
+                        "id": "g2",
+                        "resets_left": 1,
+                        "ends_at": "2026-12-15T00:00:00Z",
+                        "paused": false,
+                        "gives_back_weekly": true
+                    },
+                    {
+                        "id": "g3-paused",
+                        "label": "Paused grant",
+                        "resets_left": 3,
+                        "ends_at": "2026-12-25T00:00:00Z",
+                        "paused": true
+                    },
+                    {
+                        "id": "g4-expired",
+                        "label": "Expired grant",
+                        "resets_left": 1,
+                        "ends_at": "2020-01-01T00:00:00Z",
+                        "paused": false
+                    },
+                    {
+                        "id": "g5-zero",
+                        "resets_left": 0,
+                        "ends_at": "2026-12-25T00:00:00Z",
+                        "paused": false,
+                        "clears": ["seven_day"]
+                    }
+                ]
+            }
+        });
+        let rc = parse_claude_cedar_ember(&ember_payload, now).unwrap();
+        assert_eq!(rc.available_count, 3);
+        assert_eq!(rc.items[0].title, "5-hour reset");
+        assert_eq!(rc.items[0].status, "available");
+        assert_eq!(rc.items[0].remaining_count, Some(2));
+        assert_eq!(rc.items[1].title, "Fable reset");
+        assert_eq!(rc.items[1].status, "available");
+        assert_eq!(rc.items[1].remaining_count, None);
+
+        // 2. Claude eligible: false -> verified 0; cedar_ember: null -> None (never fabricates 0)
+        let ineligible = parse_claude_cedar_ember(
+            &json!({"cedar_ember": {"eligible": false, "grants": [{"resets_left": 5}]}}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(ineligible.available_count, 0);
+        assert!(ineligible.items.is_empty());
+        assert!(parse_claude_cedar_ember(&json!({"cedar_ember": null}), now).is_none());
+
+        // 3. Hostile Claude cedar_ember payloads fail closed (None)
+        let too_many_grants: Vec<Value> = (0..65).map(|_| json!({"resets_left": 1})).collect();
+        for hostile in [
+            json!({"cedar_ember": {"eligible": true, "grants": [{"resets_left": 5000}]}}),
+            json!({"cedar_ember": {"eligible": true, "grants": [{"resets_left": 600}, {"resets_left": 600}]}}),
+            json!({"cedar_ember": {"eligible": true, "grants": too_many_grants}}),
+            json!({"cedar_ember": {"eligible": true, "grants": "bad"}}),
+        ] {
+            assert!(parse_claude_cedar_ember(&hostile, now).is_none());
+        }
+
+        // 4. parse_claude wires cedar_ember directly into Probe.reset_credits
+        let claude_probe = parse_claude(&json!({
+            "rate_limits_available": true,
+            "rate_limits": {
+                "seven_day": {"utilization": 25.0, "resets_at": "2026-12-07T14:00:00Z"},
+                "cedar_ember": {
+                    "eligible": true,
+                    "grants": [{"resets_left": 2, "paused": false, "type": "weekly", "ends_at": "2026-12-31T00:00:00Z"}]
+                }
+            }
+        }))
+        .unwrap();
+        let claude_rc = claude_probe.reset_credits.unwrap();
+        assert_eq!(claude_rc.available_count, 2);
+        assert_eq!(claude_rc.items[0].title, "Weekly reset");
+        assert_eq!(claude_rc.items[0].remaining_count, Some(2));
+
+        // 5. Antigravity bankedResets (Proto3 omitted -> verified 0; USAGE_BELOW_THRESHOLD still available; PLAN_MANAGER_ONLY excluded)
+        let agy_empty = parse_antigravity_banked_resets(&json!({}), now).unwrap();
+        assert_eq!(agy_empty.available_count, 0);
+        assert!(agy_empty.items.is_empty());
+
+        let agy_rc = parse_antigravity_banked_resets(
+            &json!({
+                "bankedResets": [
+                    {
+                        "resetId": "r1",
+                        "displayLabel": "Gemini Weekly Reset\u{202E}",
+                        "expireTime": "2026-12-20T00:00:00Z",
+                        "claimable": false,
+                        "ineligibleReason": "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_USAGE_BELOW_THRESHOLD",
+                        "remainingCount": 2
+                    },
+                    {
+                        "resetId": "r2",
+                        "displayLabel": "Claimable single",
+                        "expireTime": "2026-12-22T00:00:00Z",
+                        "claimable": true
+                    },
+                    {
+                        "resetId": "r3",
+                        "displayLabel": "Admin only",
+                        "expireTime": "2026-12-22T00:00:00Z",
+                        "ineligibleReason": "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_PLAN_MANAGER_ONLY",
+                        "remainingCount": 4
+                    },
+                    {
+                        "resetId": "r4",
+                        "displayLabel": "Expired reset",
+                        "expireTime": "2020-01-01T00:00:00Z",
+                        "claimable": true,
+                        "remainingCount": 1
+                    }
+                ]
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(agy_rc.available_count, 3);
+        assert_eq!(agy_rc.items[0].title, "Gemini Weekly Reset");
+        assert_eq!(agy_rc.items[0].status, "available");
+        assert_eq!(agy_rc.items[0].remaining_count, Some(2));
+        assert_eq!(agy_rc.items[1].title, "Claimable single");
+        assert_eq!(agy_rc.items[1].status, "available");
+        assert_eq!(agy_rc.items[1].remaining_count, None);
+
+        // 6. Hostile Antigravity bankedResets fail closed
+        for bad in [
+            json!({"bankedResets": "not-an-array"}),
+            json!({"bankedResets": [{"remainingCount": 5000}]}),
+            json!({"bankedResets": [{"remainingCount": -1}]}),
+        ] {
+            assert!(parse_antigravity_banked_resets(&bad, now).is_err());
+        }
+
+        // 7. Codex reset_type title formatting, omitted active status, redeemed_at exclusion, applicable_available_count fallback
+        let codex_rc = parse_reset_credits(
+            &json!({
+                "credits": [
+                    {
+                        "credit_id": "c1",
+                        "reset_type": "five_hour",
+                        "expires_at": "2026-12-20T00:00:00Z"
+                    },
+                    {
+                        "credit_id": "c2",
+                        "reset_type": "weekly",
+                        "redeemed_at": "2026-11-29T00:00:00Z"
+                    }
+                ]
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(codex_rc.available_count, 1);
+        assert_eq!(codex_rc.items[0].title, "5-hour reset");
+        assert_eq!(codex_rc.items[0].status, "available");
+        assert_eq!(codex_rc.items[1].title, "Weekly reset");
+        assert_eq!(codex_rc.items[1].status, "redeemed");
+
+        let codex_applicable =
+            parse_reset_credits(&json!({"applicable_available_count": 2}), now).unwrap();
+        assert_eq!(codex_applicable.available_count, 2);
     }
 }

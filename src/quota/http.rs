@@ -380,11 +380,18 @@ pub(super) async fn probe(
                 .as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
                 .context("Codex account identity is unavailable.")?;
+            let codex_ua = concat!(
+                "codex_cli_rs/0.174.0 Trogdor/",
+                env!("CARGO_PKG_VERSION"),
+                " (quota monitor)"
+            );
             let usage_req = response(
                 client
                     .get("https://chatgpt.com/backend-api/wham/usage")
                     .bearer_auth(&*access)
-                    .header("ChatGPT-Account-Id", account),
+                    .header("ChatGPT-Account-Id", account)
+                    .header("User-Agent", codex_ua)
+                    .header("x-openai-codex-luna-reserve", "1"),
             );
             // Companion read-only fetch runs concurrently with a tight 2s timeout so it never
             // doubles PROBES(4) permit hold time or breaks normal Codex quota probes.
@@ -393,20 +400,30 @@ pub(super) async fn probe(
                     .get("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits")
                     .bearer_auth(&*access)
                     .header("ChatGPT-Account-Id", account)
+                    .header("User-Agent", codex_ua)
                     .header("OpenAI-Beta", "codex-1")
+                    .header("x-openai-codex-luna-reserve", "1")
                     .timeout(Duration::from_secs(2)),
             );
             let (usage_res, credits_res) = tokio::join!(usage_req, credits_req);
             let data = usage_res?;
             let mut probe = parse_codex(&data)?;
             let now = crate::now_ms();
+            let embedded_rc = data
+                .get("rate_limit_reset_credits")
+                .and_then(|v| parse_codex_reset_credits(v, now).ok());
             if let Ok(rc_data) = credits_res
                 && let Ok(credits) = parse_codex_reset_credits(&rc_data, now)
             {
-                probe.reset_credits = Some(credits);
-            } else if let Some(embedded) = data.get("rate_limit_reset_credits")
-                && let Ok(credits) = parse_codex_reset_credits(embedded, now)
-            {
+                if credits.available_count == 0
+                    && credits.items.is_empty()
+                    && let Some(emb) = embedded_rc.filter(|e| e.available_count > 0)
+                {
+                    probe.reset_credits = Some(emb);
+                } else {
+                    probe.reset_credits = Some(credits);
+                }
+            } else if let Some(credits) = embedded_rc {
                 probe.reset_credits = Some(credits);
             }
             Ok(probe)
@@ -416,7 +433,7 @@ pub(super) async fn probe(
             let access = token(&oauth["accessToken"])?;
             let data = response(
                 client
-                    .get("https://api.anthropic.com/api/oauth/usage?skip_spend=1")
+                    .get("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1")
                     .bearer_auth(&*access)
                     .header("anthropic-beta", "oauth-2025-04-20"),
             )
@@ -548,7 +565,7 @@ pub(super) fn parse_codex_reset_credits(data: &Value, now_ms: i64) -> Result<Res
     super::parse_reset_credits(data, now_ms)
 }
 fn antigravity_request(client: &reqwest::Client, access: &str) -> reqwest::RequestBuilder {
-    // Matched against agy 1.5.20 /usage. The AICode endpoint reports a separate,
+    // Matched against agy 1.5.25 /usage. The AICode endpoint reports a separate,
     // unused pool; the unversioned client identity omits the Gemini buckets.
     // This is a protocol compatibility version, not an installed CLI dependency.
     client
@@ -557,7 +574,7 @@ fn antigravity_request(client: &reqwest::Client, access: &str) -> reqwest::Reque
         .header(
             "User-Agent",
             concat!(
-                "antigravity/cli/1.5.20 Trogdor/",
+                "antigravity/cli/1.5.25 Trogdor/",
                 env!("CARGO_PKG_VERSION"),
                 " (quota monitor)"
             ),
@@ -668,7 +685,7 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: None,
-        reset_credits: super::parse_embedded_reset_credits(data, crate::now_ms()),
+        reset_credits: super::parse_antigravity_banked_resets(data, crate::now_ms()).ok(),
         ..Default::default()
     })
 }
@@ -768,7 +785,7 @@ mod tests {
             request.headers()["user-agent"]
                 .to_str()
                 .unwrap()
-                .starts_with("antigravity/cli/1.5.20 Trogdor/")
+                .starts_with("antigravity/cli/1.5.25 Trogdor/")
         );
         assert_eq!(request.body().unwrap().as_bytes().unwrap(), b"{}");
 
@@ -1335,5 +1352,25 @@ mod tests {
                 "disabled gemini-5h with weekly_rem={healthy} must fail closed"
             );
         }
+
+        // Verified Antigravity bankedResets parsing inside parse_antigravity (both 0 and populated)
+        let no_banked = parse_antigravity(&mk(0.0)).unwrap();
+        assert_eq!(
+            no_banked.reset_credits.as_ref().map(|r| r.available_count),
+            Some(0)
+        );
+        let mut with_banked = mk(0.0);
+        with_banked["bankedResets"] = json!([{
+            "resetId": "br-1",
+            "displayLabel": "Weekly banked reset",
+            "claimable": true,
+            "remainingCount": 2,
+            "expireTime": "2099-01-01T00:00:00Z"
+        }]);
+        let parsed_banked = parse_antigravity(&with_banked).unwrap();
+        let rc = parsed_banked.reset_credits.unwrap();
+        assert_eq!(rc.available_count, 2);
+        assert_eq!(rc.items[0].title, "Weekly banked reset");
+        assert_eq!(rc.items[0].remaining_count, Some(2));
     }
 }

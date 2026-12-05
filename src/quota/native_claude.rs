@@ -432,6 +432,58 @@ pub fn read_account_identity(concrete: &Path, native: bool) -> Option<ClaudeAcco
     })
 }
 
+const UNUSED_RESET_CACHE_TTL_MS: i64 = 259_200_000;
+
+/// Read-only extraction of UUID-bound Claude reset-credit cache from `.claude.json`
+/// (`cachedUsageUtilization.utilization.cedar_ember` or `unusedLimitResetStatusCache`).
+fn cached_reset_credits_from_doc(document: &Value, now: i64) -> Option<super::ResetCredits> {
+    let account = document["oauthAccount"]["accountUuid"].as_str()?;
+    if account.is_empty() {
+        return None;
+    }
+    let snapshot = &document["cachedUsageUtilization"];
+    if snapshot["accountUuid"].as_str() == Some(account)
+        && let Some(observed) = snapshot["fetchedAtMs"].as_i64()
+        && observed > 0
+        && observed <= now
+        && let Some(rc) = super::parse_claude_cedar_ember(&snapshot["utilization"], now)
+    {
+        return Some(rc);
+    }
+    let cache = document.get("unusedLimitResetStatusCache")?.as_object()?;
+    if cache.get("accountUuid").and_then(Value::as_str) != Some(account) {
+        return None;
+    }
+    let checked_at = cache.get("checkedAt").and_then(Value::as_i64)?;
+    let valid_until = cache.get("validUntil").and_then(Value::as_i64)?;
+    if checked_at <= 0
+        || checked_at > now
+        || now.saturating_sub(checked_at) >= UNUSED_RESET_CACHE_TTL_MS
+        || valid_until <= now
+    {
+        return None;
+    }
+    let holds = cache.get("holdsUnusedReset").and_then(Value::as_bool)?;
+    if !holds {
+        return Some(super::ResetCredits {
+            available_count: 0,
+            items: Vec::new(),
+        });
+    }
+    let expires_at_ms = (valid_until > 86_400_000
+        && valid_until <= super::MAX_REASONABLE_TIMESTAMP_MS)
+        .then_some(valid_until);
+    Some(super::ResetCredits {
+        available_count: 1,
+        items: vec![super::ResetCreditItem {
+            title: "Claude reset (grant API access for exact count)".into(),
+            status: "available".into(),
+            expires_at_ms,
+            remaining_count: None,
+        }],
+    })
+}
+
 /// Recover display-only values without a process or request while the provider is unavailable.
 /// Claude binds this snapshot to its account UUID; reject stale identity bindings and future ages.
 pub(super) fn cached(concrete: &Path, native: bool, now: i64) -> Option<(Probe, i64)> {
@@ -452,6 +504,9 @@ pub(super) fn cached(concrete: &Path, native: bool, now: i64) -> Option<(Probe, 
         "rate_limits": snapshot["utilization"]
     }))
     .ok()?;
+    if probe.reset_credits.is_none() {
+        probe.reset_credits = cached_reset_credits_from_doc(&document, now);
+    }
     probe.unconfirmed = true;
     probe.observed_at_ms = Some(observed);
     Some((probe, observed))
@@ -487,6 +542,9 @@ fn attach_observed_time(
         })
     {
         probe.observed_at_ms = Some(observed);
+        if probe.reset_credits.is_none() {
+            probe.reset_credits = snapshot.reset_credits;
+        }
         // Only promote to confirmed when the UUID-bound cache timestamp proves Claude CLI
         // fetched fresh quota from Anthropic within the live probe freshness window
         // (stale persisted cache after a failed API read stays unconfirmed).
@@ -495,6 +553,13 @@ fn attach_observed_time(
             && now.saturating_sub(observed) <= FRESH_NATIVE_CONFIRM_WINDOW_MS
         {
             probe.unconfirmed = false;
+        }
+    } else if probe.reset_credits.is_none() {
+        let path = claude_state_path(concrete, native);
+        if profiles::reject_symlink_ancestors(&path, "Claude state file").is_ok()
+            && let Ok(document) = super::http::file_bounded(&path, MAX_STATE_JSON_BYTES)
+        {
+            probe.reset_credits = cached_reset_credits_from_doc(&document, now);
         }
     }
 }
@@ -1088,5 +1153,72 @@ done
         assert!(cached(&real_profile, false, now).is_some());
         assert!(read_account_identity(&via_sym_ancestor, false).is_none());
         assert!(cached(&via_sym_ancestor, false, now).is_none());
+    }
+
+    #[test]
+    fn native_claude_reset_cache_honors_uuid_ttl_and_cedar_ember() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_796_000_000_000_i64; // 2026-11-30 UTC
+
+        // 1. unusedLimitResetStatusCache holdsUnusedReset: true -> surfaces available reset with expiry
+        let doc_holds = json!({
+            "oauthAccount": {"accountUuid": "acct-1"},
+            "unusedLimitResetStatusCache": {
+                "accountUuid": "acct-1",
+                "holdsUnusedReset": true,
+                "checkedAt": now - 60_000,
+                "validUntil": now + 86_400_000
+            }
+        });
+        let rc = cached_reset_credits_from_doc(&doc_holds, now).unwrap();
+        assert_eq!(rc.available_count, 1);
+        assert_eq!(rc.items[0].status, "available");
+        assert_eq!(rc.items[0].expires_at_ms, Some(now + 86_400_000));
+
+        // 2. holdsUnusedReset: false -> verified 0
+        let doc_none = json!({
+            "oauthAccount": {"accountUuid": "acct-1"},
+            "unusedLimitResetStatusCache": {
+                "accountUuid": "acct-1",
+                "holdsUnusedReset": false,
+                "checkedAt": now - 60_000,
+                "validUntil": now + 86_400_000
+            }
+        });
+        let rc0 = cached_reset_credits_from_doc(&doc_none, now).unwrap();
+        assert_eq!(rc0.available_count, 0);
+
+        // 3. Mismatched accountUuid, expired validUntil, stale checkedAt (>= 3d), or future checkedAt -> None
+        for bad in [
+            json!({"oauthAccount":{"accountUuid":"acct-1"},"unusedLimitResetStatusCache":{"accountUuid":"acct-2","holdsUnusedReset":true,"checkedAt":now-1000,"validUntil":now+10000}}),
+            json!({"oauthAccount":{"accountUuid":"acct-1"},"unusedLimitResetStatusCache":{"accountUuid":"acct-1","holdsUnusedReset":true,"checkedAt":now-1000,"validUntil":now-1}}),
+            json!({"oauthAccount":{"accountUuid":"acct-1"},"unusedLimitResetStatusCache":{"accountUuid":"acct-1","holdsUnusedReset":true,"checkedAt":now-UNUSED_RESET_CACHE_TTL_MS,"validUntil":now+10000}}),
+            json!({"oauthAccount":{"accountUuid":"acct-1"},"unusedLimitResetStatusCache":{"accountUuid":"acct-1","holdsUnusedReset":true,"checkedAt":now+1000,"validUntil":now+10000}}),
+        ] {
+            assert!(cached_reset_credits_from_doc(&bad, now).is_none());
+        }
+
+        // 4. Cached cedar_ember inside cachedUsageUtilization takes precedence when present
+        std::fs::write(
+            dir.path().join(".claude.json"),
+            json!({
+                "oauthAccount": {"accountUuid": "acct-1"},
+                "cachedUsageUtilization": {
+                    "accountUuid": "acct-1",
+                    "fetchedAtMs": now - 10_000,
+                    "utilization": {
+                        "seven_day": {"utilization": 20},
+                        "cedar_ember": {
+                            "eligible": true,
+                            "grants": [{"resets_left": 3, "paused": false, "type": "session", "ends_at": "2026-12-20T00:00:00Z"}]
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (probe, _) = cached(dir.path(), false, now).unwrap();
+        assert_eq!(probe.reset_credits.unwrap().available_count, 3);
     }
 }

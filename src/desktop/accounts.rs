@@ -651,8 +651,13 @@ pub(super) fn effective_reset_credits(
     let count = if !all_avail.is_empty() && unexpired.is_empty() {
         0
     } else if !unexpired.is_empty() && rc.available_count > 0 {
-        let expired_n = all_avail.len().saturating_sub(unexpired.len()) as u32;
-        rc.available_count.saturating_sub(expired_n)
+        let expired_units: u32 = all_avail
+            .iter()
+            .filter(|it| it.expires_at_ms.is_some_and(|t| t <= now))
+            .fold(0u32, |acc, it| {
+                acc.saturating_add(it.remaining_count.unwrap_or(1))
+            });
+        rc.available_count.saturating_sub(expired_units)
     } else {
         rc.available_count
     };
@@ -702,6 +707,9 @@ pub(super) fn account_reset_availability(
         if let Some(first) = unexpired.first() {
             tip.push_str(" · ");
             tip.push_str(&compact(&first.title, 48));
+            if let Some(n_item) = first.remaining_count.filter(|&c| c > 1) {
+                tip.push_str(&format!(" (×{n_item})"));
+            }
             if let Some(exp) = first.expires_at_ms.filter(|&t| t > now) {
                 tip.push_str(&format!(
                     " · expires in {}",
@@ -780,9 +788,64 @@ pub(super) fn account_reset_availability(
             },
             positive: false,
             tooltip: if checked {
-                "0 unused Codex reset credits reported for this account (read-only).".into()
+                "0 unused Codex reset credits reported for this account (per-account API · read-only).".into()
             } else {
                 "Codex reset credits have not been checked yet. Refresh quota to read per-account reset credits.".into()
+            },
+            per_account: true,
+            count: 0,
+            active_banked_events: Vec::new(),
+        };
+    }
+
+    if a.harness == "claude" {
+        let checked = is_fresh_quota || is_standby_quota;
+        let via_native = a.vendor_source == trogdor::quota::SOURCE_NATIVE_CLAUDE;
+        let (detail_pill, tooltip) = if via_native {
+            (
+                "Needs API access".to_string(),
+                "Per-account Claude resets could not be read via native CLI fallback. Click Check quota now to grant Keychain access (or sign in with a profile .credentials.json) to read exact Claude reset grants.".to_string(),
+            )
+        } else if checked {
+            (
+                "Not returned".to_string(),
+                "Claude did not return per-account reset grants on the last quota check. Click Check quota now to re-check via /api/oauth/usage.".to_string(),
+            )
+        } else {
+            (
+                "Not checked".to_string(),
+                "Claude reset credits have not been checked yet. Refresh quota to read per-account Claude reset grants.".to_string(),
+            )
+        };
+        return AccountResetAvailability {
+            tile_label: "— resets".into(),
+            detail_pill,
+            positive: false,
+            tooltip,
+            per_account: true,
+            count: 0,
+            active_banked_events: Vec::new(),
+        };
+    }
+
+    if a.harness == "antigravity" {
+        let checked = is_fresh_quota || is_standby_quota;
+        return AccountResetAvailability {
+            tile_label: if checked {
+                "0 resets".into()
+            } else {
+                "— resets".into()
+            },
+            detail_pill: if checked {
+                "0 available".into()
+            } else {
+                "Not checked".into()
+            },
+            positive: false,
+            tooltip: if checked {
+                "0 banked Antigravity resets reported for this account (per-account API · read-only).".into()
+            } else {
+                "Antigravity banked resets have not been checked yet. Refresh quota to read per-account banked resets.".into()
             },
             per_account: true,
             count: 0,
@@ -4126,13 +4189,14 @@ impl App {
                                     Some(_) => "Expired".into(),
                                     None => "No expiry reported".into(),
                                 };
+                                let item_label = match item.remaining_count.filter(|&n| n > 1) {
+                                    Some(n) => format!("{} (×{n})", compact(&item.title, 28)),
+                                    None => compact(&item.title, 34),
+                                };
                                 rc_col = rc_col.push(
                                     row![
                                         appearance::status_dot(item_dot, 6.0),
-                                        text(compact(&item.title, 34))
-                                            .size(12)
-                                            .color(c.ink)
-                                            .width(Fill),
+                                        text(item_label).size(12).color(c.ink).width(Fill),
                                         text(exp).size(11).font(Font::MONOSPACE).color(c.muted),
                                     ]
                                     .spacing(8)
@@ -6972,6 +7036,7 @@ mod tests {
                 title: "Expired reset".into(),
                 status: "available".into(),
                 expires_at_ms: Some(now - 60_000),
+                remaining_count: None,
             }],
         };
         let (eff_n, eff_items) = effective_reset_credits(&expired_rc, now);
@@ -7003,6 +7068,7 @@ mod tests {
                         title: "Full reset (Weekly + 5 hr)".into(),
                         status: "available".into(),
                         expires_at_ms: Some(now + 10 * 86_400_000),
+                        remaining_count: None,
                     }],
                 }),
                 extra_usage: Some(trogdor::quota::ExtraUsage {
@@ -7855,6 +7921,7 @@ mod tests {
                     title: "Promo reset".into(),
                     status: "available".into(),
                     expires_at_ms: Some(now + 86_400_000),
+                    remaining_count: None,
                 }],
             }),
             ..Default::default()
@@ -7904,7 +7971,9 @@ mod tests {
         assert!(!claude_banked.per_account);
         assert!(claude_banked.tooltip.contains("claude-resets.com"));
 
-        // Without active banked events, Antigravity honestly shows 0 resets (never fabricated).
+        // Without active banked events, checked Antigravity reports per-account 0 resets,
+        // unchecked Antigravity reports unknown ("— resets"), Claude native fallback explains
+        // Keychain/API access, and Grok reports no per-account reset-credit API.
         let agy_acc = crew::Account {
             harness: "antigravity".into(),
             quota_status: "fresh".into(),
@@ -7912,9 +7981,71 @@ mod tests {
         };
         let agy_avail = account_reset_availability(&agy_acc, Some(&tracker), true, false, now);
         assert_eq!(agy_avail.tile_label, "0 resets");
-        assert_eq!(agy_avail.detail_pill, "0 reported");
+        assert_eq!(agy_avail.detail_pill, "0 available");
         assert!(!agy_avail.positive);
-        assert!(agy_avail.tooltip.contains("antigravityreset.com"));
+        assert!(agy_avail.per_account);
+        assert!(agy_avail.tooltip.contains("per-account API"));
+
+        let agy_unchecked = account_reset_availability(&agy_acc, None, false, false, now);
+        assert_eq!(agy_unchecked.tile_label, "— resets");
+        assert_eq!(agy_unchecked.detail_pill, "Not checked");
+        assert!(agy_unchecked.per_account);
+
+        let claude_native = crew::Account {
+            harness: "claude".into(),
+            quota_status: "fresh".into(),
+            vendor_source: trogdor::quota::SOURCE_NATIVE_CLAUDE.into(),
+            ..Default::default()
+        };
+        let claude_native_avail =
+            account_reset_availability(&claude_native, None, true, false, now);
+        assert_eq!(claude_native_avail.tile_label, "— resets");
+        assert_eq!(claude_native_avail.detail_pill, "Needs API access");
+        assert!(claude_native_avail.per_account);
+        assert!(claude_native_avail.tooltip.contains("Keychain"));
+
+        let grok_acc = crew::Account {
+            harness: "grok".into(),
+            quota_status: "fresh".into(),
+            ..Default::default()
+        };
+        let grok_avail = account_reset_availability(&grok_acc, None, true, false, now);
+        assert_eq!(grok_avail.tile_label, "0 resets");
+        assert_eq!(grok_avail.detail_pill, "0 reported");
+        assert!(!grok_avail.per_account);
+        assert!(grok_avail.tooltip.contains("does not expose a per-account"));
+
+        // Weighted expiry math: expiring a grant with remaining_count=3 subtracts 3, leaving 2.
+        let weighted_rc = trogdor::quota::ResetCredits {
+            available_count: 5,
+            items: vec![
+                trogdor::quota::ResetCreditItem {
+                    title: "5-hour reset".into(),
+                    status: "available".into(),
+                    expires_at_ms: Some(now - 1_000),
+                    remaining_count: Some(3),
+                },
+                trogdor::quota::ResetCreditItem {
+                    title: "Weekly reset".into(),
+                    status: "available".into(),
+                    expires_at_ms: Some(now + 86_400_000),
+                    remaining_count: Some(2),
+                },
+            ],
+        };
+        let (eff_w, eff_items_w) = effective_reset_credits(&weighted_rc, now);
+        assert_eq!(eff_w, 2);
+        assert_eq!(eff_items_w.len(), 1);
+        assert_eq!(eff_items_w[0].title, "Weekly reset");
+        let claude_weighted = crew::Account {
+            harness: "claude".into(),
+            quota_status: "fresh".into(),
+            reset_credits: Some(weighted_rc),
+            ..Default::default()
+        };
+        let claude_w_avail = account_reset_availability(&claude_weighted, None, true, false, now);
+        assert_eq!(claude_w_avail.tile_label, "2 resets");
+        assert!(claude_w_avail.tooltip.contains("(×2)"));
     }
 
     #[test]
