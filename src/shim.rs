@@ -2979,7 +2979,7 @@ where
             if is_isolated {
                 profiles::ensure_isolated_keychain(env_canon, Some(real_home_canon))?;
                 cmd.env("HOME", env_canon).env("USERPROFILE", env_canon);
-                maybe_inherit_gitconfig(cmd, real_home_canon, get_env);
+                inherit_host_toolchain_env(cmd, real_home_canon, get_env);
             }
             cmd.env("AGY_CONFIG_DIR", env_canon.join(".gemini/config"));
             cmd.env(
@@ -2996,23 +2996,120 @@ where
             if env_canon != real_home_canon {
                 profiles::ensure_isolated_keychain(env_canon, Some(real_home_canon))?;
                 cmd.env("HOME", env_canon).env("USERPROFILE", env_canon);
-                maybe_inherit_gitconfig(cmd, real_home_canon, get_env);
+                inherit_host_toolchain_env(cmd, real_home_canon, get_env);
             }
         }
     }
     Ok(())
 }
 
-fn maybe_inherit_gitconfig<F>(cmd: &mut Command, real_home_canon: &Path, get_env: &F)
+/// Maximum usable Unix domain socket path length (`sizeof(sockaddr_un.sun_path) - 1` on macOS).
+#[cfg(unix)]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+
+#[cfg(unix)]
+fn is_short_unix_socket_path(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES
+}
+
+#[cfg(unix)]
+fn is_non_symlink_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::symlink_metadata(path).is_ok_and(|m| !profiles::is_link(&m) && m.file_type().is_socket())
+}
+
+#[cfg(unix)]
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+}
+
+#[cfg(unix)]
+fn resolve_host_docker_socket(real_home_canon: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    let home_candidates = [
+        (
+            real_home_canon.join(".docker"),
+            real_home_canon.join(".docker/run"),
+            real_home_canon.join(".docker/run/docker.sock"),
+        ),
+        (
+            real_home_canon.join(".orbstack"),
+            real_home_canon.join(".orbstack/run"),
+            real_home_canon.join(".orbstack/run/docker.sock"),
+        ),
+        (
+            real_home_canon.join(".colima"),
+            real_home_canon.join(".colima/default"),
+            real_home_canon.join(".colima/default/docker.sock"),
+        ),
+    ];
+    for (top_dir, run_dir, candidate) in &home_candidates {
+        if is_non_symlink_dir(top_dir)
+            && is_non_symlink_dir(run_dir)
+            && is_short_unix_socket_path(candidate)
+            && is_non_symlink_unix_socket(candidate)
+        {
+            return Some(candidate.clone());
+        }
+    }
+    // Docker Desktop installed (`.docker/run` exists) even if daemon is currently stopped:
+    // pin to the short real-home socket so starting Docker mid-session never hits `sun_path` > 103
+    // inside `Application Support/dev.Trogdor.Trogdor/profiles/<name>/.docker/run/docker.sock`.
+    let docker_dir = real_home_canon.join(".docker");
+    let docker_run_dir = docker_dir.join("run");
+    let docker_desktop_sock = docker_run_dir.join("docker.sock");
+    if is_non_symlink_dir(&docker_dir)
+        && is_non_symlink_dir(&docker_run_dir)
+        && is_short_unix_socket_path(&docker_desktop_sock)
+    {
+        return Some(docker_desktop_sock);
+    }
+    // Standard system fallback (`/var/run/docker.sock` is 20 bytes; on macOS it is a root-owned
+    // symlink pointing to `~/.docker/run/docker.sock`).
+    let var_sock = Path::new("/var/run/docker.sock");
+    if fs::metadata(var_sock).is_ok_and(|m| m.file_type().is_socket()) {
+        return Some(var_sock.to_path_buf());
+    }
+    None
+}
+
+/// Preserve host developer toolchain configuration (`GIT_CONFIG_GLOBAL`, `DOCKER_CONFIG`,
+/// `DOCKER_HOST`, `RUSTUP_HOME`, `CARGO_HOME`) when `HOME` is overridden to an isolated
+/// provider profile directory. Never touches provider credential variables or caller-set values.
+pub(crate) fn inherit_host_toolchain_env<F>(cmd: &mut Command, real_home_canon: &Path, get_env: &F)
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    if has_nonempty_env(get_env("GIT_CONFIG_GLOBAL").as_deref()) {
-        return;
+    if !has_nonempty_env(get_env("GIT_CONFIG_GLOBAL").as_deref()) {
+        let gitconfig = real_home_canon.join(".gitconfig");
+        if fs::symlink_metadata(&gitconfig).is_ok_and(|m| !profiles::is_link(&m) && m.is_file()) {
+            cmd.env("GIT_CONFIG_GLOBAL", gitconfig);
+        }
     }
-    let gitconfig = real_home_canon.join(".gitconfig");
-    if fs::symlink_metadata(&gitconfig).is_ok_and(|m| !profiles::is_link(&m) && m.is_file()) {
-        cmd.env("GIT_CONFIG_GLOBAL", gitconfig);
+    if !has_nonempty_env(get_env("DOCKER_CONFIG").as_deref()) {
+        let docker_dir = real_home_canon.join(".docker");
+        if fs::symlink_metadata(&docker_dir).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir()) {
+            cmd.env("DOCKER_CONFIG", docker_dir);
+        }
+    }
+    #[cfg(unix)]
+    if !has_nonempty_env(get_env("DOCKER_HOST").as_deref())
+        && let Some(sock) = resolve_host_docker_socket(real_home_canon)
+        && let Some(sock_str) = sock.to_str()
+    {
+        cmd.env("DOCKER_HOST", format!("unix://{sock_str}"));
+    }
+    if !has_nonempty_env(get_env("RUSTUP_HOME").as_deref()) {
+        let rustup_dir = real_home_canon.join(".rustup");
+        if fs::symlink_metadata(&rustup_dir).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir()) {
+            cmd.env("RUSTUP_HOME", rustup_dir);
+        }
+    }
+    if !has_nonempty_env(get_env("CARGO_HOME").as_deref()) {
+        let cargo_dir = real_home_canon.join(".cargo");
+        if fs::symlink_metadata(&cargo_dir).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir()) {
+            cmd.env("CARGO_HOME", cargo_dir);
+        }
     }
 }
 
@@ -4748,6 +4845,138 @@ mod session_and_launch_recovery_tests {
                 !is_loopback_proxy_url(OsStr::new(non_loopback)),
                 "{non_loopback} must NOT be classified as loopback"
             );
+        }
+    }
+
+    #[test]
+    fn isolated_home_inherits_host_docker_and_toolchain_env_respects_overrides_and_guards_symlinks_and_sun_path()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let real_home = root.join("h");
+        fs::create_dir_all(real_home.join(".docker/run")).unwrap();
+        fs::create_dir_all(real_home.join(".rustup")).unwrap();
+        fs::create_dir_all(real_home.join(".cargo")).unwrap();
+        fs::write(real_home.join(".gitconfig"), b"[user]\n\tname = Test\n").unwrap();
+
+        let env_map = |cmd: &Command| -> std::collections::BTreeMap<String, Option<String>> {
+            cmd.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|s| s.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // 1. Real-home Docker, Git, Rustup, and Cargo env vars are inherited when unset.
+        let mut cmd = Command::new("agy");
+        inherit_host_toolchain_env(&mut cmd, &real_home, &|_| None);
+        let envs = env_map(&cmd);
+        assert_eq!(
+            envs.get("DOCKER_CONFIG").and_then(|v| v.as_deref()),
+            Some(real_home.join(".docker").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("RUSTUP_HOME").and_then(|v| v.as_deref()),
+            Some(real_home.join(".rustup").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("CARGO_HOME").and_then(|v| v.as_deref()),
+            Some(real_home.join(".cargo").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("GIT_CONFIG_GLOBAL").and_then(|v| v.as_deref()),
+            Some(real_home.join(".gitconfig").to_string_lossy().as_ref())
+        );
+        #[cfg(unix)]
+        {
+            let dh = envs
+                .get("DOCKER_HOST")
+                .and_then(|v| v.as_deref())
+                .expect("DOCKER_HOST must be set for isolated HOME");
+            let sock = dh.strip_prefix("unix://").expect("unix:// scheme");
+            assert!(
+                sock.len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+                "DOCKER_HOST socket path must fit macOS sun_path limit (<=103): len={} ({sock})",
+                sock.len()
+            );
+        }
+
+        // 2. Explicit caller-provided overrides must NEVER be overwritten.
+        let mut cmd_override = Command::new("agy");
+        inherit_host_toolchain_env(&mut cmd_override, &real_home, &|k| match k {
+            "DOCKER_HOST" => Some(OsString::from("unix:///custom/docker.sock")),
+            "DOCKER_CONFIG" => Some(OsString::from("/custom/docker")),
+            "RUSTUP_HOME" => Some(OsString::from("/custom/rustup")),
+            "CARGO_HOME" => Some(OsString::from("/custom/cargo")),
+            "GIT_CONFIG_GLOBAL" => Some(OsString::from("/custom/gitconfig")),
+            _ => None,
+        });
+        let ov_envs = env_map(&cmd_override);
+        for key in [
+            "DOCKER_HOST",
+            "DOCKER_CONFIG",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+            "GIT_CONFIG_GLOBAL",
+        ] {
+            assert!(
+                !ov_envs.contains_key(key),
+                "explicit caller {key} must not be overwritten"
+            );
+        }
+
+        // 3. Hostile symlinked `.docker` / `.rustup` / `.cargo` must be rejected fail-closed.
+        #[cfg(unix)]
+        {
+            let sym_home = root.join("sym-h");
+            let outside_dir = root.join("outside-docker");
+            fs::create_dir_all(&sym_home).unwrap();
+            fs::create_dir_all(outside_dir.join("run")).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, sym_home.join(".docker")).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, sym_home.join(".rustup")).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, sym_home.join(".cargo")).unwrap();
+
+            let mut cmd_sym = Command::new("agy");
+            inherit_host_toolchain_env(&mut cmd_sym, &sym_home, &|_| None);
+            let sym_envs = env_map(&cmd_sym);
+            assert!(!sym_envs.contains_key("DOCKER_CONFIG"));
+            assert!(!sym_envs.contains_key("RUSTUP_HOME"));
+            assert!(!sym_envs.contains_key("CARGO_HOME"));
+            if let Some(Some(dh)) = sym_envs.get("DOCKER_HOST") {
+                assert!(
+                    !dh.contains("sym-h") && !dh.contains("outside-docker"),
+                    "symlinked .docker must never produce DOCKER_HOST: {dh}"
+                );
+            }
+
+            // 4. Overlong user home (>103 bytes for `.docker/run/docker.sock`) must NEVER emit an overlong DOCKER_HOST.
+            let long_home = root
+                .join("very-long-directory-segment-exceeding-unix-socket-limit")
+                .join("nested-application-support-profiles-tokenburner000");
+            fs::create_dir_all(long_home.join(".docker/run")).unwrap();
+            assert!(
+                long_home
+                    .join(".docker/run/docker.sock")
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .len()
+                    > MAX_UNIX_SOCKET_PATH_BYTES
+            );
+            let mut cmd_long = Command::new("agy");
+            inherit_host_toolchain_env(&mut cmd_long, &long_home, &|_| None);
+            let long_envs = env_map(&cmd_long);
+            if let Some(Some(dh)) = long_envs.get("DOCKER_HOST") {
+                let sock = dh.strip_prefix("unix://").unwrap();
+                assert!(
+                    sock.len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+                    "overlong DOCKER_HOST must never be emitted: len={} ({sock})",
+                    sock.len()
+                );
+                assert_eq!(sock, "/var/run/docker.sock");
+            }
         }
     }
 }

@@ -1190,6 +1190,14 @@ fn build_destination_command(
                     "ANTIGRAVITY_APP_DATA_DIR",
                     env_home_canon.join(".gemini/antigravity-cli"),
                 );
+            if let Some(real_home) = native_home
+                .as_deref()
+                .filter(|real| *real != env_home_canon)
+            {
+                crate::shim::inherit_host_toolchain_env(&mut cmd, real_home, &|k| {
+                    std::env::var_os(k)
+                });
+            }
             if antigravity_uses_file_token_storage(env_home_canon, native_home.as_deref()) {
                 cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
             } else {
@@ -1204,6 +1212,14 @@ fn build_destination_command(
             }
             cmd.env("HOME", env_home_canon)
                 .env("USERPROFILE", env_home_canon);
+            if let Some(real_home) = native_home
+                .as_deref()
+                .filter(|real| *real != env_home_canon)
+            {
+                crate::shim::inherit_host_toolchain_env(&mut cmd, real_home, &|k| {
+                    std::env::var_os(k)
+                });
+            }
             cmd.arg(bootstrap);
         }
     }
