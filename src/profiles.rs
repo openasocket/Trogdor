@@ -593,39 +593,98 @@ fn write_private_new_mode(path: &Path, bytes: &[u8], _mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Proxy and CA bundle override variables that can poison isolated launches
+/// (e.g. when inherited from a dead ephemeral Antigravity sandbox proxy).
+pub(crate) const PROXY_AND_CA_ENV_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "FTP_PROXY",
+    "GRPC_PROXY_EXP",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "AWS_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "PIP_CERT",
+    "NPM_CONFIG_CAFILE",
+];
+
+/// Exact POSIX variable names (including lowercase proxy/npm variants) removed on child
+/// commands and `unset` in launched shell wrappers so an already-running Terminal.app
+/// cannot re-inject dead proxy or CA overrides.
+pub(crate) const SHELL_UNSET_PROXY_AND_CA_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "FTP_PROXY",
+    "ftp_proxy",
+    "GRPC_PROXY_EXP",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "AWS_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "PIP_CERT",
+    "NPM_CONFIG_CAFILE",
+    "npm_config_cafile",
+];
+
 /// Selectors and injected auth from the launcher cannot override the pinned profile.
+fn is_scrubbed_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_TOKEN")
+        || [
+            "OPENAI_",
+            "ANTHROPIC_",
+            "CLAUDE_CODE_",
+            "CODEX_",
+            "GEMINI_",
+            "AGY_",
+            "ANTIGRAVITY_",
+            "GOOGLE_",
+            "GROK_",
+            "XAI_",
+            "COPILOT_",
+        ]
+        .iter()
+        .any(|p| upper.starts_with(p))
+        || [
+            "OPENAI_BASE_URL",
+            "CLAUDE_CONFIG_DIR",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+        ]
+        .contains(&upper.as_str())
+        || PROXY_AND_CA_ENV_VARS.contains(&upper.as_str())
+}
+
 pub fn scrub_environment(command: &mut Command) {
+    for key in SHELL_UNSET_PROXY_AND_CA_VARS {
+        command.env_remove(key);
+    }
     for (key, _) in std::env::vars_os() {
         let Some(name) = key.to_str() else { continue };
-        let upper = name.to_ascii_uppercase();
-        if upper.ends_with("_API_KEY")
-            || upper.ends_with("_TOKEN")
-            || [
-                "OPENAI_",
-                "ANTHROPIC_",
-                "CLAUDE_CODE_",
-                "CODEX_",
-                "GEMINI_",
-                "AGY_",
-                "ANTIGRAVITY_",
-                "GOOGLE_",
-                "GROK_",
-                "XAI_",
-                "COPILOT_",
-            ]
-            .iter()
-            .any(|p| upper.starts_with(p))
-            || [
-                "OPENAI_BASE_URL",
-                "CLAUDE_CONFIG_DIR",
-                "NODE_OPTIONS",
-                "NODE_PATH",
-                "LD_PRELOAD",
-                "DYLD_INSERT_LIBRARIES",
-                "DYLD_LIBRARY_PATH",
-            ]
-            .contains(&upper.as_str())
-        {
+        if is_scrubbed_env_var(name) {
             command.env_remove(key);
         }
     }
@@ -838,5 +897,101 @@ mod macos_keychain_tests {
         }
         let kc_path = profile_home.join("Library/Keychains/login.keychain-db");
         assert_eq!(inspect_macos_keychain(&kc_path), Some((true, true)));
+    }
+}
+
+#[cfg(test)]
+mod env_scrub_tests {
+    use super::*;
+
+    #[test]
+    fn scrub_environment_removes_xdg_overrides_from_child_commands() {
+        for key in [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "xdg_config_home",
+            "AGY_CONFIG_DIR",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            assert!(is_scrubbed_env_var(key), "{key} must be scrubbed");
+        }
+        assert!(!is_scrubbed_env_var("PATH"));
+        assert!(!is_scrubbed_env_var("HOME"));
+
+        let mut cmd = Command::new("true");
+        scrub_environment(&mut cmd);
+        let removed: std::collections::HashSet<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] {
+            if std::env::var_os(key).is_some() {
+                assert!(removed.contains(key), "{key} should be scrubbed when set");
+            }
+        }
+    }
+
+    #[test]
+    fn scrub_environment_unconditionally_strips_proxy_and_ca_overrides() {
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "Http_Proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "FTP_PROXY",
+            "ftp_proxy",
+            "GRPC_PROXY_EXP",
+            "grpc_proxy_exp",
+            "SSL_CERT_FILE",
+            "ssl_cert_file",
+            "SSL_CERT_DIR",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "AWS_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            "NODE_EXTRA_CA_CERTS",
+            "PIP_CERT",
+            "NPM_CONFIG_CAFILE",
+            "npm_config_cafile",
+        ] {
+            assert!(is_scrubbed_env_var(key), "{key} must be scrubbed");
+        }
+        for safe in ["PATH", "HOME", "TERM", "USER", "SHELL", "LANG"] {
+            assert!(!is_scrubbed_env_var(safe), "{safe} must not be scrubbed");
+        }
+
+        let mut cmd = Command::new("true");
+        // Even if a caller had proxy/CA vars set earlier, scrub_environment removes them all.
+        cmd.env("HTTP_PROXY", "http://127.0.0.1:49630")
+            .env("https_proxy", "http://127.0.0.1:49630")
+            .env("SSL_CERT_FILE", "/tmp/proxy_cert_dead.pem")
+            .env("NODE_EXTRA_CA_CERTS", "/tmp/proxy_cert_dead.pem")
+            .env("npm_config_cafile", "/tmp/proxy_cert_dead.pem");
+        scrub_environment(&mut cmd);
+
+        let removed: std::collections::HashSet<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for key in SHELL_UNSET_PROXY_AND_CA_VARS {
+            assert!(
+                removed.contains(*key),
+                "{key} must be explicitly removed on Command"
+            );
+        }
+        assert!(
+            !cmd.get_envs()
+                .any(|(k, v)| v.is_some() && is_scrubbed_env_var(&k.to_string_lossy())),
+            "no scrubbed proxy/CA var may remain set on Command"
+        );
     }
 }

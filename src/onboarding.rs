@@ -211,7 +211,9 @@ pub fn open_native_claude(
             parts.join(" ")
         );
         profiles::write_private_new_exec(&script, contents.as_bytes())?;
-        if Command::new("/usr/bin/open")
+        let mut open_cmd = Command::new("/usr/bin/open");
+        profiles::scrub_environment(&mut open_cmd);
+        if open_cmd
             .args(["-a", "Terminal"])
             .arg(&script)
             .stdin(Stdio::null())
@@ -261,7 +263,14 @@ pub fn inspect_profile_auth(
     match quota::inspect_credential_metadata(provider, &config, native) {
         Some(meta) if meta.has_token => {
             let expired = meta.expires_at_ms.is_some_and(|exp| exp <= now_ms);
-            let detail = if expired {
+            let refreshable = expired && meta.has_refresh_token;
+            let authenticated = !expired || refreshable;
+            let detail = if refreshable {
+                format!(
+                    "Signed in ({} · session refresh pending on next CLI run)",
+                    meta.storage
+                )
+            } else if expired {
                 format!(
                     "Token expired ({}) — launch sign-in to refresh.",
                     meta.storage
@@ -278,7 +287,7 @@ pub fn inspect_profile_auth(
             AuthVerification {
                 account_id: account_id.to_string(),
                 provider,
-                authenticated: !expired,
+                authenticated,
                 expired,
                 storage: meta.storage.to_string(),
                 expires_at_ms: meta.expires_at_ms,
@@ -385,6 +394,24 @@ pub fn launch_login_terminal(store: &Store, account_id: &str) -> Result<LoginLau
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn render_macos_terminal_script(
+    script_path: &Path,
+    binary: &Path,
+    args: &[std::ffi::OsString],
+) -> String {
+    let words = std::iter::once(binary.as_os_str())
+        .chain(args.iter().map(|a| a.as_os_str()))
+        .map(|s| shell_quote(&s.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let unset_vars = profiles::SHELL_UNSET_PROXY_AND_CA_VARS.join(" ");
+    format!(
+        "#!/bin/sh\nrm -f -- {}\nunset {unset_vars}\nexec {words}\n",
+        shell_quote(&script_path.to_string_lossy())
+    )
+}
+
 /// Open a terminal with argument-vector execution (or a privately quoted macOS script).
 /// Callers provide a single-use trampoline; no credentials or provider prompts enter the shell.
 pub(crate) fn open_terminal_command(
@@ -398,17 +425,11 @@ pub(crate) fn open_terminal_command(
         let dir = login_dir(store)?;
         prune_login_files(&dir, crate::now_ms());
         let script_path = dir.join(format!("login-{}.command", uuid::Uuid::new_v4()));
-        let words = std::iter::once(binary.as_os_str())
-            .chain(args.iter().map(|a| a.as_os_str()))
-            .map(|s| shell_quote(&s.to_string_lossy()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = format!(
-            "#!/bin/sh\nrm -f -- {}\nexec {words}\n",
-            shell_quote(&script_path.to_string_lossy())
-        );
+        let script = render_macos_terminal_script(&script_path, binary, args);
         profiles::write_private_new_exec(&script_path, script.as_bytes())?;
-        if Command::new("/usr/bin/open")
+        let mut open_cmd = Command::new("/usr/bin/open");
+        profiles::scrub_environment(&mut open_cmd);
+        if open_cmd
             .args(["-a", "Terminal"])
             .arg(&script_path)
             .stdin(Stdio::null())
@@ -432,8 +453,10 @@ pub(crate) fn open_terminal_command(
             ("alacritty", "-e"),
             ("x-terminal-emulator", "-e"),
         ] {
-            if let Ok(term_bin) = profiles::executable_named(term)
-                && let Ok(mut child) = Command::new(term_bin)
+            if let Ok(term_bin) = profiles::executable_named(term) {
+                let mut cmd = Command::new(term_bin);
+                profiles::scrub_environment(&mut cmd);
+                if let Ok(mut child) = cmd
                     .arg(sep)
                     .arg(binary)
                     .args(args)
@@ -441,11 +464,12 @@ pub(crate) fn open_terminal_command(
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
-            {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Ok(term.into());
+                {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return Ok(term.into());
+                }
             }
         }
         anyhow::bail!("No supported terminal emulator was found.");
@@ -455,9 +479,10 @@ pub(crate) fn open_terminal_command(
         use std::os::windows::process::CommandExt;
         let wt_safe = !binary.to_string_lossy().contains(';')
             && args.iter().all(|a| !a.to_string_lossy().contains(';'));
-        if wt_safe
-            && let Ok(wt) = profiles::executable_named("wt")
-            && let Ok(mut child) = Command::new(wt)
+        if wt_safe && let Ok(wt) = profiles::executable_named("wt") {
+            let mut cmd = Command::new(wt);
+            profiles::scrub_environment(&mut cmd);
+            if let Ok(mut child) = cmd
                 .args(["new-tab", "--"])
                 .arg(binary)
                 .args(args)
@@ -465,13 +490,16 @@ pub(crate) fn open_terminal_command(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-        {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            return Ok("Windows Terminal".into());
+            {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok("Windows Terminal".into());
+            }
         }
-        let mut child = Command::new(binary)
+        let mut cmd = Command::new(binary);
+        profiles::scrub_environment(&mut cmd);
+        let mut child = cmd
             .args(args)
             .creation_flags(0x0000_0010)
             .spawn()
@@ -521,10 +549,17 @@ pub async fn run_interactive_login(store: &Store, account: &Account) -> Result<u
             store.mark_authenticated(&account.id)?;
             let _ = service::refresh(store).await;
         }
-        eprintln!(
-            "\n[trogdor] {} — You can close this terminal and return to Trogdor.\n",
-            verify.detail
-        );
+        if account.provider == Provider::Antigravity && verify.authenticated {
+            eprintln!(
+                "\n[trogdor] {} — You can close this terminal and return to Trogdor.\n  Note: If Trogdor reports HTTP 403 for Antigravity quota, click Launch CLI once in Trogdor to complete first-run setup.\n",
+                verify.detail
+            );
+        } else {
+            eprintln!(
+                "\n[trogdor] {} — You can close this terminal and return to Trogdor.\n",
+                verify.detail
+            );
+        }
     }
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
@@ -698,5 +733,124 @@ mod tests {
             native_login_preview(Provider::Antigravity, root)
                 .contains("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
         );
+    }
+
+    #[test]
+    fn antigravity_oauth_token_handles_valid_refreshable_and_unrefreshable_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let acct = store
+            .add(Provider::Antigravity, "tokenburner000", None)
+            .unwrap();
+        let profile_root = profiles::profile_dir(&store.root, &acct).unwrap();
+        let agy_config = profiles::config_dir(&profile_root, Provider::Antigravity);
+        fs::create_dir_all(&agy_config).unwrap();
+
+        let now = 1_800_000_000_000i64;
+        let future_iso = chrono::DateTime::from_timestamp_millis(now + 3_420_000)
+            .unwrap()
+            .to_rfc3339();
+        let past_iso = chrono::DateTime::from_timestamp_millis(now - 300_000)
+            .unwrap()
+            .to_rfc3339();
+
+        // 1. Valid unexpired access_token -> authenticated=true, expired=false
+        fs::write(
+            agy_config.join("antigravity-oauth-token"),
+            format!(
+                r#"{{"token":{{"access_token":"ya29.valid-secret","refresh_token":"1//ref-secret","expiry":"{future_iso}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let valid = inspect_profile_auth(
+            "tokenburner000",
+            Provider::Antigravity,
+            &profile_root,
+            false,
+            now,
+        );
+        assert!(valid.authenticated);
+        assert!(!valid.expired);
+        assert_eq!(valid.storage, "Profile file");
+        assert!(valid.detail.contains("Signed in (Profile file)"));
+        assert!(valid.detail.contains("expires in"));
+        assert!(!valid.detail.contains("ya29.valid-secret"));
+        assert!(!valid.detail.contains("1//ref-secret"));
+
+        // 2. Expired 60m access_token WITH refresh_token -> authenticated=true (session refresh pending)
+        fs::write(
+            agy_config.join("antigravity-oauth-token"),
+            format!(
+                r#"{{"token":{{"access_token":"ya29.expired-secret","refresh_token":"1//ref-secret","expiry":"{past_iso}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let refreshable = inspect_profile_auth(
+            "tokenburner000",
+            Provider::Antigravity,
+            &profile_root,
+            false,
+            now,
+        );
+        assert!(refreshable.authenticated);
+        assert!(refreshable.expired);
+        assert_eq!(
+            refreshable.detail,
+            "Signed in (Profile file · session refresh pending on next CLI run)"
+        );
+        assert!(!refreshable.detail.contains("ya29.expired-secret"));
+        assert!(!refreshable.detail.contains("1//ref-secret"));
+
+        // verify_account marks SQLite authenticated=true for refreshable Antigravity profile
+        let verified = verify_account(&store, "tokenburner000").unwrap();
+        assert!(verified.authenticated);
+        assert!(store.account("tokenburner000").unwrap().authenticated);
+
+        // 3. Expired access_token WITHOUT refresh_token -> fail closed (authenticated=false, expired=true)
+        fs::write(
+            agy_config.join("antigravity-oauth-token"),
+            format!(
+                r#"{{"token":{{"access_token":"ya29.expired-secret","expiry":"{past_iso}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let expired_no_refresh = inspect_profile_auth(
+            "tokenburner000",
+            Provider::Antigravity,
+            &profile_root,
+            false,
+            now,
+        );
+        assert!(!expired_no_refresh.authenticated);
+        assert!(expired_no_refresh.expired);
+        assert!(expired_no_refresh.detail.contains("Token expired"));
+    }
+
+    #[test]
+    fn macos_terminal_launch_script_unsets_all_proxy_and_ca_vars_before_exec() {
+        let script = render_macos_terminal_script(
+            Path::new("/tmp/handoffs/login-123.command"),
+            Path::new("/usr/local/bin/trogdor"),
+            &[
+                std::ffi::OsString::from("--standalone"),
+                std::ffi::OsString::from("--data-dir"),
+                std::ffi::OsString::from("/tmp/trogdor's data"),
+                std::ffi::OsString::from("login-exec"),
+                std::ffi::OsString::from("00000000-0000-0000-0000-000000000000"),
+            ],
+        );
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(lines[0], "#!/bin/sh");
+        assert!(lines[1].starts_with("rm -f -- "));
+        assert!(lines[2].starts_with("unset "));
+        for var in profiles::SHELL_UNSET_PROXY_AND_CA_VARS {
+            assert!(
+                lines[2].split_whitespace().any(|tok| tok == *var),
+                "terminal script unset line missing {var}: {}",
+                lines[2]
+            );
+        }
+        assert!(lines[3].starts_with("exec '/usr/local/bin/trogdor'"));
+        assert!(lines[3].contains("'/tmp/trogdor'\\''s data'"));
     }
 }

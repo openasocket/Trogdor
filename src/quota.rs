@@ -18,6 +18,14 @@ pub fn is_rate_limited(status: &str) -> bool {
     status.contains("HTTP 429")
 }
 
+pub fn is_quota_forbidden(status: &str) -> bool {
+    status.contains("HTTP 403")
+}
+
+pub fn is_antigravity_refresh_pending(status: &str) -> bool {
+    status.contains("Antigravity 60m session token expired")
+}
+
 pub fn inspect_credential_metadata(
     provider: Provider,
     config: &Path,
@@ -43,6 +51,7 @@ use std::{
 static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static NATIVE_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 const NATIVE_RETRY_SECS: u64 = 900;
+const REFRESH_PENDING_RETRY_SECS: u64 = 600;
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_RETRY_DELAY_MS: i64 = 86_400_000;
 pub const SOURCE: &str = "Trogdor · direct quota API";
@@ -821,7 +830,7 @@ pub fn parse_antigravity(raw: &str) -> Result<Probe> {
     if saw_disabled_gemini_5h {
         let weekly_exhausted = windows.iter().any(|w| {
             let low = w.label.to_ascii_lowercase();
-            low.contains("gemini") && low.contains("weekly") && w.used_pct >= 99.0
+            low.contains("gemini") && low.contains("weekly") && w.used_pct >= 95.0
         });
         ensure!(
             weekly_exhausted,
@@ -928,9 +937,29 @@ async fn probe_native_checked(
 
 fn native_fallback_eligible(provider: Provider, error: &anyhow::Error) -> bool {
     provider == Provider::Claude
-        && error
-            .downcast_ref::<http::CredentialAccessError>()
-            .is_some()
+        && matches!(
+            error.downcast_ref::<http::CredentialAccessError>(),
+            Some(
+                http::CredentialAccessError::KeychainLocked(_)
+                    | http::CredentialAccessError::TokenUnauthorized { .. }
+            )
+        )
+}
+
+fn antigravity_token_file_modified_after(root: &Path, since_ms: i64, now_ms: i64) -> bool {
+    ["antigravity-oauth-token", "jetski-standalone-oauth-token"]
+        .iter()
+        .any(|name| {
+            std::fs::symlink_metadata(root.join(name))
+                .ok()
+                .filter(|m| !profiles::is_link(m) && m.is_file())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_millis()).ok())
+                .is_some_and(|mtime_ms| {
+                    mtime_ms > since_ms && mtime_ms <= now_ms.saturating_add(5_000)
+                })
+        })
 }
 
 /// Read only the selected concrete account in-process. No subprocess or login/refresh-token mutation.
@@ -1114,7 +1143,7 @@ impl Cached {
         };
         let limits_valid = p.limits.iter().all(|l| {
             !l.local_budget
-                && (p.confirmed == !l.unconfirmed)
+                && (p.confirmed != l.unconfirmed)
                 && l.used_pct.is_finite()
                 && (0.0..=100.0).contains(&l.used_pct)
                 && (l.observed_at > 0
@@ -1516,12 +1545,28 @@ impl Collector {
                 if unchecked_elapsed_reset {
                     return false;
                 }
-                // Failed probes or lagging elapsed resets use base_interval instead of 24h.
+                let is_refresh_pending = cached
+                    .error
+                    .as_deref()
+                    .is_some_and(is_antigravity_refresh_pending);
+                if is_refresh_pending
+                    && harness == "antigravity"
+                    && antigravity_token_file_modified_after(&root, cached.checked_at_ms, now)
+                {
+                    return false;
+                }
+                let deferred_auth_error = is_refresh_pending
+                    || cached.error.as_deref().is_some_and(needs_keychain_access);
+                // Failed probes or lagging elapsed resets use base_interval instead of 24h,
+                // except locally known expired Antigravity tokens / locked Keychain which back off
+                // to avoid 45s retry hammering (while force=true or a rewritten token checks immediately).
                 let effective = if (cached.confirmed
                     || (native_reading && cached.limits.iter().all(|l| l.observed_at > 0)))
                     && !has_elapsed_reset(&cached.limits, now)
                 {
                     interval
+                } else if deferred_auth_error {
+                    base_interval.max(REFRESH_PENDING_RETRY_SECS)
                 } else {
                     base_interval
                 };
@@ -2250,6 +2295,7 @@ mod tests {
             http::CredentialAccessError::KeychainLocked("Keychain is locked.".into()),
             http::CredentialAccessError::TokenUnauthorized { status: 401 },
             http::CredentialAccessError::TokenUnauthorized { status: 403 },
+            http::CredentialAccessError::AntigravityTokenRefreshPending,
         ] {
             let message = error.to_string();
             let probe = parse_antigravity("Gemini Models\tWeekly Limit Remaining\t0%").unwrap();
@@ -3575,5 +3621,217 @@ Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
         assert_eq!(group_fallback.windows[0].label, "5-hour · All models");
         assert_eq!(group_fallback.windows[0].used_pct, 33.0);
         assert!(group_fallback.reset_credits.is_none());
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_overwrites_prior_cached_pre_signin_failure_and_flags_403() {
+        assert!(is_quota_forbidden(
+            "unavailable · Signed in, but provider denied quota access (HTTP 403)."
+        ));
+        assert!(!is_quota_forbidden(
+            "unavailable · Provider sign-in expired or unauthorized (HTTP 401)."
+        ));
+        assert!(!is_quota_forbidden("unavailable · HTTP 429"));
+
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let store_root = home.join("store");
+        let root = store_root.join("profiles/tokenburner000/.gemini/antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let now = crate::now_ms();
+
+        // Seed a recent pre-sign-in failure inside base_interval.
+        let prior = Cached::update(
+            root.clone(),
+            None,
+            Err(anyhow::anyhow!(
+                "This Antigravity profile has no readable sign-in."
+            )),
+            now,
+        );
+        let mut collector = Collector::default();
+        collector
+            .cache
+            .insert("private:antigravity:tokenburner000".into(), prior);
+
+        let mut snapshot = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "antigravity:tokenburner000".into(),
+                id: "tokenburner000".into(),
+                harness: "antigravity".into(),
+                root: root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default();
+
+        // Write an invalid credential file so a probe executes locally (never touching live network)
+        // and produces a distinct error ("Saved credential is invalid.") proving it re-probed!
+        std::fs::write(root.join("antigravity-oauth-token"), b"not-json").unwrap();
+
+        // Without force, recent failure is throttled by base_interval and stays pinned.
+        let changed_unforced = collector
+            .refresh_with_options(
+                &mut snapshot,
+                &home,
+                &settings,
+                RefreshOptions {
+                    store_root: Some(store_root.as_path()),
+                    force: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!changed_unforced);
+        assert!(
+            snapshot.accounts[0]
+                .quota_status
+                .contains("no readable sign-in"),
+            "{}",
+            snapshot.accounts[0].quota_status
+        );
+
+        // With force = true (e.g. immediately after sign-in), collector bypasses base_interval
+        // and overwrites the stale pre-sign-in failure.
+        let changed_forced = collector
+            .refresh_with_options(
+                &mut snapshot,
+                &home,
+                &settings,
+                RefreshOptions {
+                    store_root: Some(store_root.as_path()),
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(changed_forced);
+        assert!(
+            snapshot.accounts[0]
+                .quota_status
+                .contains("Saved credential is invalid"),
+            "{}",
+            snapshot.accounts[0].quota_status
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_refresh_pending_backs_off_beyond_45s_and_rechecks_on_force_or_file_update()
+    {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let root = home.join(".crew-homes/antigravity-standby/.gemini/antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let token_path = root.join("antigravity-oauth-token");
+        std::fs::write(
+            &token_path,
+            r#"{"token":{"access_token":"ya29.expired","refresh_token":"1//valid-refresh","expiry":"2020-01-01T00:00:00Z"}}"#,
+        )
+        .unwrap();
+
+        let now = crate::now_ms();
+        let mut collector = Collector::default();
+        let mut snapshot = crate::crew::Snapshot {
+            accounts: vec![crate::crew::Account {
+                key: "antigravity:standby".into(),
+                id: "standby".into(),
+                harness: "antigravity".into(),
+                active: false,
+                root: root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = crate::refresh::Settings::default(); // base_interval = 45s
+
+        // 1. Initial probe locally detects expired token + refresh_token without touching network.
+        let changed = collector
+            .refresh_with_options(&mut snapshot, &home, &settings, RefreshOptions::default())
+            .await;
+        assert!(changed);
+        assert!(
+            is_antigravity_refresh_pending(&snapshot.accounts[0].quota_status),
+            "{}",
+            snapshot.accounts[0].quota_status
+        );
+        assert!(!is_antigravity_refresh_pending("fresh"));
+        assert!(!is_antigravity_refresh_pending(
+            "unavailable · Provider sign-in expired or unauthorized (HTTP 401)."
+        ));
+
+        // 2. Simulate 120s elapsed (> 45s base_interval, < 600s REFRESH_PENDING_RETRY_SECS):
+        // background poll MUST NOT hammer the expired standby token every 45s.
+        {
+            let cached = collector.cache.get_mut("antigravity:standby").unwrap();
+            cached.checked = Some(Instant::now() - Duration::from_secs(120));
+            cached.checked_at_ms = now + 10_000; // newer than existing file mtime
+        }
+        let changed_after_120s = collector
+            .refresh_with_options(&mut snapshot, &home, &settings, RefreshOptions::default())
+            .await;
+        assert!(
+            !changed_after_120s,
+            "refresh-pending standby token must back off past 45s base_interval"
+        );
+
+        // 3. Explicit force=true ("Check quota now") ALWAYS re-checks immediately.
+        std::fs::write(&token_path, b"not-json").unwrap();
+        let changed_forced = collector
+            .refresh_with_options(
+                &mut snapshot,
+                &home,
+                &settings,
+                RefreshOptions {
+                    force: true,
+                    only_key: Some("antigravity:standby"),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(changed_forced);
+        assert!(
+            snapshot.accounts[0]
+                .quota_status
+                .contains("Saved credential is invalid"),
+            "{}",
+            snapshot.accounts[0].quota_status
+        );
+
+        // 4. Re-seed refresh-pending with checked_at_ms older than the token file's mtime
+        // (simulating user running Launch CLI which rewrites antigravity-oauth-token on disk):
+        // next unforced background tick detects the newer mtime and immediately re-probes!
+        collector.cache.insert(
+            "antigravity:standby".into(),
+            Cached {
+                root: root.clone(),
+                checked: Some(Instant::now() - Duration::from_secs(5)),
+                checked_at_ms: now - 60_000,
+                limits: Vec::new(),
+                plan: None,
+                confirmed: false,
+                error: Some(http::ANTIGRAVITY_REFRESH_PENDING_MSG.into()),
+                source: SOURCE_ANTIGRAVITY,
+                reset_credits: None,
+                extra_usage: None,
+                retry_at_ms: 0,
+                rate_limit_attempts: 0,
+                native_attempted_at_ms: 0,
+            },
+        );
+        let changed_on_file_update = collector
+            .refresh_with_options(&mut snapshot, &home, &settings, RefreshOptions::default())
+            .await;
+        assert!(
+            changed_on_file_update,
+            "rewritten token file must immediately trigger unforced recheck"
+        );
+        assert!(
+            snapshot.accounts[0]
+                .quota_status
+                .contains("Saved credential is invalid"),
+            "{}",
+            snapshot.accounts[0].quota_status
+        );
     }
 }

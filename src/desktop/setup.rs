@@ -2,6 +2,7 @@ use iced::{
     Alignment, Element, Fill, Font, Length, Task,
     widget::{
         Space, button, checkbox, column, container, pick_list, row, scrollable, text, text_input,
+        tooltip,
     },
 };
 use std::{
@@ -363,8 +364,14 @@ impl Setup {
                     self.selected.remove(&key);
                 }
             }
-            Message::Name(v) => self.name = v,
-            Message::Budget(v) => self.budget = v,
+            Message::Name(v) => {
+                self.name = v;
+                self.error = None;
+            }
+            Message::Budget(v) => {
+                self.budget = v;
+                self.error = None;
+            }
             Message::Provider(v) => self.provider = v,
             Message::Fallback(v) => self.fallback = v,
             Message::Threshold(v) => self.threshold = v,
@@ -372,17 +379,16 @@ impl Setup {
                 if self.is_locked() || self.selected.is_empty() {
                     return Task::none();
                 }
+                let budget = match super::parse_optional_daily_budget(&self.budget) {
+                    Ok(budget) => budget,
+                    Err(err) => {
+                        self.error = Some(err);
+                        return Task::none();
+                    }
+                };
                 self.importing = true;
                 let keys = self.selected.clone();
-                let budget = self.budget.clone();
                 return self.work(store.clone(), move |s| {
-                    let budget = if budget.trim().is_empty() {
-                        None
-                    } else {
-                        Some(budget.trim().parse::<u64>().map_err(|_| {
-                            anyhow::anyhow!("Enter a whole-number daily token budget.")
-                        })?)
-                    };
                     let mut imported = 0;
                     let mut errors = vec![];
                     for key in keys {
@@ -406,21 +412,27 @@ impl Setup {
                 if self.is_locked() {
                     return Task::none();
                 }
+                let id = match trogdor::model::normalize_account_id(&self.name) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.error = Some(err.to_string());
+                        return Task::none();
+                    }
+                };
+                let budget = match super::parse_optional_daily_budget(&self.budget) {
+                    Ok(budget) => budget,
+                    Err(err) => {
+                        self.error = Some(err);
+                        return Task::none();
+                    }
+                };
                 self.creating = true;
-                let (name, provider, budget) =
-                    (self.name.clone(), self.provider, self.budget.clone());
+                let provider = self.provider;
                 return self.work(store.clone(), move |s| {
                     profiles::executable(provider)?;
-                    let budget = if budget.trim().is_empty() {
-                        None
-                    } else {
-                        Some(budget.trim().parse::<u64>().map_err(|_| {
-                            anyhow::anyhow!("Enter a whole-number daily token budget.")
-                        })?)
-                    };
-                    s.add(provider, &name, budget)?;
+                    s.add(provider, &id, budget)?;
                     Ok(format!(
-                        "Created {name}. Click Launch sign-in below to authenticate in an isolated terminal — Trogdor verifies credentials automatically."
+                        "Created {id}. Click Launch sign-in below to authenticate in an isolated terminal — Trogdor verifies credentials automatically."
                     ))
                 });
             }
@@ -531,7 +543,6 @@ impl Setup {
                             if let Some((waiting_id, _)) = &self.waiting_auth
                                 && waiting_id == &r.account_id
                                 && r.authenticated
-                                && !r.expired
                             {
                                 captured_waited = Some((r.account_id.clone(), r.detail.clone()));
                             }
@@ -1061,6 +1072,9 @@ impl Setup {
                             .on_input(Message::Budget)
                             .padding(10),
                     );
+                if let Err(budget_err) = super::parse_optional_daily_budget(&self.budget) {
+                    tools = tools.push(text(budget_err).size(11).color(c.warning));
+                }
                 let mut found = column![text("Choose accounts to import").size(18)].spacing(6);
                 if let Some(r) = &self.report {
                     let range = page_range(self.page, r.accounts.len(), 4);
@@ -1162,7 +1176,37 @@ impl Setup {
                 .into()
             }
             2 => {
-                let valid = validate_id(&self.name).is_ok() && valid_budget(&self.budget, false);
+                let trimmed = self.name.trim();
+                let normalized = trogdor::model::normalize_account_id(trimmed);
+                let budget_result = super::parse_optional_daily_budget(&self.budget);
+                let locked = self.is_locked();
+                let locked_msg = if self.creating {
+                    "Creating account… wait for the current request to finish."
+                } else if self.verifying {
+                    "Verifying credentials… wait for the current check to finish."
+                } else {
+                    "Wait for the current setup task to finish."
+                };
+                let create_btn_raw = button(if self.creating {
+                    "Creating…"
+                } else {
+                    "Create"
+                })
+                .padding([11, 14])
+                .style(primary)
+                .on_press_maybe((!locked).then_some(Message::Create));
+                let create_btn: Element<'a, Message> = if locked {
+                    super::appearance::tip_styled(
+                        create_btn_raw,
+                        locked_msg,
+                        tooltip::Position::Bottom,
+                        c.warning,
+                        360.0,
+                        c,
+                    )
+                } else {
+                    create_btn_raw.into()
+                };
                 let items = snapshot.map_or(&[][..], |s| s.accounts.as_slice());
                 let mut accounts = column![
                     row![
@@ -1193,19 +1237,45 @@ impl Setup {
                             .padding(11),
                         text_input("Account name (e.g. work)", &self.name)
                             .on_input(Message::Name)
+                            .on_submit_maybe((!locked).then_some(Message::Create))
                             .padding(11),
                         text_input("24h token budget (optional)", &self.budget)
                             .on_input(Message::Budget)
+                            .on_submit_maybe((!locked).then_some(Message::Create))
                             .padding(11)
                             .width(225),
-                        button("Create")
-                            .padding([11, 14])
-                            .style(primary)
-                            .on_press_maybe((!self.is_locked() && valid).then_some(Message::Create))
+                        create_btn,
                     ]
                     .spacing(8)
                 ]
                 .spacing(6);
+                if locked {
+                    accounts = accounts.push(
+                        row![
+                            super::appearance::status_dot(c.warning, 7.0),
+                            text(locked_msg).size(12).color(c.warning),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                } else if !trimmed.is_empty()
+                    && let Err(err) = &normalized
+                {
+                    accounts = accounts.push(text(err.to_string()).size(11).color(c.warning));
+                } else if let Err(budget_err) = &budget_result {
+                    accounts = accounts.push(text(budget_err.clone()).size(11).color(c.warning));
+                } else if !trimmed.is_empty()
+                    && let Ok(id) = &normalized
+                    && id != trimmed
+                {
+                    accounts = accounts.push(
+                        text(format!(
+                            "Profile ID will be saved as '{id}' (lowercase for cross-platform safety)."
+                        ))
+                        .size(11)
+                        .color(c.muted),
+                    );
+                }
                 let range = page_range(self.account_page, items.len(), 3);
                 let page = range.start / 3;
                 for a in &items[range] {
@@ -1214,22 +1284,85 @@ impl Setup {
                         .waiting_auth
                         .as_ref()
                         .is_some_and(|(id, _)| id == &a.account.id);
-                    let (status_label, status_color, needs_login) = if is_waiting {
-                        ("Waiting for sign-in…".to_string(), c.accent, true)
+                    let (status_label, status_color, needs_login, status_tip) = if is_waiting {
+                        let tip = match verified {
+                            Some(v) if !v.detail.is_empty() => format!(
+                                "Waiting for terminal sign-in… Trogdor checks automatically every few seconds.\nLast check: {}",
+                                v.detail
+                            ),
+                            _ => "Waiting for terminal sign-in… Trogdor checks automatically every few seconds.".into(),
+                        };
+                        (
+                            "Waiting for sign-in…".to_string(),
+                            c.accent,
+                            true,
+                            Some(tip),
+                        )
                     } else if let Some(v) = verified {
-                        if v.authenticated {
-                            (format!("Signed in · {}", v.storage), c.positive, false)
+                        if v.authenticated && v.expired {
+                            (
+                                "Signed in · refresh".to_string(),
+                                c.accent,
+                                false,
+                                Some(v.detail.clone()),
+                            )
+                        } else if v.authenticated {
+                            (
+                                format!("Signed in · {}", v.storage),
+                                c.positive,
+                                false,
+                                Some(v.detail.clone()),
+                            )
                         } else if v.expired {
-                            ("Token expired".to_string(), c.negative, true)
+                            (
+                                "Token expired".to_string(),
+                                c.negative,
+                                true,
+                                Some(v.detail.clone()),
+                            )
                         } else {
-                            ("Sign-in needed".to_string(), c.muted, true)
+                            (
+                                "Sign-in needed".to_string(),
+                                c.warning,
+                                true,
+                                Some(v.detail.clone()),
+                            )
                         }
                     } else if a.readiness == Readiness::Ready {
-                        ("Ready".to_string(), c.positive, false)
+                        ("Ready".to_string(), c.positive, false, None)
                     } else if a.account.authenticated {
-                        (format!("Signed in · {}", a.readiness), c.muted, false)
+                        if a.readiness == Readiness::Unknown {
+                            (
+                                "Signed in · no quota".to_string(),
+                                c.accent,
+                                false,
+                                Some(
+                                    "Signed in — provider quota is not confirmed yet. Click Verify or check Limits."
+                                        .to_string(),
+                                ),
+                            )
+                        } else {
+                            let label = format!("Signed in · {}", a.readiness);
+                            (label.clone(), c.muted, false, Some(label))
+                        }
                     } else {
-                        ("Sign-in needed".to_string(), c.muted, true)
+                        ("Sign-in needed".to_string(), c.muted, true, None)
+                    };
+                    let status_text = text(compact(&status_label, 24))
+                        .size(12)
+                        .color(status_color)
+                        .width(165);
+                    let status_el: Element<'a, Message> = if let Some(tip) = status_tip {
+                        super::appearance::tip_styled(
+                            status_text,
+                            tip,
+                            tooltip::Position::Top,
+                            status_color,
+                            360.0,
+                            c,
+                        )
+                    } else {
+                        status_text.into()
                     };
                     let launch_label = if is_waiting {
                         "Relaunch"
@@ -1246,10 +1379,7 @@ impl Setup {
                                 .size(12)
                                 .color(c.muted)
                                 .width(76),
-                            text(compact(&status_label, 24))
-                                .size(12)
-                                .color(status_color)
-                                .width(165),
+                            status_el,
                             button(text(launch_label).width(Fill).align_x(Alignment::Center))
                                 .padding([9, 10])
                                 .width(116)
@@ -1625,13 +1755,10 @@ fn recommended_harness_checks(env: &EnvironmentScan) -> (bool, bool) {
 }
 
 fn valid_budget(value: &str, required: bool) -> bool {
-    if value.trim().is_empty() {
-        !required
-    } else {
-        value
-            .trim()
-            .parse::<u64>()
-            .is_ok_and(|n| n > 0 && n <= i64::MAX as u64)
+    match super::parse_optional_daily_budget(value) {
+        Ok(Some(_)) => true,
+        Ok(None) => !required,
+        Err(_) => false,
     }
 }
 
@@ -1718,8 +1845,54 @@ mod tests {
         assert!(!valid_budget("", true));
         assert!(valid_budget("", false));
         assert!(valid_budget("100000", true));
+        assert!(valid_budget("500,000", false));
+        assert!(valid_budget("500_000", false));
+        assert!(!valid_budget("1000000000001", false));
         assert_eq!(display_name("crew-claude-claude-work"), "work");
         assert!(!can_finish(None, Provider::Codex, true, "90"));
+    }
+
+    #[test]
+    fn setup_step2_create_validates_name_and_budget_synchronously_and_renders_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut setup = Setup::new(None);
+        setup.step = 2;
+        let c = super::super::appearance::colors(DesktopTheme::Graphite);
+
+        // Empty name surfaces inline error immediately without locking wizard.
+        let _ = setup.update(Message::Create, &store);
+        assert!(!setup.busy);
+        assert!(setup.error.is_some());
+        let _ = setup.view(None, c);
+
+        // Over-cap budget surfaces inline error immediately without locking wizard.
+        let _ = setup.update(Message::Name("TokenBurner000".into()), &store);
+        assert!(setup.error.is_none());
+        let _ = setup.update(Message::Budget("1000000000001".into()), &store);
+        let _ = setup.view(None, c);
+        let _ = setup.update(Message::Create, &store);
+        assert!(!setup.busy);
+        assert!(
+            setup
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("budget") || e.contains("1,000,000,000,000"))
+        );
+
+        // Comma/underscore-formatted budget + mixed-case name clears error and starts creation.
+        let _ = setup.update(Message::Budget("500,000".into()), &store);
+        assert!(setup.error.is_none());
+        let _ = setup.view(None, c);
+        let _ = setup.update(Message::Create, &store);
+        assert!(setup.busy);
+        let _ = setup.view(None, c);
+
+        // Step 1 with invalid budget also renders cleanly with inline warning.
+        setup.busy = false;
+        setup.step = 1;
+        let _ = setup.update(Message::Budget("bad-num".into()), &store);
+        let _ = setup.view(None, c);
     }
 
     #[test]
@@ -1788,5 +1961,37 @@ mod tests {
         }
         let _ = setup.update(Message::Back, &store);
         assert_eq!(setup.step, 2);
+    }
+
+    #[test]
+    fn setup_step2_clears_waiting_auth_when_authenticated_with_refresh_token_and_renders_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .add(Provider::Antigravity, "tokenburner000", None)
+            .unwrap();
+        let snap = store.snapshot(0).unwrap();
+        let mut setup = Setup::new(None);
+        setup.step = 2;
+        setup.waiting_auth = Some(("tokenburner000".into(), Instant::now()));
+        let c = super::super::appearance::colors(DesktopTheme::Graphite);
+
+        // Waiting state renders cleanly with opaque detail tooltip.
+        let _ = setup.view(Some(&snap), c);
+
+        // Authenticated + expired access token with refresh_token clears waiting_auth cleanly.
+        let verified = AuthVerification {
+            account_id: "tokenburner000".into(),
+            provider: Provider::Antigravity,
+            authenticated: true,
+            expired: true,
+            expires_at_ms: Some(1_700_000_000_000),
+            storage: "Profile file".into(),
+            detail: "Signed in (Profile file · session refresh pending on next CLI run)".into(),
+        };
+        let _ = setup.update(Message::Verified(Ok(vec![verified]), true), &store);
+        assert!(setup.waiting_auth.is_none());
+        assert!(setup.notice.contains("session refresh pending"));
+        let _ = setup.view(Some(&snap), c);
     }
 }

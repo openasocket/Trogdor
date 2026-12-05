@@ -1315,6 +1315,58 @@ pub fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Normalize a user-entered account name into a canonical lowercase profile ID
+/// (`1–48` ASCII lowercase letters, digits, or hyphens) safe on case-insensitive
+/// filesystems (macOS APFS / Windows NTFS).
+///
+/// Accepts uppercase letters (`TokenBurner000` -> `tokenburner000`), underscores,
+/// and spaces (`My_Account 1` -> `my-account-1`) while strictly rejecting path
+/// separators, dots, control characters, leading hyphens, and Windows reserved names.
+pub fn normalize_account_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "Enter an account name (1–48 letters, numbers, hyphens, underscores, or spaces)."
+    );
+    ensure!(
+        trimmed
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b' ')),
+        "Account names use letters, numbers, hyphens, underscores, or spaces (1–48 characters)."
+    );
+    ensure!(
+        !trimmed.starts_with(['-', '_']),
+        "Account names must start with a letter or number."
+    );
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_hyphen = false;
+    for b in trimmed.bytes() {
+        let ch = match b {
+            b'A'..=b'Z' => (b + 32) as char,
+            b'_' | b' ' => '-',
+            _ => b as char,
+        };
+        if ch == '-' {
+            if !prev_hyphen {
+                out.push('-');
+                prev_hyphen = true;
+            }
+        } else {
+            out.push(ch);
+            prev_hyphen = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    ensure!(
+        out.len() <= 48,
+        "Account names must be 48 characters or fewer."
+    );
+    validate_id(&out)?;
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
@@ -1598,5 +1650,44 @@ mod tests {
             enabled: false,
         });
         valid.validate().unwrap();
+    }
+
+    #[test]
+    fn normalize_account_id_accepts_mixed_case_and_rejects_hostile_inputs() {
+        assert_eq!(
+            normalize_account_id("TokenBurner000").unwrap(),
+            "tokenburner000"
+        );
+        assert_eq!(
+            normalize_account_id("  Token_Burner 000  ").unwrap(),
+            "token-burner-000"
+        );
+        assert_eq!(
+            normalize_account_id("Work---Account_1").unwrap(),
+            "work-account-1"
+        );
+        assert_eq!(normalize_account_id("work-claude").unwrap(), "work-claude");
+
+        for bad in [
+            "",
+            "   ",
+            "-x",
+            "_x",
+            "---",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "foo.bar",
+            "tok@1",
+            "CON",
+            "lpt1",
+            "x\0y",
+            &"a".repeat(49),
+        ] {
+            assert!(
+                normalize_account_id(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

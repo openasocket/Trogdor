@@ -5,20 +5,28 @@ use crate::credentials::KeychainAccess;
 use base64::Engine;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Typed authentication failures allow the desktop collector's opt-in native Claude recovery.
+pub(super) const ANTIGRAVITY_REFRESH_PENDING_MSG: &str = "Antigravity 60m session token expired (refresh token saved). Click Launch CLI once to refresh session, then Check quota now.";
+
+/// Typed authentication failures allow the desktop collector's opt-in native Claude recovery
+/// and distinct Antigravity refresh-pending diagnostics without mutating credentials on disk.
 #[derive(Debug)]
 pub(super) enum CredentialAccessError {
     KeychainLocked(String),
     TokenUnauthorized { status: u16 },
+    AntigravityTokenRefreshPending,
 }
 impl std::fmt::Display for CredentialAccessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::KeychainLocked(msg) => f.write_str(msg),
+            Self::TokenUnauthorized { status: 403 } => f.write_str(
+                "Signed in, but provider denied quota access (HTTP 403). First-run CLI onboarding, terms, or plan eligibility may be incomplete — click Launch CLI once to finish setup.",
+            ),
             Self::TokenUnauthorized { status } => write!(
                 f,
-                "Provider quota unavailable (HTTP {status}). Open the native provider to refresh sign-in if needed."
+                "Provider sign-in expired or unauthorized (HTTP {status}). Open the native provider to refresh sign-in."
             ),
+            Self::AntigravityTokenRefreshPending => f.write_str(ANTIGRAVITY_REFRESH_PENDING_MSG),
         }
     }
 }
@@ -179,7 +187,14 @@ fn config_hash(config: &Path) -> String {
 pub struct CredentialMetadata {
     pub storage: &'static str,
     pub has_token: bool,
+    pub has_refresh_token: bool,
     pub expires_at_ms: Option<i64>,
+}
+
+fn has_valid_token_str(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        !s.is_empty() && s.len() <= 16384 && s.bytes().all(|c| c.is_ascii_graphic())
+    })
 }
 
 fn parse_expiry_value(v: &Value) -> Option<i64> {
@@ -260,6 +275,27 @@ fn account_credentials(provider: Provider, config: &Path, native: bool) -> Resul
         .map(|(c, _)| c)
 }
 
+fn antigravity_access_token(cred: &Value) -> Result<Zeroizing<String>> {
+    token(&cred["token"]["access_token"])
+        .or_else(|_| token(&cred["access_token"]))
+        .or_else(|_| token(&cred["oauth_token"]))
+}
+
+fn antigravity_has_refresh_token(cred: &Value) -> bool {
+    has_valid_token_str(&cred["token"]["refresh_token"])
+        || has_valid_token_str(&cred["refresh_token"])
+}
+
+fn antigravity_expires_at_ms(cred: &Value, tok: Option<&str>) -> Option<i64> {
+    parse_expiry_value(&cred["expiry_date"])
+        .or_else(|| parse_expiry_value(&cred["expires_at"]))
+        .or_else(|| parse_expiry_value(&cred["expiry"]))
+        .or_else(|| parse_expiry_value(&cred["token"]["expiry"]))
+        .or_else(|| parse_expiry_value(&cred["token"]["expiry_date"]))
+        .or_else(|| parse_expiry_value(&cred["token"]["expires_at"]))
+        .or_else(|| tok.and_then(jwt_exp_ms))
+}
+
 /// Read-only, zero-secret inspection of a profile's credentials (file or OS Keychain).
 pub(super) fn inspect_credential_metadata(
     provider: Provider,
@@ -278,6 +314,7 @@ pub(super) fn inspect_credential_metadata(
             Some(CredentialMetadata {
                 storage,
                 has_token,
+                has_refresh_token: false,
                 expires_at_ms,
             })
         }
@@ -291,28 +328,38 @@ pub(super) fn inspect_credential_metadata(
             Some(CredentialMetadata {
                 storage,
                 has_token,
+                has_refresh_token: false,
                 expires_at_ms,
             })
         }
         Provider::Antigravity => {
-            let tok = token(&cred["access_token"])
-                .or_else(|_| token(&cred["token"]["access_token"]))
-                .or_else(|_| token(&cred["oauth_token"]))
-                .ok();
+            let tok = antigravity_access_token(&cred).ok();
             let has_token = tok.is_some();
-            let expires_at_ms = parse_expiry_value(&cred["expiry_date"])
-                .or_else(|| parse_expiry_value(&cred["expires_at"]))
-                .or_else(|| parse_expiry_value(&cred["expiry"]))
-                .or_else(|| parse_expiry_value(&cred["token"]["expiry"]))
-                .or_else(|| tok.as_deref().and_then(|t| jwt_exp_ms(t)));
+            let has_refresh_token = antigravity_has_refresh_token(&cred);
+            let expires_at_ms =
+                antigravity_expires_at_ms(&cred, tok.as_deref().map(String::as_str));
             Some(CredentialMetadata {
                 storage,
                 has_token,
+                has_refresh_token,
                 expires_at_ms,
             })
         }
     }
 }
+fn map_antigravity_probe_error(err: anyhow::Error, has_refresh_token: bool) -> anyhow::Error {
+    if has_refresh_token
+        && matches!(
+            err.downcast_ref::<CredentialAccessError>(),
+            Some(CredentialAccessError::TokenUnauthorized { status: 401 })
+        )
+    {
+        anyhow::Error::new(CredentialAccessError::AntigravityTokenRefreshPending)
+    } else {
+        err
+    }
+}
+
 pub(super) async fn probe(
     provider: Provider,
     config: &Path,
@@ -379,8 +426,17 @@ pub(super) async fn probe(
             )
         }
         Provider::Antigravity => {
-            let access = token(&credential.get("token").unwrap_or(&credential)["access_token"])?;
-            let data = response(antigravity_request(&client, &access)).await?;
+            let access = antigravity_access_token(&credential)?;
+            let has_refresh_token = antigravity_has_refresh_token(&credential);
+            let expires_at_ms = antigravity_expires_at_ms(&credential, Some(&access));
+            if has_refresh_token && expires_at_ms.is_some_and(|exp| exp <= crate::now_ms()) {
+                return Err(anyhow::Error::new(
+                    CredentialAccessError::AntigravityTokenRefreshPending,
+                ));
+            }
+            let data = response(antigravity_request(&client, &access))
+                .await
+                .map_err(|err| map_antigravity_probe_error(err, has_refresh_token))?;
             parse_antigravity(&data)
         }
     }
@@ -539,8 +595,8 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
     }
     // A response containing only Claude/GPT must not make Gemini look unused.
     // Reject partial/duplicate/disabled Gemini windows if the upstream contract changes.
-    // Exception: when gemini-weekly is exhausted (<1% remaining / omitted zero), Google marks
-    // gemini-5h as `disabled: true`; preserve the exhausted weekly window instead of failing.
+    // Exception: when gemini-weekly is near-depleted (<=5% remaining / >=95% used / omitted zero),
+    // Google marks gemini-5h as `disabled: true`; preserve the weekly window instead of failing.
     let weekly_enabled: Vec<_> = buckets
         .iter()
         .filter(|(_, b)| b["bucketId"] == "gemini-weekly" && b["disabled"] != true)
@@ -565,7 +621,7 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
             None => 1.0,
         };
         ensure!(
-            (0.0..=0.01).contains(&weekly_rem),
+            (0.0..=0.05).contains(&weekly_rem),
             "Antigravity did not report both Gemini quota windows."
         );
     }
@@ -1114,5 +1170,170 @@ mod tests {
         assert_eq!(rc.available_count, 1);
         assert_eq!(rc.items.len(), 1);
         assert_eq!(rc.items[0].title, "Weekly reset grant");
+    }
+
+    #[test]
+    fn http_403_and_401_report_distinct_actionable_errors() {
+        let err_401 = CredentialAccessError::TokenUnauthorized { status: 401 }.to_string();
+        let err_403 = CredentialAccessError::TokenUnauthorized { status: 403 }.to_string();
+        assert_ne!(err_401, err_403);
+        assert!(err_401.contains("HTTP 401"), "{err_401}");
+        assert!(err_401.contains("refresh sign-in"), "{err_401}");
+        assert!(!err_401.contains("Launch CLI"), "{err_401}");
+
+        assert!(err_403.contains("HTTP 403"), "{err_403}");
+        assert!(err_403.contains("Signed in"), "{err_403}");
+        assert!(err_403.contains("Launch CLI"), "{err_403}");
+        assert!(!err_403.contains("refresh sign-in"), "{err_403}");
+    }
+
+    #[test]
+    fn antigravity_credential_metadata_detects_refresh_token_and_rejects_hostile_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+
+        // Valid nested token + refresh_token.
+        std::fs::write(
+            config.join("antigravity-oauth-token"),
+            r#"{"token":{"access_token":"ya29.access-secret","refresh_token":"1//refresh-secret","expiry":"2026-01-01T00:00:00Z"}}"#,
+        )
+        .unwrap();
+        let meta = inspect_credential_metadata(Provider::Antigravity, config, false).unwrap();
+        assert_eq!(meta.storage, "Profile file");
+        assert!(meta.has_token);
+        assert!(meta.has_refresh_token);
+        assert!(meta.expires_at_ms.is_some());
+
+        // Top-level refresh_token is also recognized.
+        std::fs::write(
+            config.join("antigravity-oauth-token"),
+            r#"{"access_token":"ya29.access-secret","refresh_token":"1//top-refresh","expiry_date":1700000000000}"#,
+        )
+        .unwrap();
+        let top = inspect_credential_metadata(Provider::Antigravity, config, false).unwrap();
+        assert!(top.has_token);
+        assert!(top.has_refresh_token);
+
+        // Hostile / empty / whitespace / control-char refresh_token values fail closed.
+        for bad_refresh in ["", "   ", "bad\ntoken", "bad\rtoken", "bad token"] {
+            std::fs::write(
+                config.join("antigravity-oauth-token"),
+                json!({
+                    "token": {
+                        "access_token": "ya29.access-secret",
+                        "refresh_token": bad_refresh,
+                        "expiry": "2026-01-01T00:00:00Z"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let meta = inspect_credential_metadata(Provider::Antigravity, config, false).unwrap();
+            assert!(meta.has_token);
+            assert!(
+                !meta.has_refresh_token,
+                "hostile refresh_token {bad_refresh:?} must not count as present"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_expired_access_token_with_refresh_token_short_circuits_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let expired_iso = "2020-01-01T00:00:00Z";
+        let payload = json!({
+            "token": {
+                "access_token": "ya29.expired-secret-token",
+                "refresh_token": "1//valid-refresh-secret",
+                "expiry": expired_iso
+            }
+        })
+        .to_string();
+        std::fs::write(config.join("antigravity-oauth-token"), &payload).unwrap();
+
+        let err = probe(Provider::Antigravity, config, false, KeychainAccess::Silent)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CredentialAccessError>(),
+                Some(CredentialAccessError::AntigravityTokenRefreshPending)
+            ),
+            "expected AntigravityTokenRefreshPending, got: {err:#}"
+        );
+        let msg = err.to_string();
+        assert_eq!(msg, ANTIGRAVITY_REFRESH_PENDING_MSG);
+        assert!(msg.len() <= 240, "message exceeds 240 chars: {}", msg.len());
+        assert!(msg.contains("Launch CLI"), "{msg}");
+        assert!(msg.contains("Check quota now"), "{msg}");
+        assert!(!msg.contains("ya29.expired-secret"), "{msg}");
+        assert!(!msg.contains("1//valid-refresh"), "{msg}");
+        assert!(super::super::is_antigravity_refresh_pending(&msg));
+        assert!(!super::super::is_antigravity_refresh_pending(
+            &CredentialAccessError::TokenUnauthorized { status: 401 }.to_string()
+        ));
+        assert!(!super::super::is_antigravity_refresh_pending(
+            &CredentialAccessError::TokenUnauthorized { status: 403 }.to_string()
+        ));
+        // Strictly read-only: token file bytes must never be mutated.
+        assert_eq!(
+            std::fs::read_to_string(config.join("antigravity-oauth-token")).unwrap(),
+            payload
+        );
+
+        // HTTP 401 with refresh_token maps to AntigravityTokenRefreshPending;
+        // HTTP 401 without refresh_token and HTTP 403 stay TokenUnauthorized.
+        let mapped_401 = map_antigravity_probe_error(
+            anyhow::Error::new(CredentialAccessError::TokenUnauthorized { status: 401 }),
+            true,
+        );
+        assert!(matches!(
+            mapped_401.downcast_ref::<CredentialAccessError>(),
+            Some(CredentialAccessError::AntigravityTokenRefreshPending)
+        ));
+        let unmapped_401 = map_antigravity_probe_error(
+            anyhow::Error::new(CredentialAccessError::TokenUnauthorized { status: 401 }),
+            false,
+        );
+        assert!(matches!(
+            unmapped_401.downcast_ref::<CredentialAccessError>(),
+            Some(CredentialAccessError::TokenUnauthorized { status: 401 })
+        ));
+        let unmapped_403 = map_antigravity_probe_error(
+            anyhow::Error::new(CredentialAccessError::TokenUnauthorized { status: 403 }),
+            true,
+        );
+        assert!(matches!(
+            unmapped_403.downcast_ref::<CredentialAccessError>(),
+            Some(CredentialAccessError::TokenUnauthorized { status: 403 })
+        ));
+    }
+
+    #[test]
+    fn antigravity_disabled_5h_accepts_up_to_5pct_weekly_remaining_and_rejects_healthy() {
+        let mk = |weekly_rem: f64| {
+            json!({"groups":[
+                {"displayName":"Gemini Models","buckets":[
+                    {"bucketId":"gemini-weekly","displayName":"Weekly Limit Remaining","window":"weekly","remainingFraction":weekly_rem,"resetTime":"2026-12-03T07:01:50Z"},
+                    {"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","window":"5h","disabled":true}
+                ]},
+                {"displayName":"Claude and GPT models","buckets":[
+                    {"bucketId":"3p-weekly","displayName":"Weekly Limit Remaining","remainingFraction":1},
+                    {"bucketId":"3p-5h","displayName":"Five Hour Limit Remaining","remainingFraction":1}
+                ]}
+            ]})
+        };
+        for rem in [0.0, 0.0023, 0.03, 0.05] {
+            let parsed = parse_antigravity(&mk(rem)).unwrap();
+            assert_eq!(parsed.windows[0].label, "Gemini Models · Weekly Limit");
+            assert!((parsed.windows[0].used_pct - 100.0 * (1.0 - rem)).abs() < 1e-6);
+        }
+        for healthy in [0.051, 0.10, 0.50, 1.0] {
+            assert!(
+                parse_antigravity(&mk(healthy)).is_err(),
+                "disabled gemini-5h with weekly_rem={healthy} must fail closed"
+            );
+        }
     }
 }

@@ -1495,3 +1495,208 @@ fn same_provider_switch_rolls_over_active_maestro_tab_and_skips_dormant_auto_swi
         )]
     );
 }
+
+#[test]
+fn shim_exec_seamlessly_rolls_over_maestro_antigravity_cross_account_resume_and_guards_symlinks_and_nested_turns()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let real_bin = root.join("real-bin");
+    let src_home = data.join("profiles/old-agy");
+    let src_cfg = src_home.join(".gemini/antigravity-cli");
+    let dst_home = data.join("profiles/tokenburner000");
+    let dst_cfg = dst_home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(src_cfg.join("conversations")).unwrap();
+    fs::create_dir_all(dst_cfg.join("conversations")).unwrap();
+    fs::create_dir_all(&real_bin).unwrap();
+
+    // Seed old session in `old-agy` with a real transcript + secret token (test-only UUID).
+    let old_sid = "11111111-2222-3333-4444-555555555555";
+    fs::write(
+        src_cfg.join("conversations").join(format!("{old_sid}.db")),
+        b"db",
+    )
+    .unwrap();
+    let logs_dir = src_cfg
+        .join("brain")
+        .join(old_sid)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    fs::write(
+        logs_dir.join("transcript.jsonl"),
+        concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"Ship release v1.0 with key ghp_SECRETTOKEN1234567890abcdefghijklmnop\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"response\":\"Tag v1.0.0 is ready to push after final verification.\"}\n"
+        ),
+    )
+    .unwrap();
+
+    // Fake real `agy` records HOME, TROGDOR_SHIM_ACCOUNT, and exact argv.
+    let captured_argv = root.join("captured-argv.txt");
+    make_exec(
+        &real_bin.join("agy"),
+        &format!(
+            r#"#!/bin/sh
+printf 'HOME=%s\nACCOUNT=%s\nARGC=%s\n' "$HOME" "$TROGDOR_SHIM_ACCOUNT" "$#" > '{}'
+for a in "$@"; do
+  printf 'ARG=%s\n' "$a" >> '{}'
+done
+printf '{{"event":"result","result":{{"conversation_id":"new-conv-999","status":"success"}}}}\n'
+"#,
+            captured_argv.display(),
+            captured_argv.display()
+        ),
+    );
+
+    let os_home = os_home_dir().expect("os home dir");
+    let now = 1_796_488_582_222i64;
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "flashmob-agy-01",
+        ShimTool::Antigravity,
+        ToolDefault {
+            account_key: "private:antigravity:tokenburner000".into(),
+            label: "tokenburner000".into(),
+            env_home: dst_home.clone(),
+            config_root: dst_cfg.clone(),
+            set_at_ms: now,
+        },
+        true,
+        now,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_trogdor");
+    let test_path = format!("{}:/usr/bin:/bin", real_bin.display());
+
+    // 1. Maestro turn resuming `old_sid` succeeds (exit 0), strips `--conversation`, injects redacted context,
+    //    routes to `tokenburner000`, and records real turn attribution.
+    let out = Command::new(bin)
+        .env("HOME", &os_home)
+        .env("PATH", &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "flashmob-agy-01")
+        .env("MAESTRO_CALLER_TAB_ID", "tab-release-1")
+        .env("MAESTRO_QUERY_SOURCE", "user")
+        .env_remove("AGY_CONFIG_DIR")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env_remove("TROGDOR_BYPASS_SHIM")
+        .env_remove("TROGDOR_SHIM_BYPASS")
+        .env_remove("TROGDOR_SHIM_PINNED_TOOL")
+        .env_remove("TROGDOR_SHIM_DEPTH")
+        .env_remove("TROGDOR_MAESTRO_AGENT_ID")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--dangerously-skip-permissions",
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            old_sid,
+            "-p",
+            "please push the tag",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected exit 0 seamless rollover, got {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cap = fs::read_to_string(&captured_argv).unwrap();
+    assert!(cap.contains(&format!("HOME={}", dst_home.display())));
+    assert!(cap.contains("ACCOUNT=private:antigravity:tokenburner000"));
+    assert!(
+        !cap.contains("ARG=--conversation"),
+        "old --conversation flag must be removed: {cap}"
+    );
+    assert!(
+        cap.contains("Tag v1.0.0 is ready to push"),
+        "carried-over assistant context must be present: {cap}"
+    );
+    assert!(
+        !cap.contains("ghp_SECRETTOKEN1234567890abcdefghijklmnop"),
+        "secrets in source transcript must be redacted: {cap}"
+    );
+    assert!(cap.contains("please push the tag"));
+
+    let rec_before = read_maestro_turn_record(&data, "flashmob-agy-01").expect("turn recorded");
+    assert_eq!(
+        rec_before.account_key.as_deref(),
+        Some("private:antigravity:tokenburner000")
+    );
+    assert_eq!(rec_before.tab_id.as_deref(), Some("tab-release-1"));
+
+    // 2. Nested child `agy` invocation inside the turn (depth=1, pinned=antigravity) must NOT
+    //    clobber the parent turn's account attribution or PID in maestro-turns/.
+    let nested = Command::new(bin)
+        .env("HOME", &dst_home)
+        .env("PATH", &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "flashmob-agy-01")
+        .env("MAESTRO_CALLER_TAB_ID", "tab-release-1")
+        .env("TROGDOR_SHIM_DEPTH", "1")
+        .env("TROGDOR_SHIM_PINNED_TOOL", "antigravity")
+        .args(["--data-dir", data.to_str().unwrap(), "shim", "agy", "--"])
+        .output()
+        .unwrap();
+    assert!(nested.status.success());
+    let rec_after = read_maestro_turn_record(&data, "flashmob-agy-01").expect("turn preserved");
+    assert_eq!(rec_after.pid, rec_before.pid);
+    assert_eq!(rec_after.account_key, rec_before.account_key);
+    assert_eq!(rec_after.turn_count, rec_before.turn_count);
+
+    // 3. Hostile symlinked transcript escaping source profile must NOT leak outside file contents.
+    let outside_secret = root.join("outside-secret.jsonl");
+    fs::write(
+        &outside_secret,
+        "{\"type\":\"PLANNER_RESPONSE\",\"response\":\"LEAKED_OUTSIDE_FILE_PAYLOAD\"}\n",
+    )
+    .unwrap();
+    let sym_sid = "sym-escape-session-01";
+    fs::write(
+        src_cfg.join("conversations").join(format!("{sym_sid}.db")),
+        b"db",
+    )
+    .unwrap();
+    let sym_logs = src_cfg
+        .join("brain")
+        .join(sym_sid)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&sym_logs).unwrap();
+    std::os::unix::fs::symlink(&outside_secret, sym_logs.join("transcript.jsonl")).unwrap();
+
+    let sym_out = Command::new(bin)
+        .env("HOME", &os_home)
+        .env("PATH", &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "flashmob-agy-01")
+        .env_remove("AGY_CONFIG_DIR")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env_remove("TROGDOR_BYPASS_SHIM")
+        .env_remove("TROGDOR_SHIM_PINNED_TOOL")
+        .env_remove("TROGDOR_SHIM_DEPTH")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--conversation",
+            sym_sid,
+            "-p",
+            "check status",
+        ])
+        .output()
+        .unwrap();
+    assert!(sym_out.status.success());
+    let sym_cap = fs::read_to_string(&captured_argv).unwrap();
+    assert!(
+        !sym_cap.contains("LEAKED_OUTSIDE_FILE_PAYLOAD"),
+        "symlinked transcript outside profile must never be read: {sym_cap}"
+    );
+    assert!(sym_cap.contains("check status"));
+}

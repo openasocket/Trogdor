@@ -659,9 +659,10 @@ pub(crate) fn ensure_and_validate_launch_target(
                     _ => None,
                 })
                 .collect();
-            comps.len() == 2
-                && comps[0].to_str() == Some(tool.provider_key())
-                && comps[1].to_str().is_some_and(is_safe_single_profile_name)
+            (comps.len() == 1 && comps[0].to_str().is_some_and(is_safe_single_profile_name))
+                || (comps.len() == 2
+                    && comps[0].to_str() == Some(tool.provider_key())
+                    && comps[1].to_str().is_some_and(is_safe_single_profile_name))
         };
 
         match tool {
@@ -1779,6 +1780,10 @@ struct ResolvedTurnAttribution {
     account_label: Option<String>,
     config_root: Option<PathBuf>,
     blocked_error: Option<String>,
+    /// True when this invocation is a nested child inside an already-attributed turn
+    /// (`depth > 0` or `TROGDOR_SHIM_PINNED_TOOL` matches `tool`), so it must not
+    /// clobber the parent turn's live PID and account attribution in `maestro-turns/`.
+    suppress_turn_record: bool,
 }
 
 fn is_safe_session_id(raw: &str) -> bool {
@@ -2040,32 +2045,530 @@ fn candidate_other_profile_roots(
         }
     }
 
-    // 3. Private Trogdor profiles inside data_dir/profiles/<provider>/*.
-    let priv_dir = data_dir.join("profiles").join(tool.provider_key());
-    if fs::symlink_metadata(&priv_dir).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
-        && let Ok(entries) = fs::read_dir(&priv_dir)
+    // 3. Private Trogdor profiles: current flat layout `data_dir/profiles/<name>`
+    //    (e.g. `profiles/tokenburner000`) and legacy `data_dir/profiles/<provider>/<name>`.
+    let push_private_profile = |path: PathBuf, push: &mut dyn FnMut(PathBuf)| {
+        if matches!(tool, ShimTool::Claude | ShimTool::Codex) {
+            push(path);
+        } else {
+            push(path.join(tool.native_rel()));
+        }
+    };
+    let priv_root = data_dir.join("profiles");
+    if fs::symlink_metadata(&priv_root).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+        && let Ok(entries) = fs::read_dir(&priv_root)
     {
         for entry in entries.flatten().take(64) {
-            if fs::symlink_metadata(entry.path())
-                .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+            let path = entry.path();
+            if !fs::symlink_metadata(&path).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir()) {
+                continue;
+            }
+            if entry.file_name().to_str() == Some(tool.provider_key())
+                && let Ok(nested) = fs::read_dir(&path)
             {
-                if matches!(tool, ShimTool::Claude | ShimTool::Codex) {
-                    push_if_other(entry.path());
-                } else {
-                    push_if_other(entry.path().join(tool.native_rel()));
+                for child in nested.flatten().take(64) {
+                    let child_path = child.path();
+                    if fs::symlink_metadata(&child_path)
+                        .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+                    {
+                        push_private_profile(child_path, &mut push_if_other);
+                    }
                 }
             }
+            push_private_profile(path, &mut push_if_other);
         }
     }
 
     out
 }
 
-/// Detect when a resumed session/conversation ID is absent from the destination account
+const MAX_SHIM_ROLLOVER_HANDOFF_BYTES: usize = 24 * 1024;
+const MAX_SHIM_ROLLOVER_COMBINED_PROMPT_BYTES: usize = 192 * 1024;
+
+enum CrossAccountResumeOutcome {
+    Proceed,
+    SeamlessRollover { rewritten_args: Vec<OsString> },
+    Blocked(String),
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn find_session_transcript_in_profile(
+    tool: ShimTool,
+    source_cfg_canon: &Path,
+    session_id: &str,
+) -> Option<(crate::harvest::Harness, PathBuf)> {
+    if !is_safe_session_id(session_id) || !non_symlink_exists(source_cfg_canon) {
+        return None;
+    }
+    match tool {
+        ShimTool::Antigravity => {
+            let brain = source_cfg_canon.join("brain");
+            let conv = brain.join(session_id);
+            let sys_gen = conv.join(".system_generated");
+            let logs = sys_gen.join("logs");
+            let transcript = logs.join("transcript.jsonl");
+            if non_symlink_exists(&brain)
+                && non_symlink_exists(&conv)
+                && non_symlink_exists(&sys_gen)
+                && non_symlink_exists(&logs)
+                && fs::symlink_metadata(&transcript)
+                    .is_ok_and(|m| !profiles::is_link(&m) && m.is_file())
+            {
+                Some((crate::harvest::Harness::Antigravity, transcript))
+            } else {
+                None
+            }
+        }
+        ShimTool::Codex => {
+            let sessions = source_cfg_canon.join("sessions");
+            if !non_symlink_exists(&sessions) {
+                return None;
+            }
+            let mut stack = vec![(sessions, 0u8)];
+            let mut inspected = 0usize;
+            while let Some((dir, depth)) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten().take(256) {
+                    inspected += 1;
+                    if inspected > 1024 {
+                        return None;
+                    }
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if profiles::is_link(&meta) {
+                        continue;
+                    }
+                    if meta.is_file()
+                        && name_str.contains(session_id)
+                        && name_str.ends_with(".jsonl")
+                    {
+                        return Some((crate::harvest::Harness::Codex, path));
+                    }
+                    if depth < 4 && meta.is_dir() {
+                        stack.push((path, depth + 1));
+                    }
+                }
+            }
+            None
+        }
+        ShimTool::Claude | ShimTool::Gemini | ShimTool::Grok => None,
+    }
+}
+
+fn harvest_rollover_context(
+    tool: ShimTool,
+    source_cfg_canon: &Path,
+    session_id: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    if max_bytes < 512 {
+        return None;
+    }
+    let (harness, transcript_path) =
+        find_session_transcript_in_profile(tool, source_cfg_canon, session_id)?;
+    let file_bytes = fs::symlink_metadata(&transcript_path).ok()?.len();
+    let account_key = format!("shim-rollover:{}", tool.provider_key());
+    let source = crate::harvest::ProfileSource {
+        harness,
+        account_key: account_key.clone(),
+        account_label: "Previous account profile".into(),
+        config_root: source_cfg_canon.to_path_buf(),
+        env_home: source_cfg_canon.to_path_buf(),
+    };
+    let live = crate::harvest::LiveSession {
+        harness,
+        account_key,
+        account_label: "Previous account profile".into(),
+        session_id: session_id.to_string(),
+        workspace: None,
+        project_name: String::new(),
+        title: String::new(),
+        last_active_ms: 0,
+        transcript_path,
+        source_config_root: source_cfg_canon.to_path_buf(),
+        file_bytes,
+    };
+    let opts = crate::harvest::HarvestOptions {
+        include_git_state: false,
+        include_project_docs: false,
+        include_checkpoint: true,
+        include_artifacts: true,
+        include_tool_trail: true,
+        max_turns: 16,
+    };
+    let harvested =
+        crate::harvest::harvest_context_with_options(&[source], &live, crate::now_ms(), &opts)
+            .ok()?;
+    if harvested.included_turns == 0
+        && !harvested.has_checkpoint
+        && harvested.files_touched.is_empty()
+        && harvested.artifacts_included.is_empty()
+    {
+        return None;
+    }
+    let compacted = crate::harvest::compact_context_for_window(&harvested, 10_000);
+    let trimmed = compacted.markdown.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        Some(trimmed.to_string())
+    } else {
+        let clipped = truncate_utf8_bytes(trimmed, max_bytes.saturating_sub(32));
+        Some(format!("{clipped}\n[…truncated for CLI arg limit]"))
+    }
+}
+
+fn build_rollover_prompt(
+    tool: ShimTool,
+    source_cfg_canon: &Path,
+    session_id: &str,
+    safe_dest_label: &str,
+    orig_prompt: &str,
+) -> String {
+    let header = format!(
+        "[Trogdor automatic account rollover: prior {} session '{}' belonged to another local account profile and could not be resumed directly on '{}'. Continue seamlessly in this fresh session on '{}'.]",
+        tool.display_name(),
+        session_id,
+        safe_dest_label,
+        safe_dest_label
+    );
+    let budget = MAX_SHIM_ROLLOVER_COMBINED_PROMPT_BYTES
+        .saturating_sub(orig_prompt.len())
+        .saturating_sub(header.len())
+        .saturating_sub(64)
+        .min(MAX_SHIM_ROLLOVER_HANDOFF_BYTES);
+
+    if let Some(ctx) = harvest_rollover_context(tool, source_cfg_canon, session_id, budget) {
+        format!("{header}\n\n{ctx}\n\n---\nCurrent user request:\n{orig_prompt}")
+    } else {
+        format!("{header}\n\n{orig_prompt}")
+    }
+}
+
+fn is_known_cli_flag_not_prompt(s: &str) -> bool {
+    matches!(
+        s,
+        "--conversation"
+            | "--resume"
+            | "-r"
+            | "--output-format"
+            | "--input-format"
+            | "--model"
+            | "-m"
+            | "--effort"
+            | "--mode"
+            | "--dangerously-skip-permissions"
+            | "--print-timeout"
+            | "--settings"
+            | "--sandbox"
+            | "--add-dir"
+            | "--agent"
+            | "--project"
+            | "--continue"
+            | "-c"
+            | "-y"
+            | "--"
+    )
+}
+
+fn has_stream_json_input_format(args: &[OsString]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if s == "--input-format" {
+            if args
+                .get(i + 1)
+                .and_then(|v| v.to_str())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("stream-json"))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("--input-format=")
+            && val.trim().eq_ignore_ascii_case("stream-json")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Rewrite Maestro headless CLI arguments so a cross-account session resume smoothly rolls over
+/// into a fresh session on the destination account with carried-over bounded context.
+/// Only enabled for providers where Maestro updates `tab.agentSessionId` on a new `session-id`
+/// (`Antigravity`, `Gemini`, `Codex`) and only when an inline prompt argument is present.
+fn rewrite_args_for_seamless_rollover(
+    tool: ShimTool,
+    args: &[OsString],
+    session_id: &str,
+    source_cfg_canon: &Path,
+    safe_dest_label: &str,
+) -> Option<Vec<OsString>> {
+    if has_stream_json_input_format(args) {
+        return None;
+    }
+    match tool {
+        ShimTool::Antigravity | ShimTool::Gemini => {
+            let mut stripped_resume = false;
+            let mut prompt_slot: Option<(usize, Option<&'static str>, String)> = None;
+            let mut out = Vec::with_capacity(args.len());
+            let mut i = 0;
+            let mut after_double_dash = false;
+            while i < args.len() {
+                if after_double_dash {
+                    out.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                let Some(s) = args[i].to_str() else {
+                    out.push(args[i].clone());
+                    i += 1;
+                    continue;
+                };
+                if s == "--" {
+                    after_double_dash = true;
+                    out.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                let is_resume_pair = match tool {
+                    ShimTool::Antigravity => matches!(s, "--conversation" | "--resume" | "-r"),
+                    ShimTool::Gemini => matches!(s, "--resume" | "-r"),
+                    _ => false,
+                };
+                if is_resume_pair
+                    && args
+                        .get(i + 1)
+                        .and_then(|v| v.to_str())
+                        .is_some_and(|v| v.trim() == session_id)
+                {
+                    stripped_resume = true;
+                    i += 2;
+                    continue;
+                }
+                let is_resume_eq = match tool {
+                    ShimTool::Antigravity => s
+                        .strip_prefix("--conversation=")
+                        .or_else(|| s.strip_prefix("--resume="))
+                        .or_else(|| s.strip_prefix("-r=")),
+                    ShimTool::Gemini => s
+                        .strip_prefix("--resume=")
+                        .or_else(|| s.strip_prefix("-r=")),
+                    _ => None,
+                };
+                if is_resume_eq.is_some_and(|v| v.trim() == session_id) {
+                    stripped_resume = true;
+                    i += 1;
+                    continue;
+                }
+                let is_prompt_flag = match tool {
+                    ShimTool::Antigravity => matches!(s, "-p" | "--print" | "--prompt"),
+                    ShimTool::Gemini => matches!(s, "-p" | "--prompt"),
+                    _ => false,
+                };
+                if is_prompt_flag
+                    && let Some(next_str) = args.get(i + 1).and_then(|v| v.to_str())
+                    && !is_known_cli_flag_not_prompt(next_str)
+                {
+                    out.push(args[i].clone());
+                    prompt_slot = Some((out.len(), None, next_str.to_string()));
+                    out.push(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                let eq_prompt = s
+                    .strip_prefix("--prompt=")
+                    .map(|v| ("--prompt=", v))
+                    .or_else(|| {
+                        (tool == ShimTool::Antigravity)
+                            .then(|| s.strip_prefix("--print=").map(|v| ("--print=", v)))
+                            .flatten()
+                    })
+                    .or_else(|| s.strip_prefix("-p=").map(|v| ("-p=", v)));
+                if let Some((prefix, val)) = eq_prompt {
+                    prompt_slot = Some((out.len(), Some(prefix), val.to_string()));
+                    out.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                out.push(args[i].clone());
+                i += 1;
+            }
+            if !stripped_resume {
+                return None;
+            }
+            let (slot_idx, eq_prefix, orig_prompt) = prompt_slot?;
+            let rewritten = build_rollover_prompt(
+                tool,
+                source_cfg_canon,
+                session_id,
+                safe_dest_label,
+                &orig_prompt,
+            );
+            out[slot_idx] = match eq_prefix {
+                Some(prefix) => OsString::from(format!("{prefix}{rewritten}")),
+                None => OsString::from(rewritten),
+            };
+            Some(out)
+        }
+        ShimTool::Codex => {
+            // Only rewrite non-interactive `codex exec ... resume <id> ... <prompt>` turns.
+            let takes_value = |flag: &str| {
+                matches!(
+                    flag,
+                    "-m" | "--model"
+                        | "-c"
+                        | "--config"
+                        | "-C"
+                        | "--cd"
+                        | "-i"
+                        | "--image"
+                        | "-s"
+                        | "--sandbox"
+                        | "-p"
+                        | "--profile"
+                        | "--add-dir"
+                        | "--color"
+                        | "--output-last-message"
+                        | "-o"
+                        | "--output-schema"
+                )
+            };
+            let mut saw_exec = false;
+            let mut resume_idx: Option<usize> = None;
+            let mut session_idx: Option<usize> = None;
+            let mut i = 0;
+            while i < args.len() {
+                let Some(s) = args[i].to_str() else {
+                    i += 1;
+                    continue;
+                };
+                if s == "--" {
+                    break;
+                }
+                if s == "exec" && resume_idx.is_none() {
+                    saw_exec = true;
+                } else if s == "resume" && saw_exec && resume_idx.is_none() {
+                    resume_idx = Some(i);
+                    let mut j = i + 1;
+                    while j < args.len() {
+                        let Some(cs) = args[j].to_str() else {
+                            j += 1;
+                            continue;
+                        };
+                        if cs == "--" {
+                            break;
+                        }
+                        if takes_value(cs) {
+                            j += 2;
+                            continue;
+                        }
+                        if cs.starts_with('-') {
+                            j += 1;
+                            continue;
+                        }
+                        if cs == session_id {
+                            session_idx = Some(j);
+                        }
+                        break;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            let (r_idx, s_idx) = (resume_idx?, session_idx?);
+
+            // Locate inline positional prompt after `session_idx`, ignoring flags & `-` stdin.
+            let mut prompt_idx: Option<usize> = None;
+            let mut k = s_idx + 1;
+            let mut post_dash = false;
+            while k < args.len() {
+                let Some(s) = args[k].to_str() else {
+                    k += 1;
+                    continue;
+                };
+                if !post_dash {
+                    if s == "--" {
+                        post_dash = true;
+                        k += 1;
+                        continue;
+                    }
+                    if takes_value(s) {
+                        k += 2;
+                        continue;
+                    }
+                    if s.starts_with('-') {
+                        k += 1;
+                        continue;
+                    }
+                }
+                if s != "-" && !s.is_empty() {
+                    prompt_idx = Some(k);
+                }
+                k += 1;
+            }
+            let p_idx = prompt_idx?;
+            let orig_prompt = args[p_idx].to_str()?;
+            let rewritten = build_rollover_prompt(
+                tool,
+                source_cfg_canon,
+                session_id,
+                safe_dest_label,
+                orig_prompt,
+            );
+            let mut out = Vec::with_capacity(args.len().saturating_sub(2));
+            for (idx, arg) in args.iter().enumerate() {
+                if idx == r_idx || idx == s_idx {
+                    continue;
+                }
+                if idx == p_idx {
+                    out.push(OsString::from(&rewritten));
+                } else {
+                    out.push(arg.clone());
+                }
+            }
+            Some(out)
+        }
+        // Maestro retains old tab.agentSessionId for Claude Code and hard-errors on Grok
+        // if a resumed turn returns a different session ID, so never silently strip resume.
+        ShimTool::Claude | ShimTool::Grok => None,
+    }
+}
+
+/// Resolve when a resumed session/conversation ID is absent from the destination account
 /// profile AND provably exists in another local profile (e.g., after switching accounts
-/// on an open Maestro tab). Returns a clear recovery message when confirmed; returns
-/// `None` whenever the session exists in destination or cannot be proven local elsewhere.
-fn detect_cross_account_resume_mismatch(
+/// on an open Maestro tab).
+/// - For Maestro-managed headless turns on providers where Maestro rebinds `tab.agentSessionId`
+///   (`Antigravity`, `Gemini`, `Codex`), seamlessly rolls over to a fresh session on the
+///   destination account with bounded, secret-redacted continuity context from the prior profile.
+/// - Otherwise returns a concise fail-closed recovery message.
+fn resolve_cross_account_resume(
     tool: ShimTool,
     data_dir: &Path,
     real_home_canon: &Path,
@@ -2073,39 +2576,123 @@ fn detect_cross_account_resume_mismatch(
     dest_label: &str,
     args: &[OsString],
     in_maestro: bool,
-) -> Option<String> {
-    let session_id = extract_resumed_session_id(tool, args)?;
+) -> CrossAccountResumeOutcome {
+    let Some(session_id) = extract_resumed_session_id(tool, args) else {
+        return CrossAccountResumeOutcome::Proceed;
+    };
     if session_exists_in_profile(tool, dest_cfg_canon, &session_id) {
-        return None;
+        return CrossAccountResumeOutcome::Proceed;
     }
     let others = candidate_other_profile_roots(tool, data_dir, real_home_canon, dest_cfg_canon);
-    let owned_elsewhere = others
-        .iter()
-        .any(|other| session_exists_in_profile(tool, other, &session_id));
-    if !owned_elsewhere {
-        return None;
-    }
+    let Some(source_cfg_canon) = others
+        .into_iter()
+        .find(|other| session_exists_in_profile(tool, other, &session_id))
+    else {
+        return CrossAccountResumeOutcome::Proceed;
+    };
     let safe_label = dest_label
         .chars()
         .filter(|c| !c.is_control())
         .take(80)
         .collect::<String>();
+    if in_maestro
+        && let Some(rewritten_args) = rewrite_args_for_seamless_rollover(
+            tool,
+            args,
+            &session_id,
+            &source_cfg_canon,
+            &safe_label,
+        )
+    {
+        return CrossAccountResumeOutcome::SeamlessRollover { rewritten_args };
+    }
     if in_maestro {
-        Some(format!(
-            "Trogdor shim: {} session '{}' belongs to another account profile and does not exist in '{}'. In Maestro, run Context -> Compact on this tab (to carry context into a fresh tab on '{}') or open a New Tab.",
+        CrossAccountResumeOutcome::Blocked(format!(
+            "Trogdor shim: {} session '{}' belongs to another account, not '{}'. Open a New Tab or run Context -> Compact.",
             tool.display_name(),
             session_id,
-            safe_label,
             safe_label
         ))
     } else {
-        Some(format!(
+        CrossAccountResumeOutcome::Blocked(format!(
             "Trogdor shim: {} session '{}' belongs to another account profile and does not exist in '{}'. Start a new session on '{}', or run with TROGDOR_BYPASS_SHIM=1 to resume in your native profile.",
             tool.display_name(),
             session_id,
             safe_label,
             safe_label
         ))
+    }
+}
+
+const EPHEMERAL_PROXY_CA_VARS: &[&str] = &[
+    "SSL_CERT_FILE",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "AWS_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "PIP_CERT",
+    "NPM_CONFIG_CAFILE",
+    "npm_config_cafile",
+];
+
+const LOOPBACK_PROXY_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "GRPC_PROXY_EXP",
+];
+
+fn is_dead_ephemeral_proxy_cert_path(val: &OsStr) -> bool {
+    let path = Path::new(val);
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    name.starts_with("proxy_cert_") && name.ends_with(".pem") && fs::symlink_metadata(path).is_err()
+}
+
+fn is_loopback_proxy_url(val: &OsStr) -> bool {
+    let Some(raw) = val.to_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let parsed = if raw.contains("://") {
+        reqwest::Url::parse(raw)
+    } else {
+        reqwest::Url::parse(&format!("http://{raw}"))
+    };
+    let Ok(url) = parsed else {
+        return false;
+    };
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+/// Strip dead ephemeral Antigravity sandbox CA cert overrides (`proxy_cert_*.pem` missing on disk)
+/// together with paired loopback proxy variables (`127.0.0.1`, `localhost`, `[::1]`).
+/// Live certs and non-loopback corporate proxies are never touched.
+fn scrub_dead_ephemeral_proxy_env<F>(cmd: &mut Command, get_env: &F)
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut saw_dead_ephemeral_cert = false;
+    for key in EPHEMERAL_PROXY_CA_VARS {
+        if get_env(key)
+            .as_deref()
+            .is_some_and(is_dead_ephemeral_proxy_cert_path)
+        {
+            cmd.env_remove(key);
+            saw_dead_ephemeral_cert = true;
+        }
+    }
+    if saw_dead_ephemeral_cert {
+        for key in LOOPBACK_PROXY_VARS {
+            if get_env(key).as_deref().is_some_and(is_loopback_proxy_url) {
+                cmd.env_remove(key);
+            }
+        }
     }
 }
 
@@ -2132,6 +2719,11 @@ where
     let tab_id = get_env("MAESTRO_CALLER_TAB_ID").and_then(|v| v.into_string().ok());
     let query_source = get_env("MAESTRO_QUERY_SOURCE").and_then(|v| v.into_string().ok());
 
+    let is_pinned_nested = depth > 0
+        || get_env("TROGDOR_SHIM_PINNED_TOOL")
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|pinned| pinned == tool.provider_key());
+
     let make_attr =
         |account_key, account_label, config_root, blocked_error| ResolvedTurnAttribution {
             agent_id: maestro_agent_id.clone(),
@@ -2141,13 +2733,29 @@ where
             account_label,
             config_root,
             blocked_error,
+            suppress_turn_record: is_pinned_nested,
         };
+
+    let rebuild_cmd_with_args = |effective_args: &[OsString]| -> Command {
+        let mut c = Command::new(real_bin);
+        c.args(effective_args);
+        c.env("TROGDOR_SHIM_DEPTH", depth.saturating_add(1).to_string());
+        scrub_dead_ephemeral_proxy_env(&mut c, get_env);
+        if let Some(agent_id) = maestro_agent_id.as_deref() {
+            c.env("TROGDOR_MAESTRO_AGENT_ID", agent_id);
+        } else {
+            c.env_remove("TROGDOR_MAESTRO_AGENT_ID");
+        }
+        c
+    };
 
     if is_truthy_env(get_env("TROGDOR_BYPASS_SHIM").as_deref())
         || is_truthy_env(get_env("TROGDOR_SHIM_BYPASS").as_deref())
     {
         return (cmd, None, make_attr(None, None, None, None));
     }
+
+    scrub_dead_ephemeral_proxy_env(&mut cmd, get_env);
 
     let real_home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     if let Some(agent_id) = maestro_agent_id.as_deref() {
@@ -2164,7 +2772,7 @@ where
         && let Some((target, env_canon, cfg_canon)) =
             resolve_valid_maestro_route(data_dir, home, agent_id, tool)
     {
-        if let Some(mismatch_err) = detect_cross_account_resume_mismatch(
+        match resolve_cross_account_resume(
             tool,
             data_dir,
             &real_home_canon,
@@ -2173,16 +2781,22 @@ where
             args,
             true,
         ) {
-            return (
-                cmd,
-                None,
-                make_attr(
-                    Some(target.account_key),
-                    Some(target.label),
-                    Some(cfg_canon),
-                    Some(mismatch_err),
-                ),
-            );
+            CrossAccountResumeOutcome::Proceed => {}
+            CrossAccountResumeOutcome::SeamlessRollover { rewritten_args } => {
+                cmd = rebuild_cmd_with_args(&rewritten_args);
+            }
+            CrossAccountResumeOutcome::Blocked(mismatch_err) => {
+                return (
+                    cmd,
+                    None,
+                    make_attr(
+                        Some(target.account_key),
+                        Some(target.label),
+                        Some(cfg_canon),
+                        Some(mismatch_err),
+                    ),
+                );
+            }
         }
         if let Err(err) =
             configure_profile_environment(&mut cmd, tool, &env_canon, &real_home_canon, get_env)
@@ -2260,7 +2874,7 @@ where
         }
     };
 
-    if let Some(mismatch_err) = detect_cross_account_resume_mismatch(
+    match resolve_cross_account_resume(
         tool,
         data_dir,
         &real_home_canon,
@@ -2269,16 +2883,22 @@ where
         args,
         maestro_agent_id.is_some(),
     ) {
-        return (
-            cmd,
-            None,
-            make_attr(
-                Some(entry.account_key.clone()),
-                Some(entry.label.clone()),
-                Some(cfg_canon),
-                Some(mismatch_err),
-            ),
-        );
+        CrossAccountResumeOutcome::Proceed => {}
+        CrossAccountResumeOutcome::SeamlessRollover { rewritten_args } => {
+            cmd = rebuild_cmd_with_args(&rewritten_args);
+        }
+        CrossAccountResumeOutcome::Blocked(mismatch_err) => {
+            return (
+                cmd,
+                None,
+                make_attr(
+                    Some(entry.account_key.clone()),
+                    Some(entry.label.clone()),
+                    Some(cfg_canon),
+                    Some(mismatch_err),
+                ),
+            );
+        }
     }
 
     if let Err(err) =
@@ -2440,7 +3060,9 @@ pub fn exec_shim(data_dir: &Path, tool_arg: &str, args: &[OsString]) -> u8 {
     if let Some(msg) = warning {
         eprintln!("{msg}");
     }
-    if let Some(agent_id) = attribution.agent_id {
+    if !attribution.suppress_turn_record
+        && let Some(agent_id) = attribution.agent_id
+    {
         let record = MaestroTurnRecord {
             agent_id,
             tab_id: attribution.tab_id,
@@ -3420,12 +4042,16 @@ mod session_and_launch_recovery_tests {
 
         let real_bin = tmp.path().join("agy");
         let args = vec![
+            OsString::from("--dangerously-skip-permissions"),
+            OsString::from("--output-format"),
+            OsString::from("stream-json"),
             OsString::from("--conversation"),
             OsString::from(sid),
             OsString::from("-p"),
             OsString::from("hi"),
         ];
-        let (_cmd, _warn, attr) = build_shim_command_with_attribution(
+        // 1. Inside Maestro with inline `-p`, Antigravity seamlessly rolls over instead of failing with code 2!
+        let (cmd, _warn, attr) = build_shim_command_with_attribution(
             ShimTool::Antigravity,
             &data,
             &home,
@@ -3437,18 +4063,85 @@ mod session_and_launch_recovery_tests {
                 _ => None,
             },
         );
-        let err = attr
+        assert!(
+            attr.blocked_error.is_none(),
+            "Maestro headless Antigravity turn must seamlessly roll over instead of blocking"
+        );
+        let effective_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !effective_args.iter().any(|a| a == "--conversation"),
+            "old --conversation flag must be stripped: {effective_args:?}"
+        );
+        assert_eq!(effective_args[0], "--dangerously-skip-permissions");
+        assert_eq!(effective_args[1], "--output-format");
+        assert_eq!(effective_args[2], "stream-json");
+        assert_eq!(effective_args[3], "-p");
+        assert!(effective_args[4].contains("Trogdor automatic account rollover"));
+        assert!(effective_args[4].contains(sid));
+        assert!(effective_args[4].contains("AntiGravity-DresTablet"));
+        assert!(effective_args[4].ends_with("hi"));
+
+        // 2. Interactive (no `-p` prompt) or stream-json stdin inside Maestro still blocks cleanly with concise message.
+        let interactive_args = vec![OsString::from("--conversation"), OsString::from(sid)];
+        let (_cmd_int, _warn_int, attr_int) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &interactive_args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("agent-1")),
+                _ => None,
+            },
+        );
+        let err = attr_int
             .blocked_error
-            .expect("cross-account resume must be blocked with recovery message");
+            .expect("interactive cross-account resume must be blocked with recovery message");
         assert!(err.contains(sid));
         assert!(err.contains("Context -> Compact"));
+        assert!(
+            err.len() <= 200,
+            "Maestro error must stay concise to avoid toast truncation: len={} ({err})",
+            err.len()
+        );
 
-        // Unknown/remote session (present nowhere locally) must NOT false-positive block.
+        let stream_in_args = vec![
+            OsString::from("--input-format"),
+            OsString::from("stream-json"),
+            OsString::from("--conversation"),
+            OsString::from(sid),
+            OsString::from("-p"),
+            OsString::from("hi"),
+        ];
+        let (_cmd_s, _warn_s, attr_s) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &stream_in_args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("agent-1")),
+                _ => None,
+            },
+        );
+        assert!(
+            attr_s.blocked_error.is_some(),
+            "stream-json stdin turns must not rewrite -p args"
+        );
+
+        // 3. Unknown/remote session (present nowhere locally) must NOT false-positive block or strip.
         let remote_args = vec![
             OsString::from("--conversation"),
             OsString::from("remote-only-conv-123"),
+            OsString::from("-p"),
+            OsString::from("hi"),
         ];
-        let (_cmd2, _warn2, attr2) = build_shim_command_with_attribution(
+        let (cmd2, _warn2, attr2) = build_shim_command_with_attribution(
             ShimTool::Antigravity,
             &data,
             &home,
@@ -3461,14 +4154,22 @@ mod session_and_launch_recovery_tests {
             },
         );
         assert!(attr2.blocked_error.is_none());
+        let remote_out: Vec<String> = cmd2
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            remote_out,
+            vec!["--conversation", "remote-only-conv-123", "-p", "hi"]
+        );
 
-        // Once the session exists in destination profile, resuming succeeds cleanly.
+        // 4. Once the session exists in destination profile, resuming passes through untouched.
         fs::write(
             dest_cfg.join("conversations").join(format!("{sid}.db")),
             b"db",
         )
         .unwrap();
-        let (_cmd3, _warn3, attr3) = build_shim_command_with_attribution(
+        let (cmd3, _warn3, attr3) = build_shim_command_with_attribution(
             ShimTool::Antigravity,
             &data,
             &home,
@@ -3481,6 +4182,363 @@ mod session_and_launch_recovery_tests {
             },
         );
         assert!(attr3.blocked_error.is_none());
+        let same_out: Vec<String> = cmd3
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(same_out.iter().any(|a| a == "--conversation"));
+        assert_eq!(same_out.last().map(String::as_str), Some("hi"));
+    }
+
+    #[test]
+    fn seamless_rollover_harvests_redacted_context_handles_flat_private_profiles_and_codex_claude_boundaries()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        // Flat private profile layout: data/profiles/tokenburner000 (actual runtime layout!)
+        let priv_home = data.join("profiles/tokenburner000");
+        let priv_cfg = priv_home.join(".gemini/antigravity-cli");
+        let crew_home = home.join(".crew-homes/antigravity-drestablet");
+        let crew_cfg = crew_home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(priv_cfg.join("conversations")).unwrap();
+        fs::create_dir_all(crew_cfg.join("conversations")).unwrap();
+
+        let sid = "b11628f1-ba2a-478b-ba1e-8a5d992e4b03";
+        fs::write(
+            crew_cfg.join("conversations").join(format!("{sid}.db")),
+            b"db",
+        )
+        .unwrap();
+        let logs_dir = crew_cfg
+            .join("brain")
+            .join(sid)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(
+            logs_dir.join("transcript.jsonl"),
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"content\":\"Release v1.2.3 using secret sk-ant-api03-SUPERSECRET1234567890abcdef\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"response\":\"Prepared the v1.2.3 release checklist and verified all tests.\"}\n"
+            ),
+        )
+        .unwrap();
+
+        // Route agent to flat private profile `tokenburner000`.
+        let target_tb = ToolDefault {
+            account_key: "private:antigravity:tokenburner000".into(),
+            label: "tokenburner000".into(),
+            env_home: priv_home.clone(),
+            config_root: priv_cfg.clone(),
+            set_at_ms: 2_000,
+        };
+        set_maestro_agent_route(
+            &data,
+            &home,
+            "flashmob-agent",
+            ShimTool::Antigravity,
+            target_tb,
+            true,
+            2_000,
+        )
+        .unwrap();
+
+        let real_bin = tmp.path().join("agy");
+        let args = vec![
+            OsString::from("--conversation"),
+            OsString::from(sid),
+            OsString::from("-p"),
+            OsString::from("- proceed with publish"),
+        ];
+        let (cmd, _warn, attr) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("flashmob-agent")),
+                _ => None,
+            },
+        );
+        assert!(attr.blocked_error.is_none());
+        let out_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(out_args.len(), 2);
+        assert_eq!(out_args[0], "-p");
+        assert!(
+            out_args[1].contains("Prepared the v1.2.3 release checklist"),
+            "harvested prior turn must be carried over: {}",
+            out_args[1]
+        );
+        assert!(
+            !out_args[1].contains("SUPERSECRET1234567890abcdef"),
+            "secrets from prior transcript MUST be redacted: {}",
+            out_args[1]
+        );
+        assert!(out_args[1].ends_with("- proceed with publish"));
+
+        // Reverse direction: session created in flat `data/profiles/tokenburner000` is found
+        // when switching back to `drestablet`!
+        let sid2 = "2694f808-5c53-44f5-8bc2-8c8fee91e475";
+        fs::write(
+            priv_cfg.join("conversations").join(format!("{sid2}.db")),
+            b"db",
+        )
+        .unwrap();
+        let target_crew = ToolDefault {
+            account_key: "crew:antigravity:antigravity-drestablet".into(),
+            label: "AntiGravity-DresTablet".into(),
+            env_home: crew_home.clone(),
+            config_root: crew_cfg.clone(),
+            set_at_ms: 3_000,
+        };
+        set_maestro_agent_route(
+            &data,
+            &home,
+            "flashmob-agent",
+            ShimTool::Antigravity,
+            target_crew,
+            true,
+            3_000,
+        )
+        .unwrap();
+        let rev_args = vec![
+            OsString::from("--conversation"),
+            OsString::from(sid2),
+            OsString::from("-p"),
+            OsString::from("continue"),
+        ];
+        let (rev_cmd, _, rev_attr) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &rev_args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("flashmob-agent")),
+                _ => None,
+            },
+        );
+        assert!(rev_attr.blocked_error.is_none());
+        let rev_out: Vec<String> = rev_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!rev_out.iter().any(|a| a == "--conversation"));
+        assert!(rev_out[1].contains(sid2));
+
+        // Non-Maestro CLI invocation with `-p` must still fail closed (never silently strip).
+        set_default(
+            &data,
+            &home,
+            ShimTool::Antigravity,
+            ToolDefault {
+                account_key: "crew:antigravity:antigravity-drestablet".into(),
+                label: "AntiGravity-DresTablet".into(),
+                env_home: crew_home.clone(),
+                config_root: crew_cfg.clone(),
+                set_at_ms: 4_000,
+            },
+            None,
+            4_000,
+        )
+        .unwrap();
+        let (_cli_cmd, _, cli_attr) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &rev_args,
+            0,
+            &|_| None,
+        );
+        assert!(
+            cli_attr
+                .blocked_error
+                .as_deref()
+                .is_some_and(|e| e.contains("TROGDOR_BYPASS_SHIM=1")),
+            "non-Maestro CLI resume mismatch must stay fail-closed"
+        );
+
+        // Huge prompt (>192 KiB) must stay bounded and never inject a huge transcript.
+        let huge_prompt = "x".repeat(200 * 1024);
+        let huge_args = vec![
+            OsString::from("--conversation"),
+            OsString::from(sid),
+            OsString::from("-p"),
+            OsString::from(&huge_prompt),
+        ];
+        let target_tb2 = ToolDefault {
+            account_key: "private:antigravity:tokenburner000".into(),
+            label: "tokenburner000".into(),
+            env_home: priv_home.clone(),
+            config_root: priv_cfg.clone(),
+            set_at_ms: 5_000,
+        };
+        set_maestro_agent_route(
+            &data,
+            &home,
+            "flashmob-agent",
+            ShimTool::Antigravity,
+            target_tb2,
+            true,
+            5_000,
+        )
+        .unwrap();
+        let (huge_cmd, _, huge_attr) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &huge_args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("flashmob-agent")),
+                _ => None,
+            },
+        );
+        assert!(huge_attr.blocked_error.is_none());
+        let huge_out: Vec<String> = huge_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            huge_out[1].len() < huge_prompt.len() + 512,
+            "huge prompt must only get concise rollover header"
+        );
+
+        // Codex exec resume <id> <prompt> rolls over; Claude remains fail-closed (Maestro does not rebind Claude tab IDs).
+        let codex_a = home.join(".codex");
+        let codex_b = data.join("profiles/codex-alt");
+        fs::create_dir_all(codex_a.join("sessions/2026/12/05")).unwrap();
+        fs::create_dir_all(codex_b.join("sessions")).unwrap();
+        let codex_sid = "019ab123-4567-7890-abcd-ef0123456789";
+        fs::write(
+            codex_a
+                .join("sessions/2026/12/05")
+                .join(format!("rollout-2026-12-05-{codex_sid}.jsonl")),
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"audit shim\"}]}}\n",
+        )
+        .unwrap();
+        set_maestro_agent_route(
+            &data,
+            &home,
+            "codex-agent",
+            ShimTool::Codex,
+            ToolDefault {
+                account_key: "private:codex:codex-alt".into(),
+                label: "Codex Alt".into(),
+                env_home: codex_b.clone(),
+                config_root: codex_b.clone(),
+                set_at_ms: 6_000,
+            },
+            true,
+            6_000,
+        )
+        .unwrap();
+        let codex_args = vec![
+            OsString::from("exec"),
+            OsString::from("--json"),
+            OsString::from("resume"),
+            OsString::from(codex_sid),
+            OsString::from("ship the fix"),
+        ];
+        let (codex_cmd, _, codex_attr) = build_shim_command_with_attribution(
+            ShimTool::Codex,
+            &data,
+            &home,
+            &tmp.path().join("codex"),
+            &codex_args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("codex-agent")),
+                _ => None,
+            },
+        );
+        assert!(codex_attr.blocked_error.is_none());
+        let codex_out: Vec<String> = codex_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(codex_out.len(), 3);
+        assert_eq!(codex_out[0], "exec");
+        assert_eq!(codex_out[1], "--json");
+        assert!(codex_out[2].contains("Trogdor automatic account rollover"));
+        assert!(codex_out[2].ends_with("ship the fix"));
+
+        // Claude in Maestro must stay fail-closed with concise message.
+        let claude_a = home.join(".claude");
+        let claude_b = data.join("profiles/claude-alt");
+        fs::create_dir_all(claude_a.join("sessions")).unwrap();
+        fs::create_dir_all(claude_b.join("sessions")).unwrap();
+        let claude_sid = "claude-sess-001";
+        fs::write(
+            claude_a.join("sessions").join(format!("{claude_sid}.json")),
+            b"{}",
+        )
+        .unwrap();
+        set_maestro_agent_route(
+            &data,
+            &home,
+            "claude-agent",
+            ShimTool::Claude,
+            ToolDefault {
+                account_key: "private:claude:claude-alt".into(),
+                label: "Claude Alt".into(),
+                env_home: claude_b.clone(),
+                config_root: claude_b.clone(),
+                set_at_ms: 7_000,
+            },
+            true,
+            7_000,
+        )
+        .unwrap();
+        let claude_args = vec![
+            OsString::from("--resume"),
+            OsString::from(claude_sid),
+            OsString::from("-p"),
+            OsString::from("hi"),
+        ];
+        let (_cl_cmd, _, cl_attr) = build_shim_command_with_attribution(
+            ShimTool::Claude,
+            &data,
+            &home,
+            &tmp.path().join("claude"),
+            &claude_args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("claude-agent")),
+                _ => None,
+            },
+        );
+        let cl_err = cl_attr
+            .blocked_error
+            .expect("Claude Maestro resume mismatch must remain fail-closed");
+        assert!(cl_err.len() <= 200);
+
+        // Nested pinned shim invocation must suppress turn record overwrite so parent PID/account stay intact.
+        let (_nested_cmd, _, nested_attr) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &[OsString::from("--version")],
+            1,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("flashmob-agent")),
+                "TROGDOR_SHIM_PINNED_TOOL" => Some(OsString::from("antigravity")),
+                _ => None,
+            },
+        );
+        assert!(
+            nested_attr.suppress_turn_record,
+            "nested shim child must not clobber parent maestro-turns record"
+        );
     }
 
     #[test]
@@ -3536,5 +4594,160 @@ mod session_and_launch_recovery_tests {
                 .is_err()
         );
         assert!(!tmp.path().join("not-in-home").exists());
+    }
+
+    #[test]
+    fn shim_strips_dead_ephemeral_proxy_certs_and_loopback_proxies_but_preserves_live_and_corp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let real_bin = tmp.path().join("agy");
+
+        let dead_cert = tmp.path().join("proxy_cert_dead_49630.pem");
+        let live_cert = tmp.path().join("proxy_cert_live_49631.pem");
+        let corp_cert = tmp.path().join("corp_root_ca.pem");
+        fs::write(&live_cert, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        fs::write(&corp_cert, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+
+        let removed_keys = |cmd: &Command| -> std::collections::BTreeSet<String> {
+            cmd.get_envs()
+                .filter(|(_, v)| v.is_none())
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // 1. Dead ephemeral proxy_cert_*.pem + loopback proxy vars are stripped,
+        // while a non-loopback corporate proxy and a live corporate CA var are preserved.
+        let (cmd_dead, warn_dead) = build_shim_command_with_env(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &[],
+            0,
+            |k| match k {
+                "SSL_CERT_FILE" | "NODE_EXTRA_CA_CERTS" | "npm_config_cafile" => {
+                    Some(dead_cert.as_os_str().to_os_string())
+                }
+                "CURL_CA_BUNDLE" => Some(corp_cert.as_os_str().to_os_string()),
+                "HTTP_PROXY" => Some(OsString::from("http://127.0.0.1:49630")),
+                "https_proxy" => Some(OsString::from("http://localhost:49630")),
+                "ALL_PROXY" => Some(OsString::from("socks5://[::1]:49630")),
+                "http_proxy" => Some(OsString::from("127.0.0.1:49630")),
+                "HTTPS_PROXY" => Some(OsString::from("http://proxy.corp.example:8080")),
+                "all_proxy" => Some(OsString::from("http://127.0.0.1.evil.example:8080")),
+                "GRPC_PROXY_EXP" => Some(OsString::from("http://localhost.corp.example:8080")),
+                _ => None,
+            },
+        );
+        assert!(warn_dead.is_none());
+        let removed = removed_keys(&cmd_dead);
+        for key in [
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "npm_config_cafile",
+            "HTTP_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "http_proxy",
+        ] {
+            assert!(
+                removed.contains(key),
+                "dead ephemeral cert + loopback proxy var {key} must be stripped: {removed:?}"
+            );
+        }
+        for preserved in [
+            "CURL_CA_BUNDLE",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "GRPC_PROXY_EXP",
+        ] {
+            assert!(
+                !removed.contains(preserved),
+                "live corp CA / non-loopback proxy var {preserved} must be preserved: {removed:?}"
+            );
+        }
+
+        // 2. Live proxy_cert_*.pem + loopback proxy must NOT be stripped (active sandbox proxy).
+        let (cmd_live, _) = build_shim_command_with_env(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &[],
+            0,
+            |k| match k {
+                "SSL_CERT_FILE" | "NODE_EXTRA_CA_CERTS" => {
+                    Some(live_cert.as_os_str().to_os_string())
+                }
+                "HTTP_PROXY" | "HTTPS_PROXY" => Some(OsString::from("http://127.0.0.1:49631")),
+                _ => None,
+            },
+        );
+        let removed_live = removed_keys(&cmd_live);
+        for key in [
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+        ] {
+            assert!(
+                !removed_live.contains(key),
+                "live proxy cert / proxy var {key} must not be stripped: {removed_live:?}"
+            );
+        }
+
+        // 3. Legitimate loopback proxy with no dead ephemeral proxy_cert_*.pem must be untouched.
+        let (cmd_local_proxy, _) = build_shim_command_with_env(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &[],
+            0,
+            |k| match k {
+                "SSL_CERT_FILE" => Some(corp_cert.as_os_str().to_os_string()),
+                "HTTP_PROXY" | "HTTPS_PROXY" => Some(OsString::from("http://127.0.0.1:8888")),
+                _ => None,
+            },
+        );
+        let removed_local = removed_keys(&cmd_local_proxy);
+        assert!(
+            !removed_local.contains("HTTP_PROXY") && !removed_local.contains("HTTPS_PROXY"),
+            "legitimate local proxy without dead ephemeral cert must be preserved"
+        );
+
+        // 4. Direct unit check on hostile lookalike loopback URLs.
+        for loopback in [
+            "http://127.0.0.1:49630",
+            "https://localhost:8080",
+            "http://LOCALHOST:8080",
+            "http://[::1]:49630",
+            "127.0.0.1:49630",
+            "localhost:49630",
+            "[::1]:49630",
+            "http://user:pass@127.0.0.1:49630",
+        ] {
+            assert!(
+                is_loopback_proxy_url(OsStr::new(loopback)),
+                "{loopback} must be recognized as loopback"
+            );
+        }
+        for non_loopback in [
+            "http://127.0.0.1.evil.com:8080",
+            "http://localhost.corp.com:8080",
+            "http://127.0.0.1@proxy.corp.com:8080",
+            "http://proxy.corp.com:3128",
+            "http://10.0.0.1:8080",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !is_loopback_proxy_url(OsStr::new(non_loopback)),
+                "{non_loopback} must NOT be classified as loopback"
+            );
+        }
     }
 }

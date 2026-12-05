@@ -237,15 +237,33 @@ pub(super) fn is_model_scoped_window(label: &str) -> bool {
     !scope.eq_ignore_ascii_case("all models") && !scope.eq_ignore_ascii_case("oauth apps")
 }
 
+/// True when a quota window belongs to Antigravity's primary Gemini model group
+/// (e.g. `"Gemini Models · Weekly Limit"`, `"Gemini Models · Five Hour Limit"`).
+pub(super) fn is_antigravity_gemini_window(label: &str) -> bool {
+    label
+        .split_once('·')
+        .is_some_and(|(group, _)| group.trim().eq_ignore_ascii_case("gemini models"))
+}
+
 /// Non-local provider quota windows used for headline capacity, classification, and blocking resets.
-/// Prefers general account-wide windows (`All models`, `5-hour`, `Weekly`) so a saturated
-/// model-scoped cap (e.g. `Weekly · Fable = 100%`) never masks available `All models` capacity.
-/// Falls back to all non-local windows only when no general windows are reported.
+/// Prefers Antigravity's `"Gemini Models · ..."` windows when present so untouched third-party
+/// `"Claude and GPT models · ..."` buckets never masquerade as active Gemini capacity (e.g. when
+/// `gemini-5h` is disabled on a near-depleted weekly pool). Otherwise prefers general account-wide
+/// windows (`All models`, `5-hour`, `Weekly`) so a saturated model-scoped cap (e.g. `Weekly · Fable = 100%`)
+/// never masks available `All models` capacity. Falls back to all non-local windows only when neither exists.
 pub(super) fn primary_quota_limits_from_slice(
     limits: &[trogdor::usage::Limit],
 ) -> Vec<&trogdor::usage::Limit> {
     let non_local: Vec<&trogdor::usage::Limit> =
         limits.iter().filter(|l| !l.local_budget).collect();
+    let gemini: Vec<&trogdor::usage::Limit> = non_local
+        .iter()
+        .copied()
+        .filter(|l| is_antigravity_gemini_window(&l.label))
+        .collect();
+    if !gemini.is_empty() {
+        return gemini;
+    }
     let general: Vec<&trogdor::usage::Limit> = non_local
         .iter()
         .copied()
@@ -333,6 +351,204 @@ pub(super) fn tile_badge_label(state: QuotaDisplayState, is_active_role: bool) -
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PrivateUnconfirmedTile {
+    badge_label: &'static str,
+    badge_color: Color,
+    headline: &'static str,
+    gauge_label: &'static str,
+    tooltip: &'static str,
+}
+
+const ANTIGRAVITY_REFRESH_PENDING_GUIDANCE: &str = "Signed in — Antigravity's 60m session token expired (refresh token saved). Click Launch CLI once to refresh, then Check quota now.";
+
+fn private_unconfirmed_tile(
+    authenticated: bool,
+    waiting: bool,
+    is_403: bool,
+    is_refresh_pending: bool,
+    quota_polling: bool,
+    c: Colors,
+) -> PrivateUnconfirmedTile {
+    if !authenticated && !is_refresh_pending && waiting {
+        PrivateUnconfirmedTile {
+            badge_label: "Waiting",
+            badge_color: c.warning,
+            headline: "Waiting for sign-in…",
+            gauge_label: "Complete sign-in in terminal",
+            tooltip: "Waiting for terminal sign-in. Trogdor checks automatically every few seconds.",
+        }
+    } else if !authenticated && !is_refresh_pending {
+        PrivateUnconfirmedTile {
+            badge_label: "Sign-in needed",
+            badge_color: c.warning,
+            headline: "Sign-in required",
+            gauge_label: "Open account to sign in",
+            tooltip: "Isolated Trogdor profile needs sign-in before Trogdor can check provider quota or route work.",
+        }
+    } else if is_refresh_pending {
+        PrivateUnconfirmedTile {
+            badge_label: "Signed in",
+            badge_color: c.accent,
+            headline: "Signed in · refresh session",
+            gauge_label: "Launch CLI once to refresh",
+            tooltip: ANTIGRAVITY_REFRESH_PENDING_GUIDANCE,
+        }
+    } else if is_403 {
+        PrivateUnconfirmedTile {
+            badge_label: "Signed in",
+            badge_color: c.accent,
+            headline: "Signed in · quota HTTP 403",
+            gauge_label: "Launch CLI once to finish setup",
+            tooltip: "Signed in, but provider returned HTTP 403 for quota. Click Launch CLI once to complete first-run setup/terms, then Check quota now.",
+        }
+    } else if quota_polling {
+        PrivateUnconfirmedTile {
+            badge_label: "Signed in",
+            badge_color: c.accent,
+            headline: "Signed in · checking quota…",
+            gauge_label: "Reading provider allowance…",
+            tooltip: "Signed in — checking provider quota now.",
+        }
+    } else {
+        PrivateUnconfirmedTile {
+            badge_label: "Signed in",
+            badge_color: c.accent,
+            headline: "Signed in · quota unavailable",
+            gauge_label: "Open limits to check quota",
+            tooltip: "Signed in, but provider quota is currently unavailable. Open limits to check quota.",
+        }
+    }
+}
+
+fn private_limits_guidance(
+    authenticated: bool,
+    waiting: bool,
+    is_403: bool,
+    is_refresh_pending: bool,
+    quota_polling: bool,
+    c: Colors,
+) -> (&'static str, Color) {
+    if authenticated || is_refresh_pending {
+        if is_refresh_pending {
+            (ANTIGRAVITY_REFRESH_PENDING_GUIDANCE, c.warning)
+        } else if is_403 {
+            (
+                "Signed in — provider returned HTTP 403 for quota. Click Launch CLI once to complete first-run setup/terms, then Check quota now.",
+                c.warning,
+            )
+        } else if quota_polling {
+            ("Signed in — checking provider quota…", c.accent)
+        } else {
+            (
+                "Signed in — provider quota is currently unavailable. Click Check quota now or inspect Profile sign-in & controls.",
+                c.muted,
+            )
+        }
+    } else if waiting {
+        (
+            "Waiting for terminal sign-in… Trogdor checks automatically every few seconds.",
+            c.accent,
+        )
+    } else {
+        (
+            "Sign-in needed — launch isolated sign-in before routing.",
+            c.muted,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LimitsRecoveryPlan {
+    show_plan_row_check_quota: bool,
+    show_actions_check_quota: bool,
+    show_launch_cli_action: bool,
+    suppress_state_note: bool,
+}
+
+fn limits_recovery_plan(
+    owner: bool,
+    unconfirmed_limits: bool,
+    is_private_authenticated: bool,
+    is_403: bool,
+    is_refresh_pending: bool,
+    quota_polling: bool,
+    quota_status: &str,
+) -> LimitsRecoveryPlan {
+    let crew_cli_recovery = owner && unconfirmed_limits && (is_refresh_pending || is_403);
+    let private_auth = !owner && (is_private_authenticated || is_refresh_pending);
+    let private_actions_check =
+        private_auth && unconfirmed_limits && (is_403 || is_refresh_pending || !quota_polling);
+    let show_actions_check_quota = private_actions_check || crew_cli_recovery;
+    let show_launch_cli_action =
+        crew_cli_recovery || (private_auth && unconfirmed_limits && (is_403 || is_refresh_pending));
+    let suppress_state_note = crew_cli_recovery
+        || (private_auth
+            && (is_403
+                || is_refresh_pending
+                || matches!(quota_status, "auth_required" | "unavailable")));
+    LimitsRecoveryPlan {
+        show_plan_row_check_quota: !show_actions_check_quota,
+        show_actions_check_quota,
+        show_launch_cli_action,
+        suppress_state_note,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PrivateAuthCardState {
+    pill_label: &'static str,
+    pill_color: Color,
+    subtitle: &'static str,
+}
+
+fn private_auth_card_state(
+    has_private_acct: bool,
+    authenticated: bool,
+    waiting: bool,
+    is_403: bool,
+    is_refresh_pending: bool,
+    c: Colors,
+) -> PrivateAuthCardState {
+    if is_refresh_pending {
+        PrivateAuthCardState {
+            pill_label: "Signed in",
+            pill_color: c.positive,
+            subtitle: ANTIGRAVITY_REFRESH_PENDING_GUIDANCE,
+        }
+    } else if authenticated && is_403 {
+        PrivateAuthCardState {
+            pill_label: "Signed in",
+            pill_color: c.positive,
+            subtitle: "Sign-in is verified, but the provider returned HTTP 403 for quota. Click Launch CLI once to complete first-run onboarding/terms or confirm plan eligibility, then Check quota now.",
+        }
+    } else if authenticated {
+        PrivateAuthCardState {
+            pill_label: "Signed in",
+            pill_color: c.positive,
+            subtitle: "Isolated Trogdor profile credentials are verified. Re-auth anytime without changing Crew or native CLI logins.",
+        }
+    } else if waiting {
+        PrivateAuthCardState {
+            pill_label: "Waiting for sign-in…",
+            pill_color: c.accent,
+            subtitle: "Waiting for terminal sign-in… Trogdor checks automatically every few seconds (or click Verify sign-in).",
+        }
+    } else if has_private_acct {
+        PrivateAuthCardState {
+            pill_label: "Sign-in needed",
+            pill_color: c.warning,
+            subtitle: "Launch an isolated terminal to sign in to this Trogdor profile, then click Verify sign-in.",
+        }
+    } else {
+        PrivateAuthCardState {
+            pill_label: "Sign-in needed",
+            pill_color: c.muted,
+            subtitle: "Private Trogdor profile. Launch sign-in or click Verify sign-in to check stored credentials.",
+        }
+    }
+}
+
 pub(super) fn earliest_reset_at(limits: &[&trogdor::usage::Limit]) -> Option<i64> {
     limits.iter().filter_map(|l| l.reset_at).min()
 }
@@ -374,8 +590,17 @@ pub(super) fn compact_dual_reset(
 /// non-exhausted window must never imply that the account will be usable sooner.
 pub(super) fn quota_reset_summary(a: &crew::Account, now: i64) -> String {
     let limits = primary_quota_limits(a);
-    if limits.is_empty() && trogdor::quota::needs_keychain_access(&a.quota_status) {
-        return "Keychain access needed · open account".into();
+    let is_fresh = !limits.is_empty() && limits.iter().all(|l| l.fresh(now));
+    if !is_fresh {
+        if trogdor::quota::needs_keychain_access(&a.quota_status) {
+            return "Keychain access needed · open Limits".into();
+        }
+        if trogdor::quota::is_antigravity_refresh_pending(&a.quota_status) {
+            return "Session expired · click Launch CLI".into();
+        }
+        if trogdor::quota::is_quota_forbidden(&a.quota_status) {
+            return "Quota HTTP 403 · click Launch CLI".into();
+        }
     }
     if limits.is_empty() {
         return "Open limits for quota details".into();
@@ -596,7 +821,12 @@ pub(super) fn tile_quota_headline(a: &crew::Account, now: i64) -> String {
     let (peak, last_known) = match state {
         QuotaDisplayState::Fresh(p) => (p, false),
         QuotaDisplayState::Standby(p) | QuotaDisplayState::Stale(p) => (p, true),
-        QuotaDisplayState::Unconfirmed => return "Provider quota unavailable".into(),
+        QuotaDisplayState::Unconfirmed => {
+            if trogdor::quota::is_antigravity_refresh_pending(&a.quota_status) {
+                return "Signed in · refresh session".into();
+            }
+            return "Provider quota unavailable".into();
+        }
     };
     let primary = primary_quota_limits(a);
     let five_h_used = primary
@@ -640,6 +870,16 @@ pub(super) fn tile_quota_headline(a: &crew::Account, now: i64) -> String {
                 format!("Wk {wk:.1}% · 5h — · last known")
             } else if let Some(suffix) = scoped_warn {
                 format!("Wk {wk:.1}%{suffix} · 5h —")
+            } else {
+                format!("Wk {wk:.1}% left · 5h —")
+            }
+        }
+        (None, Some(wk_used)) if a.harness == "antigravity" => {
+            let wk = (100.0 - wk_used).clamp(0.0, 100.0);
+            if last_known {
+                format!("Wk {wk:.1}% · 5h — · last known")
+            } else if wk_used >= 95.0 {
+                format!("Wk {wk:.1}% left · 5h disabled")
             } else {
                 format!("Wk {wk:.1}% left · 5h —")
             }
@@ -932,6 +1172,10 @@ fn quota_cards<'a>(
                         "Provider cooldown · Trogdor will check again automatically".into()
                     } else if trogdor::quota::needs_keychain_access(&a.quota_status) {
                         "Allow Keychain access below to read this account".into()
+                    } else if trogdor::quota::is_antigravity_refresh_pending(&a.quota_status) {
+                        "Session expired · click Launch CLI below to refresh".into()
+                    } else if trogdor::quota::is_quota_forbidden(&a.quota_status) {
+                        "Quota HTTP 403 · click Launch CLI below to finish setup".into()
                     } else {
                         "See the quota status below for the next step".into()
                     },
@@ -1514,8 +1758,14 @@ impl App {
                         .contains(&filter)
             })
             .collect();
-        let can_add_account =
-            !self.args.demo && !self.add_account_busy && !self.host_mutation_busy();
+        let header_add_blocker = if self.add_account_open {
+            (self.args.demo || self.add_account_busy)
+                .then(|| self.add_account_blocker())
+                .flatten()
+        } else {
+            self.add_account_blocker()
+        };
+        let can_add_account = header_add_blocker.is_none();
         let add_btn_raw = button(
             text(if self.add_account_open {
                 "Close add"
@@ -1534,11 +1784,13 @@ impl App {
         .on_press_maybe(
             can_add_account.then_some(Message::AddAccountToggle(!self.add_account_open)),
         );
-        let add_account_btn: Element<'_, Message> = if self.args.demo {
-            appearance::tip(
+        let add_account_btn: Element<'_, Message> = if let Some(reason) = header_add_blocker {
+            appearance::tip_styled(
                 add_btn_raw,
-                "Demo mode uses sample accounts. Launch normally to add real accounts.",
+                reason,
                 tooltip::Position::Bottom,
+                c.warning,
+                360.0,
                 c,
             )
         } else {
@@ -1618,12 +1870,21 @@ impl App {
                             && self.args.capture.is_none();
                         let desktop_reason =
                             trogdor::account_launch::desktop_unavailable_reason(tool);
+                        let cli_tip = if trogdor::quota::is_antigravity_refresh_pending(
+                            &acc.quota_status,
+                        ) {
+                            "Open this account in a new terminal to refresh Antigravity's 60m session token. System default stays unchanged."
+                        } else if trogdor::quota::is_quota_forbidden(&acc.quota_status) {
+                            "Open this account in a new terminal to finish first-run setup or terms. System default stays unchanged."
+                        } else {
+                            "Open this account in a new terminal. System default stays unchanged."
+                        };
                         row![
                             appearance::tip(
                                 button(text(if self.account_launching { "Opening…" } else { "Launch CLI" }).size(12))
                                     .padding([8, 11]).style(primary)
                                     .on_press_maybe(can_launch.then(|| Message::AccountLaunch(a.key(), trogdor::account_launch::LaunchKind::Cli))),
-                                "Open this account in a new terminal. System default stays unchanged.",
+                                cli_tip,
                                 tooltip::Position::Bottom,
                                 c,
                             ),
@@ -1966,7 +2227,9 @@ impl App {
                 .height(Fill),
             );
         } else {
-            body = body.push(self.capacity_by_provider(c));
+            if !self.add_account_open {
+                body = body.push(self.capacity_by_provider(c));
+            }
             if rows.is_empty() {
                 body = body.push(
                     panel(
@@ -1986,15 +2249,67 @@ impl App {
         }
         body.into()
     }
-    fn add_account_panel(&self, c: Colors) -> Element<'_, Message> {
+    fn add_account_panel<'a>(&'a self, c: Colors) -> Element<'a, Message> {
         let trimmed_name = self.add_account_name.trim();
-        let name_valid = validate_id(trimmed_name).is_ok();
+        let normalized_name = trogdor::model::normalize_account_id(trimmed_name);
         let budget_result = parse_optional_daily_budget(&self.add_account_budget);
-        let can_submit = !self.add_account_busy
-            && !self.args.demo
-            && !self.host_mutation_busy()
-            && name_valid
-            && budget_result.is_ok();
+        let blocker = self.add_account_blocker();
+        let can_submit = blocker.is_none();
+
+        let wrap_if_blocked =
+            |btn: Element<'a, Message>, reason: Option<&str>| -> Element<'a, Message> {
+                if let Some(reason) = reason {
+                    appearance::tip_styled(
+                        btn,
+                        reason.to_string(),
+                        tooltip::Position::Bottom,
+                        c.warning,
+                        360.0,
+                        c,
+                    )
+                } else {
+                    btn
+                }
+            };
+        let bounded_message = |msg: &str, color: Color| -> Element<'a, Message> {
+            let short = compact(msg, 180);
+            let txt = text(short).size(12).color(color);
+            if msg.chars().count() > 180 {
+                appearance::tip(txt, msg.to_string(), tooltip::Position::Bottom, c)
+            } else {
+                txt.into()
+            }
+        };
+
+        let cancel_reason = self
+            .add_account_busy
+            .then_some("Creating account… wait for the current request to finish.");
+        let cancel_btn = wrap_if_blocked(
+            button(text("Cancel").size(12))
+                .padding([6, 10])
+                .style(secondary)
+                .on_press_maybe(
+                    (!self.add_account_busy).then_some(Message::AddAccountToggle(false)),
+                )
+                .into(),
+            cancel_reason,
+        );
+        let submit_btn = wrap_if_blocked(
+            button(
+                text(if self.add_account_busy {
+                    "Creating…"
+                } else {
+                    "Create & sign in"
+                })
+                .size(12)
+                .font(appearance::font_semibold()),
+            )
+            .padding([9, 14])
+            .style(primary)
+            .on_press_maybe(can_submit.then_some(Message::AddAccountSubmit))
+            .into(),
+            blocker.as_deref(),
+        );
 
         let mut content = column![
             row![
@@ -2008,108 +2323,193 @@ impl App {
                 ]
                 .spacing(2)
                 .width(Fill),
-                button(text("Cancel").size(12))
-                    .padding([6, 10])
-                    .style(secondary)
-                    .on_press_maybe((!self.add_account_busy).then_some(Message::AddAccountToggle(false))),
+                cancel_btn,
             ]
             .spacing(10)
-            .align_y(Alignment::Center),
-            row![
-                pick_list(
-                    Provider::ALL,
-                    Some(self.add_account_provider),
-                    Message::AddAccountProvider
-                )
-                .padding(9)
-                .width(128),
-                text_input("Account name (e.g. work, backup)", &self.add_account_name)
-                    .on_input(Message::AddAccountName)
-                    .on_submit_maybe(can_submit.then_some(Message::AddAccountSubmit))
-                    .padding(9),
-                text_input("24h budget (optional)", &self.add_account_budget)
-                    .on_input(Message::AddAccountBudget)
-                    .on_submit_maybe(can_submit.then_some(Message::AddAccountSubmit))
-                    .padding(9)
-                    .width(185),
-                button(
-                    text(if self.add_account_busy {
-                        "Creating…"
-                    } else {
-                        "Create & sign in"
-                    })
-                    .size(12)
-                    .font(appearance::font_semibold())
-                )
-                .padding([9, 14])
-                .style(primary)
-                .on_press_maybe(can_submit.then_some(Message::AddAccountSubmit)),
-            ]
-            .spacing(8)
             .align_y(Alignment::Center),
         ]
         .spacing(10);
 
-        if let Some(err) = &self.add_account_error {
+        if self.add_account_created.is_none() {
             content = content.push(
                 row![
-                    appearance::status_dot(c.negative, 7.0),
-                    text(compact(err, 180)).size(12).color(c.negative),
+                    pick_list(
+                        Provider::ALL,
+                        Some(self.add_account_provider),
+                        Message::AddAccountProvider
+                    )
+                    .padding(9)
+                    .width(128),
+                    text_input("Account name (e.g. work, backup)", &self.add_account_name)
+                        .on_input(Message::AddAccountName)
+                        .on_submit_maybe(can_submit.then_some(Message::AddAccountSubmit))
+                        .padding(9),
+                    text_input("24h budget (optional)", &self.add_account_budget)
+                        .on_input(Message::AddAccountBudget)
+                        .on_submit_maybe(can_submit.then_some(Message::AddAccountSubmit))
+                        .padding(9)
+                        .width(185),
+                    submit_btn,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        if let Some(reason) = &blocker {
+            content = content.push(
+                row![
+                    appearance::status_dot(c.warning, 7.0),
+                    bounded_message(reason, c.warning),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             );
-        } else if !trimmed_name.is_empty() && !name_valid {
+        } else if let Some(err) = &self.add_account_error {
             content = content.push(
-                text("Use letters, numbers, hyphens, or underscores (1–40 characters).")
-                    .size(11)
-                    .color(c.warning),
+                row![
+                    appearance::status_dot(c.negative, 7.0),
+                    bounded_message(err, c.negative),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             );
+        } else if !trimmed_name.is_empty()
+            && let Err(name_err) = &normalized_name
+        {
+            content = content.push(text(name_err.to_string()).size(11).color(c.warning));
         } else if let Err(budget_err) = &budget_result {
             content = content.push(text(budget_err.clone()).size(11).color(c.warning));
+        } else if let Ok(normalized) = &normalized_name
+            && normalized != trimmed_name
+        {
+            content = content.push(
+                text(format!(
+                    "Profile ID will be saved as '{normalized}' (lowercase for cross-platform safety)."
+                ))
+                .size(11)
+                .color(c.muted),
+            );
+        } else if let Some(status) = &self.add_account_status {
+            let is_pending = status.starts_with("Sign-in not detected yet");
+            let dot_col = if is_pending { c.warning } else { c.positive };
+            let txt_col = if is_pending { c.warning } else { c.ink };
+            content = content.push(
+                row![
+                    appearance::status_dot(dot_col, 7.0),
+                    bounded_message(status, txt_col),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
         }
 
         if let Some((provider, id)) = &self.add_account_created {
-            let can_act = !self.busy && !self.add_account_busy && !self.args.demo;
+            let can_act = blocker.is_none();
+            let waiting = self.is_waiting_auth(id);
+            let auth_detail = self.private_auth_detail(id);
+            let authenticated = self
+                .private_account_auth_ready(id)
+                .is_some_and(|acct| acct.authenticated);
+            let (dot_col, status_pill, subtitle) = if authenticated {
+                (
+                    c.positive,
+                    Some(("Signed in", c.positive)),
+                    "Sign-in verified — profile credentials detected.",
+                )
+            } else if waiting {
+                (
+                    c.accent,
+                    Some(("Waiting…", c.accent)),
+                    "Waiting for sign-in… Trogdor checks automatically every few seconds (or click Verify sign-in).",
+                )
+            } else {
+                (
+                    c.warning,
+                    None,
+                    "Finish sign-in in the terminal window, then click Verify sign-in.",
+                )
+            };
+            let launch_btn = wrap_if_blocked(
+                button(text("Launch sign-in").size(12))
+                    .padding([7, 11])
+                    .style(secondary)
+                    .on_press_maybe(can_act.then(|| Message::AddAccountLaunchLogin(id.clone())))
+                    .into(),
+                blocker.as_deref(),
+            );
+            let verify_btn = wrap_if_blocked(
+                button(
+                    text(if self.busy {
+                        "Verifying…"
+                    } else {
+                        "Verify sign-in"
+                    })
+                    .size(12)
+                    .font(appearance::font_semibold()),
+                )
+                .padding([7, 11])
+                .style(primary)
+                .on_press_maybe(can_act.then(|| Message::AddAccountVerify(id.clone())))
+                .into(),
+                blocker.as_deref(),
+            );
+            let copy_btn = wrap_if_blocked(
+                button(text("Copy cmd").size(12))
+                    .padding([7, 10])
+                    .style(secondary)
+                    .on_press_maybe(can_act.then(|| Message::AddAccountCopyLogin(id.clone())))
+                    .into(),
+                blocker.as_deref(),
+            );
+            let done_btn = wrap_if_blocked(
+                button(text("Done").size(12))
+                    .padding([7, 10])
+                    .style(secondary)
+                    .on_press_maybe(can_act.then_some(Message::AddAccountToggle(false)))
+                    .into(),
+                blocker.as_deref(),
+            );
+            let mut title_row = row![
+                text(format!("Created {provider} account '{id}'"))
+                    .size(12)
+                    .font(appearance::font_semibold()),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if let Some((pill_lbl, pill_col)) = status_pill {
+                title_row = title_row.push(appearance::status_pill(pill_lbl, pill_col, c));
+            }
+            let mut info_col = column![
+                title_row,
+                text(subtitle).size(11).color(if waiting && !authenticated {
+                    c.accent
+                } else {
+                    c.muted
+                }),
+            ]
+            .spacing(2)
+            .width(Fill);
+            if let Some(v) = auth_detail {
+                let detail_col = if v.authenticated && !v.expired {
+                    c.positive
+                } else if v.authenticated {
+                    c.accent
+                } else if v.expired {
+                    c.negative
+                } else {
+                    c.muted
+                };
+                info_col = info_col.push(bounded_message(&v.detail, detail_col));
+            }
             content = content.push(appearance::sub_card(
                 row![
-                    appearance::status_dot(c.positive, 7.0),
-                    column![
-                        text(format!("Created {provider} account '{id}'"))
-                            .size(12)
-                            .font(appearance::font_semibold()),
-                        text("Finish sign-in in the terminal window, then click Verify sign-in.")
-                            .size(11)
-                            .color(c.muted),
-                    ]
-                    .spacing(2)
-                    .width(Fill),
-                    button(text("Launch sign-in").size(12))
-                        .padding([7, 11])
-                        .style(secondary)
-                        .on_press_maybe(
-                            can_act.then(|| Message::AddAccountLaunchLogin(id.clone()))
-                        ),
-                    button(
-                        text(if self.busy {
-                            "Verifying…"
-                        } else {
-                            "Verify sign-in"
-                        })
-                        .size(12)
-                        .font(appearance::font_semibold())
-                    )
-                    .padding([7, 11])
-                    .style(primary)
-                    .on_press_maybe(can_act.then(|| Message::AddAccountVerify(id.clone()))),
-                    button(text("Copy cmd").size(12))
-                        .padding([7, 10])
-                        .style(secondary)
-                        .on_press(Message::AddAccountCopyLogin(id.clone())),
-                    button(text("Done").size(12))
-                        .padding([7, 10])
-                        .style(secondary)
-                        .on_press(Message::AddAccountToggle(false)),
+                    appearance::status_dot(dot_col, 7.0),
+                    info_col,
+                    launch_btn,
+                    verify_btn,
+                    copy_btn,
+                    done_btn,
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -2127,9 +2527,17 @@ impl App {
     ) -> Element<'a, Message> {
         let (columns, capacity, paged) = grid_capacity(size, rows.len());
         let range = page_range(self.account_page, rows.len(), capacity);
+        let tight_height = if paged {
+            size.height < paged_stack_height(1)
+        } else {
+            size.height < TILE_HEIGHT
+        };
         // Filler stays in this column. A spacer sibling between the tiles and the
         // pager would add a second `TILE_GAP` that `grid_capacity` does not reserve.
-        let mut tiles = column![].spacing(TILE_GAP).height(Fill);
+        let mut tiles =
+            column![]
+                .spacing(TILE_GAP)
+                .height(if tight_height { Length::Shrink } else { Fill });
         for chunk in rows[range.clone()].chunks(columns) {
             let mut line = row![].spacing(TILE_GAP).height(TILE_HEIGHT);
             for &a in chunk {
@@ -2179,19 +2587,29 @@ impl App {
             tiles = tiles.push(connect_strip);
         }
         if paged {
-            column![
-                tiles,
-                super::views::pager_for_monitor(
-                    range.start / capacity,
-                    rows.len(),
-                    capacity,
-                    Message::AccountsPage,
-                    c,
-                )
-            ]
-            .spacing(TILE_GAP)
-            .height(Fill)
-            .into()
+            let pager = super::views::pager_for_monitor(
+                range.start / capacity,
+                rows.len(),
+                capacity,
+                Message::AccountsPage,
+                c,
+            );
+            if tight_height {
+                if size.height >= PAGER_HEIGHT + TILE_GAP + 40.0 {
+                    column![scrollable(tiles).height(Fill), pager]
+                        .spacing(TILE_GAP)
+                        .height(Fill)
+                        .into()
+                } else {
+                    scrollable(column![tiles, pager].spacing(TILE_GAP))
+                        .height(Fill)
+                        .into()
+                }
+            } else {
+                column![tiles, pager].spacing(TILE_GAP).height(Fill).into()
+            }
+        } else if tight_height {
+            scrollable(tiles).height(Fill).into()
         } else {
             tiles.into()
         }
@@ -2203,6 +2621,30 @@ impl App {
             Account::Local(_, acc) => Some(classify_quota(acc, now)),
             Account::Cloud => None,
         };
+        let private_unconfirmed = match (a, local_quota_state) {
+            (Account::Local(false, acc), Some(QuotaDisplayState::Unconfirmed)) => {
+                let is_refresh_pending =
+                    trogdor::quota::is_antigravity_refresh_pending(&acc.quota_status);
+                let is_authenticated = self
+                    .private_account_auth_ready(&acc.id)
+                    .is_some_and(|acct| acct.authenticated)
+                    || is_refresh_pending;
+                let waiting = self.is_waiting_auth(&acc.id);
+                let is_403 = trogdor::quota::is_quota_forbidden(&acc.quota_status);
+                Some((
+                    private_unconfirmed_tile(
+                        is_authenticated,
+                        waiting,
+                        is_403,
+                        is_refresh_pending,
+                        self.quota_polling,
+                        c,
+                    ),
+                    is_authenticated,
+                ))
+            }
+            _ => None,
+        };
         let is_active_role = match a {
             Account::Local(is_crew, acc) => {
                 let full_key = a.key();
@@ -2211,31 +2653,42 @@ impl App {
             }
             Account::Cloud => false,
         };
-        let (badge_label, badge_color): (String, Color) = match local_quota_state {
-            Some(state) => {
-                let lbl = tile_badge_label(state, is_active_role);
-                let col = match state {
-                    QuotaDisplayState::Fresh(p) if p >= 90.0 => c.negative,
-                    QuotaDisplayState::Fresh(p) if p >= 70.0 => c.warning,
-                    QuotaDisplayState::Fresh(_) => {
-                        if is_active_role {
-                            c.positive
-                        } else {
-                            c.muted
+        let (badge_label, badge_color): (String, Color) = if let Some((tile, _)) =
+            private_unconfirmed
+        {
+            (tile.badge_label.into(), tile.badge_color)
+        } else {
+            match (a, local_quota_state) {
+                (Account::Local(_, acc), Some(QuotaDisplayState::Unconfirmed))
+                    if trogdor::quota::is_antigravity_refresh_pending(&acc.quota_status) =>
+                {
+                    ("Signed in".into(), c.accent)
+                }
+                (_, Some(state)) => {
+                    let lbl = tile_badge_label(state, is_active_role);
+                    let col = match state {
+                        QuotaDisplayState::Fresh(p) if p >= 90.0 => c.negative,
+                        QuotaDisplayState::Fresh(p) if p >= 70.0 => c.warning,
+                        QuotaDisplayState::Fresh(_) => {
+                            if is_active_role {
+                                c.positive
+                            } else {
+                                c.muted
+                            }
                         }
+                        QuotaDisplayState::Standby(_) | QuotaDisplayState::Unconfirmed => c.muted,
+                        QuotaDisplayState::Stale(_) => c.warning,
+                    };
+                    (lbl.into(), col)
+                }
+                (_, None) => {
+                    if self.openrouter.fresh(now) {
+                        ("Connected".into(), c.positive)
+                    } else if self.openrouter.configured {
+                        ("Refresh".into(), c.warning)
+                    } else {
+                        ("Not linked".into(), c.muted)
                     }
-                    QuotaDisplayState::Standby(_) | QuotaDisplayState::Unconfirmed => c.muted,
-                    QuotaDisplayState::Stale(_) => c.warning,
-                };
-                (lbl.into(), col)
-            }
-            None => {
-                if self.openrouter.fresh(now) {
-                    ("Connected".into(), c.positive)
-                } else if self.openrouter.configured {
-                    ("Refresh".into(), c.warning)
-                } else {
-                    ("Not linked".into(), c.muted)
                 }
             }
         };
@@ -2403,11 +2856,14 @@ impl App {
             Account::Local(_, a) => {
                 let limits: Vec<_> = a.limits.iter().filter(|l| !l.local_budget).collect();
                 let newest_obs = newest_observed_at(&limits);
+                let headline = private_unconfirmed
+                    .map(|(tile, _)| tile.headline.to_string())
+                    .unwrap_or_else(|| tile_quota_headline(a, now));
                 // Subscription capacity is independent of the local usage time window.
                 // A quiet account can still have quota left, or be waiting on a reset.
                 content = content.push(
                     container(
-                        text(tile_quota_headline(a, now))
+                        text(headline)
                             .size(12)
                             .wrapping(iced::widget::text::Wrapping::None)
                             .font(appearance::font_mono_bold()),
@@ -2436,20 +2892,44 @@ impl App {
                         }
                         QuotaDisplayState::Unconfirmed => (None, pc.muted),
                     };
+                let gauge_label = private_unconfirmed
+                    .map(|(tile, _)| tile.gauge_label.to_string())
+                    .unwrap_or_else(|| quota_reset_summary(a, now));
                 let gauge = appearance::quota_gauge(
-                    quota_reset_summary(a, now),
+                    gauge_label,
                     String::new(),
                     used.map(|p| ((100.0 - p) / 100.0) as f32),
                     bar_col,
                     bar_col,
                     pc,
                 );
+                let primary = primary_quota_limits(a);
                 let missing_5h_on_fresh = a.quota_status == "fresh"
                     && matches!(a.harness.as_str(), "claude" | "codex")
-                    && !a.limits.iter().any(|l| !l.local_budget && hourly(&l.label));
-                let explanation = quota_state(a, self.standby_quota_secs, now).unwrap_or_else(
-                    || {
-                        if missing_5h_on_fresh {
+                    && !primary.iter().any(|l| hourly(&l.label));
+                let disabled_agy_5h_on_fresh = a.quota_status == "fresh"
+                    && a.harness == "antigravity"
+                    && !primary.iter().any(|l| hourly(&l.label))
+                    && primary.iter().any(|l| {
+                        l.label.to_lowercase().contains("weekly")
+                            && l.used_pct.is_finite()
+                            && l.used_pct >= 95.0
+                    });
+                let explanation = if let Some((tile, is_authenticated)) = private_unconfirmed {
+                    if is_authenticated
+                        && !self.quota_polling
+                        && !matches!(a.quota_status.as_str(), "auth_required" | "unavailable")
+                        && let Some(note) = quota_state(a, self.standby_quota_secs, now)
+                    {
+                        note
+                    } else {
+                        tile.tooltip.to_string()
+                    }
+                } else {
+                    quota_state(a, self.standby_quota_secs, now).unwrap_or_else(|| {
+                        if disabled_agy_5h_on_fresh {
+                            "Remaining share of the tightest Gemini allowance. Antigravity disabled the 5-hour window while Weekly quota is near-depleted. Open limits for all model windows.".into()
+                        } else if missing_5h_on_fresh {
                             format!(
                                 "Remaining share of the tightest allowance. {} returned weekly quota only (no active 5-hour window reported). Open limits for details.",
                                 provider_name(&a.harness)
@@ -2457,8 +2937,8 @@ impl App {
                         } else {
                             "Remaining share of the tightest provider allowance. Open limits for each window.".into()
                         }
-                    },
-                );
+                    })
+                };
                 content = content.push(appearance::tip_styled(
                     gauge,
                     explanation,
@@ -2548,6 +3028,13 @@ impl App {
                 })
                 .on_press(Message::Inspect(account_key.clone()));
 
+            let cli_tip = if trogdor::quota::is_antigravity_refresh_pending(&acc.quota_status) {
+                "Open this account in a new terminal to refresh Antigravity's 60m session token. System default stays unchanged."
+            } else if trogdor::quota::is_quota_forbidden(&acc.quota_status) {
+                "Open this account in a new terminal to finish first-run setup or terms. System default stays unchanged."
+            } else {
+                "Open this account in a new terminal. System default stays unchanged."
+            };
             let cli_btn = appearance::tip(
                 button(
                     text(if self.account_launching {
@@ -2566,7 +3053,7 @@ impl App {
                         trogdor::account_launch::LaunchKind::Cli,
                     )
                 })),
-                "Open this account in a new terminal. System default stays unchanged.",
+                cli_tip,
                 tooltip::Position::Top,
                 c,
             );
@@ -3760,6 +4247,30 @@ impl App {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center);
+                let is_403 = trogdor::quota::is_quota_forbidden(&a.quota_status);
+                let is_refresh_pending =
+                    trogdor::quota::is_antigravity_refresh_pending(&a.quota_status);
+                let is_private_authenticated = !owner
+                    && (self
+                        .private_account_auth_ready(&a.id)
+                        .is_some_and(|acct| acct.authenticated)
+                        || is_refresh_pending);
+                let primary_limits = primary_quota_limits(a);
+                let healthy_standby = a.quota_status == "standby_daily"
+                    && !primary_limits.is_empty()
+                    && primary_limits.iter().all(|l| !l.unconfirmed)
+                    && !has_elapsed_primary_reset(a, now);
+                let unconfirmed_limits =
+                    !healthy_standby && !primary_limits.iter().any(|l| l.fresh(now));
+                let recovery_plan = limits_recovery_plan(
+                    owner,
+                    unconfirmed_limits,
+                    is_private_authenticated,
+                    is_403,
+                    is_refresh_pending,
+                    self.quota_polling,
+                    &a.quota_status,
+                );
                 if matches!(
                     a.harness.as_str(),
                     "claude" | "codex" | "antigravity" | "gemini" | "copilot" | "grok"
@@ -3795,22 +4306,25 @@ impl App {
                                 ),
                         );
                     }
-                    plan_row = plan_row.push(
-                        button(if self.quota_polling {
-                            "Checking…"
-                        } else {
-                            "Check quota now"
-                        })
-                        .style(secondary)
-                        .padding([6, 12])
-                        .on_press_maybe(
-                            (!self.quota_polling)
-                                .then(|| Message::CheckAccountQuota(owner, a.key.clone())),
-                        ),
-                    );
+                    if recovery_plan.show_plan_row_check_quota {
+                        plan_row = plan_row.push(
+                            button(if self.quota_polling {
+                                "Checking…"
+                            } else {
+                                "Check quota now"
+                            })
+                            .style(secondary)
+                            .padding([6, 12])
+                            .on_press_maybe(
+                                (!self.quota_polling)
+                                    .then(|| Message::CheckAccountQuota(owner, a.key.clone())),
+                            ),
+                        );
+                    }
                 }
                 body = body.push(plan_row);
-                let state_note = quota_state(a, effective_standby_secs, now);
+                let state_note = quota_state(a, effective_standby_secs, now)
+                    .filter(|_| !recovery_plan.suppress_state_note);
                 if let Some(note) = &state_note {
                     body = body.push(text(note.clone()).size(12).color(c.muted));
                 }
@@ -3830,25 +4344,182 @@ impl App {
                         c,
                     ));
                 }
-                let primary_limits = primary_quota_limits(a);
-                let healthy_standby = a.quota_status == "standby_daily"
-                    && !primary_limits.is_empty()
-                    && primary_limits.iter().all(|l| !l.unconfirmed)
-                    && !has_elapsed_primary_reset(a, now);
-                if !healthy_standby && !primary_limits.iter().any(|l| l.fresh(now)) {
+                if unconfirmed_limits {
                     if !owner {
-                        body = body
-                            .push(
-                                text("Private profile has no verified provider quota — sign in before routing.")
-                                    .size(13)
-                                    .color(c.muted),
-                            )
-                            .push(
+                        let waiting = self.is_waiting_auth(&a.id);
+                        let (guidance, guidance_color) = private_limits_guidance(
+                            is_private_authenticated,
+                            waiting,
+                            is_403,
+                            is_refresh_pending,
+                            self.quota_polling,
+                            c,
+                        );
+                        body = body.push(text(guidance).size(13).color(guidance_color));
+                        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+                        if is_private_authenticated {
+                            if recovery_plan.show_launch_cli_action {
+                                if trogdor::shim::ShimTool::parse(&a.harness).is_some() {
+                                    let can_launch = !self.account_launching
+                                        && !self.args.demo
+                                        && self.args.capture.is_none();
+                                    let full_key = format!("private:{}", a.key);
+                                    let launch_tip = if is_refresh_pending {
+                                        "Open this profile in a new terminal to refresh Antigravity's 60m session token."
+                                    } else {
+                                        "Open this profile in a new terminal to finish first-run setup or terms."
+                                    };
+                                    actions =
+                                        actions.push(appearance::tip(
+                                            button(
+                                                text(if self.account_launching {
+                                                    "Opening…"
+                                                } else {
+                                                    "Launch CLI"
+                                                })
+                                                .size(12)
+                                                .font(appearance::font_semibold()),
+                                            )
+                                            .style(primary)
+                                            .padding([8, 12])
+                                            .on_press_maybe(can_launch.then(|| {
+                                                Message::AccountLaunch(
+                                                    full_key,
+                                                    trogdor::account_launch::LaunchKind::Cli,
+                                                )
+                                            })),
+                                            launch_tip,
+                                            tooltip::Position::Bottom,
+                                            c,
+                                        ));
+                                }
+                                actions = actions.push(
+                                    button(if self.quota_polling {
+                                        "Checking…"
+                                    } else {
+                                        "Check quota now"
+                                    })
+                                    .style(secondary)
+                                    .padding([8, 12])
+                                    .on_press_maybe(
+                                        (!self.quota_polling).then(|| {
+                                            Message::CheckAccountQuota(owner, a.key.clone())
+                                        }),
+                                    ),
+                                );
+                            } else if recovery_plan.show_actions_check_quota {
+                                actions = actions.push(
+                                    button("Check quota now")
+                                        .style(primary)
+                                        .padding([8, 12])
+                                        .on_press(Message::CheckAccountQuota(owner, a.key.clone())),
+                                );
+                            }
+                            actions = actions.push(
                                 button("Profile sign-in & controls")
                                     .style(secondary)
-                                    .padding(10)
+                                    .padding([8, 12])
                                     .on_press(Message::AccountTab(Detail::Routing)),
                             );
+                        } else if waiting {
+                            let blocker = self.add_account_blocker();
+                            let verify_btn: Element<'a, Message> = button(
+                                text(if self.busy {
+                                    "Verifying…"
+                                } else {
+                                    "Verify sign-in"
+                                })
+                                .size(12)
+                                .font(appearance::font_semibold()),
+                            )
+                            .style(primary)
+                            .padding([8, 12])
+                            .on_press_maybe(
+                                blocker.is_none().then(|| Message::VerifyAuth(a.id.clone())),
+                            )
+                            .into();
+                            let verify_el = if let Some(reason) = blocker {
+                                appearance::tip_styled(
+                                    verify_btn,
+                                    reason,
+                                    tooltip::Position::Bottom,
+                                    c.warning,
+                                    360.0,
+                                    c,
+                                )
+                            } else {
+                                verify_btn
+                            };
+                            actions = actions.push(verify_el).push(
+                                button("Profile sign-in & controls")
+                                    .style(secondary)
+                                    .padding([8, 12])
+                                    .on_press(Message::AccountTab(Detail::Routing)),
+                            );
+                        } else {
+                            actions = actions.push(
+                                button("Profile sign-in & controls")
+                                    .style(primary)
+                                    .padding([8, 12])
+                                    .on_press(Message::AccountTab(Detail::Routing)),
+                            );
+                        }
+                        body = body.push(actions);
+                    } else if is_refresh_pending || is_403 {
+                        let guidance = if is_refresh_pending {
+                            ANTIGRAVITY_REFRESH_PENDING_GUIDANCE
+                        } else {
+                            "Signed in — provider returned HTTP 403 for quota. Click Launch CLI once to complete first-run setup/terms, then Check quota now."
+                        };
+                        let launch_tip = if is_refresh_pending {
+                            "Open this profile in a new terminal to refresh Antigravity's 60m session token."
+                        } else {
+                            "Open this profile in a new terminal to finish first-run setup or terms."
+                        };
+                        body = body.push(text(guidance).size(13).color(c.warning));
+                        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+                        if trogdor::shim::ShimTool::parse(&a.harness).is_some() {
+                            let can_launch = !self.account_launching
+                                && !self.args.demo
+                                && self.args.capture.is_none();
+                            let full_key = format!("crew:{}", a.key);
+                            actions = actions.push(appearance::tip(
+                                button(
+                                    text(if self.account_launching {
+                                        "Opening…"
+                                    } else {
+                                        "Launch CLI"
+                                    })
+                                    .size(12)
+                                    .font(appearance::font_semibold()),
+                                )
+                                .style(primary)
+                                .padding([8, 12])
+                                .on_press_maybe(can_launch.then(|| {
+                                    Message::AccountLaunch(
+                                        full_key,
+                                        trogdor::account_launch::LaunchKind::Cli,
+                                    )
+                                })),
+                                launch_tip,
+                                tooltip::Position::Bottom,
+                                c,
+                            ));
+                        }
+                        actions = actions.push(
+                            button(if self.quota_polling {
+                                "Checking…"
+                            } else {
+                                "Check quota now"
+                            })
+                            .style(secondary)
+                            .padding([8, 12])
+                            .on_press_maybe(
+                                (!self.quota_polling)
+                                    .then(|| Message::CheckAccountQuota(owner, a.key.clone())),
+                            ),
+                        );
+                        body = body.push(actions);
                     } else if state_note.is_none() && a.quota_summary.is_none() {
                         body = body.push(
                             text(
@@ -4316,6 +4987,9 @@ impl App {
                     .height(Fill)
                     .into();
                 }
+                if !owner {
+                    body = body.push(self.private_account_auth_card(a, c));
+                }
                 body = body.push(self.account_details_overview(owner, a, false, c));
             }
         }
@@ -4328,6 +5002,178 @@ impl App {
         .width(Fill)
         .height(Fill)
         .into()
+    }
+
+    fn private_account_auth_card<'a>(
+        &'a self,
+        a: &'a crew::Account,
+        c: Colors,
+    ) -> Element<'a, Message> {
+        let private_acct = self.private_account_auth_ready(&a.id);
+        let is_refresh_pending = trogdor::quota::is_antigravity_refresh_pending(&a.quota_status);
+        let authenticated =
+            private_acct.is_some_and(|acct| acct.authenticated) || is_refresh_pending;
+        let waiting = self.is_waiting_auth(&a.id);
+        let auth_detail = self.private_auth_detail(&a.id);
+        let is_403 = trogdor::quota::is_quota_forbidden(&a.quota_status);
+        let card_state = private_auth_card_state(
+            private_acct.is_some(),
+            authenticated,
+            waiting,
+            is_403,
+            is_refresh_pending,
+            c,
+        );
+        let needs_cli_recovery = is_refresh_pending || (authenticated && is_403);
+        let blocker = self.add_account_blocker();
+        let can_act = blocker.is_none();
+        let wrap_if_blocked = |btn: Element<'a, Message>| -> Element<'a, Message> {
+            if let Some(reason) = &blocker {
+                appearance::tip_styled(
+                    btn,
+                    reason.clone(),
+                    tooltip::Position::Bottom,
+                    c.warning,
+                    360.0,
+                    c,
+                )
+            } else {
+                btn
+            }
+        };
+        let bounded_detail = |msg: &str, color: Color| -> Element<'a, Message> {
+            let short = compact(msg, 180);
+            let txt = text(short).size(11).color(color);
+            if msg.chars().count() > 180 {
+                appearance::tip(txt, msg.to_string(), tooltip::Position::Bottom, c)
+            } else {
+                txt.into()
+            }
+        };
+        let launch_btn = wrap_if_blocked(
+            button(
+                text("Launch sign-in")
+                    .size(12)
+                    .font(appearance::font_semibold()),
+            )
+            .padding([8, 12])
+            .style(if authenticated || waiting {
+                secondary
+            } else {
+                primary
+            })
+            .on_press_maybe(can_act.then(|| Message::LaunchLogin(a.id.clone())))
+            .into(),
+        );
+        let verify_btn = wrap_if_blocked(
+            button(
+                text(if self.busy {
+                    "Verifying…"
+                } else {
+                    "Verify sign-in"
+                })
+                .size(12),
+            )
+            .padding([8, 12])
+            .style(if waiting && !authenticated {
+                primary
+            } else {
+                secondary
+            })
+            .on_press_maybe(can_act.then(|| Message::VerifyAuth(a.id.clone())))
+            .into(),
+        );
+        let copy_btn = wrap_if_blocked(
+            button(text("Copy cmd").size(12))
+                .padding([8, 12])
+                .style(secondary)
+                .on_press_maybe(can_act.then(|| Message::Login(a.id.clone())))
+                .into(),
+        );
+        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+        if needs_cli_recovery && trogdor::shim::ShimTool::parse(&a.harness).is_some() {
+            let can_launch =
+                !self.account_launching && !self.args.demo && self.args.capture.is_none();
+            let full_key = format!("private:{}", a.key);
+            let launch_tip = if is_refresh_pending {
+                "Open this profile in a new terminal to refresh Antigravity's 60m session token."
+            } else {
+                "Open this profile in a new terminal to finish first-run onboarding/terms."
+            };
+            actions = actions.push(appearance::tip(
+                button(
+                    text(if self.account_launching {
+                        "Opening…"
+                    } else {
+                        "Launch CLI"
+                    })
+                    .size(12)
+                    .font(appearance::font_semibold()),
+                )
+                .padding([8, 12])
+                .style(primary)
+                .on_press_maybe(can_launch.then(|| {
+                    Message::AccountLaunch(full_key, trogdor::account_launch::LaunchKind::Cli)
+                })),
+                launch_tip,
+                tooltip::Position::Bottom,
+                c,
+            ));
+        }
+        actions = actions.push(launch_btn).push(verify_btn).push(copy_btn);
+        let subtitle_el: Element<'a, Message> = if needs_cli_recovery {
+            row![
+                appearance::status_dot(c.warning, 7.0),
+                text(card_state.subtitle).size(11).color(c.warning),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            text(card_state.subtitle).size(11).color(c.muted).into()
+        };
+        let mut card = column![
+            row![
+                appearance::kicker("Trogdor profile sign-in", c),
+                Space::new().width(Fill),
+                appearance::status_pill(card_state.pill_label, card_state.pill_color, c),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            subtitle_el,
+        ]
+        .spacing(8);
+        if let Some(v) = auth_detail {
+            let (dot_col, txt_col) = if v.authenticated && !v.expired {
+                (c.positive, c.ink)
+            } else if v.authenticated {
+                (c.accent, c.ink)
+            } else if v.expired {
+                (c.negative, c.negative)
+            } else {
+                (c.warning, c.warning)
+            };
+            card = card.push(
+                row![
+                    appearance::status_dot(dot_col, 7.0),
+                    bounded_detail(&v.detail, txt_col),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        card = card.push(actions);
+        if let Some(reason) = &blocker {
+            card = card.push(
+                row![
+                    appearance::status_dot(c.warning, 7.0),
+                    text(compact(reason, 180)).size(11).color(c.warning),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        appearance::sub_card(card, c).padding([12, 14]).into()
     }
 
     fn account_details_overview<'a>(
@@ -5172,50 +6018,67 @@ fn format_usd_compact(v: Option<f64>) -> String {
 }
 
 fn quota_state(a: &crew::Account, standby_quota_secs: u64, now: i64) -> Option<String> {
-    let state: Option<String> = match a.quota_status.as_str() {
-        "" | "fresh" => None,
-        "standby_daily" if !has_elapsed_primary_reset(a, now) => {
-            let cadence = monitoring::standby_cadence_label(standby_quota_secs);
-            let next = monitoring::next_check(a.quota_checked_at, standby_quota_secs, now)
-                .map(|s| format!(" · {s}"))
-                .unwrap_or_default();
-            Some(format!(
-                "Inactive standby account (checked every {cadence}{next}). Run Check quota now for live routing capacity."
-            ))
+    let state: Option<String> = if trogdor::quota::is_antigravity_refresh_pending(&a.quota_status) {
+        if a.quota_status.starts_with("stale") {
+            Some(
+                "Signed in — Antigravity's 60m session token expired (refresh token saved). Previous windows are retained as last known. Click Launch CLI once to refresh, then Check quota now."
+                    .into(),
+            )
+        } else {
+            Some(ANTIGRAVITY_REFRESH_PENDING_GUIDANCE.into())
         }
-        "standby_daily" => Some(
-            "Standby window reset has elapsed. Run Check quota now or wait for the next check."
-                .into(),
-        ),
-        state if state.starts_with("stale · Native Claude quota; ") => Some(
-            if a.limits.iter().all(|l| l.observed_at > 0) {
-                "Claude quota is shown with its original observation time. Last-known readings do not authorize automatic routing."
-            } else {
-                "Claude returned quota without an observation time. Values are shown as last known; refresh time does not confirm their age."
-            }.into(),
-        ),
-        state if state.starts_with("stale · ") => {
-            let reason = state.trim_start_matches("stale · ");
-            Some(format!(
-                "Latest quota refresh failed ({}). Previous windows are retained as stale.",
-                compact(reason, 180)
-            ))
+    } else {
+        match a.quota_status.as_str() {
+            "" | "fresh" => None,
+            "standby_daily" if !has_elapsed_primary_reset(a, now) => {
+                let cadence = monitoring::standby_cadence_label(standby_quota_secs);
+                let next = monitoring::next_check(a.quota_checked_at, standby_quota_secs, now)
+                    .map(|s| format!(" · {s}"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "Inactive standby account (checked every {cadence}{next}). Run Check quota now for live routing capacity."
+                ))
+            }
+            "standby_daily" => Some(
+                "Standby window reset has elapsed. Run Check quota now or wait for the next check."
+                    .into(),
+            ),
+            state if state.starts_with("stale · Native Claude quota; ") => Some(
+                if a.limits.iter().all(|l| l.observed_at > 0) {
+                    "Claude quota is shown with its original observation time. Last-known readings do not authorize automatic routing."
+                } else {
+                    "Claude returned quota without an observation time. Values are shown as last known; refresh time does not confirm their age."
+                }.into(),
+            ),
+            state if state.starts_with("stale · ") => {
+                let reason = state.trim_start_matches("stale · ");
+                let trimmed = compact(reason, 180);
+                let trimmed = trimmed.trim_end_matches('.');
+                Some(format!(
+                    "Latest quota refresh failed ({trimmed}). Previous windows are retained as stale."
+                ))
+            }
+            state if state.starts_with("stale") => {
+                Some("Latest quota refresh failed. Previous windows are retained as stale.".into())
+            }
+            state if state.starts_with("unavailable · ") => {
+                let reason = state.trim_start_matches("unavailable · ");
+                let trimmed = compact(reason, 180);
+                let trimmed = trimmed.trim_end_matches('.');
+                Some(format!("Quota unavailable: {trimmed}."))
+            }
+            "unavailable" => {
+                Some("Provider did not return quota. Click Check quota now to retry.".into())
+            }
+            "auth_required" => Some("Sign in to this account using its native CLI.".into()),
+            "cli_missing" => Some("Provider CLI is not installed or could not be found.".into()),
+            "pending" => Some("Native quota refresh is queued.".into()),
+            "unsupported" => {
+                Some("This provider does not expose a supported subscription quota protocol.".into())
+            }
+            "not_applicable" => Some("No subscription quota applies to this account.".into()),
+            _ => Some("Provider did not return quota. Check native sign-in and retry.".into()),
         }
-        state if state.starts_with("stale") => {
-            Some("Latest quota refresh failed. Previous windows are retained as stale.".into())
-        }
-        state if state.starts_with("unavailable · ") => {
-            let reason = state.trim_start_matches("unavailable · ");
-            Some(format!("Quota unavailable: {}.", compact(reason, 180)))
-        }
-        "auth_required" => Some("Sign in to this account using its native CLI.".into()),
-        "cli_missing" => Some("Provider CLI is not installed or could not be found.".into()),
-        "pending" => Some("Native quota refresh is queued.".into()),
-        "unsupported" => {
-            Some("This provider does not expose a supported subscription quota protocol.".into())
-        }
-        "not_applicable" => Some("No subscription quota applies to this account.".into()),
-        _ => Some("Provider did not return quota. Check native sign-in and retry.".into()),
     };
     if a.limits
         .iter()
@@ -6753,9 +7616,9 @@ mod tests {
         assert!(!app.add_account_busy);
         assert!(app.add_account_error.is_some());
 
-        // Valid name + invalid budget fails closed.
+        // Mixed-case name + invalid budget fails closed on budget (name is accepted and normalized).
         let _ = app.update(Message::AddAccountProvider(Provider::Claude));
-        let _ = app.update(Message::AddAccountName("work-claude".into()));
+        let _ = app.update(Message::AddAccountName("TokenBurner000".into()));
         let _ = app.update(Message::AddAccountBudget("0".into()));
         let _ = app.update(Message::AddAccountSubmit);
         assert!(!app.add_account_busy);
@@ -6765,7 +7628,7 @@ mod tests {
                 .is_some_and(|e| e.contains("budget"))
         );
 
-        // Valid name + valid budget queues creation; completion records created account.
+        // Mixed-case name + valid budget queues creation cleanly.
         let _ = app.update(Message::AddAccountBudget("500_000".into()));
         let _ = app.update(Message::AddAccountSubmit);
         assert!(app.add_account_busy);
@@ -6773,24 +7636,24 @@ mod tests {
 
         let _ = app.update(Message::AddAccountFinished(Ok((
             Provider::Claude,
-            "work-claude".into(),
+            "tokenburner000".into(),
             Ok(trogdor::onboarding::LoginLaunchOutcome::TerminalLaunched {
                 terminal: "Terminal.app".into(),
-                account_id: "work-claude".into(),
-                fallback_command: "trogdor login work-claude".into(),
+                account_id: "tokenburner000".into(),
+                fallback_command: "trogdor login tokenburner000".into(),
                 env_preview: "CLAUDE_CONFIG_DIR=...".into(),
             }),
         ))));
         assert!(!app.add_account_busy);
         assert_eq!(
             app.add_account_created,
-            Some((Provider::Claude, "work-claude".into()))
+            Some((Provider::Claude, "tokenburner000".into()))
         );
         assert!(app.add_account_name.is_empty());
         assert!(
             app.notice
                 .as_deref()
-                .is_some_and(|n| n.contains("work-claude"))
+                .is_some_and(|n| n.contains("tokenburner000"))
         );
 
         // Escape dismisses the inline Add Account panel cleanly.
@@ -6814,6 +7677,124 @@ mod tests {
         app.args.demo = true;
         let _ = app.update(Message::AddAccountToggle(true));
         assert!(!app.add_account_open);
+    }
+
+    #[test]
+    fn add_account_panel_and_crew_private_detail_cover_all_five_states_and_blockers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+        app.mode = RoutingMode::Crew;
+        let c = appearance::colors(DesktopTheme::Graphite);
+
+        // 1. Empty state: panel open with blank fields renders cleanly; submitting shows inline error instead of dead-clicking.
+        let _ = app.update(Message::AddAccountToggle(true));
+        assert!(app.add_account_open);
+        assert!(app.add_account_blocker().is_none());
+        let _ = app.account_tiles(c);
+        let _ = app.update(Message::AddAccountSubmit);
+        assert!(
+            app.add_account_error.is_some(),
+            "submitting empty name must immediately surface an inline validation error"
+        );
+        let _ = app.add_account_panel(c);
+
+        // 2. Partial state: mixed-case TokenBurner000 + formatted budget preview and invalid budget warning.
+        let _ = app.update(Message::AddAccountName("TokenBurner000".into()));
+        let _ = app.update(Message::AddAccountBudget("500,000".into()));
+        assert!(app.add_account_error.is_none());
+        let _ = app.add_account_panel(c);
+        let _ = app.update(Message::AddAccountBudget("1000000000001".into()));
+        let _ = app.add_account_panel(c);
+
+        // 3. Loading / blocker states: add_account_busy, routing_target, and host_mutation_busy.
+        app.add_account_busy = true;
+        assert!(app.add_account_blocker().is_some());
+        let _ = app.account_tiles(c);
+        app.add_account_busy = false;
+        app.routing_target = Some(RoutingMode::Standalone);
+        assert!(
+            app.add_account_blocker()
+                .as_deref()
+                .is_some_and(|r| r.contains("Switching routing engine"))
+        );
+        let _ = app.add_account_panel(c);
+        app.routing_target = None;
+
+        // 4. Populated post-create state with inline status feedback (including long status > 180 chars & pending sign-in).
+        app.add_account_created = Some((Provider::Claude, "tokenburner000".into()));
+        app.add_account_status = Some(format!(
+            "Sign-in not detected yet for tokenburner000: {}",
+            "complete browser OAuth and return to terminal ".repeat(5)
+        ));
+        let _ = app.account_tiles(c);
+        app.add_account_status =
+            Some("Opened Terminal.app (CLAUDE_CONFIG_DIR=...). Complete sign-in there.".into());
+        let _ = app.add_account_panel(c);
+
+        // 5. Crew mode Detail::Routing for a private Trogdor account renders sign-in/verify/copy card across auth states.
+        let _ = app.update(Message::AddAccountToggle(false));
+        let private_acc = crew::Account {
+            key: "claude:tokenburner000".into(),
+            id: "tokenburner000".into(),
+            label: "tokenburner000".into(),
+            harness: "claude".into(),
+            root: dir.path().join("profiles/tokenburner000"),
+            ..Default::default()
+        };
+        app.account_tab = Detail::Routing;
+        // Unknown/loading private_accounts cache
+        assert!(app.private_account_auth_ready("tokenburner000").is_none());
+        let _ = app.local_detail(false, &private_acc, c);
+
+        // Unauthenticated private account in Crew mode
+        app.private_accounts = vec![trogdor::model::Account {
+            id: "tokenburner000".into(),
+            provider: Provider::Claude,
+            enabled: true,
+            daily_token_limit: Some(500_000),
+            authenticated: false,
+        }];
+        assert!(
+            app.private_account_auth_ready("tokenburner000")
+                .is_some_and(|a| !a.authenticated)
+        );
+        let _ = app.local_detail(false, &private_acc, c);
+
+        // Authenticated private account in Crew mode + blocked state
+        app.private_accounts[0].authenticated = true;
+        assert!(
+            app.private_account_auth_ready("tokenburner000")
+                .is_some_and(|a| a.authenticated)
+        );
+        let _ = app.local_detail(false, &private_acc, c);
+
+        app.shim_busy = true;
+        let _ = app.private_account_auth_card(&private_acc, c);
+        app.shim_busy = false;
+
+        // 6. Tight viewport heights (e.g., 980x640 with add_account_open + limit_banner + app-footer)
+        // fall back cleanly to scrollable tiles while keeping the 44px pager intact.
+        let sample_accounts: Vec<crew::Account> = (0..6)
+            .map(|idx| crew::Account {
+                key: format!("claude:acct-{idx}"),
+                id: format!("acct-{idx}"),
+                label: format!("Account {idx}"),
+                harness: "claude".into(),
+                root: dir.path().join(format!("profiles/acct-{idx}")),
+                ..Default::default()
+            })
+            .collect();
+        let rows: Vec<Account<'_>> = sample_accounts
+            .iter()
+            .map(|a| Account::Local(false, a))
+            .collect();
+        for height in [240.0_f32, 170.0_f32, 80.0_f32] {
+            let _ = app.account_grid(&rows, iced::Size::new(940.0, height), c);
+        }
+        let _ = app.account_grid(&rows[..1], iced::Size::new(940.0, 120.0), c);
     }
 
     #[test]
@@ -6934,5 +7915,396 @@ mod tests {
         assert_eq!(agy_avail.detail_pill, "0 reported");
         assert!(!agy_avail.positive);
         assert!(agy_avail.tooltip.contains("antigravityreset.com"));
+    }
+
+    #[test]
+    fn private_antigravity_auth_and_quota_states_cover_all_five_ux_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+        app.mode = RoutingMode::Crew;
+        let c = appearance::colors(DesktopTheme::Graphite);
+        let now = now_ms();
+
+        app.private_accounts = vec![trogdor::model::Account {
+            id: "tokenburner000".into(),
+            provider: Provider::Antigravity,
+            enabled: true,
+            daily_token_limit: None,
+            authenticated: false,
+        }];
+        let mut agy = crew::Account {
+            key: "antigravity:tokenburner000".into(),
+            id: "tokenburner000".into(),
+            label: "tokenburner000".into(),
+            harness: "antigravity".into(),
+            root: dir.path().join("profiles/tokenburner000"),
+            quota_status: "auth_required".into(),
+            ..Default::default()
+        };
+
+        // State 1: !authenticated, not waiting
+        let t1 = private_unconfirmed_tile(false, false, false, false, false, c);
+        assert_eq!(t1.badge_label, "Sign-in needed");
+        assert_eq!(t1.headline, "Sign-in required");
+        assert_eq!(t1.gauge_label, "Open account to sign in");
+        let (g1, _) = private_limits_guidance(false, false, false, false, false, c);
+        assert_eq!(
+            g1,
+            "Sign-in needed — launch isolated sign-in before routing."
+        );
+        let c1 = private_auth_card_state(true, false, false, false, false, c);
+        assert_eq!(c1.pill_label, "Sign-in needed");
+        app.account_tab = Detail::Limits;
+        let _ = app.account_tile(Account::Local(false, &agy), c);
+        let _ = app.local_detail(false, &agy, c);
+        let _ = app.private_account_auth_card(&agy, c);
+
+        // State 2: !authenticated, waiting_auth armed (live auto-detection + negative detail)
+        app.waiting_auth = Some(("tokenburner000".into(), std::time::Instant::now()));
+        app.private_auth_details.insert(
+            "tokenburner000".into(),
+            trogdor::onboarding::AuthVerification {
+                account_id: "tokenburner000".into(),
+                provider: Provider::Antigravity,
+                authenticated: false,
+                expired: false,
+                expires_at_ms: None,
+                storage: "None".into(),
+                detail: "No credentials found in isolated profile yet.".into(),
+            },
+        );
+        app.add_account_open = true;
+        app.add_account_created = Some((Provider::Antigravity, "tokenburner000".into()));
+        let t2 = private_unconfirmed_tile(false, true, false, false, false, c);
+        assert_eq!(t2.badge_label, "Waiting");
+        assert_eq!(t2.headline, "Waiting for sign-in…");
+        assert_eq!(t2.gauge_label, "Complete sign-in in terminal");
+        let (g2, _) = private_limits_guidance(false, true, false, false, false, c);
+        assert!(g2.contains("Waiting for terminal sign-in"));
+        let c2 = private_auth_card_state(true, false, true, false, false, c);
+        assert_eq!(c2.pill_label, "Waiting for sign-in…");
+        let _ = app.add_account_panel(c);
+        let _ = app.account_tile(Account::Local(false, &agy), c);
+        let _ = app.local_detail(false, &agy, c);
+        let _ = app.private_account_auth_card(&agy, c);
+
+        // State 3: authenticated + HTTP 403 quota denied (NEVER says "sign in before routing")
+        app.waiting_auth = None;
+        app.private_accounts[0].authenticated = true;
+        app.private_auth_details.insert(
+            "tokenburner000".into(),
+            trogdor::onboarding::AuthVerification {
+                account_id: "tokenburner000".into(),
+                provider: Provider::Antigravity,
+                authenticated: true,
+                expired: false,
+                expires_at_ms: Some(now + 57 * 60_000),
+                storage: "Profile file".into(),
+                detail: "Signed in (Profile file) · expires in 57m".into(),
+            },
+        );
+        agy.quota_status = "unavailable · Signed in, but provider denied quota access (HTTP 403). First-run CLI onboarding, terms, or plan eligibility may be incomplete — click Launch CLI once to finish setup.".into();
+        assert!(trogdor::quota::is_quota_forbidden(&agy.quota_status));
+        let q403_note = quota_state(&agy, 3600, now).unwrap();
+        assert!(
+            !q403_note.ends_with(".."),
+            "quota_state must not produce double trailing periods: {q403_note}"
+        );
+        let bare_unavail = crew::Account {
+            quota_status: "unavailable".into(),
+            ..agy.clone()
+        };
+        let bare_note = quota_state(&bare_unavail, 3600, now).unwrap();
+        assert!(
+            !bare_note.to_lowercase().contains("sign-in")
+                && !bare_note.to_lowercase().contains("sign in"),
+            "bare unavailable must not suggest sign-in: {bare_note}"
+        );
+        let t3 = private_unconfirmed_tile(true, false, true, false, false, c);
+        assert_eq!(t3.badge_label, "Signed in");
+        assert_eq!(t3.headline, "Signed in · quota HTTP 403");
+        assert_eq!(t3.gauge_label, "Launch CLI once to finish setup");
+        let (g3, _) = private_limits_guidance(true, false, true, false, false, c);
+        assert!(g3.contains("HTTP 403"));
+        assert!(g3.contains("Launch CLI"));
+        assert!(!g3.contains("sign in before routing"));
+        let c3 = private_auth_card_state(true, true, false, true, false, c);
+        assert_eq!(c3.pill_label, "Signed in");
+        assert!(c3.subtitle.contains("HTTP 403"));
+        assert!(c3.subtitle.contains("Launch CLI"));
+        let _ = app.add_account_panel(c);
+        let _ = app.account_tile(Account::Local(false, &agy), c);
+        let _ = app.local_detail(false, &agy, c);
+        let _ = app.private_account_auth_card(&agy, c);
+
+        // State 4: authenticated + quota polling (and authenticated + generic unavailable)
+        agy.quota_status = "pending".into();
+        app.quota_polling = true;
+        let t4_poll = private_unconfirmed_tile(true, false, false, false, true, c);
+        assert_eq!(t4_poll.badge_label, "Signed in");
+        assert_eq!(t4_poll.headline, "Signed in · checking quota…");
+        assert_eq!(t4_poll.gauge_label, "Reading provider allowance…");
+        let (g4_poll, _) = private_limits_guidance(true, false, false, false, true, c);
+        assert_eq!(g4_poll, "Signed in — checking provider quota…");
+        let _ = app.account_tile(Account::Local(false, &agy), c);
+        let _ = app.local_detail(false, &agy, c);
+
+        app.quota_polling = false;
+        let t4_unavail = private_unconfirmed_tile(true, false, false, false, false, c);
+        assert_eq!(t4_unavail.badge_label, "Signed in");
+        assert_eq!(t4_unavail.headline, "Signed in · quota unavailable");
+        assert_eq!(t4_unavail.gauge_label, "Open limits to check quota");
+        let (g4_unavail, _) = private_limits_guidance(true, false, false, false, false, c);
+        assert!(g4_unavail.contains("Signed in — provider quota is currently unavailable"));
+        assert!(!g4_unavail.contains("sign in before routing"));
+        let _ = app.account_tile(Account::Local(false, &agy), c);
+        let _ = app.local_detail(false, &agy, c);
+
+        // State 5: authenticated + fresh quota (returns to normal quota tile/limits display)
+        agy.quota_status = "fresh".into();
+        agy.limits = vec![
+            trogdor::usage::Limit {
+                label: "5-hour · All models".into(),
+                used_pct: 12.0,
+                reset_at: Some(now + 3_600_000),
+                observed_at: now - 1_000,
+                unconfirmed: false,
+                local_budget: false,
+            },
+            trogdor::usage::Limit {
+                label: "Weekly · All models".into(),
+                used_pct: 25.0,
+                reset_at: Some(now + 86_400_000),
+                observed_at: now - 1_000,
+                unconfirmed: false,
+                local_budget: false,
+            },
+        ];
+        assert!(matches!(
+            classify_quota(&agy, now),
+            QuotaDisplayState::Fresh(_)
+        ));
+        assert_eq!(tile_quota_headline(&agy, now), "5h 88.0% · Wk 75.0% left");
+        let _ = app.account_tile(Account::Local(false, &agy), c);
+        let _ = app.local_detail(false, &agy, c);
+        let _ = app.private_account_auth_card(&agy, c);
+    }
+
+    #[test]
+    fn antigravity_stale_keychain_refresh_pending_403_and_disabled_5h_surface_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+        app.mode = RoutingMode::Crew;
+        app.account_tab = Detail::Limits;
+        let c = appearance::colors(DesktopTheme::Graphite);
+        let now = 1_800_000_000_000_i64;
+
+        let make_limit = |label: &str, used_pct: f64, observed_at: i64, unconfirmed: bool| {
+            trogdor::usage::Limit {
+                label: label.into(),
+                used_pct,
+                reset_at: Some(now + 3 * 86_400_000),
+                observed_at,
+                local_budget: false,
+                unconfirmed,
+            }
+        };
+
+        // 1. Near-depleted Antigravity (Gemini Weekly 99.8% used, gemini-5h disabled/omitted,
+        //    untouched Claude & GPT 5h = 0% used) MUST prefer Gemini windows and NEVER show `5h 100%`.
+        let near_depleted_fresh = crew::Account {
+            key: "antigravity:antigravity-local".into(),
+            id: "antigravity-local".into(),
+            label: "Antigravity Local".into(),
+            harness: "antigravity".into(),
+            quota_status: "fresh".into(),
+            limits: vec![
+                make_limit("Gemini Models · Weekly Limit", 99.8, now - 1_000, false),
+                make_limit(
+                    "Claude and GPT models · Weekly Limit",
+                    0.0,
+                    now - 1_000,
+                    false,
+                ),
+                make_limit(
+                    "Claude and GPT models · Five Hour Limit",
+                    0.0,
+                    now - 1_000,
+                    false,
+                ),
+            ],
+            ..Default::default()
+        };
+        let primary = primary_quota_limits(&near_depleted_fresh);
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].label, "Gemini Models · Weekly Limit");
+        let headline_fresh = tile_quota_headline(&near_depleted_fresh, now);
+        assert_eq!(headline_fresh, "Wk 0.2% left · 5h disabled");
+        assert!(
+            !headline_fresh.contains("5h 100"),
+            "untouched Claude/GPT 5h bucket must never masquerade as Gemini 5h 100%: {headline_fresh}"
+        );
+        assert_eq!(
+            classify_quota(&near_depleted_fresh, now),
+            QuotaDisplayState::Fresh(99.8)
+        );
+        assert_eq!(quota_summary(&near_depleted_fresh, now), "0.2% remaining");
+
+        // When both Gemini windows are present alongside Claude/GPT, primary limits keep both Gemini windows.
+        let mut dual_gemini = near_depleted_fresh.clone();
+        dual_gemini.limits.push(make_limit(
+            "Gemini Models · Five Hour Limit",
+            20.0,
+            now - 1_000,
+            false,
+        ));
+        assert_eq!(primary_quota_limits(&dual_gemini).len(), 2);
+        assert_eq!(
+            tile_quota_headline(&dual_gemini, now),
+            "5h 80.0% · Wk 0.2% left"
+        );
+
+        // 2. Stale Antigravity limits + macOS Keychain -25293 MUST surface "Keychain access needed" on the card!
+        let mut stale_keychain = near_depleted_fresh.clone();
+        stale_keychain.limits[0].observed_at = now - 2 * 86_400_000;
+        stale_keychain.limits[0].unconfirmed = true;
+        stale_keychain.quota_status = "stale · Keychain access required (macOS -25293).".into();
+        assert_eq!(
+            classify_quota(&stale_keychain, now),
+            QuotaDisplayState::Stale(99.8)
+        );
+        assert_eq!(
+            tile_badge_label(classify_quota(&stale_keychain, now), false),
+            "Last known"
+        );
+        assert_eq!(
+            tile_quota_headline(&stale_keychain, now),
+            "Wk 0.2% · 5h — · last known"
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                quota_reset_summary(&stale_keychain, now),
+                "Keychain access needed · open Limits"
+            );
+        }
+        let kc_note = quota_state(&stale_keychain, 3600, now).unwrap();
+        assert!(
+            !kc_note.contains(".)."),
+            "quota_state must not produce period-before-paren: {kc_note}"
+        );
+        let _ = app.account_tile(Account::Local(true, &stale_keychain), c);
+        let _ = app.local_detail(true, &stale_keychain, c);
+
+        // 3. Antigravity 60m refresh-pending: unconfirmed private, stale private, and stale/unconfirmed Crew
+        //    plus single non-duplicate Check quota now invariant across Detail::Limits and private_account_auth_card.
+        let refresh_status = "unavailable · Antigravity 60m session token expired (refresh token saved). Click Launch CLI once to refresh session, then Check quota now.";
+        assert!(trogdor::quota::is_antigravity_refresh_pending(
+            refresh_status
+        ));
+
+        app.private_accounts = vec![trogdor::model::Account {
+            id: "tokenburner000".into(),
+            provider: Provider::Antigravity,
+            enabled: true,
+            daily_token_limit: None,
+            authenticated: true,
+        }];
+        let priv_unconfirmed = crew::Account {
+            key: "antigravity:tokenburner000".into(),
+            id: "tokenburner000".into(),
+            label: "tokenburner000".into(),
+            harness: "antigravity".into(),
+            root: dir.path().join("profiles/tokenburner000"),
+            quota_status: refresh_status.into(),
+            ..Default::default()
+        };
+        let pt = private_unconfirmed_tile(true, false, false, true, false, c);
+        assert_eq!(pt.badge_label, "Signed in");
+        assert_eq!(pt.badge_color, c.accent);
+        assert_eq!(pt.headline, "Signed in · refresh session");
+        assert_eq!(pt.gauge_label, "Launch CLI once to refresh");
+        let (pg, pg_col) = private_limits_guidance(true, false, false, true, false, c);
+        assert_eq!(pg, ANTIGRAVITY_REFRESH_PENDING_GUIDANCE);
+        assert_eq!(pg_col, c.warning);
+        let pc = private_auth_card_state(true, true, false, false, true, c);
+        assert_eq!(pc.pill_label, "Signed in");
+        assert_eq!(pc.subtitle, ANTIGRAVITY_REFRESH_PENDING_GUIDANCE);
+        assert_eq!(
+            tile_quota_headline(&priv_unconfirmed, now),
+            "Signed in · refresh session"
+        );
+        assert_eq!(
+            quota_reset_summary(&priv_unconfirmed, now),
+            "Session expired · click Launch CLI"
+        );
+        let _ = app.account_tile(Account::Local(false, &priv_unconfirmed), c);
+        let _ = app.local_detail(false, &priv_unconfirmed, c);
+        let _ = app.private_account_auth_card(&priv_unconfirmed, c);
+
+        // Stale limits + refresh-pending (both Crew and Private) surface gauge recovery cue.
+        let mut stale_refresh = stale_keychain.clone();
+        stale_refresh.quota_status = "stale · Antigravity 60m session token expired (refresh token saved). Click Launch CLI once to refresh session, then Check quota now.".into();
+        assert_eq!(
+            quota_reset_summary(&stale_refresh, now),
+            "Session expired · click Launch CLI"
+        );
+        let _ = app.account_tile(Account::Local(true, &stale_refresh), c);
+        let _ = app.local_detail(true, &stale_refresh, c);
+
+        // Stale limits + HTTP 403 surfaces gauge recovery cue.
+        let mut stale_403 = stale_keychain.clone();
+        stale_403.quota_status =
+            "stale · Signed in, but provider denied quota access (HTTP 403).".into();
+        assert_eq!(
+            quota_reset_summary(&stale_403, now),
+            "Quota HTTP 403 · click Launch CLI"
+        );
+        let _ = app.account_tile(Account::Local(true, &stale_403), c);
+        let _ = app.local_detail(true, &stale_403, c);
+
+        // Verify Detail::Limits never duplicates "Check quota now" across plan_row + actions
+        // for any combination of owner / auth / 403 / refresh_pending / polling.
+        for owner in [false, true] {
+            for unconfirmed in [false, true] {
+                for auth in [false, true] {
+                    for is_403 in [false, true] {
+                        for is_refresh in [false, true] {
+                            for polling in [false, true] {
+                                let plan = limits_recovery_plan(
+                                    owner,
+                                    unconfirmed,
+                                    auth,
+                                    is_403,
+                                    is_refresh,
+                                    polling,
+                                    if is_refresh {
+                                        refresh_status
+                                    } else {
+                                        "unavailable"
+                                    },
+                                );
+                                assert!(
+                                    !(plan.show_plan_row_check_quota
+                                        && plan.show_actions_check_quota),
+                                    "Check quota now duplicated for owner={owner} unconfirmed={unconfirmed} auth={auth} 403={is_403} refresh={is_refresh} polling={polling}"
+                                );
+                                if unconfirmed && (is_refresh || (owner && is_403)) {
+                                    assert!(!plan.show_plan_row_check_quota);
+                                    assert!(plan.show_launch_cli_action);
+                                    assert!(plan.show_actions_check_quota);
+                                    assert!(plan.suppress_state_note);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

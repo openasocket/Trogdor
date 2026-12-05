@@ -254,7 +254,7 @@ fn clean(v: &Value, limit: usize) -> Option<String> {
 }
 fn parse_key(body: &Value, out: &mut Overview, now: i64) -> Result<(), String> {
     let d = &body["data"];
-    if !d.is_object() || !d.get("usage").is_some_and(|v| usd(v).is_some()) {
+    if !d.is_object() || d.get("usage").is_none_or(|v| usd(v).is_none()) {
         return Err("OpenRouter key response was incomplete; previous values are retained.".into());
     }
     out.usage = usd(&d["usage"]);

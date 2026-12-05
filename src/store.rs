@@ -85,6 +85,20 @@ impl Store {
         Ok(conn)
     }
     pub fn add(&self, provider: Provider, id: &str, daily_limit: Option<u64>) -> Result<Account> {
+        self.add_with_post_profile(provider, id, daily_limit, |profile_root| {
+            if provider == Provider::Antigravity {
+                profiles::ensure_isolated_keychain(profile_root, None)?;
+            }
+            Ok(())
+        })
+    }
+    fn add_with_post_profile(
+        &self,
+        provider: Provider,
+        id: &str,
+        daily_limit: Option<u64>,
+        post_profile: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Account> {
         validate_id(id)?;
         ensure!(
             daily_limit.is_none_or(|n| n > 0 && n <= 1_000_000_000_000),
@@ -92,6 +106,23 @@ impl Store {
         );
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let soft_removed: bool = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM removed_accounts
+                 WHERE key = 'private:' || ?1 || ':' || ?2
+                    OR EXISTS(
+                        SELECT 1 FROM accounts a
+                        WHERE a.id = ?2
+                          AND removed_accounts.key = 'private:' || a.provider || ':' || a.id
+                    )
+             )",
+            params![provider.as_str(), id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            !soft_removed,
+            "Account '{id}' is in Removed accounts. Open Removed on the Accounts screen to restore it, or choose a different name."
+        );
         let n: usize = tx.query_row("SELECT COUNT(*) FROM accounts WHERE NOT EXISTS (SELECT 1 FROM removed_accounts WHERE key='private:'||accounts.provider||':'||accounts.id)", [], |r| r.get(0))?;
         ensure!(n < 20, "This version supports up to 20 accounts.");
         let account = Account {
@@ -101,8 +132,11 @@ impl Store {
             daily_token_limit: daily_limit,
             authenticated: false,
         };
+        let profiles_dir = self.root.join("profiles");
+        profiles::private_dir(&profiles_dir)?;
+        let profile_root = profiles_dir.join(id);
         ensure!(
-            fs::symlink_metadata(self.root.join("profiles").join(id))
+            fs::symlink_metadata(&profile_root)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
             "A profile folder already uses that name. Retry its import or choose another name; existing credentials were not adopted."
         );
@@ -111,11 +145,44 @@ impl Store {
             params![id, provider.as_str(), daily_limit.map(|n| n as i64)],
         )
         .context("That account name already exists. Choose another name.")?;
-        let profile_root = profiles::profile_dir(&self.root, &account)?;
-        if provider == Provider::Antigravity {
-            profiles::ensure_isolated_keychain(&profile_root, None)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
-        tx.commit()?;
+        builder.create(&profile_root).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow::anyhow!(
+                    "A profile folder already uses that name. Retry its import or choose another name; existing credentials were not adopted."
+                )
+            } else {
+                anyhow::Error::new(e)
+            }
+        })?;
+        let finish = || -> Result<()> {
+            let meta = fs::symlink_metadata(&profile_root)?;
+            ensure!(
+                !profiles::is_link(&meta) && meta.is_dir(),
+                "Profile storage must not be a symbolic link."
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&profile_root, fs::Permissions::from_mode(0o700))?;
+            }
+            post_profile(&profile_root)?;
+            tx.commit()?;
+            Ok(())
+        };
+        if let Err(err) = finish() {
+            if fs::symlink_metadata(&profile_root)
+                .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+            {
+                let _ = fs::remove_dir_all(&profile_root);
+            }
+            return Err(err);
+        }
         Ok(account)
     }
     pub fn accounts(&self) -> Result<Vec<Account>> {
@@ -829,4 +896,115 @@ fn read_observation(conn: &Connection, id: &str) -> Result<Option<Observation>> 
         )
         .optional()?;
     raw.map(|r| Ok(serde_json::from_str(&r)?)).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_reports_soft_removed_collision_for_same_and_other_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .add(Provider::Claude, "tokenburner000", Some(500_000))
+            .unwrap();
+        let profile = store.root.join("profiles").join("tokenburner000");
+        assert!(profile.is_dir());
+
+        store
+            .remove_account("private:claude:tokenburner000")
+            .unwrap();
+        assert!(store.accounts().unwrap().is_empty());
+
+        for provider in [Provider::Claude, Provider::Codex] {
+            let err = store
+                .add(provider, "tokenburner000", None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Account 'tokenburner000' is in Removed accounts")
+                    && err.contains("restore it"),
+                "unexpected error for {provider}: {err}"
+            );
+        }
+        // Soft-removed profile directory must remain intact for restoration.
+        assert!(profile.is_dir());
+    }
+
+    #[test]
+    fn add_cleans_up_newly_created_profile_dir_on_post_profile_failure_and_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let profile = store.root.join("profiles").join("tokenburner000");
+
+        let err = store
+            .add_with_post_profile(
+                Provider::Antigravity,
+                "tokenburner000",
+                Some(250_000),
+                |p| {
+                    assert_eq!(p, profile);
+                    assert!(p.is_dir());
+                    bail!("simulated isolated keychain bootstrap failure");
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("simulated isolated keychain bootstrap failure"));
+        assert!(
+            !profile.exists(),
+            "newly created profile dir must be removed on failure"
+        );
+        assert!(store.accounts().unwrap().is_empty());
+
+        // Immediate retry succeeds cleanly without hitting stale-folder collision.
+        let added = store
+            .add(Provider::Claude, "tokenburner000", Some(250_000))
+            .unwrap();
+        assert_eq!(added.id, "tokenburner000");
+        assert!(profile.is_dir());
+        assert_eq!(store.accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn add_preserves_preexisting_profile_dir_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let profile = store.root.join("profiles").join("existing");
+        fs::create_dir_all(&profile).unwrap();
+        let sentinel = profile.join("keep.txt");
+        fs::write(&sentinel, b"do-not-delete").unwrap();
+
+        let err = store
+            .add(Provider::Claude, "existing", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already uses that name"));
+        assert!(sentinel.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_rejects_preexisting_symlink_without_deleting_it_or_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let target = dir.path().join("outside-target");
+        fs::create_dir_all(&target).unwrap();
+        let sentinel = target.join("keep.txt");
+        fs::write(&sentinel, b"do-not-delete").unwrap();
+
+        let profiles_dir = store.root.join("profiles");
+        profiles::private_dir(&profiles_dir).unwrap();
+        let sym = profiles_dir.join("sym-existing");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+
+        let err = store
+            .add(Provider::Claude, "sym-existing", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already uses that name"));
+        assert!(fs::symlink_metadata(&sym).is_ok());
+        assert!(sentinel.is_file());
+    }
 }

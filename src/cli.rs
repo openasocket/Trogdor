@@ -909,10 +909,11 @@ async fn execute(cli: Cli) -> Result<u8> {
             name,
             daily_token_limit,
         } => {
-            store.add(provider, &name, daily_token_limit)?;
+            let id = crate::model::normalize_account_id(&name)?;
+            store.add(provider, &id, daily_token_limit)?;
             println!(
-                "Created {provider} account '{name}'. Sign in with:\n{}",
-                profiles::cli_command(&std::env::current_exe()?, &store.root, &["login", &name])
+                "Created {provider} account '{id}'. Sign in with:\n{}",
+                profiles::cli_command(&std::env::current_exe()?, &store.root, &["login", &id])
             );
         }
         Commands::Login { account } => {

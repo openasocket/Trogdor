@@ -450,4 +450,79 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
     }
+
+    #[test]
+    fn cli_launch_and_terminal_script_scrub_proxy_and_ca_overrides() {
+        let (_dir, store, home, target) = fixture(ShimTool::Antigravity);
+        let executable = home.join("fake-agy");
+        let cmd = cli_command(&store, &home, ShimTool::Antigravity, &target, &executable).unwrap();
+        let removed: std::collections::HashSet<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "FTP_PROXY",
+            "ftp_proxy",
+            "GRPC_PROXY_EXP",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "AWS_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            "NODE_EXTRA_CA_CERTS",
+            "PIP_CERT",
+            "NPM_CONFIG_CAFILE",
+            "npm_config_cafile",
+        ] {
+            assert!(
+                removed.contains(key),
+                "cli_command must scrub {key} from launched Antigravity CLI"
+            );
+        }
+
+        let token =
+            prepare_cli_manifest(&store, &home, ShimTool::Antigravity, &target, 1_000).unwrap();
+        let script = onboarding::render_macos_terminal_script(
+            &store.root.join("handoffs/login-test.command"),
+            Path::new("/Applications/Trogdor.app/Contents/MacOS/trogdor"),
+            &[
+                OsString::from("--standalone"),
+                OsString::from("--data-dir"),
+                store.root.as_os_str().to_os_string(),
+                OsString::from("account-exec"),
+                OsString::from(&token),
+            ],
+        );
+        let unset_line = script
+            .lines()
+            .find(|line| line.starts_with("unset "))
+            .expect("macOS terminal wrapper must unset proxy/CA vars");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "GRPC_PROXY_EXP",
+            "npm_config_cafile",
+        ] {
+            assert!(
+                unset_line.split_whitespace().any(|tok| tok == key),
+                "launch terminal script must unset {key}: {unset_line}"
+            );
+        }
+        assert!(script.contains("'account-exec'"));
+    }
 }

@@ -478,6 +478,10 @@ enum Message {
     LoginLaunched(Result<trogdor::onboarding::LoginLaunchOutcome, String>),
     VerifyAuth(String),
     AuthVerified(Result<trogdor::onboarding::AuthVerification, String>),
+    WaitingAuthChecked(
+        String,
+        Result<trogdor::onboarding::AuthVerification, String>,
+    ),
     Login(String),
     Launch(String),
     AccountLaunch(String, trogdor::account_launch::LaunchKind),
@@ -500,6 +504,7 @@ enum Message {
     AddAccountLaunchLogin(String),
     AddAccountVerify(String),
     AddAccountCopyLogin(String),
+    PrivateAccountsLoaded(u64, Result<Vec<Account>, String>),
     RoutingModal(routing::RoutingModalAction),
     RoutingPolicySaved(Result<(Policy, String), String>),
     PolicyRefreshed(Policy),
@@ -509,6 +514,8 @@ enum Message {
     LayoutChecked(Result<(), String>),
     Captured(iced::window::Screenshot),
 }
+const WAIT_AUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 struct App {
     mode: RoutingMode,
     crew_candidate: Option<trogdor::crew::Locations>,
@@ -562,8 +569,10 @@ struct App {
     crew_snapshot: Option<trogdor::crew::Snapshot>,
     crew_inventory: Option<trogdor::crew::Snapshot>,
     private_inventory: Option<trogdor::crew::Snapshot>,
+    private_accounts: Vec<Account>,
     private_observer: std::sync::Arc<std::sync::Mutex<trogdor::crew::Observer>>,
     inventory_polling: bool,
+    inventory_refresh_pending: bool,
     openrouter: trogdor::openrouter::Overview,
     openrouter_models: accounts::ModelPicker,
     openrouter_activity: trogdor::openrouter::Activity,
@@ -576,6 +585,7 @@ struct App {
     model_filter: String,
     model_page: usize,
     usage_polling: bool,
+    usage_refresh_pending: bool,
     embedded: Option<service::Embedded>,
     usage_provider: String,
     provider_selected: Option<String>,
@@ -697,7 +707,13 @@ struct App {
     add_account_budget: String,
     add_account_busy: bool,
     add_account_error: Option<String>,
+    add_account_status: Option<String>,
     add_account_created: Option<(Provider, String)>,
+    pub(crate) waiting_auth: Option<(String, Instant)>,
+    waiting_auth_polling: bool,
+    pub(crate) private_auth_details: BTreeMap<String, trogdor::onboarding::AuthVerification>,
+    private_accounts_polling: bool,
+    private_accounts_gen: u64,
     policy: Policy,
     policies_tab: routing::PoliciesTab,
     handoff_draft: HandoffPolicy,
@@ -847,7 +863,9 @@ fn open_homestar_website() -> Result<(), String> {
 fn spawn_opener(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let mut child = std::process::Command::new("/usr/bin/open")
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        trogdor::profiles::scrub_environment(&mut cmd);
+        let mut child = cmd
             .arg(url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -938,7 +956,7 @@ fn verified_archive_notice(path: &std::path::Path) -> String {
     }
 }
 
-fn parse_optional_daily_budget(raw: &str) -> Result<Option<u64>, String> {
+pub(crate) fn parse_optional_daily_budget(raw: &str) -> Result<Option<u64>, String> {
     let trimmed = raw.trim().replace([',', '_'], "");
     if trimmed.is_empty() {
         return Ok(None);
@@ -1225,8 +1243,10 @@ impl App {
             crew_snapshot: None,
             crew_inventory: None,
             private_inventory: None,
+            private_accounts: store.accounts().unwrap_or_default(),
             private_observer: Default::default(),
             inventory_polling: false,
+            inventory_refresh_pending: false,
             openrouter: args
                 .capture_openrouter
                 .as_ref()
@@ -1250,6 +1270,7 @@ impl App {
             model_filter: String::new(),
             model_page: 0,
             usage_polling: false,
+            usage_refresh_pending: false,
             embedded,
             usage_provider: "All providers".into(),
             provider_selected: args.capture_provider.clone(),
@@ -1446,7 +1467,13 @@ impl App {
             add_account_budget: String::new(),
             add_account_busy: false,
             add_account_error: None,
+            add_account_status: None,
             add_account_created: None,
+            waiting_auth: None,
+            waiting_auth_polling: false,
+            private_auth_details: BTreeMap::new(),
+            private_accounts_polling: false,
+            private_accounts_gen: 0,
             policy: initial_policy,
             policies_tab: routing::PoliciesTab::Rules,
             handoff_draft: initial_handoff,
@@ -1863,8 +1890,10 @@ impl App {
                     | Message::HandoffLaunched(_, _, _)
                     | Message::AccountLaunched(_)
                     | Message::AddAccountFinished(_)
+                    | Message::PrivateAccountsLoaded(_, _)
                     | Message::LoginLaunched(_)
                     | Message::AuthVerified(_)
+                    | Message::WaitingAuthChecked(_, _)
                     | Message::HandoffCopyReady(_, _, _, _, _)
                     | Message::SmartSummaryReady(_, _, _, _, _)
                     | Message::ShimStatusLoaded(_, _)
@@ -1911,9 +1940,6 @@ impl App {
                     | Message::Pause
                     | Message::Select(_)
                     | Message::Toggle(_, _)
-                    | Message::LaunchLogin(_)
-                    | Message::VerifyAuth(_)
-                    | Message::Login(_)
                     | Message::Launch(_)
             )
         {
@@ -1931,6 +1957,12 @@ impl App {
         match message {
             Message::InventoryLoaded(crew, result, activity) => {
                 self.inventory_polling = false;
+                let rerun = if self.inventory_refresh_pending && self.routing_target.is_none() {
+                    self.inventory_refresh_pending = false;
+                    self.load_inventory(true)
+                } else {
+                    Task::none()
+                };
                 if let Some(activity) = activity {
                     self.openrouter_activity = activity;
                 }
@@ -1954,7 +1986,7 @@ impl App {
                             } else {
                                 Task::none()
                             };
-                            return Task::batch([burn_task, drain_task, quotas, sessions]);
+                            return Task::batch([burn_task, drain_task, quotas, sessions, rerun]);
                         } else {
                             let mut s = s;
                             if let Some(quotas) = &self.private_quotas {
@@ -1966,12 +1998,13 @@ impl App {
                             let burn_task = self.evaluate_burnination();
                             let drain_task = self.evaluate_pending_drains();
                             let quotas = self.load_quotas(false);
-                            return Task::batch([burn_task, drain_task, quotas]);
+                            return Task::batch([burn_task, drain_task, quotas, rerun]);
                         }
                     }
                     Err(e) => {
                         self.error = Some(e);
                         self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                        return rerun;
                     }
                 }
             }
@@ -2074,6 +2107,15 @@ impl App {
             Message::ConfirmRemoval => {
                 if let Some(key) = self.removal.take() {
                     self.inspected = None;
+                    let removed_id = key.rsplit(':').next().unwrap_or(&key);
+                    if self
+                        .waiting_auth
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == removed_id || id == &key)
+                    {
+                        self.waiting_auth = None;
+                    }
+                    self.private_auth_details.remove(removed_id);
                     return self.action(move |s| { s.remove_account(&key)?; Ok("Removed from Trogdor. Credentials and history are retained; restore it from Removed accounts.".into()) });
                 }
             }
@@ -2131,6 +2173,8 @@ impl App {
 
                         self.polling = false;
                         self.usage_polling = false;
+                        self.inventory_refresh_pending = false;
+                        self.usage_refresh_pending = false;
                         self.inspected = None;
                         self.account_page = 0;
                         self.event_page = 0;
@@ -2630,6 +2674,12 @@ impl App {
                     return Task::none();
                 }
                 self.usage_polling = false;
+                let rerun = if self.usage_refresh_pending {
+                    self.usage_refresh_pending = false;
+                    self.initial_private_usage(true)
+                } else {
+                    Task::none()
+                };
                 match result {
                     Ok(mut s) => {
                         if let Some(quotas) = &self.private_quotas {
@@ -2642,11 +2692,12 @@ impl App {
                         let burn_task = self.evaluate_burnination();
                         let drain_task = self.evaluate_pending_drains();
                         let quotas = self.load_quotas(false);
-                        return Task::batch([burn_task, drain_task, quotas]);
+                        return Task::batch([burn_task, drain_task, quotas, rerun]);
                     }
                     Err(e) => {
                         self.error = Some(e);
                         self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                        return rerun;
                     }
                 }
             }
@@ -2779,8 +2830,8 @@ impl App {
                 return Task::batch([burn_task, drain_task, quotas, sessions]);
             }
             Message::Navigate(page) => {
-                if page != Page::Accounts {
-                    self.add_account_open = false;
+                if page != Page::Accounts && !self.add_account_busy {
+                    self.close_add_account();
                 }
                 if page != Page::Accounts && self.usage_provider == "openrouter" {
                     self.usage_provider = "All providers".into();
@@ -2864,6 +2915,9 @@ impl App {
                 self.error = None;
             }
             Message::Inspect(id) => {
+                if !self.add_account_busy {
+                    self.close_add_account();
+                }
                 self.account_tab = if id == "openrouter" {
                     accounts::Detail::Models
                 } else {
@@ -2881,6 +2935,14 @@ impl App {
                 self.sync_account_timeframe();
                 self.budget_edit = None;
                 self.shim_confirm_account = None;
+                if self.routing_mode() == RoutingMode::Crew
+                    && self
+                        .inspected
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("private:"))
+                {
+                    return self.load_private_accounts();
+                }
             }
             Message::Dismiss => {
                 self.error = None;
@@ -3050,6 +3112,9 @@ impl App {
             }
             Message::ConfigureProviders => {
                 if !self.busy && !self.args.demo && !self.host_mutation_busy() {
+                    if !self.add_account_busy {
+                        self.close_add_account();
+                    }
                     let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
                     setup.step = 3;
                     let task = setup
@@ -3065,6 +3130,9 @@ impl App {
                 }
                 if self.busy || self.args.demo || self.host_mutation_busy() {
                     return Task::none();
+                }
+                if !self.add_account_busy {
+                    self.close_add_account();
                 }
                 let mut setup = setup::Setup::new(self.snapshot.as_ref().map(|s| &s.policy));
                 let task = setup
@@ -3091,7 +3159,7 @@ impl App {
                         self.embedded = service::Embedded::start(self.store.clone()).ok();
                     }
                     return Task::batch([
-                        self.load(false),
+                        self.refresh_private_accounts(),
                         self.load_shim_status(),
                         self.load_maestro_status(),
                     ]);
@@ -3103,11 +3171,28 @@ impl App {
                         | setup::Message::Verified(_, _)
                         | setup::Message::AuthRefreshed(_)
                 );
+                let verified_auth_ids: Vec<String> = match &message {
+                    setup::Message::Verified(Ok(results), _) => {
+                        let mut ids = Vec::new();
+                        for v in results {
+                            self.private_auth_details
+                                .insert(v.account_id.clone(), v.clone());
+                            if v.authenticated {
+                                ids.push(v.account_id.clone());
+                            }
+                        }
+                        ids
+                    }
+                    _ => Vec::new(),
+                };
                 if let Some(setup) = &mut self.setup {
                     let task = setup.update(message, &self.store).map(Message::Setup);
                     let mut tasks = vec![task];
                     if changed {
-                        tasks.push(self.load(false));
+                        tasks.push(self.refresh_private_accounts());
+                    }
+                    if !verified_auth_ids.is_empty() {
+                        tasks.push(self.force_private_quota_refresh_batch(&verified_auth_ids));
                     }
                     if harnesses_applied {
                         tasks.push(self.load_shim_status());
@@ -4208,11 +4293,25 @@ impl App {
                 } else {
                     Task::none()
                 };
-                let wait_auth = if self.routing_mode() == RoutingMode::Standalone
-                    && !self.args.demo
+                let setup_wait_auth = if !self.args.demo
+                    && self.args.capture.is_none()
                     && let Some(setup) = &mut self.setup
                 {
                     setup.poll_waiting(&self.store).map(Message::Setup)
+                } else {
+                    Task::none()
+                };
+                let app_wait_auth = self.poll_waiting_auth();
+                let private_accounts = if !self.args.demo
+                    && self.args.capture.is_none()
+                    && !self.private_accounts_polling
+                    && (self
+                        .private_inventory
+                        .as_ref()
+                        .is_some_and(|s| !s.accounts.is_empty())
+                        || !self.private_accounts.is_empty())
+                {
+                    self.load_private_accounts()
                 } else {
                     Task::none()
                 };
@@ -4225,7 +4324,9 @@ impl App {
                     quotas,
                     usage,
                     availability,
-                    wait_auth,
+                    setup_wait_auth,
+                    app_wait_auth,
+                    private_accounts,
                     maestro_fleet,
                 ]);
             }
@@ -4355,6 +4456,8 @@ impl App {
                         let preview = self.args.capture_view.take();
                         self.setup_checked = true;
                         let loaded_policy = s.policy.clone();
+                        self.private_accounts =
+                            s.accounts.iter().map(|a| a.account.clone()).collect();
                         self.snapshot = Some(s);
                         let handoff_reharvest = self.apply_policy_update(loaded_policy, false);
                         if let Some(preview) = preview {
@@ -4566,13 +4669,19 @@ impl App {
                 } else {
                     Task::none()
                 };
-                return Task::batch([load, inventory, private]);
+                let accounts = self.load_private_accounts();
+                return Task::batch([load, inventory, private, accounts]);
             }
             Message::Refresh => {
                 let load = self.load(true);
                 let inventory = self.load_inventory(true);
                 let cloud = self.load_openrouter(true);
                 let quotas = self.load_quotas(true);
+                let accounts = if !self.args.demo && self.args.capture.is_none() {
+                    self.load_private_accounts()
+                } else {
+                    Task::none()
+                };
                 let private = if self.routing_mode() == RoutingMode::Standalone {
                     self.initial_private_usage(true)
                 } else {
@@ -4583,7 +4692,7 @@ impl App {
                     || self.busy
                     || self.args.capture.is_some()
                 {
-                    return Task::batch([load, inventory, cloud, private, quotas]);
+                    return Task::batch([load, inventory, cloud, private, quotas, accounts]);
                 }
                 // Preserve explicit private quota refresh; Crew mode never reaches this branch.
                 self.busy = true;
@@ -4598,7 +4707,7 @@ impl App {
                     },
                     Message::Finished,
                 );
-                return Task::batch([load, inventory, cloud, private, quotas, refresh]);
+                return Task::batch([load, inventory, cloud, private, quotas, accounts, refresh]);
             }
             Message::Start => {
                 if !self.args.demo && self.embedded.is_none() {
@@ -4699,11 +4808,13 @@ impl App {
                 });
             }
             Message::LaunchLogin(id) => {
-                if self.busy || self.args.demo {
+                if let Some(blocker) = self.add_account_blocker() {
+                    self.error = Some(blocker);
                     return Task::none();
                 }
                 self.busy = true;
                 self.error = None;
+                self.waiting_auth = Some((id.clone(), Instant::now()));
                 let s = self.store.clone();
                 return Task::perform(
                     async move {
@@ -4760,34 +4871,54 @@ impl App {
                         env_preview,
                         ..
                     }) => {
-                        self.error = None;
-                        self.notice = Some(if terminal == "Claude" {
+                        let msg = if terminal == "Claude" {
                             format!(
                                 "Opened Claude for {account_id}. Complete sign-in if prompted, then check quota again."
                             )
                         } else {
+                            self.waiting_auth = Some((account_id.clone(), Instant::now()));
                             format!(
-                                "Opened {terminal} for {account_id} ({env_preview}). Complete sign-in there, then click Verify sign-in."
+                                "Opened {terminal} for {account_id} ({env_preview}). Complete sign-in there — Trogdor checks automatically, or click Verify sign-in."
                             )
-                        });
+                        };
+                        self.error = None;
+                        self.notice = Some(msg.clone());
+                        if self.add_account_open {
+                            self.add_account_error = None;
+                            self.add_account_status = Some(msg);
+                        }
                     }
                     Ok(trogdor::onboarding::LoginLaunchOutcome::ClipboardOnly {
                         reason,
+                        account_id,
                         fallback_command,
                         ..
                     }) => {
+                        if self.private_accounts.iter().any(|a| a.id == account_id) {
+                            self.waiting_auth = Some((account_id, Instant::now()));
+                        }
                         self.error = None;
-                        self.notice = Some(reason);
+                        self.notice = Some(reason.clone());
+                        if self.add_account_open {
+                            self.add_account_error = None;
+                            self.add_account_status = Some(reason);
+                        }
                         return iced::clipboard::write(fallback_command);
                     }
                     Err(e) => {
-                        self.error = Some(e);
+                        self.waiting_auth = None;
+                        self.error = Some(e.clone());
+                        if self.add_account_open {
+                            self.add_account_error = Some(e);
+                            self.add_account_status = None;
+                        }
                         self.cached_live_burn = self.fresh_burn_direct(now_ms());
                     }
                 }
             }
             Message::VerifyAuth(id) => {
-                if self.busy || self.args.demo {
+                if let Some(blocker) = self.add_account_blocker() {
+                    self.error = Some(blocker);
                     return Task::none();
                 }
                 self.busy = true;
@@ -4795,17 +4926,12 @@ impl App {
                 let s = self.store.clone();
                 return Task::perform(
                     async move {
-                        let s_refresh = s.clone();
-                        let res = tokio::task::spawn_blocking(move || {
+                        tokio::task::spawn_blocking(move || {
                             trogdor::onboarding::verify_account(&s, &id)
                         })
                         .await
                         .map_err(|_| "Credential verification could not finish.".to_string())?
-                        .map_err(|e| e.to_string())?;
-                        if res.authenticated {
-                            let _ = service::refresh(&s_refresh).await;
-                        }
-                        Ok(res)
+                        .map_err(|e| e.to_string())
                     },
                     Message::AuthVerified,
                 );
@@ -4813,31 +4939,40 @@ impl App {
             Message::AuthVerified(result) => {
                 self.busy = false;
                 match result {
-                    Ok(v) => {
-                        self.error = None;
-                        self.notice = Some(format!("{}: {}", v.account_id, v.detail));
-                        if self
-                            .add_account_created
-                            .as_ref()
-                            .is_some_and(|(_, id)| id == &v.account_id)
-                            && v.authenticated
-                        {
-                            self.add_account_open = false;
-                            self.add_account_created = None;
-                        }
-                        return Task::batch([self.load(false), self.load_inventory(true)]);
-                    }
+                    Ok(v) => return self.apply_auth_verification(v, false),
                     Err(e) => {
-                        self.error = Some(e);
+                        self.waiting_auth = None;
+                        self.error = Some(e.clone());
+                        if self.add_account_open {
+                            self.add_account_error = Some(e);
+                            self.add_account_status = None;
+                        }
                         self.cached_live_burn = self.fresh_burn_direct(now_ms());
+                    }
+                }
+            }
+            Message::WaitingAuthChecked(checked_id, result) => {
+                self.waiting_auth_polling = false;
+                match result {
+                    Ok(v) => return self.apply_auth_verification(v, true),
+                    Err(_) => {
+                        if self
+                            .waiting_auth
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == &checked_id)
+                            && !self.private_accounts.iter().any(|a| a.id == checked_id)
+                        {
+                            self.waiting_auth = None;
+                        }
                     }
                 }
             }
             Message::Login(id) => match service::cli_binary() {
                 Ok(binary) => {
                     let command = profiles::cli_command(&binary, &self.store.root, &["login", &id]);
+                    self.waiting_auth = Some((id, Instant::now()));
                     self.notice = Some(
-                        "Sign-in command copied. Run it in your terminal; then refresh here."
+                        "Sign-in command copied. Run it in your terminal — Trogdor checks automatically, or click Verify sign-in."
                             .into(),
                     );
                     return iced::clipboard::write(command);
@@ -4911,12 +5046,13 @@ impl App {
                 }
             }
             Message::AddAccountToggle(open) => {
-                if self.args.demo {
+                if self.args.demo || self.add_account_busy {
                     return Task::none();
                 }
-                self.add_account_open = open;
-                self.add_account_error = None;
                 if open {
+                    self.add_account_open = true;
+                    self.add_account_error = None;
+                    self.add_account_status = None;
                     self.inspected = None;
                     self.show_removed = false;
                     self.add_account_created = None;
@@ -4924,40 +5060,54 @@ impl App {
                         self.add_account_provider = p;
                     }
                 } else {
-                    self.add_account_name.clear();
-                    self.add_account_budget.clear();
-                    self.add_account_created = None;
+                    if let Some((_, created_id)) = &self.add_account_created
+                        && self
+                            .waiting_auth
+                            .as_ref()
+                            .is_some_and(|(w, _)| w == created_id)
+                    {
+                        self.waiting_auth = None;
+                    }
+                    self.close_add_account();
                 }
             }
             Message::AddAccountProvider(provider) => {
                 self.add_account_provider = provider;
                 self.add_account_error = None;
+                self.add_account_status = None;
             }
             Message::AddAccountName(value) => {
                 self.add_account_name = value.chars().take(48).collect();
                 self.add_account_error = None;
+                self.add_account_status = None;
             }
             Message::AddAccountBudget(value) => {
                 self.add_account_budget = value.chars().take(24).collect();
                 self.add_account_error = None;
+                self.add_account_status = None;
             }
             Message::AddAccountSubmit => {
-                if self.add_account_busy
-                    || self.args.demo
-                    || self.args.capture.is_some()
-                    || self.host_mutation_busy()
-                {
+                if self.add_account_busy {
                     return Task::none();
                 }
-                let name = self.add_account_name.trim().to_string();
-                if let Err(err) = validate_id(&name) {
-                    self.add_account_error = Some(err.to_string());
+                if let Some(blocker) = self.add_account_blocker() {
+                    self.add_account_error = Some(blocker);
+                    self.add_account_status = None;
                     return Task::none();
                 }
+                let name = match trogdor::model::normalize_account_id(&self.add_account_name) {
+                    Ok(normalized) => normalized,
+                    Err(err) => {
+                        self.add_account_error = Some(err.to_string());
+                        self.add_account_status = None;
+                        return Task::none();
+                    }
+                };
                 let budget = match parse_optional_daily_budget(&self.add_account_budget) {
                     Ok(v) => v,
                     Err(err) => {
                         self.add_account_error = Some(err);
+                        self.add_account_status = None;
                         return Task::none();
                     }
                 };
@@ -4965,10 +5115,12 @@ impl App {
                 let store = self.store.clone();
                 self.add_account_busy = true;
                 self.add_account_error = None;
+                self.add_account_status = None;
                 self.add_account_created = None;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            profiles::executable(provider)?;
                             store.add(provider, &name, budget)?;
                             let launch = trogdor::onboarding::launch_login_terminal(&store, &name)
                                 .map_err(|e| e.to_string());
@@ -4988,16 +5140,41 @@ impl App {
                         self.add_account_name.clear();
                         self.add_account_budget.clear();
                         self.add_account_error = None;
+                        self.add_account_status = None;
                         self.add_account_created = Some((provider, id.clone()));
-                        let refresh = Task::batch([self.load(false), self.load_inventory(true)]);
+                        self.waiting_auth = Some((id.clone(), Instant::now()));
+                        if !self.private_accounts.iter().any(|a| a.id == id) {
+                            self.private_accounts.push(Account {
+                                id: id.clone(),
+                                provider,
+                                enabled: true,
+                                daily_token_limit: None,
+                                authenticated: false,
+                            });
+                        }
+                        if self.usage_provider != "All providers"
+                            && self.usage_provider != provider.as_str()
+                        {
+                            self.usage_provider = "All providers".into();
+                        }
+                        let filter = self.account_filter.trim().to_ascii_lowercase();
+                        if !filter.is_empty() && !id.to_ascii_lowercase().contains(&filter) {
+                            self.account_filter.clear();
+                        }
+                        self.account_page = 0;
+                        let refresh = self.refresh_private_accounts();
                         match launch {
                             Ok(trogdor::onboarding::LoginLaunchOutcome::TerminalLaunched {
                                 terminal,
                                 env_preview,
                                 ..
                             }) => {
+                                let status = format!(
+                                    "Opened {terminal} ({env_preview}). Complete sign-in there — Trogdor checks automatically, or click Verify sign-in."
+                                );
+                                self.add_account_status = Some(status);
                                 self.notice = Some(format!(
-                                    "Created {provider} account '{id}' and opened {terminal} ({env_preview}). Complete sign-in, then click Verify sign-in."
+                                    "Created {provider} account '{id}' and opened {terminal} ({env_preview}). Complete sign-in — Trogdor checks automatically."
                                 ));
                                 return refresh;
                             }
@@ -5006,6 +5183,7 @@ impl App {
                                 fallback_command,
                                 ..
                             }) => {
+                                self.add_account_status = Some(reason.clone());
                                 self.notice =
                                     Some(format!("Created {provider} account '{id}'. {reason}"));
                                 return Task::batch([
@@ -5014,6 +5192,9 @@ impl App {
                                 ]);
                             }
                             Err(err) => {
+                                self.add_account_error = Some(format!(
+                                    "Account created, but sign-in terminal could not open ({err}). Click Copy cmd to sign in manually."
+                                ));
                                 self.notice = Some(format!(
                                     "Created {provider} account '{id}'. Sign-in terminal could not open ({err}); click Copy cmd to sign in manually."
                                 ));
@@ -5023,15 +5204,21 @@ impl App {
                     }
                     Err(err) => {
                         self.add_account_error = Some(err);
+                        self.add_account_status = None;
                     }
                 }
             }
             Message::AddAccountLaunchLogin(id) => {
-                if self.busy || self.args.demo || self.args.capture.is_some() {
+                if let Some(blocker) = self.add_account_blocker() {
+                    self.add_account_error = Some(blocker);
+                    self.add_account_status = None;
                     return Task::none();
                 }
                 self.busy = true;
                 self.error = None;
+                self.add_account_error = None;
+                self.add_account_status = None;
+                self.waiting_auth = Some((id.clone(), Instant::now()));
                 let s = self.store.clone();
                 return Task::perform(
                     async move {
@@ -5046,25 +5233,24 @@ impl App {
                 );
             }
             Message::AddAccountVerify(id) => {
-                if self.busy || self.args.demo || self.args.capture.is_some() {
+                if let Some(blocker) = self.add_account_blocker() {
+                    self.add_account_error = Some(blocker);
+                    self.add_account_status = None;
                     return Task::none();
                 }
                 self.busy = true;
                 self.error = None;
+                self.add_account_error = None;
+                self.add_account_status = None;
                 let s = self.store.clone();
                 return Task::perform(
                     async move {
-                        let s_refresh = s.clone();
-                        let res = tokio::task::spawn_blocking(move || {
+                        tokio::task::spawn_blocking(move || {
                             trogdor::onboarding::verify_account(&s, &id)
                         })
                         .await
                         .map_err(|_| "Credential verification could not finish.".to_string())?
-                        .map_err(|e| e.to_string())?;
-                        if res.authenticated {
-                            let _ = service::refresh(&s_refresh).await;
-                        }
-                        Ok(res)
+                        .map_err(|e| e.to_string())
                     },
                     Message::AuthVerified,
                 );
@@ -5072,14 +5258,68 @@ impl App {
             Message::AddAccountCopyLogin(id) => match service::cli_binary() {
                 Ok(binary) => {
                     let command = profiles::cli_command(&binary, &self.store.root, &["login", &id]);
-                    self.notice = Some(
-                        "Sign-in command copied. Run it in your terminal, then click Verify sign-in."
-                            .into(),
-                    );
+                    let msg = "Sign-in command copied. Run it in your terminal — Trogdor checks automatically, or click Verify sign-in.";
+                    self.waiting_auth = Some((id, Instant::now()));
+                    self.error = None;
+                    self.notice = Some(msg.into());
+                    if self.add_account_open {
+                        self.add_account_error = None;
+                        self.add_account_status = Some(msg.into());
+                    }
                     return iced::clipboard::write(command);
                 }
-                Err(e) => self.add_account_error = Some(e.to_string()),
+                Err(e) => {
+                    let err = e.to_string();
+                    self.error = Some(err.clone());
+                    if self.add_account_open {
+                        self.add_account_error = Some(err);
+                        self.add_account_status = None;
+                    }
+                }
             },
+            Message::PrivateAccountsLoaded(generation, result) => {
+                if generation < self.private_accounts_gen {
+                    return Task::none();
+                }
+                if generation == self.private_accounts_gen {
+                    self.private_accounts_polling = false;
+                }
+                let Ok(accounts) = result else {
+                    return Task::none();
+                };
+                let newly_authenticated: Vec<String> = accounts
+                    .iter()
+                    .filter(|next| {
+                        next.authenticated
+                            && self
+                                .private_accounts
+                                .iter()
+                                .find(|prev| prev.id == next.id)
+                                .is_some_and(|prev| !prev.authenticated)
+                    })
+                    .map(|a| a.id.clone())
+                    .collect();
+                if let Some(snap) = self.snapshot.as_mut() {
+                    for acct in &accounts {
+                        if let Some(view) =
+                            snap.accounts.iter_mut().find(|v| v.account.id == acct.id)
+                        {
+                            view.account.authenticated = acct.authenticated;
+                        }
+                    }
+                }
+                self.private_auth_details
+                    .retain(|id, _| accounts.iter().any(|a| a.id == *id));
+                if let Some((waiting_id, _)) = &self.waiting_auth
+                    && !accounts.iter().any(|a| a.id == *waiting_id)
+                {
+                    self.waiting_auth = None;
+                }
+                self.private_accounts = accounts;
+                if !newly_authenticated.is_empty() {
+                    return self.force_private_quota_refresh_batch(&newly_authenticated);
+                }
+            }
             Message::Launch(id) => match (service::cli_binary(), self.store.account(&id)) {
                 (Ok(binary), Ok(a)) => {
                     let command = profiles::cli_command(
@@ -5173,9 +5413,12 @@ impl App {
                     self.routing_modal = None;
                     return Task::none();
                 }
-                if id == self.main_window && self.add_account_open && !self.add_account_busy {
-                    self.add_account_open = false;
-                    self.add_account_error = None;
+                if id == self.main_window
+                    && self.setup.is_none()
+                    && self.add_account_open
+                    && !self.add_account_busy
+                {
+                    self.close_add_account();
                     return Task::none();
                 }
                 if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
@@ -5626,6 +5869,242 @@ impl App {
             || self.shim_busy
             || self.maestro_busy
             || self.setup.as_ref().is_some_and(setup::Setup::is_locked)
+    }
+
+    fn close_add_account(&mut self) {
+        self.add_account_open = false;
+        self.add_account_name.clear();
+        self.add_account_budget.clear();
+        self.add_account_error = None;
+        self.add_account_status = None;
+        self.add_account_created = None;
+    }
+
+    pub(crate) fn add_account_blocker(&self) -> Option<String> {
+        if self.args.demo {
+            return Some(
+                "Demo mode cannot add or sign in to real accounts. Launch Trogdor without --demo."
+                    .into(),
+            );
+        }
+        if self.args.capture.is_some() {
+            return Some("Account creation is disabled during headless capture.".into());
+        }
+        if self.add_account_busy {
+            return Some("Creating account… wait for the current request to finish.".into());
+        }
+        if self.routing_target.is_some() {
+            return Some("Switching routing engine… wait for the engine change to finish.".into());
+        }
+        if self.routing_modal.is_some() {
+            return Some("Close the routing dialog before managing accounts.".into());
+        }
+        if self.uninstall_busy {
+            return Some("Wait for uninstall to finish before managing accounts.".into());
+        }
+        if self.reset_busy {
+            return Some("Wait for system reset to finish before managing accounts.".into());
+        }
+        if self.shim_busy {
+            return Some("Wait for PATH shim update to finish before managing accounts.".into());
+        }
+        if self.maestro_busy {
+            return Some(
+                "Wait for Maestro configuration update to finish before managing accounts.".into(),
+            );
+        }
+        if self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
+            return Some(
+                "Wait for the setup wizard action to finish before managing accounts.".into(),
+            );
+        }
+        if self.busy {
+            return Some("Wait for the current account action to finish.".into());
+        }
+        None
+    }
+
+    fn load_private_accounts(&mut self) -> Task<Message> {
+        self.private_accounts_gen = self.private_accounts_gen.wrapping_add(1);
+        let generation = self.private_accounts_gen;
+        self.private_accounts_polling = true;
+        let store = self.store.clone();
+        Task::perform(
+            async move {
+                let res = tokio::task::spawn_blocking(move || store.accounts())
+                    .await
+                    .map_err(|_| "Private account load stopped.".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                (generation, res)
+            },
+            |(generation, res)| Message::PrivateAccountsLoaded(generation, res),
+        )
+    }
+
+    pub(crate) fn is_waiting_auth(&self, id: &str) -> bool {
+        self.waiting_auth
+            .as_ref()
+            .is_some_and(|(waiting_id, started)| {
+                waiting_id == id && started.elapsed() <= WAIT_AUTH_TIMEOUT
+            })
+    }
+
+    pub(crate) fn private_auth_detail(
+        &self,
+        id: &str,
+    ) -> Option<&trogdor::onboarding::AuthVerification> {
+        self.private_auth_details.get(id)
+    }
+
+    fn poll_waiting_auth(&mut self) -> Task<Message> {
+        if self.args.demo || self.args.capture.is_some() || self.waiting_auth_polling {
+            return Task::none();
+        }
+        let Some((id, started)) = self.waiting_auth.clone() else {
+            return Task::none();
+        };
+        if started.elapsed() > WAIT_AUTH_TIMEOUT {
+            self.waiting_auth = None;
+            return Task::none();
+        }
+        self.waiting_auth_polling = true;
+        let s = self.store.clone();
+        Task::perform(
+            async move {
+                let verify_id = id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    trogdor::onboarding::verify_account(&s, &verify_id)
+                })
+                .await
+                .map_err(|_| "Credential verification could not finish.".to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+                (id, res)
+            },
+            |(id, res)| Message::WaitingAuthChecked(id, res),
+        )
+    }
+
+    fn force_private_quota_refresh_batch(&mut self, account_ids: &[String]) -> Task<Message> {
+        if account_ids.is_empty() {
+            return Task::none();
+        }
+        self.quota_refresh_pending[1] = true;
+        let any_in_inventory = self.private_inventory.as_ref().is_some_and(|s| {
+            account_ids
+                .iter()
+                .any(|id| s.accounts.iter().any(|a| a.id == *id))
+        });
+        if any_in_inventory {
+            self.load_quotas(false)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn force_private_quota_refresh(&mut self, account_id: &str) -> Task<Message> {
+        self.quota_refresh_pending[1] = true;
+        let in_inventory = self
+            .private_inventory
+            .as_ref()
+            .is_some_and(|s| s.accounts.iter().any(|a| a.id == account_id));
+        if in_inventory {
+            self.load_quotas(false)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn apply_auth_verification(
+        &mut self,
+        v: trogdor::onboarding::AuthVerification,
+        background: bool,
+    ) -> Task<Message> {
+        self.private_auth_details
+            .insert(v.account_id.clone(), v.clone());
+        if v.authenticated {
+            if self
+                .waiting_auth
+                .as_ref()
+                .is_some_and(|(w, _)| w == &v.account_id)
+            {
+                self.waiting_auth = None;
+            }
+            if let Some(acct) = self
+                .private_accounts
+                .iter_mut()
+                .find(|a| a.id == v.account_id)
+            {
+                acct.authenticated = true;
+            }
+            if let Some(view) = self
+                .snapshot
+                .as_mut()
+                .and_then(|s| s.accounts.iter_mut().find(|a| a.account.id == v.account_id))
+            {
+                view.account.authenticated = true;
+            }
+            self.error = None;
+            let notice = format!("{}: {}", v.account_id, v.detail);
+            self.notice = Some(notice.clone());
+            if self
+                .add_account_created
+                .as_ref()
+                .is_some_and(|(_, id)| id == &v.account_id)
+            {
+                self.close_add_account();
+            } else if self.add_account_open {
+                self.add_account_error = None;
+                self.add_account_status = Some(notice);
+            }
+            let refresh = self.refresh_private_accounts();
+            let quotas = self.force_private_quota_refresh(&v.account_id);
+            return Task::batch([refresh, quotas]);
+        }
+        if background {
+            return Task::none();
+        }
+        self.error = None;
+        let notice = format!("{}: {}", v.account_id, v.detail);
+        self.notice = Some(notice);
+        if self.add_account_open {
+            self.add_account_error = None;
+            self.add_account_status = Some(format!(
+                "Sign-in not detected yet for {}: {}. Complete sign-in in your terminal, then click Verify sign-in again.",
+                v.account_id, v.detail
+            ));
+        }
+        self.refresh_private_accounts()
+    }
+
+    pub(crate) fn refresh_private_accounts(&mut self) -> Task<Message> {
+        let inv_task = if self.routing_mode() == RoutingMode::Standalone {
+            if self.usage_polling {
+                self.usage_refresh_pending = true;
+                Task::none()
+            } else {
+                self.initial_private_usage(true)
+            }
+        } else if self.inventory_polling {
+            self.inventory_refresh_pending = true;
+            Task::none()
+        } else {
+            self.load_inventory(true)
+        };
+        let load_task = self.load(false);
+        let accounts_task = self.load_private_accounts();
+        Task::batch([load_task, inv_task, accounts_task])
+    }
+
+    pub(crate) fn private_account_auth_ready(&self, id: &str) -> Option<&Account> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| {
+                s.accounts
+                    .iter()
+                    .find(|v| v.account.id == id)
+                    .map(|v| &v.account)
+            })
+            .or_else(|| self.private_accounts.iter().find(|a| a.id == id))
     }
 
     fn dismiss_setup(&mut self) -> bool {
@@ -7966,9 +8445,6 @@ mod ux_tests {
             Message::Pause,
             Message::Select("one".into()),
             Message::Toggle("one".into(), false),
-            Message::LaunchLogin("one".into()),
-            Message::VerifyAuth("one".into()),
-            Message::Login("one".into()),
             Message::Launch("one".into()),
             Message::ChatSend,
             Message::SaveBudget,
@@ -7982,6 +8458,23 @@ mod ux_tests {
             );
             assert!(app.embedded.is_none());
             assert!(app.store.accounts().unwrap().is_empty());
+        }
+        // Private Trogdor account auth controls are permitted in Crew mode (never touch Crew).
+        app.args.capture = None;
+        for message in [
+            Message::LaunchLogin("one".into()),
+            Message::VerifyAuth("one".into()),
+            Message::Login("one".into()),
+        ] {
+            app.busy = false;
+            app.error = None;
+            let _ = app.update(message);
+            assert!(
+                !app.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Crew owns account routing")),
+                "private auth message should not be blocked by Crew guard"
+            );
         }
         let _ = app.update(Message::Navigate(Page::Settings));
         assert_eq!(app.page, Page::Settings);
@@ -10508,5 +11001,712 @@ mod ux_tests {
         assert_eq!(app.page, Page::Resets);
         let _ = app.handle_tray_action(menu::Action::Maestro);
         assert_eq!(app.page, Page::Maestro);
+    }
+
+    #[test]
+    fn add_account_submit_normalizes_tokenburner000_and_reports_exact_blockers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+
+        // Every blocker reason is reported explicitly and shared by Submit / LaunchLogin / Verify.
+        assert!(app.add_account_blocker().is_none());
+
+        app.args.demo = true;
+        assert!(app.add_account_blocker().unwrap().contains("Demo mode"));
+        let _ = app.update(Message::AddAccountSubmit);
+        assert!(
+            app.add_account_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Demo mode"))
+        );
+        app.args.demo = false;
+
+        app.args.capture = Some(dir.path().join("cap.png"));
+        assert!(app.add_account_blocker().unwrap().contains("capture"));
+        let _ = app.update(Message::AddAccountLaunchLogin("tokenburner000".into()));
+        assert!(
+            app.add_account_error
+                .as_deref()
+                .is_some_and(|e| e.contains("capture"))
+        );
+        app.args.capture = None;
+
+        app.uninstall_busy = true;
+        assert!(app.add_account_blocker().unwrap().contains("uninstall"));
+        let _ = app.update(Message::AddAccountVerify("tokenburner000".into()));
+        assert!(
+            app.add_account_error
+                .as_deref()
+                .is_some_and(|e| e.contains("uninstall"))
+        );
+        app.uninstall_busy = false;
+
+        app.reset_busy = true;
+        assert!(app.add_account_blocker().unwrap().contains("reset"));
+        app.reset_busy = false;
+
+        app.shim_busy = true;
+        assert!(app.add_account_blocker().unwrap().contains("PATH shim"));
+        app.shim_busy = false;
+
+        app.maestro_busy = true;
+        assert!(app.add_account_blocker().unwrap().contains("Maestro"));
+        app.maestro_busy = false;
+
+        app.routing_modal = Some(routing::RoutingModal::ProviderRotation(
+            routing::RotationDraft {
+                provider: RoutingProvider::Claude,
+                threshold_text: "90".into(),
+                strategy: Strategy::LeastUsed,
+                account_order: Vec::new(),
+                handoff: HandoffScope::default(),
+                error: None,
+            },
+        ));
+        assert!(
+            app.add_account_blocker()
+                .unwrap()
+                .contains("routing dialog")
+        );
+        app.routing_modal = None;
+
+        app.routing_target = Some(RoutingMode::Crew);
+        assert!(
+            app.add_account_blocker()
+                .unwrap()
+                .contains("Switching routing")
+        );
+        app.routing_target = None;
+
+        app.busy = true;
+        assert!(
+            app.add_account_blocker()
+                .unwrap()
+                .contains("current account action")
+        );
+        app.busy = false;
+
+        // Open Add Account and verify mixed-case TokenBurner000 normalizes cleanly.
+        let _ = app.update(Message::AddAccountToggle(true));
+        let _ = app.update(Message::AddAccountProvider(Provider::Claude));
+        let _ = app.update(Message::AddAccountName("TokenBurner000".into()));
+        assert_eq!(
+            trogdor::model::normalize_account_id(&app.add_account_name).unwrap(),
+            "tokenburner000"
+        );
+        let _ = app.update(Message::AddAccountBudget("500_000".into()));
+        let _ = app.update(Message::AddAccountSubmit);
+        assert!(app.add_account_busy);
+        assert!(app.add_account_error.is_none());
+
+        // Hostile inputs fail closed with clear inline errors.
+        app.add_account_busy = false;
+        let _ = app.update(Message::AddAccountName("../escape".into()));
+        let _ = app.update(Message::AddAccountSubmit);
+        assert!(!app.add_account_busy);
+        assert!(app.add_account_error.is_some());
+
+        // Inline feedback on LoginLaunched and AuthVerified errors/unverified status.
+        app.add_account_open = true;
+        app.add_account_created = Some((Provider::Claude, "tokenburner000".into()));
+        let _ = app.update(Message::LoginLaunched(Err("claude CLI not found".into())));
+        assert_eq!(
+            app.add_account_error.as_deref(),
+            Some("claude CLI not found")
+        );
+        assert!(app.add_account_status.is_none());
+
+        let _ = app.update(Message::AuthVerified(Ok(
+            trogdor::onboarding::AuthVerification {
+                account_id: "tokenburner000".into(),
+                provider: Provider::Claude,
+                authenticated: false,
+                expired: false,
+                storage: "none".into(),
+                expires_at_ms: None,
+                detail: "No credentials found yet.".into(),
+            },
+        )));
+        assert!(app.add_account_open);
+        assert!(app.add_account_error.is_none());
+        assert!(app.add_account_status.as_deref().is_some_and(|s| {
+            s.contains("Sign-in not detected yet") && s.contains("tokenburner000")
+        }));
+
+        let _ = app.update(Message::AuthVerified(Err("store busy".into())));
+        assert_eq!(app.add_account_error.as_deref(), Some("store busy"));
+        assert!(app.add_account_status.is_none());
+    }
+
+    #[test]
+    fn add_account_finished_refreshes_private_inventory_aligns_filters_and_drains_poll_races() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+        app.mode = RoutingMode::Standalone;
+        app.usage_provider = "codex".into();
+        app.account_filter = "unrelated".into();
+        app.usage_polling = true;
+        app.usage_refresh_pending = false;
+
+        let launch_ok = Ok(trogdor::onboarding::LoginLaunchOutcome::TerminalLaunched {
+            terminal: "Terminal.app".into(),
+            account_id: "tokenburner000".into(),
+            fallback_command: "trogdor login tokenburner000".into(),
+            env_preview: "CLAUDE_CONFIG_DIR=...".into(),
+        });
+
+        // Standalone in-flight poll race queues usage_refresh_pending and aligns filters.
+        let _ = app.update(Message::AddAccountFinished(Ok((
+            Provider::Claude,
+            "tokenburner000".into(),
+            launch_ok.clone(),
+        ))));
+        assert_eq!(app.usage_provider, "All providers");
+        assert!(app.account_filter.is_empty());
+        assert!(app.usage_refresh_pending);
+        assert!(app.private_account_auth_ready("tokenburner000").is_some());
+
+        // Completing the in-flight StandaloneUsage drains usage_refresh_pending and starts a fresh poll.
+        let epoch = app.mode_epoch;
+        let _ = app.update(Message::StandaloneUsage(epoch, Ok(Default::default())));
+        assert!(!app.usage_refresh_pending);
+        assert!(app.usage_polling);
+        assert!(app.private_inventory.is_some());
+
+        // When no usage poll is in flight, Standalone AddAccountFinished starts initial_private_usage immediately.
+        app.usage_polling = false;
+        let _ = app.update(Message::AddAccountFinished(Ok((
+            Provider::Claude,
+            "tokenburner000".into(),
+            launch_ok.clone(),
+        ))));
+        assert!(app.usage_polling);
+        assert!(!app.usage_refresh_pending);
+
+        // Setup(Closed) in Standalone mode also refreshes private inventory (queuing if polling).
+        assert!(app.usage_polling);
+        let _ = app.update(Message::Setup(setup::Message::Closed));
+        assert!(app.usage_refresh_pending);
+
+        // Crew mode in-flight inventory_polling queues inventory_refresh_pending and drains on InventoryLoaded (Ok and Err).
+        app.mode = RoutingMode::Crew;
+        app.inventory_polling = true;
+        app.inventory_refresh_pending = false;
+        let _ = app.update(Message::AddAccountFinished(Ok((
+            Provider::Claude,
+            "tokenburner000".into(),
+            launch_ok,
+        ))));
+        assert!(app.inventory_refresh_pending);
+
+        let _ = app.update(Message::InventoryLoaded(
+            false,
+            Err("transient error".into()),
+            None,
+        ));
+        assert!(!app.inventory_refresh_pending);
+        assert!(app.inventory_polling);
+    }
+
+    #[test]
+    fn crew_mode_permits_private_account_auth_controls_and_tracks_auth_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .add(Provider::Claude, "tokenburner000", Some(500_000))
+            .unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.mode = RoutingMode::Crew;
+        app.args.capture = None;
+        app.setup = None;
+
+        assert!(
+            app.private_account_auth_ready("tokenburner000")
+                .is_some_and(|a| !a.authenticated)
+        );
+
+        let _ = app.update(Message::LaunchLogin("tokenburner000".into()));
+        assert!(app.busy);
+        assert!(app.error.is_none());
+
+        app.busy = false;
+        let _ = app.update(Message::VerifyAuth("tokenburner000".into()));
+        assert!(app.busy);
+        assert!(app.error.is_none());
+
+        app.inventory_polling = false;
+        let _ = app.update(Message::AuthVerified(Ok(
+            trogdor::onboarding::AuthVerification {
+                account_id: "tokenburner000".into(),
+                provider: Provider::Claude,
+                authenticated: true,
+                expired: false,
+                storage: "oauth".into(),
+                expires_at_ms: None,
+                detail: "Authenticated.".into(),
+            },
+        )));
+        assert!(!app.busy);
+        assert!(app.inventory_polling);
+        assert!(
+            app.private_account_auth_ready("tokenburner000")
+                .is_some_and(|a| a.authenticated)
+        );
+    }
+
+    #[test]
+    fn add_account_panel_resets_cleanly_on_inspect_open_setup_and_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+
+        let main_window = app.main_window;
+        let escape_event = || {
+            Message::Event(
+                main_window,
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    physical_key: iced::keyboard::key::Physical::Code(
+                        iced::keyboard::key::Code::Escape,
+                    ),
+                    location: iced::keyboard::Location::Standard,
+                    modifiers: iced::keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+            )
+        };
+
+        // Inspect clears Add Account panel state completely.
+        let _ = app.update(Message::AddAccountToggle(true));
+        let _ = app.update(Message::AddAccountName("TokenBurner000".into()));
+        app.add_account_error = Some("err".into());
+        app.add_account_status = Some("status".into());
+        app.add_account_created = Some((Provider::Claude, "tokenburner000".into()));
+        let _ = app.update(Message::Inspect("private:claude:work".into()));
+        assert!(!app.add_account_open);
+        assert!(app.add_account_name.is_empty());
+        assert!(app.add_account_error.is_none());
+        assert!(app.add_account_status.is_none());
+        assert!(app.add_account_created.is_none());
+
+        // OpenSetup clears Add Account first so Escape inside Setup closes Setup.
+        let _ = app.update(Message::AddAccountToggle(true));
+        let _ = app.update(Message::AddAccountName("TokenBurner000".into()));
+        let _ = app.update(Message::OpenSetup);
+        assert!(!app.add_account_open);
+        assert!(app.add_account_name.is_empty());
+        assert!(app.setup.is_some());
+
+        app.setup.as_mut().unwrap().busy = false;
+        let _ = app.update(escape_event());
+        assert!(app.setup.is_none());
+
+        // Escape dismisses Add Account and clears draft state.
+        let _ = app.update(Message::AddAccountToggle(true));
+        let _ = app.update(Message::AddAccountName("TokenBurner000".into()));
+        let _ = app.update(escape_event());
+        assert!(!app.add_account_open);
+        assert!(app.add_account_name.is_empty());
+    }
+
+    #[test]
+    fn add_account_copy_login_respects_open_state_and_launch_verify_respect_blockers_and_snapshot_sync()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .add(Provider::Claude, "tokenburner000", Some(500_000))
+            .unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store.clone(), args);
+        app.setup = None;
+        app.snapshot = Some(store.snapshot(now_ms()).unwrap());
+
+        // AddAccountCopyLogin when add_account_open == false routes to global notice/error without polluting closed panel state.
+        app.add_account_open = false;
+        app.add_account_error = None;
+        app.add_account_status = None;
+        app.error = None;
+        app.notice = None;
+        let _ = app.update(Message::AddAccountCopyLogin("tokenburner000".into()));
+        assert!(app.add_account_error.is_none());
+        assert!(app.add_account_status.is_none());
+        assert!(app.notice.is_some() || app.error.is_some());
+
+        // LaunchLogin and VerifyAuth surface add_account_blocker() in self.error.
+        app.shim_busy = true;
+        app.error = None;
+        let _ = app.update(Message::LaunchLogin("tokenburner000".into()));
+        assert!(!app.busy);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("PATH shim"))
+        );
+
+        app.error = None;
+        let _ = app.update(Message::VerifyAuth("tokenburner000".into()));
+        assert!(!app.busy);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("PATH shim"))
+        );
+        app.shim_busy = false;
+
+        // AuthVerified(Ok(authenticated = true)) updates self.snapshot immediately (as well as private_accounts).
+        assert!(
+            app.private_account_auth_ready("tokenburner000")
+                .is_some_and(|a| !a.authenticated)
+        );
+        let _ = app.update(Message::AuthVerified(Ok(
+            trogdor::onboarding::AuthVerification {
+                account_id: "tokenburner000".into(),
+                provider: Provider::Claude,
+                authenticated: true,
+                expired: false,
+                storage: "oauth".into(),
+                expires_at_ms: None,
+                detail: "Authenticated.".into(),
+            },
+        )));
+        assert!(
+            app.snapshot
+                .as_ref()
+                .and_then(|s| s.accounts.iter().find(|v| v.account.id == "tokenburner000"))
+                .is_some_and(|v| v.account.authenticated)
+        );
+        assert!(
+            app.private_account_auth_ready("tokenburner000")
+                .is_some_and(|a| a.authenticated)
+        );
+    }
+
+    #[test]
+    fn waiting_auth_auto_polls_updates_auth_forces_private_quota_and_reloads_in_crew_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .add(Provider::Antigravity, "tokenburner000", None)
+            .unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop"]).unwrap();
+        let (mut app, _) = App::new(store.clone(), args);
+        app.mode = RoutingMode::Crew;
+        app.args.capture = None;
+        app.args.demo = false;
+        app.setup = None;
+        app.snapshot = Some(store.snapshot(now_ms()).unwrap());
+        app.quota_refresh_pending = [false, false];
+        app.quota_polling = false;
+        app.private_inventory = Some(trogdor::crew::Snapshot {
+            accounts: vec![trogdor::crew::Account {
+                key: "antigravity:tokenburner000".into(),
+                id: "tokenburner000".into(),
+                harness: "antigravity".into(),
+                root: dir
+                    .path()
+                    .join("profiles/tokenburner000/.gemini/antigravity-cli"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        // 1. AddAccountFinished arms waiting_auth even on ClipboardOnly fallback.
+        app.add_account_open = true;
+        let _ = app.update(Message::AddAccountFinished(Ok((
+            Provider::Antigravity,
+            "tokenburner000".into(),
+            Ok(trogdor::onboarding::LoginLaunchOutcome::ClipboardOnly {
+                reason: "Copied login command.".into(),
+                account_id: "tokenburner000".into(),
+                fallback_command: "trogdor login tokenburner000".into(),
+                env_preview: "HOME=...".into(),
+            }),
+        ))));
+        assert!(app.is_waiting_auth("tokenburner000"));
+        assert!(!app.busy);
+
+        // 2. Message::Poll in Crew mode starts non-blocking waiting_auth_polling (never sets busy)
+        //    AND reloads private_accounts!
+        app.private_accounts_polling = false;
+        app.waiting_auth_polling = false;
+        let _ = app.update(Message::Poll);
+        assert!(app.waiting_auth_polling);
+        assert!(!app.busy);
+        assert!(app.private_accounts_polling);
+
+        // 3. Negative WaitingAuthChecked records private_auth_details, stays silent, keeps waiting_auth armed.
+        app.notice = None;
+        app.error = None;
+        let _ = app.update(Message::WaitingAuthChecked(
+            "tokenburner000".into(),
+            Ok(trogdor::onboarding::AuthVerification {
+                account_id: "tokenburner000".into(),
+                provider: Provider::Antigravity,
+                authenticated: false,
+                expired: false,
+                storage: "None".into(),
+                expires_at_ms: None,
+                detail: "Sign-in needed — launch isolated terminal sign-in.".into(),
+            }),
+        ));
+        assert!(!app.waiting_auth_polling);
+        assert!(app.is_waiting_auth("tokenburner000"));
+        assert!(app.notice.is_none());
+        assert!(app.error.is_none());
+        assert!(app.private_auth_detail("tokenburner000").is_some());
+
+        // 4. Positive WaitingAuthChecked marks private_accounts + snapshot authenticated, closes add_account,
+        //    clears waiting_auth, and triggers forced private quota re-probe (even if quota_polling is in flight!).
+        app.quota_polling = true;
+        app.quota_reload_pending = false;
+        app.quota_refresh_pending = [false, false];
+        let _ = app.update(Message::WaitingAuthChecked(
+            "tokenburner000".into(),
+            Ok(trogdor::onboarding::AuthVerification {
+                account_id: "tokenburner000".into(),
+                provider: Provider::Antigravity,
+                authenticated: true,
+                expired: false,
+                storage: "Profile file".into(),
+                expires_at_ms: Some(now_ms() + 3_420_000),
+                detail: "Signed in (Profile file) · expires in 57m".into(),
+            }),
+        ));
+        assert!(!app.is_waiting_auth("tokenburner000"));
+        assert!(!app.add_account_open);
+        assert!(app.add_account_created.is_none());
+        assert!(
+            app.private_account_auth_ready("tokenburner000")
+                .is_some_and(|a| a.authenticated)
+        );
+        assert!(
+            app.snapshot
+                .as_ref()
+                .and_then(|s| s.accounts.iter().find(|v| v.account.id == "tokenburner000"))
+                .is_some_and(|v| v.account.authenticated)
+        );
+        assert_eq!(
+            app.private_auth_detail("tokenburner000")
+                .map(|d| d.detail.as_str()),
+            Some("Signed in (Profile file) · expires in 57m")
+        );
+        assert!(app.quota_refresh_pending[1]);
+        assert!(app.quota_reload_pending);
+
+        // 5. LaunchLogin arms waiting_auth and timeout (> 5 min) clears it cleanly on Poll.
+        app.busy = false;
+        let _ = app.update(Message::LaunchLogin("tokenburner000".into()));
+        assert!(app.is_waiting_auth("tokenburner000"));
+        app.busy = false;
+        app.waiting_auth = Some((
+            "tokenburner000".into(),
+            Instant::now() - WAIT_AUTH_TIMEOUT - Duration::from_secs(1),
+        ));
+        assert!(!app.is_waiting_auth("tokenburner000"));
+        let _ = app.update(Message::Poll);
+        assert!(app.waiting_auth.is_none());
+        assert!(!app.waiting_auth_polling);
+
+        // 6. Message::Refresh reloads private_accounts in Crew mode too.
+        app.private_accounts_polling = false;
+        let _ = app.update(Message::Refresh);
+        assert!(app.private_accounts_polling);
+
+        // 7. ConfirmRemoval clears waiting_auth and private_auth_details for the removed account.
+        app.waiting_auth = Some(("tokenburner000".into(), Instant::now()));
+        app.removal = Some("private:antigravity:tokenburner000".into());
+        let _ = app.update(Message::ConfirmRemoval);
+        assert!(app.waiting_auth.is_none());
+        assert!(app.private_auth_detail("tokenburner000").is_none());
+    }
+
+    #[test]
+    fn private_accounts_loaded_syncs_external_auth_and_forces_private_quota_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .add(Provider::Antigravity, "tokenburner000", None)
+            .unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop"]).unwrap();
+        let (mut app, _) = App::new(store.clone(), args);
+        app.mode = RoutingMode::Crew;
+        app.args.capture = None;
+        app.args.demo = false;
+        app.quota_refresh_pending = [false, false];
+        app.quota_polling = true;
+        app.private_inventory = Some(trogdor::crew::Snapshot {
+            accounts: vec![trogdor::crew::Account {
+                key: "antigravity:tokenburner000".into(),
+                id: "tokenburner000".into(),
+                harness: "antigravity".into(),
+                root: dir
+                    .path()
+                    .join("profiles/tokenburner000/.gemini/antigravity-cli"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let current_gen = app.private_accounts_gen;
+        let _ = app.update(Message::PrivateAccountsLoaded(
+            current_gen,
+            Ok(vec![Account {
+                id: "tokenburner000".into(),
+                provider: Provider::Antigravity,
+                enabled: true,
+                daily_token_limit: None,
+                authenticated: true,
+            }]),
+        ));
+        assert!(!app.private_accounts_polling);
+        assert!(app.quota_refresh_pending[1]);
+        assert!(app.quota_reload_pending);
+        assert!(
+            app.private_account_auth_ready("tokenburner000")
+                .is_some_and(|a| a.authenticated)
+        );
+    }
+
+    #[test]
+    fn private_accounts_loaded_ignores_stale_generation_and_preserves_state_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .add(Provider::Antigravity, "tokenburner000", None)
+            .unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.mode = RoutingMode::Crew;
+        app.args.capture = None;
+        app.args.demo = false;
+
+        // Seed active waiting_auth and private_auth_details.
+        app.waiting_auth = Some(("tokenburner000".into(), Instant::now()));
+        app.private_auth_details.insert(
+            "tokenburner000".into(),
+            trogdor::onboarding::AuthVerification {
+                account_id: "tokenburner000".into(),
+                provider: Provider::Antigravity,
+                authenticated: false,
+                expired: false,
+                storage: "None".into(),
+                expires_at_ms: None,
+                detail: "Waiting".into(),
+            },
+        );
+
+        // Two overlapping loads advance private_accounts_gen to 2.
+        let _ = app.load_private_accounts();
+        let stale_gen = app.private_accounts_gen;
+        let _ = app.load_private_accounts();
+        let latest_gen = app.private_accounts_gen;
+        assert!(stale_gen < latest_gen);
+        assert!(app.private_accounts_polling);
+
+        // 1. Out-of-order stale reply (gen < private_accounts_gen) is ignored completely.
+        let _ = app.update(Message::PrivateAccountsLoaded(stale_gen, Ok(vec![])));
+        assert!(app.private_accounts_polling);
+        assert_eq!(app.private_accounts.len(), 1);
+        assert!(app.is_waiting_auth("tokenburner000"));
+        assert!(app.private_auth_detail("tokenburner000").is_some());
+
+        // 2. Current-generation Err(_) clears polling but preserves private_accounts,
+        //    private_auth_details, and waiting_auth untouched.
+        let _ = app.update(Message::PrivateAccountsLoaded(
+            latest_gen,
+            Err("SQLite busy".into()),
+        ));
+        assert!(!app.private_accounts_polling);
+        assert_eq!(app.private_accounts.len(), 1);
+        assert!(app.is_waiting_auth("tokenburner000"));
+        assert!(app.private_auth_detail("tokenburner000").is_some());
+
+        // 3. LoginLaunched(Err(_)) clears waiting_auth so failed launches never leave a 5m spinner.
+        app.busy = true;
+        let _ = app.update(Message::LoginLaunched(Err("agy CLI not found".into())));
+        assert!(!app.busy);
+        assert!(app.waiting_auth.is_none());
+
+        // 4. Message::Login(id) arms waiting_auth when CLI binary resolves.
+        let _ = app.update(Message::Login("tokenburner000".into()));
+        if service::cli_binary().is_ok() {
+            assert!(app.is_waiting_auth("tokenburner000"));
+        }
+    }
+
+    #[test]
+    fn setup_verified_batch_triggers_single_private_quota_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.add(Provider::Antigravity, "agy-a", None).unwrap();
+        store.add(Provider::Antigravity, "agy-b", None).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.args.capture = None;
+        app.args.demo = false;
+        app.setup = Some(setup::Setup::new(None));
+        app.quota_polling = false;
+        app.quota_reload_pending = false;
+        app.quota_refresh_pending = [false, false];
+        app.private_inventory = Some(trogdor::crew::Snapshot {
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "antigravity:agy-a".into(),
+                    id: "agy-a".into(),
+                    harness: "antigravity".into(),
+                    root: dir.path().join("profiles/agy-a/.gemini/antigravity-cli"),
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "antigravity:agy-b".into(),
+                    id: "agy-b".into(),
+                    harness: "antigravity".into(),
+                    root: dir.path().join("profiles/agy-b/.gemini/antigravity-cli"),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        let _ = app.update(Message::Setup(setup::Message::Verified(
+            Ok(vec![
+                trogdor::onboarding::AuthVerification {
+                    account_id: "agy-a".into(),
+                    provider: Provider::Antigravity,
+                    authenticated: true,
+                    expired: false,
+                    storage: "Profile file".into(),
+                    expires_at_ms: None,
+                    detail: "Signed in (Profile file)".into(),
+                },
+                trogdor::onboarding::AuthVerification {
+                    account_id: "agy-b".into(),
+                    provider: Provider::Antigravity,
+                    authenticated: true,
+                    expired: false,
+                    storage: "Profile file".into(),
+                    expires_at_ms: None,
+                    detail: "Signed in (Profile file)".into(),
+                },
+            ]),
+            false,
+        )));
+        // Single batched load_quotas call starts quota_polling without falsely queuing a second reload.
+        assert!(app.quota_polling);
+        assert!(!app.quota_reload_pending);
+        assert!(app.private_auth_detail("agy-a").is_some());
+        assert!(app.private_auth_detail("agy-b").is_some());
     }
 }

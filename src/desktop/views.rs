@@ -1212,10 +1212,7 @@ impl App {
         let can_send = !self.busy
             && !self.args.demo
             && !self.chat_request.text().trim().is_empty()
-            && !self
-                .chat_saved
-                .as_ref()
-                .is_some_and(|s| s.pending.is_some());
+            && self.chat_saved.as_ref().is_none_or(|s| s.pending.is_none());
         let form = column![
             row![
                 text("Conversation").size(22),

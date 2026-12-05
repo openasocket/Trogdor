@@ -739,7 +739,7 @@ impl App {
         let dir_is = |az: f32| {
             w.is_active() && {
                 let d = (w.azimuth_deg - az).rem_euclid(360.0);
-                d < 22.5 || d > 337.5
+                !(22.5..=337.5).contains(&d)
             }
         };
 
