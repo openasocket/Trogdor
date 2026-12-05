@@ -645,6 +645,240 @@ impl App {
         card
     }
 
+    fn reset_system_card(&self, c: appearance::Colors) -> Element<'_, Message> {
+        let locked = self.host_mutation_busy() || self.args.demo;
+        let card: Element<'_, Message> = if let Some(outcome) = &self.reset_outcome {
+            let mut body = column![
+                row![
+                    text("System reset complete")
+                        .size(13)
+                        .font(appearance::font_semibold())
+                        .width(Fill),
+                    appearance::status_pill("Clean baseline", c.positive, c),
+                    button(text("Dismiss").size(11))
+                        .padding([3, 8])
+                        .style(secondary)
+                        .on_press(Message::ResetSystemCancel),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(5);
+
+            for line in outcome.reverted.iter().take(6) {
+                body = body.push(
+                    row![
+                        appearance::status_dot(c.positive, 6.0),
+                        text(appearance::compact(line, 88)).size(11).color(c.ink),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+            if let Some(reload) = &outcome.shell_reload_hint {
+                body = body.push(
+                    appearance::sub_card(
+                        row![
+                            text(format!("Reload shell: {reload}"))
+                                .size(11)
+                                .font(Font::MONOSPACE)
+                                .color(c.ink)
+                                .width(Fill),
+                            button(
+                                text(if self.reset_reload_copied {
+                                    "Copied"
+                                } else {
+                                    "Copy"
+                                })
+                                .size(11)
+                                .font(appearance::font_semibold())
+                            )
+                            .padding([4, 9])
+                            .style(secondary)
+                            .on_press(Message::ResetSystemCopyReloadHint),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        c,
+                    )
+                    .padding([5, 8]),
+                );
+            }
+            body = body.push(
+                text(appearance::compact(&outcome.next_step_hint, 130))
+                    .size(11)
+                    .color(c.muted),
+            );
+            if !outcome.warnings.is_empty() {
+                let warn = outcome.warnings.join(" ");
+                body = body.push(appearance::hint(
+                    appearance::compact(&warn, 90),
+                    warn,
+                    appearance::Colors {
+                        ink: c.warning,
+                        ..c
+                    },
+                ));
+            }
+            appearance::sub_card(body, c)
+                .id("reset-system-card")
+                .padding([8, 10])
+                .into()
+        } else if let Some(plan) = &self.reset_plan {
+            let mut steps_col = column![].spacing(4);
+            for step in &plan.steps {
+                let dot = if step.will_modify { c.warning } else { c.muted };
+                let full_tip = format!("{}: {}", step.label, step.detail);
+                let step_row = row![
+                    appearance::status_dot(dot, 6.0),
+                    text(appearance::compact(&step.label, 34))
+                        .size(11)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .font(appearance::font_semibold())
+                        .color(c.ink)
+                        .width(204),
+                    text(appearance::compact(&step.detail, 48))
+                        .size(11)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .color(c.muted)
+                        .width(Fill),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Fill);
+                steps_col = steps_col.push(appearance::tip_styled(
+                    step_row,
+                    full_tip,
+                    iced::widget::tooltip::Position::Top,
+                    c.line,
+                    440.0,
+                    c,
+                ));
+            }
+
+            let mut body = column![
+                row![
+                    text("Reset system (fresh single-account baseline)")
+                        .size(13)
+                        .font(appearance::font_semibold())
+                        .width(Fill),
+                    appearance::status_pill("Preview", c.warning, c),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                appearance::tip_styled(
+                    text("Native single-account logins (~/.claude, ~/.codex, ~/.grok, ~/.gemini, default Keychain) stay untouched.")
+                        .size(11)
+                        .color(c.positive),
+                    plan.preserves_note.clone(),
+                    iced::widget::tooltip::Position::Top,
+                    c.line,
+                    440.0,
+                    c,
+                ),
+                scrollable(container(steps_col).padding(iced::padding::right(6))).height(104),
+                checkbox(self.reset_remove_extra_profiles)
+                    .label("Remove extra multi-account profile folders (~/.claude-*, ~/.codex-*, ~/.crew-homes/*)")
+                    .size(15)
+                    .text_size(11)
+                    .on_toggle_maybe((!locked).then_some(Message::ResetSystemToggleExtraProfiles)),
+                checkbox(self.reset_remove_extra_keychain)
+                    .label("Clear non-default hashed Claude Keychain items (keeps default native Keychain)")
+                    .size(15)
+                    .text_size(11)
+                    .on_toggle_maybe(
+                        (!locked && self.reset_remove_extra_profiles)
+                            .then_some(Message::ResetSystemToggleExtraKeychain)
+                    ),
+                row![
+                    button(
+                        text(if self.reset_busy {
+                            "Resetting…"
+                        } else {
+                            "Confirm full reset"
+                        })
+                        .size(12)
+                        .font(appearance::font_semibold())
+                    )
+                    .padding([6, 12])
+                    .style(primary)
+                    .on_press_maybe((!locked).then_some(Message::ResetSystemConfirm)),
+                    button(text("Cancel").size(12))
+                        .padding([6, 10])
+                        .style(secondary)
+                        .on_press_maybe(
+                            (!self.host_mutation_busy()).then_some(Message::ResetSystemCancel)
+                        ),
+                    Space::new().width(Fill),
+                    text(if self.args.demo {
+                        "Disabled in demo"
+                    } else {
+                        "CLI: trogdor reset-system --dry-run"
+                    })
+                    .size(10)
+                    .color(c.muted),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(5);
+
+            if let Some(err) = &self.reset_error {
+                body = body.push(
+                    text(appearance::compact(err, 110))
+                        .size(11)
+                        .color(c.negative),
+                );
+            }
+            appearance::sub_card(body, c)
+                .id("reset-system-card")
+                .padding([8, 10])
+                .into()
+        } else {
+            let mut body = column![
+                row![
+                    column![
+                        text("Reset system (fresh single-account baseline)")
+                            .size(13)
+                            .font(appearance::font_semibold()),
+                        text("Reverts shims, Maestro overrides, Trogdor data, and extra multi-account profiles to test onboarding from scratch.")
+                            .size(11)
+                            .color(c.muted),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    button(
+                        text(if self.reset_busy {
+                            "Scanning…"
+                        } else {
+                            "Preview system reset"
+                        })
+                        .size(12)
+                        .font(appearance::font_semibold())
+                    )
+                    .padding([6, 11])
+                    .style(secondary)
+                    .on_press_maybe((!locked).then_some(Message::ResetSystemPreview)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(4);
+            if let Some(err) = &self.reset_error {
+                body = body.push(
+                    text(appearance::compact(err, 110))
+                        .size(11)
+                        .color(c.negative),
+                );
+            }
+            appearance::sub_card(body, c)
+                .id("reset-system-card")
+                .padding([8, 10])
+                .into()
+        };
+        card
+    }
+
     fn shims_view(&self) -> Element<'_, Message> {
         use trogdor::shim::{MasterShimState, PathResolutionState, ShimTool};
 
@@ -1114,7 +1348,7 @@ impl App {
                 bottom: 2.0,
                 left: 10.0,
             }),
-            scrollable(container(rows_col).padding(iced::padding::right(8))).height(Fill),
+            rows_col,
         ]
         .spacing(8);
 
@@ -1156,11 +1390,18 @@ impl App {
             );
         }
 
-        right = right.push(self.clean_uninstall_card(c));
+        right = right
+            .push(self.clean_uninstall_card(c))
+            .push(self.reset_system_card(c));
 
         row![
             panel(left, c).width(Length::FillPortion(9)).height(Fill),
-            panel(right, c).width(Length::FillPortion(12)).height(Fill),
+            panel(
+                scrollable(container(right).padding(iced::padding::right(14))).height(Fill),
+                c,
+            )
+            .width(Length::FillPortion(12))
+            .height(Fill),
         ]
         .spacing(14)
         .height(Fill)

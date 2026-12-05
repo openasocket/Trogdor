@@ -114,6 +114,7 @@ printf '{"ok":true,"cfg":"%s","agent":"%s","account":"%s","pid":%s,"argc":%s}\n'
         .env_remove("TROGDOR_SHIM_BYPASS")
         .env_remove("TROGDOR_SHIM_PINNED_TOOL")
         .env_remove("TROGDOR_SHIM_DEPTH")
+        .env_remove("TROGDOR_MAESTRO_AGENT_ID")
         .args([
             "--data-dir",
             data.to_str().unwrap(),
@@ -170,6 +171,7 @@ printf '{"ok":true,"cfg":"%s","agent":"%s","account":"%s","pid":%s,"argc":%s}\n'
         .env_remove("TROGDOR_BYPASS_SHIM")
         .env_remove("TROGDOR_SHIM_PINNED_TOOL")
         .env_remove("TROGDOR_SHIM_DEPTH")
+        .env_remove("TROGDOR_MAESTRO_AGENT_ID")
         .args(["--data-dir", data.to_str().unwrap(), "shim", "claude", "--"])
         .output()
         .unwrap();
@@ -189,6 +191,7 @@ printf '{"ok":true,"cfg":"%s","agent":"%s","account":"%s","pid":%s,"argc":%s}\n'
         .env_remove("TROGDOR_BYPASS_SHIM")
         .env_remove("TROGDOR_SHIM_PINNED_TOOL")
         .env_remove("TROGDOR_SHIM_DEPTH")
+        .env_remove("TROGDOR_MAESTRO_AGENT_ID")
         .args(["--data-dir", data.to_str().unwrap(), "shim", "claude", "--"])
         .output()
         .unwrap();
@@ -233,6 +236,7 @@ printf '{"ok":true,"cfg":"%s","agent":"%s","account":"%s","pid":%s,"argc":%s}\n'
         .env_remove("TROGDOR_BYPASS_SHIM")
         .env_remove("TROGDOR_SHIM_PINNED_TOOL")
         .env_remove("TROGDOR_SHIM_DEPTH")
+        .env_remove("TROGDOR_MAESTRO_AGENT_ID")
         .args(["--data-dir", data.to_str().unwrap(), "shim", "claude", "--"])
         .output()
         .unwrap();
@@ -1323,5 +1327,171 @@ fn failed_update_agent_scrubs_secrets_and_recycled_pid_is_not_treated_as_alive()
     assert!(
         is_turn_pid_alive(&fresh_rec),
         "live current PID started before turn_started_at_ms must be alive"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn same_provider_switch_rolls_over_active_maestro_tab_and_skips_dormant_auto_switches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let data = tmp.path().join("data");
+    let maestro = tmp.path().join("maestro");
+    let agy_dest_home = home.join(".crew-homes/antigravity-drestablet");
+    let agy_dest_cfg = agy_dest_home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&agy_dest_cfg).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&maestro).unwrap();
+
+    let argv_log = tmp.path().join("compact-argv.log");
+    let fake_cli = tmp.path().join("fake-maestro-cli");
+    make_exec(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '{{\"success\":true}}\\n'\n",
+            argv_log.display()
+        ),
+    );
+
+    let now = trogdor::now_ms();
+    let agent_id = "43da0ea0-ea27-4369-be47-81fa34febb9d";
+    let target = ToolDefault {
+        account_key: "crew:antigravity:antigravity-drestablet".into(),
+        label: "AntiGravity-DresTablet".into(),
+        env_home: agy_dest_home.clone(),
+        config_root: agy_dest_cfg.clone(),
+        set_at_ms: now,
+    };
+
+    // 1. Auto-switch on an agent with a recent active tab_id rolls over that exact tab via `tab compact`.
+    record_maestro_turn(
+        &data,
+        &MaestroTurnRecord {
+            agent_id: agent_id.into(),
+            tab_id: Some("tab-active-123".into()),
+            query_source: Some("user".into()),
+            tool: ShimTool::Antigravity,
+            account_key: Some("crew:antigravity:antigravity-local".into()),
+            account_label: Some("Antigravity Local".into()),
+            config_root: None,
+            pid: dead_pid(),
+            turn_started_at_ms: now - 5_000,
+            turn_count: 1,
+        },
+    )
+    .unwrap();
+
+    let auto_active_switch = PendingMaestroSwitch {
+        agent_id: agent_id.into(),
+        agent_name: "Crew-AntiGravity".into(),
+        from_tool: ShimTool::Antigravity,
+        from_account_label: "Antigravity Local".into(),
+        kind: PendingMaestroSwitchKind::SameProviderAccount {
+            target: target.clone(),
+        },
+        reason: "100% used".into(),
+        queued_at_ms: now,
+        auto_triggered: true,
+    };
+    let outcome = execute_maestro_agent_switch_with_cli(
+        &home,
+        &data,
+        &maestro,
+        Some(&fake_cli),
+        &auto_active_switch,
+        false,
+        now,
+    )
+    .unwrap();
+    match outcome {
+        MaestroSwitchOutcome::Applied { summary, .. } => {
+            assert!(summary.contains("rolled over active Maestro tab"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let lines: Vec<String> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["tab compact tab-active-123 --background --json"]
+    );
+
+    // 2. Auto-switch on a dormant agent (stale turn >15m ago) updates route WITHOUT spamming `tab compact`.
+    fs::write(&argv_log, "").unwrap();
+    let dormant_id = "dormant-agent-001";
+    record_maestro_turn(
+        &data,
+        &MaestroTurnRecord {
+            agent_id: dormant_id.into(),
+            tab_id: Some("tab-old-999".into()),
+            query_source: Some("user".into()),
+            tool: ShimTool::Antigravity,
+            account_key: Some("crew:antigravity:antigravity-local".into()),
+            account_label: Some("Antigravity Local".into()),
+            config_root: None,
+            pid: dead_pid(),
+            turn_started_at_ms: now - 2 * 3_600_000,
+            turn_count: 1,
+        },
+    )
+    .unwrap();
+    let auto_dormant_switch = PendingMaestroSwitch {
+        agent_id: dormant_id.into(),
+        agent_name: "Dormant-Agent".into(),
+        from_tool: ShimTool::Antigravity,
+        from_account_label: "Antigravity Local".into(),
+        kind: PendingMaestroSwitchKind::SameProviderAccount {
+            target: target.clone(),
+        },
+        reason: "100% used".into(),
+        queued_at_ms: now,
+        auto_triggered: true,
+    };
+    execute_maestro_agent_switch_with_cli(
+        &home,
+        &data,
+        &maestro,
+        Some(&fake_cli),
+        &auto_dormant_switch,
+        false,
+        now,
+    )
+    .unwrap();
+    assert!(fs::read_to_string(&argv_log).unwrap().trim().is_empty());
+
+    // 3. Manual switch rolls over `active` even without a prior turn record, and rejects hostile tab_ids.
+    let manual_switch = PendingMaestroSwitch {
+        agent_id: dormant_id.into(),
+        agent_name: "Dormant-Agent".into(),
+        from_tool: ShimTool::Antigravity,
+        from_account_label: "Antigravity Local".into(),
+        kind: PendingMaestroSwitchKind::SameProviderAccount { target },
+        reason: "Manual switch".into(),
+        queued_at_ms: now,
+        auto_triggered: false,
+    };
+    execute_maestro_agent_switch_with_cli(
+        &home,
+        &data,
+        &maestro,
+        Some(&fake_cli),
+        &manual_switch,
+        false,
+        now,
+    )
+    .unwrap();
+    let manual_lines: Vec<String> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        manual_lines,
+        vec![format!(
+            "tab compact active --agent {dormant_id} --background --json"
+        )]
     );
 }

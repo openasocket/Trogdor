@@ -419,6 +419,66 @@ pub(super) fn parse_codex(data: &Value) -> Result<Probe> {
             reset,
         )?;
     }
+    if let Some(extra) = data["additional_rate_limits"].as_array() {
+        for (idx, item) in extra.iter().take(8).enumerate() {
+            let Some(scope_raw) = item["limit_name"]
+                .as_str()
+                .or_else(|| item["metered_feature"].as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Ok(scope) = label(scope_raw) else {
+                continue;
+            };
+            for (field, tag) in [
+                ("primary_window", "primary"),
+                ("secondary_window", "secondary"),
+            ] {
+                let w = &item["rate_limit"][field];
+                if !w.is_object() {
+                    continue;
+                }
+                let Some(seconds) = w["limit_window_seconds"]
+                    .as_u64()
+                    .filter(|n| (1..=31_536_000).contains(n))
+                else {
+                    continue;
+                };
+                let Some(used_pct) = w["used_percent"].as_f64() else {
+                    continue;
+                };
+                let (key, name) = match seconds {
+                    18000 => (
+                        format!("five-hour-extra-{idx}-{tag}"),
+                        format!("5-hour · {scope}"),
+                    ),
+                    604800 => (
+                        format!("weekly-extra-{idx}-{tag}"),
+                        format!("Weekly · {scope}"),
+                    ),
+                    86400 => (
+                        format!("daily-extra-{idx}-{tag}"),
+                        format!("Daily · {scope}"),
+                    ),
+                    _ => (
+                        format!("extra-{idx}-{tag}-{seconds}s"),
+                        format!("{scope} · {} minutes", seconds / 60),
+                    ),
+                };
+                if windows.iter().any(|existing| existing.label == name) {
+                    continue;
+                }
+                let _ = push(
+                    &mut windows,
+                    key,
+                    name,
+                    used_pct,
+                    super::parse_timestamp_ms(&w["reset_at"]),
+                );
+            }
+        }
+    }
     ensure!(!windows.is_empty(), "Codex did not report quotas.");
     Ok(Probe {
         windows,
@@ -427,83 +487,9 @@ pub(super) fn parse_codex(data: &Value) -> Result<Probe> {
     })
 }
 
-fn clean_credit_text(raw: &str, max_bytes: usize) -> Option<String> {
-    let mut cleaned = String::new();
-    for c in raw.chars() {
-        if super::is_unsafe_quota_char(c) {
-            continue;
-        }
-        if cleaned.len() + c.len_utf8() > max_bytes {
-            break;
-        }
-        cleaned.push(c);
-    }
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
 /// Strictly read-only parser for Codex `GET /backend-api/wham/rate-limit-reset-credits`.
 pub(super) fn parse_codex_reset_credits(data: &Value, now_ms: i64) -> Result<ResetCredits> {
-    ensure!(data.is_object(), "Invalid Codex reset credits payload.");
-    let mut avail_items = Vec::new();
-    let mut other_items = Vec::new();
-    let mut counted_available: u32 = 0;
-    if let Some(arr) = data["credits"].as_array() {
-        ensure!(arr.len() <= 64, "Too many reset credits reported.");
-        for item in arr {
-            if !item.is_object() {
-                continue;
-            }
-            let status = item["status"]
-                .as_str()
-                .and_then(|s| clean_credit_text(s, 32))
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "unknown".into());
-            let title = item["title"]
-                .as_str()
-                .and_then(|s| clean_credit_text(s, 80))
-                .unwrap_or_else(|| "Quota reset credit".into());
-            let expires_at_ms = item.get("expires_at").and_then(super::parse_timestamp_ms);
-            let is_unexpired_avail =
-                status == "available" && expires_at_ms.is_none_or(|exp| exp > now_ms);
-            let parsed = ResetCreditItem {
-                title,
-                status,
-                expires_at_ms,
-            };
-            if is_unexpired_avail {
-                counted_available = counted_available.saturating_add(1);
-                if avail_items.len() < 16 {
-                    avail_items.push(parsed);
-                }
-            } else if other_items.len() < 16 {
-                other_items.push(parsed);
-            }
-        }
-    }
-    let mut items = avail_items;
-    let remaining_slots = 16usize.saturating_sub(items.len());
-    items.extend(other_items.into_iter().take(remaining_slots));
-
-    let available_count = match data.get("available_count") {
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .context("Invalid Codex reset credits available_count.")?;
-            u32::try_from(n)
-                .ok()
-                .filter(|&c| c <= 1_000)
-                .context("Out-of-range Codex reset credits count.")?
-        }
-        None if data["credits"].is_array() => counted_available,
-        None => anyhow::bail!("Missing Codex reset credits count."),
-    };
-    let rc = ResetCredits {
-        available_count,
-        items,
-    };
-    ensure!(valid_reset_credits(&rc), "Invalid Codex reset credits.");
-    Ok(rc)
+    super::parse_reset_credits(data, now_ms)
 }
 fn antigravity_request(client: &reqwest::Client, access: &str) -> reqwest::RequestBuilder {
     // Matched against agy 1.5.20 /usage. The AICode endpoint reports a separate,
@@ -626,6 +612,7 @@ pub(super) fn parse_antigravity(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: None,
+        reset_credits: super::parse_embedded_reset_credits(data, crate::now_ms()),
         ..Default::default()
     })
 }
@@ -1069,5 +1056,63 @@ mod tests {
             .is_err()
         );
         assert!(account_credentials(Provider::Antigravity, &config, false).is_err());
+    }
+
+    #[test]
+    fn codex_additional_rate_limits_and_fallback_reset_credit_keys_parse_cleanly() {
+        let probe = parse_codex(&json!({
+            "plan_type": "promax",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 28,
+                    "limit_window_seconds": 604800,
+                    "reset_at": "2026-12-09T00:00:00Z"
+                },
+                "secondary_window": null
+            },
+            "additional_rate_limits": [
+                {
+                    "limit_name": "GPT-5.3-Codex-Spark",
+                    "rate_limit": {
+                        "primary_window": {
+                            "used_percent": 15,
+                            "limit_window_seconds": 18000,
+                            "reset_at": "2026-12-06T00:00:00Z"
+                        },
+                        "secondary_window": {
+                            "used_percent": 40,
+                            "limit_window_seconds": 604800,
+                            "reset_at": "2026-12-09T00:00:00Z"
+                        }
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(probe.windows.len(), 3);
+        assert_eq!(probe.windows[0].label, "Weekly allowance");
+        assert_eq!(probe.windows[1].label, "5-hour · GPT-5.3-Codex-Spark");
+        assert_eq!(probe.windows[2].label, "Weekly · GPT-5.3-Codex-Spark");
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-05T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let rc = parse_codex_reset_credits(
+            &json!({
+                "remaining_count": 1,
+                "items": [
+                    {
+                        "name": "Weekly reset grant",
+                        "state": "available",
+                        "usableUntil": "2027-01-01T00:00:00Z"
+                    }
+                ]
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(rc.available_count, 1);
+        assert_eq!(rc.items.len(), 1);
+        assert_eq!(rc.items[0].title, "Weekly reset grant");
     }
 }

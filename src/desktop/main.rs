@@ -61,6 +61,8 @@ struct Args {
     #[arg(long, requires = "capture_account")]
     capture_removal: bool,
     #[arg(long, hide = true, requires = "capture")]
+    capture_add_account: bool,
+    #[arg(long, hide = true, requires = "capture")]
     capture_menu: bool,
     #[arg(long, hide = true, requires = "capture")]
     capture_client_policy: bool,
@@ -428,6 +430,14 @@ enum Message {
     UninstallDone(Result<trogdor::setup_wizard::UninstallOutcome, String>),
     UninstallCancel,
     UninstallCopyReloadHint,
+    ResetSystemPreview,
+    ResetSystemPreviewLoaded(trogdor::setup_wizard::ResetSystemPlan),
+    ResetSystemToggleExtraProfiles(bool),
+    ResetSystemToggleExtraKeychain(bool),
+    ResetSystemConfirm,
+    ResetSystemDone(Result<trogdor::setup_wizard::ResetSystemOutcome, String>),
+    ResetSystemCancel,
+    ResetSystemCopyReloadHint,
     ShimDrainCommitted(
         trogdor::shim::ShimTool,
         Result<
@@ -472,6 +482,24 @@ enum Message {
     Launch(String),
     AccountLaunch(String, trogdor::account_launch::LaunchKind),
     AccountLaunched(Result<trogdor::account_launch::LaunchOutcome, String>),
+    AddAccountToggle(bool),
+    AddAccountProvider(Provider),
+    AddAccountName(String),
+    AddAccountBudget(String),
+    AddAccountSubmit,
+    AddAccountFinished(
+        Result<
+            (
+                Provider,
+                String,
+                Result<trogdor::onboarding::LoginLaunchOutcome, String>,
+            ),
+            String,
+        >,
+    ),
+    AddAccountLaunchLogin(String),
+    AddAccountVerify(String),
+    AddAccountCopyLogin(String),
     RoutingModal(routing::RoutingModalAction),
     RoutingPolicySaved(Result<(Policy, String), String>),
     PolicyRefreshed(Policy),
@@ -654,8 +682,22 @@ struct App {
     uninstall_busy: bool,
     uninstall_error: Option<String>,
     uninstall_reload_copied: bool,
+    reset_plan: Option<trogdor::setup_wizard::ResetSystemPlan>,
+    reset_outcome: Option<trogdor::setup_wizard::ResetSystemOutcome>,
+    reset_remove_extra_profiles: bool,
+    reset_remove_extra_keychain: bool,
+    reset_busy: bool,
+    reset_error: Option<String>,
+    reset_reload_copied: bool,
     handoff_set_system_default: bool,
     account_launching: bool,
+    add_account_open: bool,
+    add_account_provider: Provider,
+    add_account_name: String,
+    add_account_budget: String,
+    add_account_busy: bool,
+    add_account_error: Option<String>,
+    add_account_created: Option<(Provider, String)>,
     policy: Policy,
     policies_tab: routing::PoliciesTab,
     handoff_draft: HandoffPolicy,
@@ -894,6 +936,20 @@ fn verified_archive_notice(path: &std::path::Path) -> String {
         }
         _ => "Verified archive saved in the Trogdor data directory.".into(),
     }
+}
+
+fn parse_optional_daily_budget(raw: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim().replace([',', '_'], "");
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = trimmed
+        .parse::<u64>()
+        .map_err(|_| "Daily token budget must be a whole number.".to_string())?;
+    if parsed == 0 || parsed > 1_000_000_000_000 {
+        return Err("Daily token budget must be between 1 and 1,000,000,000,000.".into());
+    }
+    Ok(Some(parsed))
 }
 
 fn theme_cli_value(theme: DesktopTheme) -> &'static str {
@@ -1375,8 +1431,22 @@ impl App {
             uninstall_busy: false,
             uninstall_error: None,
             uninstall_reload_copied: false,
+            reset_plan: None,
+            reset_outcome: None,
+            reset_remove_extra_profiles: true,
+            reset_remove_extra_keychain: true,
+            reset_busy: false,
+            reset_error: None,
+            reset_reload_copied: false,
             handoff_set_system_default: initial_handoff.update_system_default,
             account_launching: false,
+            add_account_open: args.capture_add_account,
+            add_account_provider: Provider::Claude,
+            add_account_name: String::new(),
+            add_account_budget: String::new(),
+            add_account_busy: false,
+            add_account_error: None,
+            add_account_created: None,
             policy: initial_policy,
             policies_tab: routing::PoliciesTab::Rules,
             handoff_draft: initial_handoff,
@@ -1792,6 +1862,9 @@ impl App {
                     | Message::HandoffPreviewReady(_, _, _, _, _)
                     | Message::HandoffLaunched(_, _, _)
                     | Message::AccountLaunched(_)
+                    | Message::AddAccountFinished(_)
+                    | Message::LoginLaunched(_)
+                    | Message::AuthVerified(_)
                     | Message::HandoffCopyReady(_, _, _, _, _)
                     | Message::SmartSummaryReady(_, _, _, _, _)
                     | Message::ShimStatusLoaded(_, _)
@@ -2706,6 +2779,9 @@ impl App {
                 return Task::batch([burn_task, drain_task, quotas, sessions]);
             }
             Message::Navigate(page) => {
+                if page != Page::Accounts {
+                    self.add_account_open = false;
+                }
                 if page != Page::Accounts && self.usage_provider == "openrouter" {
                     self.usage_provider = "All providers".into();
                 }
@@ -3772,6 +3848,119 @@ impl App {
                     return iced::clipboard::write(snippet);
                 }
             }
+            Message::ResetSystemPreview => {
+                if self.host_mutation_busy() || self.args.demo {
+                    return Task::none();
+                }
+                return self.load_reset_system_preview();
+            }
+            Message::ResetSystemPreviewLoaded(plan) => {
+                self.reset_busy = false;
+                self.reset_plan = Some(plan);
+                self.reset_error = None;
+            }
+            Message::ResetSystemToggleExtraProfiles(v) => {
+                if self.host_mutation_busy() || self.args.demo {
+                    return Task::none();
+                }
+                self.reset_remove_extra_profiles = v;
+                if !v {
+                    self.reset_remove_extra_keychain = false;
+                }
+                if self.reset_plan.is_some() && self.args.capture.is_none() {
+                    return self.load_reset_system_preview();
+                }
+            }
+            Message::ResetSystemToggleExtraKeychain(v) => {
+                if self.host_mutation_busy() || self.args.demo {
+                    return Task::none();
+                }
+                self.reset_remove_extra_keychain = v;
+                if self.reset_plan.is_some() && self.args.capture.is_none() {
+                    return self.load_reset_system_preview();
+                }
+            }
+            Message::ResetSystemConfirm => {
+                if self.host_mutation_busy() || self.args.demo || self.reset_plan.is_none() {
+                    return Task::none();
+                }
+                self.reset_busy = true;
+                self.reset_error = None;
+                self.reset_reload_copied = false;
+                // Stop the in-process embedded monitor before resetting host integrations and store.
+                self.embedded = None;
+                let data_dir = self.store.root.clone();
+                let remove_extra_profiles = self.reset_remove_extra_profiles;
+                let remove_extra_keychain = self.reset_remove_extra_keychain;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            trogdor::setup_wizard::execute_reset_system_at_data_dir(
+                                &data_dir,
+                                trogdor::setup_wizard::ResetSystemOptions {
+                                    dry_run: false,
+                                    remove_extra_profiles,
+                                    remove_extra_keychain,
+                                    stop_monitor: true,
+                                    allow_active_desktop: true,
+                                },
+                            )
+                        })
+                        .await
+                        .map_err(|_| "System reset stopped unexpectedly.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::ResetSystemDone,
+                );
+            }
+            Message::ResetSystemDone(result) => {
+                self.reset_busy = false;
+                match result {
+                    Ok(outcome) => {
+                        self.reset_plan = None;
+                        self.reset_outcome = Some(outcome);
+                        self.reset_error = None;
+                        self.uninstall_plan = None;
+                        self.pending_drains.clear();
+                        self.notice = Some(
+                            "System reset complete. Native single-account logins stay intact — relaunch Trogdor to test fresh onboarding."
+                                .into(),
+                        );
+                        return Task::batch([
+                            self.load_shim_status(),
+                            self.load_maestro_status(),
+                            self.load(false),
+                        ]);
+                    }
+                    Err(err) => {
+                        self.reset_error = Some(err.clone());
+                        self.error = Some(err);
+                    }
+                }
+            }
+            Message::ResetSystemCancel => {
+                if !self.host_mutation_busy() {
+                    self.reset_plan = None;
+                    self.reset_outcome = None;
+                    self.reset_error = None;
+                    self.reset_remove_extra_profiles = true;
+                    self.reset_remove_extra_keychain = true;
+                    self.reset_reload_copied = false;
+                }
+            }
+            Message::ResetSystemCopyReloadHint => {
+                if let Some(snippet) = self
+                    .reset_outcome
+                    .as_ref()
+                    .and_then(|o| o.shell_reload_hint.clone())
+                {
+                    self.reset_reload_copied = true;
+                    self.notice = Some(format!(
+                        "Copied '{snippet}' — run it in any already-open terminal tabs."
+                    ));
+                    return iced::clipboard::write(snippet);
+                }
+            }
             Message::ShimActionDone(result) => {
                 self.shim_busy = false;
                 match result {
@@ -4627,7 +4816,16 @@ impl App {
                     Ok(v) => {
                         self.error = None;
                         self.notice = Some(format!("{}: {}", v.account_id, v.detail));
-                        return self.load(false);
+                        if self
+                            .add_account_created
+                            .as_ref()
+                            .is_some_and(|(_, id)| id == &v.account_id)
+                            && v.authenticated
+                        {
+                            self.add_account_open = false;
+                            self.add_account_created = None;
+                        }
+                        return Task::batch([self.load(false), self.load_inventory(true)]);
                     }
                     Err(e) => {
                         self.error = Some(e);
@@ -4703,6 +4901,7 @@ impl App {
                                 "Opened a separate desktop profile for {label}. If prompted, sign in to this account. System default unchanged."
                             ),
                         });
+                        return self.load(false);
                     }
                     Ok(trogdor::account_launch::LaunchOutcome::CopyCommand { command, reason }) => {
                         self.notice = Some(reason);
@@ -4711,6 +4910,176 @@ impl App {
                     Err(error) => self.error = Some(error),
                 }
             }
+            Message::AddAccountToggle(open) => {
+                if self.args.demo {
+                    return Task::none();
+                }
+                self.add_account_open = open;
+                self.add_account_error = None;
+                if open {
+                    self.inspected = None;
+                    self.show_removed = false;
+                    self.add_account_created = None;
+                    if let Ok(p) = self.usage_provider.parse::<Provider>() {
+                        self.add_account_provider = p;
+                    }
+                } else {
+                    self.add_account_name.clear();
+                    self.add_account_budget.clear();
+                    self.add_account_created = None;
+                }
+            }
+            Message::AddAccountProvider(provider) => {
+                self.add_account_provider = provider;
+                self.add_account_error = None;
+            }
+            Message::AddAccountName(value) => {
+                self.add_account_name = value.chars().take(48).collect();
+                self.add_account_error = None;
+            }
+            Message::AddAccountBudget(value) => {
+                self.add_account_budget = value.chars().take(24).collect();
+                self.add_account_error = None;
+            }
+            Message::AddAccountSubmit => {
+                if self.add_account_busy
+                    || self.args.demo
+                    || self.args.capture.is_some()
+                    || self.host_mutation_busy()
+                {
+                    return Task::none();
+                }
+                let name = self.add_account_name.trim().to_string();
+                if let Err(err) = validate_id(&name) {
+                    self.add_account_error = Some(err.to_string());
+                    return Task::none();
+                }
+                let budget = match parse_optional_daily_budget(&self.add_account_budget) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.add_account_error = Some(err);
+                        return Task::none();
+                    }
+                };
+                let provider = self.add_account_provider;
+                let store = self.store.clone();
+                self.add_account_busy = true;
+                self.add_account_error = None;
+                self.add_account_created = None;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            store.add(provider, &name, budget)?;
+                            let launch = trogdor::onboarding::launch_login_terminal(&store, &name)
+                                .map_err(|e| e.to_string());
+                            Ok((provider, name, launch))
+                        })
+                        .await
+                        .map_err(|_| "Account creation task stopped.".to_string())?
+                        .map_err(|e: anyhow::Error| e.to_string())
+                    },
+                    Message::AddAccountFinished,
+                );
+            }
+            Message::AddAccountFinished(result) => {
+                self.add_account_busy = false;
+                match result {
+                    Ok((provider, id, launch)) => {
+                        self.add_account_name.clear();
+                        self.add_account_budget.clear();
+                        self.add_account_error = None;
+                        self.add_account_created = Some((provider, id.clone()));
+                        let refresh = Task::batch([self.load(false), self.load_inventory(true)]);
+                        match launch {
+                            Ok(trogdor::onboarding::LoginLaunchOutcome::TerminalLaunched {
+                                terminal,
+                                env_preview,
+                                ..
+                            }) => {
+                                self.notice = Some(format!(
+                                    "Created {provider} account '{id}' and opened {terminal} ({env_preview}). Complete sign-in, then click Verify sign-in."
+                                ));
+                                return refresh;
+                            }
+                            Ok(trogdor::onboarding::LoginLaunchOutcome::ClipboardOnly {
+                                reason,
+                                fallback_command,
+                                ..
+                            }) => {
+                                self.notice =
+                                    Some(format!("Created {provider} account '{id}'. {reason}"));
+                                return Task::batch([
+                                    refresh,
+                                    iced::clipboard::write(fallback_command),
+                                ]);
+                            }
+                            Err(err) => {
+                                self.notice = Some(format!(
+                                    "Created {provider} account '{id}'. Sign-in terminal could not open ({err}); click Copy cmd to sign in manually."
+                                ));
+                                return refresh;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.add_account_error = Some(err);
+                    }
+                }
+            }
+            Message::AddAccountLaunchLogin(id) => {
+                if self.busy || self.args.demo || self.args.capture.is_some() {
+                    return Task::none();
+                }
+                self.busy = true;
+                self.error = None;
+                let s = self.store.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            trogdor::onboarding::launch_login_terminal(&s, &id)
+                        })
+                        .await
+                        .map_err(|_| "Could not start sign-in terminal.".to_string())?
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::LoginLaunched,
+                );
+            }
+            Message::AddAccountVerify(id) => {
+                if self.busy || self.args.demo || self.args.capture.is_some() {
+                    return Task::none();
+                }
+                self.busy = true;
+                self.error = None;
+                let s = self.store.clone();
+                return Task::perform(
+                    async move {
+                        let s_refresh = s.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            trogdor::onboarding::verify_account(&s, &id)
+                        })
+                        .await
+                        .map_err(|_| "Credential verification could not finish.".to_string())?
+                        .map_err(|e| e.to_string())?;
+                        if res.authenticated {
+                            let _ = service::refresh(&s_refresh).await;
+                        }
+                        Ok(res)
+                    },
+                    Message::AuthVerified,
+                );
+            }
+            Message::AddAccountCopyLogin(id) => match service::cli_binary() {
+                Ok(binary) => {
+                    let command = profiles::cli_command(&binary, &self.store.root, &["login", &id]);
+                    self.notice = Some(
+                        "Sign-in command copied. Run it in your terminal, then click Verify sign-in."
+                            .into(),
+                    );
+                    return iced::clipboard::write(command);
+                }
+                Err(e) => self.add_account_error = Some(e.to_string()),
+            },
             Message::Launch(id) => match (service::cli_binary(), self.store.account(&id)) {
                 (Ok(binary), Ok(a)) => {
                     let command = profiles::cli_command(
@@ -4802,6 +5171,11 @@ impl App {
                 }
                 if id == self.main_window && self.routing_modal.is_some() {
                     self.routing_modal = None;
+                    return Task::none();
+                }
+                if id == self.main_window && self.add_account_open && !self.add_account_busy {
+                    self.add_account_open = false;
+                    self.add_account_error = None;
                     return Task::none();
                 }
                 if !self.setup.as_ref().is_some_and(setup::Setup::is_locked) {
@@ -5248,6 +5622,7 @@ impl App {
 
     pub(crate) fn host_mutation_busy(&self) -> bool {
         self.uninstall_busy
+            || self.reset_busy
             || self.shim_busy
             || self.maestro_busy
             || self.setup.as_ref().is_some_and(setup::Setup::is_locked)
@@ -5308,6 +5683,42 @@ impl App {
                 })
             },
             Message::UninstallPreviewLoaded,
+        )
+    }
+
+    fn load_reset_system_preview(&mut self) -> Task<Message> {
+        self.reset_busy = true;
+        self.reset_error = None;
+        self.reset_outcome = None;
+        self.reset_reload_copied = false;
+        let data_dir = self.store.root.clone();
+        let remove_extra_profiles = self.reset_remove_extra_profiles;
+        let remove_extra_keychain = self.reset_remove_extra_keychain;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    trogdor::setup_wizard::plan_reset_system_at_data_dir(
+                        &data_dir,
+                        trogdor::setup_wizard::ResetSystemOptions {
+                            dry_run: true,
+                            remove_extra_profiles,
+                            remove_extra_keychain,
+                            stop_monitor: true,
+                            allow_active_desktop: true,
+                        },
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| trogdor::setup_wizard::ResetSystemPlan {
+                    steps: Vec::new(),
+                    extra_profiles: Vec::new(),
+                    keychain_services: Vec::new(),
+                    preserves_note:
+                        "Native single-account logins (~/.claude, ~/.codex, ~/.grok, ~/.gemini, default Keychain) are NEVER touched."
+                            .into(),
+                })
+            },
+            Message::ResetSystemPreviewLoaded,
         )
     }
 

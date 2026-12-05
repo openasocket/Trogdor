@@ -58,7 +58,8 @@ fn canonical_target(
     target: &ToolDefault,
 ) -> Result<ToolDefault> {
     store.require_live()?;
-    let (env_home, config_root) = shim::validate_tool_default(&store.root, home, tool, target)?;
+    let (env_home, config_root) =
+        shim::ensure_and_validate_launch_target(&store.root, home, tool, target)?;
     Ok(ToolDefault {
         env_home,
         config_root,

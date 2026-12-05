@@ -21,10 +21,19 @@ impl Drop for Credential {
     }
 }
 async fn gemini(config: &Path) -> Result<Probe> {
-    let bytes = Zeroizing::new(profiles::read_bounded(
-        &config.join("oauth_creds.json"),
-        256 * 1024,
-    )?);
+    let cred_path = config.join("oauth_creds.json");
+    let raw = match profiles::read_bounded(&cred_path, 256 * 1024) {
+        Ok(b) => b,
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            anyhow::bail!("Gemini CLI sign-in not found. Click Launch CLI to sign in.");
+        }
+        Err(err) => return Err(err),
+    };
+    let bytes = Zeroizing::new(raw);
     let credential: Credential = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Saved Gemini credential is invalid."))?;
     ensure!(
@@ -88,6 +97,7 @@ pub(super) fn parse_gemini(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: None,
+        reset_credits: super::parse_embedded_reset_credits(data, crate::now_ms()),
         ..Default::default()
     })
 }
@@ -110,6 +120,7 @@ pub(super) fn parse_copilot(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: None,
+        reset_credits: super::parse_embedded_reset_credits(data, crate::now_ms()),
         ..Default::default()
     })
 }
@@ -166,6 +177,8 @@ pub(super) fn parse_grok(data: &Value) -> Result<Probe> {
     Ok(Probe {
         windows,
         plan: data["subscription_tier"].as_str().map(label).transpose()?,
+        reset_credits: super::parse_embedded_reset_credits(config, crate::now_ms())
+            .or_else(|| super::parse_embedded_reset_credits(data, crate::now_ms())),
         ..Default::default()
     })
 }
@@ -206,10 +219,37 @@ pub(super) fn parse_grok_cursor(data: &Value) -> Result<Probe> {
         _ => ("plan-allowance", "Grok · Plan allowance"),
     };
     let mut windows = Vec::new();
+    for short_key in ["fiveHourUsage", "five_hour", "shortWindow", "short_window"] {
+        if let Some(short) = plan_usage
+            .get(short_key)
+            .or_else(|| data.get(short_key))
+            .filter(|v| v.is_object())
+            && let Some(short_used) = short
+                .get("usedPercent")
+                .or_else(|| short.get("percentUsed"))
+                .or_else(|| short.get("totalPercentUsed"))
+                .or_else(|| short.get("utilization"))
+                .and_then(Value::as_f64)
+        {
+            let short_reset = ["resetAt", "reset_at", "resetsAt", "resets_at"]
+                .iter()
+                .find_map(|k| short.get(*k).and_then(super::parse_timestamp_ms));
+            let _ = push(
+                &mut windows,
+                "five-hour".into(),
+                "Grok · 5-hour allowance".into(),
+                short_used,
+                short_reset,
+            );
+            break;
+        }
+    }
     push(&mut windows, key.into(), name.into(), used, reset_ms)?;
     Ok(Probe {
         windows,
         plan: data["plan"].as_str().map(label).transpose()?,
+        reset_credits: super::parse_embedded_reset_credits(plan_usage, crate::now_ms())
+            .or_else(|| super::parse_embedded_reset_credits(data, crate::now_ms())),
         ..Default::default()
     })
 }
@@ -356,5 +396,43 @@ mod tests {
         // Empty auth.json fails closed.
         let empty = json!({});
         assert!(select_grok_auth(empty.as_object().unwrap(), now).is_err());
+    }
+
+    #[tokio::test]
+    async fn gemini_missing_oauth_creds_returns_actionable_sign_in_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = gemini(dir.path()).await.unwrap_err().to_string();
+        assert!(
+            err.contains("Gemini CLI sign-in not found"),
+            "unexpected error: {err}"
+        );
+        assert!(!err.contains("os error 2"), "raw OS error leaked: {err}");
+    }
+
+    #[test]
+    fn grok_cursor_captures_optional_five_hour_window_and_reset_credits() {
+        let probe = parse_grok_cursor(&json!({
+            "enabled": true,
+            "plan": "SuperGrok",
+            "billingCycleStart": "2026-12-01T00:00:00Z",
+            "billingCycleEnd": "2026-12-08T00:00:00Z",
+            "planUsage": {
+                "totalPercentUsed": 12.5,
+                "fiveHourUsage": {
+                    "usedPercent": 4.0,
+                    "resetAt": "2026-12-05T08:00:00Z"
+                }
+            },
+            "resetCredits": {
+                "availableCount": 1
+            }
+        }))
+        .unwrap();
+        assert_eq!(probe.windows.len(), 2);
+        assert_eq!(probe.windows[0].label, "Grok · 5-hour allowance");
+        assert_eq!(probe.windows[0].used_pct, 4.0);
+        assert_eq!(probe.windows[1].label, "Grok · Weekly allowance");
+        assert_eq!(probe.windows[1].used_pct, 12.5);
+        assert_eq!(probe.reset_credits.unwrap().available_count, 1);
     }
 }

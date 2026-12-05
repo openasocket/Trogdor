@@ -219,7 +219,7 @@ pub(super) enum QuotaDisplayState {
 }
 
 /// True when a quota window is scoped to a single model tier (e.g. `"Weekly · Fable"`,
-/// `"Weekly · Opus"`, `"Weekly · Sonnet"`) rather than an account-wide allowance
+/// `"Weekly · Opus"`, `"Weekly · Sonnet"`, `"5-hour · Fable"`) rather than an account-wide allowance
 /// (`"5-hour · All models"`, `"Weekly · All models"`, `"Weekly · OAuth apps"`).
 pub(super) fn is_model_scoped_window(label: &str) -> bool {
     let mut parts = label.splitn(2, '·');
@@ -229,7 +229,9 @@ pub(super) fn is_model_scoped_window(label: &str) -> bool {
     let Some(scope) = parts.next().map(str::trim) else {
         return false;
     };
-    if !head.eq_ignore_ascii_case("weekly") || scope.is_empty() {
+    if !(head.eq_ignore_ascii_case("weekly") || head.eq_ignore_ascii_case("5-hour"))
+        || scope.is_empty()
+    {
         return false;
     }
     !scope.eq_ignore_ascii_case("all models") && !scope.eq_ignore_ascii_case("oauth apps")
@@ -407,7 +409,7 @@ pub(super) fn quota_reset_summary(a: &crew::Account, now: i64) -> String {
     })
 }
 
-fn effective_reset_credits(
+pub(super) fn effective_reset_credits(
     rc: &trogdor::quota::ResetCredits,
     now: i64,
 ) -> (u32, Vec<&trogdor::quota::ResetCreditItem>) {
@@ -430,6 +432,230 @@ fn effective_reset_credits(
         rc.available_count
     };
     (count, unexpired)
+}
+
+/// Unified read-only summary of provider reset availability for an account card and Limits view.
+/// Distinguishes per-account API reset credits from provider-wide banked reset tracker grants,
+/// and never fabricates per-account counts when a provider lacks a reset-credit API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AccountResetAvailability {
+    pub tile_label: String,
+    pub detail_pill: String,
+    pub positive: bool,
+    pub tooltip: String,
+    pub per_account: bool,
+    pub count: u32,
+    pub active_banked_events: Vec<trogdor::resets::GlobalResetEvent>,
+}
+
+pub(super) fn account_reset_availability(
+    a: &crew::Account,
+    tracker: Option<&trogdor::resets::ResetTrackerCache>,
+    is_fresh_quota: bool,
+    is_standby_quota: bool,
+    now: i64,
+) -> AccountResetAvailability {
+    if let Some(rc) = &a.reset_credits {
+        let (n, unexpired) = effective_reset_credits(rc, now);
+        let tile_label = format!("{n} {}", if n == 1 { "reset" } else { "resets" });
+        let detail_pill = if is_fresh_quota {
+            format!("{n} available")
+        } else if is_standby_quota {
+            format!("{n} standby")
+        } else {
+            format!("{n} last known")
+        };
+        let mut tip = format!(
+            "{n} banked quota {} left ({})",
+            if n == 1 { "reset" } else { "resets" },
+            if is_fresh_quota {
+                "per-account API · read-only"
+            } else {
+                "last known · read-only"
+            }
+        );
+        if let Some(first) = unexpired.first() {
+            tip.push_str(" · ");
+            tip.push_str(&compact(&first.title, 48));
+            if let Some(exp) = first.expires_at_ms.filter(|&t| t > now) {
+                tip.push_str(&format!(
+                    " · expires in {}",
+                    monitoring::compact_duration(exp.saturating_sub(now))
+                ));
+            }
+        }
+        return AccountResetAvailability {
+            tile_label,
+            detail_pill,
+            positive: n > 0 && is_fresh_quota,
+            tooltip: tip,
+            per_account: true,
+            count: n,
+            active_banked_events: Vec::new(),
+        };
+    }
+
+    let provider_label = provider_name(&a.harness);
+    let active_banked_events: Vec<trogdor::resets::GlobalResetEvent> = tracker
+        .and_then(|cache| {
+            trogdor::resets::ResetProvider::parse(&a.harness)
+                .map(|rp| (rp, cache.provider_events(rp)))
+        })
+        .map(|(_, evs)| {
+            evs.iter()
+                .filter(|ev| {
+                    ev.kind == trogdor::resets::ResetKind::Banked
+                        && ev.usable_until_ms.is_some_and(|until| until > now)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !active_banked_events.is_empty() {
+        let count = active_banked_events.len() as u32;
+        let soonest_exp = active_banked_events
+            .iter()
+            .filter_map(|ev| ev.usable_until_ms.filter(|&t| t > now))
+            .min();
+        let src = active_banked_events[0].source_label.as_str();
+        let mut tip = format!(
+            "{count} active {provider_label} banked reset {} reported by {src} (provider-wide window · verify eligibility on your account)",
+            if count == 1 { "window" } else { "windows" }
+        );
+        if let Some(exp) = soonest_exp {
+            tip.push_str(&format!(
+                " · expires in {}",
+                monitoring::compact_duration(exp.saturating_sub(now))
+            ));
+        }
+        return AccountResetAvailability {
+            tile_label: format!("{count} {}", if count == 1 { "reset" } else { "resets" }),
+            detail_pill: format!("{count} provider banked"),
+            positive: true,
+            tooltip: tip,
+            per_account: false,
+            count,
+            active_banked_events,
+        };
+    }
+
+    if a.harness == "codex" {
+        let checked = is_fresh_quota || is_standby_quota;
+        return AccountResetAvailability {
+            tile_label: if checked {
+                "0 resets".into()
+            } else {
+                "— resets".into()
+            },
+            detail_pill: if checked {
+                "0 available".into()
+            } else {
+                "Not checked".into()
+            },
+            positive: false,
+            tooltip: if checked {
+                "0 unused Codex reset credits reported for this account (read-only).".into()
+            } else {
+                "Codex reset credits have not been checked yet. Refresh quota to read per-account reset credits.".into()
+            },
+            per_account: true,
+            count: 0,
+            active_banked_events: Vec::new(),
+        };
+    }
+
+    let tracker_note = trogdor::resets::ResetProvider::parse(&a.harness)
+        .map(|rp| {
+            format!(
+                "0 resets reported. {provider_label} does not expose a per-account reset-credit API; active provider-wide banked reset windows from {} appear here automatically.",
+                rp.tracker_label()
+            )
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "0 resets reported. {provider_label} does not expose a per-account reset-credit API."
+            )
+        });
+    AccountResetAvailability {
+        tile_label: "0 resets".into(),
+        detail_pill: "0 reported".into(),
+        positive: false,
+        tooltip: tracker_note,
+        per_account: false,
+        count: 0,
+        active_banked_events: Vec::new(),
+    }
+}
+
+/// Concise single-line quota headline for account cards showing both 5-hour and Weekly
+/// remaining capacity when reported, and explicitly noting when Claude/Codex returned
+/// weekly-only (no 5-hour window). Keeps `quota_summary` contract unchanged.
+pub(super) fn tile_quota_headline(a: &crew::Account, now: i64) -> String {
+    let state = classify_quota(a, now);
+    let (peak, last_known) = match state {
+        QuotaDisplayState::Fresh(p) => (p, false),
+        QuotaDisplayState::Standby(p) | QuotaDisplayState::Stale(p) => (p, true),
+        QuotaDisplayState::Unconfirmed => return "Provider quota unavailable".into(),
+    };
+    let primary = primary_quota_limits(a);
+    let five_h_used = primary
+        .iter()
+        .filter(|l| {
+            hourly(&l.label) && l.used_pct.is_finite() && (0.0..=100.0).contains(&l.used_pct)
+        })
+        .map(|l| l.used_pct)
+        .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))));
+    let weekly_used = primary
+        .iter()
+        .filter(|l| {
+            !hourly(&l.label)
+                && l.label.to_lowercase().contains("weekly")
+                && l.used_pct.is_finite()
+                && (0.0..=100.0).contains(&l.used_pct)
+        })
+        .map(|l| l.used_pct)
+        .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))));
+    let scoped_warn = if peak < 100.0 {
+        model_scoped_warning_suffix(a)
+    } else {
+        None
+    };
+
+    match (five_h_used, weekly_used) {
+        (Some(f5_used), Some(wk_used)) => {
+            let f5 = (100.0 - f5_used).clamp(0.0, 100.0);
+            let wk = (100.0 - wk_used).clamp(0.0, 100.0);
+            if last_known {
+                format!("5h {f5:.0}% · Wk {wk:.0}% · last known")
+            } else if let Some(suffix) = scoped_warn {
+                format!("5h {f5:.0}% · Wk {wk:.0}%{suffix}")
+            } else {
+                format!("5h {f5:.1}% · Wk {wk:.1}% left")
+            }
+        }
+        (None, Some(wk_used)) if matches!(a.harness.as_str(), "claude" | "codex") => {
+            let wk = (100.0 - wk_used).clamp(0.0, 100.0);
+            if last_known {
+                format!("Wk {wk:.1}% · 5h — · last known")
+            } else if let Some(suffix) = scoped_warn {
+                format!("Wk {wk:.1}%{suffix} · 5h —")
+            } else {
+                format!("Wk {wk:.1}% left · 5h —")
+            }
+        }
+        (Some(f5_used), None) => {
+            let f5 = (100.0 - f5_used).clamp(0.0, 100.0);
+            if last_known {
+                format!("5h {f5:.1}% · last known")
+            } else if let Some(suffix) = scoped_warn {
+                format!("5h {f5:.1}%{suffix}")
+            } else {
+                format!("5h {f5:.1}% left")
+            }
+        }
+        _ => quota_summary(a, now),
+    }
 }
 
 fn sanitize_pct(v: Option<f64>) -> Option<f64> {
@@ -685,11 +911,23 @@ fn quota_cards<'a>(
                 }
                 None => (
                     None,
-                    "Not available".into(),
-                    None,
-                    "No reported allowance to plot".into(),
                     if a.quota_status == "fresh" {
-                        format!("{} did not return this window", provider_name(&a.harness))
+                        "Not reported".into()
+                    } else {
+                        "Not available".into()
+                    },
+                    None,
+                    if a.quota_status == "fresh" {
+                        "Weekly-only response from provider".into()
+                    } else {
+                        "No reported allowance to plot".into()
+                    },
+                    if a.quota_status == "fresh" {
+                        format!(
+                            "{} did not return a {} for this account/plan",
+                            provider_name(&a.harness),
+                            label.to_ascii_lowercase()
+                        )
                     } else if trogdor::quota::is_rate_limited(&a.quota_status) {
                         "Provider cooldown · Trogdor will check again automatically".into()
                     } else if trogdor::quota::needs_keychain_access(&a.quota_status) {
@@ -1276,6 +1514,36 @@ impl App {
                         .contains(&filter)
             })
             .collect();
+        let can_add_account =
+            !self.args.demo && !self.add_account_busy && !self.host_mutation_busy();
+        let add_btn_raw = button(
+            text(if self.add_account_open {
+                "Close add"
+            } else {
+                "+ Add account"
+            })
+            .size(12)
+            .font(appearance::font_semibold()),
+        )
+        .padding([9, 12])
+        .style(if self.add_account_open {
+            secondary
+        } else {
+            primary
+        })
+        .on_press_maybe(
+            can_add_account.then_some(Message::AddAccountToggle(!self.add_account_open)),
+        );
+        let add_account_btn: Element<'_, Message> = if self.args.demo {
+            appearance::tip(
+                add_btn_raw,
+                "Demo mode uses sample accounts. Launch normally to add real accounts.",
+                tooltip::Position::Bottom,
+                c,
+            )
+        } else {
+            add_btn_raw.into()
+        };
         let header = row![
             column![
                 text("All accounts").size(22),
@@ -1295,7 +1563,8 @@ impl App {
                 .color(c.muted)
             ]
             .spacing(3)
-            .width(176),
+            .width(156),
+            add_account_btn,
             button("Removed")
                 .padding([9, 10])
                 .style(secondary)
@@ -1308,7 +1577,7 @@ impl App {
                 Some(self.usage_provider.clone()),
                 Message::UsageProvider
             )
-            .width(142)
+            .width(130)
             .padding(9),
             button(if self.quota_polling {
                 "Checking…"
@@ -1332,6 +1601,9 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
         let mut body = column![header].spacing(12).height(Fill);
+        if self.add_account_open {
+            body = body.push(self.add_account_panel(c));
+        }
         let selected = rows.iter().copied().find(|a| {
             self.inspected.as_deref() == Some(&a.key())
                 || matches!(a,Account::Local(false,v) if self.inspected.as_deref()==Some(&v.id))
@@ -1714,6 +1986,139 @@ impl App {
         }
         body.into()
     }
+    fn add_account_panel(&self, c: Colors) -> Element<'_, Message> {
+        let trimmed_name = self.add_account_name.trim();
+        let name_valid = validate_id(trimmed_name).is_ok();
+        let budget_result = parse_optional_daily_budget(&self.add_account_budget);
+        let can_submit = !self.add_account_busy
+            && !self.args.demo
+            && !self.host_mutation_busy()
+            && name_valid
+            && budget_result.is_ok();
+
+        let mut content = column![
+            row![
+                column![
+                    text("Add isolated account")
+                        .size(15)
+                        .font(appearance::font_semibold()),
+                    text("Creates an isolated 0700 profile (Claude, Codex, or Antigravity) without modifying your native CLI login.")
+                        .size(11)
+                        .color(c.muted),
+                ]
+                .spacing(2)
+                .width(Fill),
+                button(text("Cancel").size(12))
+                    .padding([6, 10])
+                    .style(secondary)
+                    .on_press_maybe((!self.add_account_busy).then_some(Message::AddAccountToggle(false))),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            row![
+                pick_list(
+                    Provider::ALL,
+                    Some(self.add_account_provider),
+                    Message::AddAccountProvider
+                )
+                .padding(9)
+                .width(128),
+                text_input("Account name (e.g. work, backup)", &self.add_account_name)
+                    .on_input(Message::AddAccountName)
+                    .on_submit_maybe(can_submit.then_some(Message::AddAccountSubmit))
+                    .padding(9),
+                text_input("24h budget (optional)", &self.add_account_budget)
+                    .on_input(Message::AddAccountBudget)
+                    .on_submit_maybe(can_submit.then_some(Message::AddAccountSubmit))
+                    .padding(9)
+                    .width(185),
+                button(
+                    text(if self.add_account_busy {
+                        "Creating…"
+                    } else {
+                        "Create & sign in"
+                    })
+                    .size(12)
+                    .font(appearance::font_semibold())
+                )
+                .padding([9, 14])
+                .style(primary)
+                .on_press_maybe(can_submit.then_some(Message::AddAccountSubmit)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        if let Some(err) = &self.add_account_error {
+            content = content.push(
+                row![
+                    appearance::status_dot(c.negative, 7.0),
+                    text(compact(err, 180)).size(12).color(c.negative),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        } else if !trimmed_name.is_empty() && !name_valid {
+            content = content.push(
+                text("Use letters, numbers, hyphens, or underscores (1–40 characters).")
+                    .size(11)
+                    .color(c.warning),
+            );
+        } else if let Err(budget_err) = &budget_result {
+            content = content.push(text(budget_err.clone()).size(11).color(c.warning));
+        }
+
+        if let Some((provider, id)) = &self.add_account_created {
+            let can_act = !self.busy && !self.add_account_busy && !self.args.demo;
+            content = content.push(appearance::sub_card(
+                row![
+                    appearance::status_dot(c.positive, 7.0),
+                    column![
+                        text(format!("Created {provider} account '{id}'"))
+                            .size(12)
+                            .font(appearance::font_semibold()),
+                        text("Finish sign-in in the terminal window, then click Verify sign-in.")
+                            .size(11)
+                            .color(c.muted),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    button(text("Launch sign-in").size(12))
+                        .padding([7, 11])
+                        .style(secondary)
+                        .on_press_maybe(
+                            can_act.then(|| Message::AddAccountLaunchLogin(id.clone()))
+                        ),
+                    button(
+                        text(if self.busy {
+                            "Verifying…"
+                        } else {
+                            "Verify sign-in"
+                        })
+                        .size(12)
+                        .font(appearance::font_semibold())
+                    )
+                    .padding([7, 11])
+                    .style(primary)
+                    .on_press_maybe(can_act.then(|| Message::AddAccountVerify(id.clone()))),
+                    button(text("Copy cmd").size(12))
+                        .padding([7, 10])
+                        .style(secondary)
+                        .on_press(Message::AddAccountCopyLogin(id.clone())),
+                    button(text("Done").size(12))
+                        .padding([7, 10])
+                        .style(secondary)
+                        .on_press(Message::AddAccountToggle(false)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                c,
+            ));
+        }
+
+        panel(content, c).width(Fill).into()
+    }
     fn account_grid<'a>(
         &'a self,
         rows: &[Account<'a>],
@@ -1900,49 +2305,41 @@ impl App {
                 ));
             }
             let is_fresh_quota = matches!(local_quota_state, Some(QuotaDisplayState::Fresh(_)));
-            if let Some(rc) = &acc.reset_credits {
-                let (n, unexpired) = effective_reset_credits(rc, now);
-                let dot_col = if n > 0 && is_fresh_quota {
+            let is_standby_quota = matches!(local_quota_state, Some(QuotaDisplayState::Standby(_)));
+            let reset_avail = account_reset_availability(
+                acc,
+                Some(&self.reset_tracker_cache),
+                is_fresh_quota,
+                is_standby_quota,
+                now,
+            );
+            let reset_dot_col = if reset_avail.positive {
+                c.positive
+            } else {
+                pc.muted
+            };
+            row2 = row2.push(appearance::tip_styled(
+                row![
+                    appearance::status_dot(reset_dot_col, 6.0),
+                    text(reset_avail.tile_label)
+                        .size(10)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .font(appearance::font_mono_bold())
+                        .color(reset_dot_col),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+                reset_avail.tooltip,
+                tooltip::Position::Top,
+                if reset_avail.positive {
                     c.positive
                 } else {
-                    pc.muted
-                };
-                let lbl = format!("{n} {}", if n == 1 { "reset" } else { "resets" });
-                let mut tip = format!(
-                    "{n} banked quota {} left ({})",
-                    if n == 1 { "reset" } else { "resets" },
-                    if is_fresh_quota {
-                        "read-only"
-                    } else {
-                        "last known · read-only"
-                    }
-                );
-                if let Some(first) = unexpired.first() {
-                    tip.push_str(" · ");
-                    tip.push_str(&compact(&first.title, 48));
-                    if let Some(exp) = first.expires_at_ms.filter(|&t| t > now) {
-                        tip.push_str(&format!(
-                            " · expires in {}",
-                            monitoring::compact_duration(exp.saturating_sub(now))
-                        ));
-                    }
-                }
-                row2 = row2.push(appearance::tip(
-                    row![
-                        appearance::status_dot(dot_col, 6.0),
-                        text(lbl)
-                            .size(10)
-                            .wrapping(iced::widget::text::Wrapping::None)
-                            .font(appearance::font_mono_bold())
-                            .color(dot_col),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                    tip,
-                    tooltip::Position::Top,
-                    c,
-                ));
-            } else if let Some(eu) = acc.extra_usage.as_ref().filter(|e| e.is_enabled) {
+                    c.line
+                },
+                330.0,
+                c,
+            ));
+            if let Some(eu) = acc.extra_usage.as_ref().filter(|e| e.is_enabled) {
                 let dot_col = if is_fresh_quota { pc.accent } else { pc.muted };
                 let util = sanitize_pct(eu.utilization_pct);
                 let lbl = match util {
@@ -2009,9 +2406,14 @@ impl App {
                 // Subscription capacity is independent of the local usage time window.
                 // A quiet account can still have quota left, or be waiting on a reset.
                 content = content.push(
-                    text(quota_summary(a, now))
-                        .size(12)
-                        .font(appearance::font_mono_bold()),
+                    container(
+                        text(tile_quota_headline(a, now))
+                            .size(12)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .font(appearance::font_mono_bold()),
+                    )
+                    .width(Fill)
+                    .clip(true),
                 );
                 let activity = if a.metrics.last_activity.is_some() {
                     format!("{} tokens / 24h", amount(a.metrics.tokens_24h))
@@ -2042,8 +2444,21 @@ impl App {
                     bar_col,
                     pc,
                 );
-                let explanation = quota_state(a, self.standby_quota_secs, now)
-                    .unwrap_or_else(|| "Remaining share of the tightest provider allowance. Open limits for each window.".into());
+                let missing_5h_on_fresh = a.quota_status == "fresh"
+                    && matches!(a.harness.as_str(), "claude" | "codex")
+                    && !a.limits.iter().any(|l| !l.local_budget && hourly(&l.label));
+                let explanation = quota_state(a, self.standby_quota_secs, now).unwrap_or_else(
+                    || {
+                        if missing_5h_on_fresh {
+                            format!(
+                                "Remaining share of the tightest allowance. {} returned weekly quota only (no active 5-hour window reported). Open limits for details.",
+                                provider_name(&a.harness)
+                            )
+                        } else {
+                            "Remaining share of the tightest provider allowance. Open limits for each window.".into()
+                        }
+                    },
+                );
                 content = content.push(appearance::tip_styled(
                     gauge,
                     explanation,
@@ -3170,58 +3585,87 @@ impl App {
                 let is_fresh_quota = matches!(quota_class, QuotaDisplayState::Fresh(_));
                 let is_standby_quota = matches!(quota_class, QuotaDisplayState::Standby(_));
                 let mut extra_cards: Vec<Element<'_, Message>> = Vec::new();
-                if let Some(rc) = &a.reset_credits {
-                    let (eff_count, unexpired) = effective_reset_credits(rc, now);
-                    let badge_col = if eff_count > 0 && is_fresh_quota {
+                let reset_avail = account_reset_availability(
+                    a,
+                    Some(&self.reset_tracker_cache),
+                    is_fresh_quota,
+                    is_standby_quota,
+                    now,
+                );
+                {
+                    let badge_col = if reset_avail.positive {
                         c.positive
                     } else {
                         c.muted
                     };
-                    let pill_label = if is_fresh_quota {
-                        format!("{eff_count} available")
-                    } else if is_standby_quota {
-                        format!("{eff_count} standby")
-                    } else {
-                        format!("{eff_count} last known")
-                    };
                     let mut rc_col = column![
                         row![
-                            text("Banked quota resets")
+                            text("Provider resets available")
                                 .size(14)
                                 .font(appearance::font_semibold())
                                 .width(Fill),
-                            appearance::status_pill(pill_label, badge_col, c),
+                            appearance::status_pill(reset_avail.detail_pill.clone(), badge_col, c),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
                     ]
                     .spacing(6);
-                    let avail_items: Vec<_> = unexpired.into_iter().take(3).collect();
-                    if avail_items.is_empty() {
-                        rc_col = rc_col.push(
-                            text(if eff_count == 0 {
-                                "No unused quota reset credits remaining on this account."
-                            } else {
-                                "Reset credits available; check Codex to redeem manually."
-                            })
-                            .size(12)
-                            .color(c.muted),
-                        );
-                    } else {
-                        for item in avail_items {
-                            let item_dot = if is_fresh_quota { c.positive } else { c.muted };
-                            let exp = match item.expires_at_ms {
+                    if let Some(rc) = &a.reset_credits {
+                        let (eff_count, unexpired) = effective_reset_credits(rc, now);
+                        let avail_items: Vec<_> = unexpired.into_iter().take(3).collect();
+                        if avail_items.is_empty() {
+                            rc_col = rc_col.push(
+                                text(if eff_count == 0 {
+                                    "No unused quota reset credits remaining on this account."
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "{eff_count} reset {} available; open {} to redeem manually.",
+                                        if eff_count == 1 { "credit" } else { "credits" },
+                                        provider_name(&a.harness)
+                                    )
+                                })
+                                .size(12)
+                                .color(c.muted),
+                            );
+                        } else {
+                            for item in avail_items {
+                                let item_dot = if is_fresh_quota { c.positive } else { c.muted };
+                                let exp = match item.expires_at_ms {
+                                    Some(t) if t > now => format!(
+                                        "Expires in {}",
+                                        monitoring::compact_duration(t.saturating_sub(now))
+                                    ),
+                                    Some(_) => "Expired".into(),
+                                    None => "No expiry reported".into(),
+                                };
+                                rc_col = rc_col.push(
+                                    row![
+                                        appearance::status_dot(item_dot, 6.0),
+                                        text(compact(&item.title, 34))
+                                            .size(12)
+                                            .color(c.ink)
+                                            .width(Fill),
+                                        text(exp).size(11).font(Font::MONOSPACE).color(c.muted),
+                                    ]
+                                    .spacing(8)
+                                    .align_y(Alignment::Center),
+                                );
+                            }
+                        }
+                    } else if !reset_avail.active_banked_events.is_empty() {
+                        for ev in reset_avail.active_banked_events.iter().take(3) {
+                            let exp = match ev.usable_until_ms {
                                 Some(t) if t > now => format!(
                                     "Expires in {}",
                                     monitoring::compact_duration(t.saturating_sub(now))
                                 ),
-                                Some(_) => "Expired".into(),
-                                None => "No expiry reported".into(),
+                                _ => "Active".into(),
                             };
                             rc_col = rc_col.push(
                                 row![
-                                    appearance::status_dot(item_dot, 6.0),
-                                    text(compact(&item.title, 34))
+                                    appearance::status_dot(c.positive, 6.0),
+                                    text(compact(&ev.scope, 34))
                                         .size(12)
                                         .color(c.ink)
                                         .width(Fill),
@@ -3231,6 +3675,17 @@ impl App {
                                 .align_y(Alignment::Center),
                             );
                         }
+                        rc_col = rc_col.push(
+                            text(format!(
+                                "Provider-wide banked reset reported by {} · verify account eligibility before use.",
+                                reset_avail.active_banked_events[0].source_label
+                            ))
+                            .size(11)
+                            .color(c.muted),
+                        );
+                    } else {
+                        rc_col =
+                            rc_col.push(text(reset_avail.tooltip.clone()).size(12).color(c.muted));
                     }
                     rc_col = rc_col.push(
                         text("Read-only · never redeemed automatically")
@@ -3903,7 +4358,7 @@ impl App {
         let health_clean = compact(&a.health, 28);
         let health_col = match health_clean.to_lowercase().as_str() {
             "healthy" | "ready" | "active" | "ok" => c.positive,
-            "degraded" | "warning" | "stale" | "standby" => c.warning,
+            "degraded" | "warning" | "stale" | "standby" | "missing" => c.warning,
             "limited" | "exhausted" | "error" | "blocked" => c.negative,
             _ => c.muted,
         };
@@ -6274,5 +6729,210 @@ mod tests {
             note.contains("Inactive standby account"),
             "standby Limits note must match classify_quota Standby state; got: {note}"
         );
+    }
+
+    #[test]
+    fn accounts_page_add_account_flow_works_in_crew_and_standalone_and_validates_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+        app.mode = RoutingMode::Crew;
+        app.usage_provider = "codex".into();
+
+        // Opening Add Account in Crew mode succeeds and smart-selects filtered provider.
+        let _ = app.update(Message::AddAccountToggle(true));
+        assert!(app.add_account_open);
+        assert_eq!(app.add_account_provider, Provider::Codex);
+        assert!(app.error.is_none());
+
+        // Hostile / invalid account name fails closed before spawning work.
+        let _ = app.update(Message::AddAccountName("../escape".into()));
+        let _ = app.update(Message::AddAccountSubmit);
+        assert!(!app.add_account_busy);
+        assert!(app.add_account_error.is_some());
+
+        // Valid name + invalid budget fails closed.
+        let _ = app.update(Message::AddAccountProvider(Provider::Claude));
+        let _ = app.update(Message::AddAccountName("work-claude".into()));
+        let _ = app.update(Message::AddAccountBudget("0".into()));
+        let _ = app.update(Message::AddAccountSubmit);
+        assert!(!app.add_account_busy);
+        assert!(
+            app.add_account_error
+                .as_deref()
+                .is_some_and(|e| e.contains("budget"))
+        );
+
+        // Valid name + valid budget queues creation; completion records created account.
+        let _ = app.update(Message::AddAccountBudget("500_000".into()));
+        let _ = app.update(Message::AddAccountSubmit);
+        assert!(app.add_account_busy);
+        assert!(app.add_account_error.is_none());
+
+        let _ = app.update(Message::AddAccountFinished(Ok((
+            Provider::Claude,
+            "work-claude".into(),
+            Ok(trogdor::onboarding::LoginLaunchOutcome::TerminalLaunched {
+                terminal: "Terminal.app".into(),
+                account_id: "work-claude".into(),
+                fallback_command: "trogdor login work-claude".into(),
+                env_preview: "CLAUDE_CONFIG_DIR=...".into(),
+            }),
+        ))));
+        assert!(!app.add_account_busy);
+        assert_eq!(
+            app.add_account_created,
+            Some((Provider::Claude, "work-claude".into()))
+        );
+        assert!(app.add_account_name.is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("work-claude"))
+        );
+
+        // Escape dismisses the inline Add Account panel cleanly.
+        let _ = app.update(Message::Event(
+            app.main_window,
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                physical_key: iced::keyboard::key::Physical::Code(
+                    iced::keyboard::key::Code::Escape,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers: iced::keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+        ));
+        assert!(!app.add_account_open);
+
+        // Demo mode blocks opening Add Account.
+        app.args.demo = true;
+        let _ = app.update(Message::AddAccountToggle(true));
+        assert!(!app.add_account_open);
+    }
+
+    #[test]
+    fn tile_quota_headline_and_reset_availability_cover_all_provider_shapes() {
+        let now = 1_800_000_000_000_i64;
+        let fresh_lim = |label: &str, used_pct: f64| trogdor::usage::Limit {
+            label: label.into(),
+            used_pct,
+            reset_at: Some(now + 3_600_000),
+            observed_at: now - 1_000,
+            unconfirmed: false,
+            local_budget: false,
+        };
+
+        // 1. Both 5h and Weekly reported (e.g. Antigravity or Claude with both windows).
+        let dual = crew::Account {
+            harness: "claude".into(),
+            quota_status: "fresh".into(),
+            limits: vec![
+                fresh_lim("5-hour · All models", 19.2),
+                fresh_lim("Weekly · All models", 85.8),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(tile_quota_headline(&dual, now), "5h 80.8% · Wk 14.2% left");
+
+        // 2. Claude weekly-only + saturated model-scoped cap explicitly shows 5h —.
+        let claude_weekly_only = crew::Account {
+            harness: "claude".into(),
+            quota_status: "fresh".into(),
+            limits: vec![
+                fresh_lim("Weekly · All models", 70.9),
+                fresh_lim("Weekly · Fable", 100.0),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            tile_quota_headline(&claude_weekly_only, now),
+            "Wk 29.1% · Fable 0% · 5h —"
+        );
+        // Existing quota_summary contract remains intact.
+        assert_eq!(
+            quota_summary(&claude_weekly_only, now),
+            "29.1% remaining · Fable 0%"
+        );
+
+        // 3. Model-scoped 5-hour window is recognized as model-scoped, unlike All models.
+        assert!(is_model_scoped_window("5-hour · Fable"));
+        assert!(!is_model_scoped_window("5-hour · All models"));
+
+        // 4. Per-account API reset credits (Codex) vs active banked tracker grant (Claude) vs unsupported (Antigravity).
+        let codex_with_credits = crew::Account {
+            harness: "codex".into(),
+            quota_status: "fresh".into(),
+            reset_credits: Some(trogdor::quota::ResetCredits {
+                available_count: 2,
+                items: vec![trogdor::quota::ResetCreditItem {
+                    title: "Promo reset".into(),
+                    status: "available".into(),
+                    expires_at_ms: Some(now + 86_400_000),
+                }],
+            }),
+            ..Default::default()
+        };
+        let codex_avail = account_reset_availability(&codex_with_credits, None, true, false, now);
+        assert_eq!(codex_avail.tile_label, "2 resets");
+        assert_eq!(codex_avail.detail_pill, "2 available");
+        assert!(codex_avail.positive);
+        assert!(codex_avail.per_account);
+
+        let mut tracker = trogdor::resets::ResetTrackerCache {
+            fetched_at_ms: now - 60_000,
+            ..Default::default()
+        };
+        tracker.events.insert(
+            "claude".into(),
+            vec![
+                trogdor::resets::GlobalResetEvent {
+                    id: "active-banked".into(),
+                    provider: trogdor::resets::ResetProvider::Claude,
+                    occurred_at_ms: now - 3_600_000,
+                    kind: trogdor::resets::ResetKind::Banked,
+                    scope: "Max weekly banked reset".into(),
+                    note: "Promo grant".into(),
+                    usable_until_ms: Some(now + 72 * 3_600_000),
+                    source_label: "claude-resets.com".into(),
+                    url: None,
+                },
+                trogdor::resets::GlobalResetEvent {
+                    id: "expired-banked".into(),
+                    provider: trogdor::resets::ResetProvider::Claude,
+                    occurred_at_ms: now - 200 * 3_600_000,
+                    kind: trogdor::resets::ResetKind::Banked,
+                    scope: "Old grant".into(),
+                    note: "Expired".into(),
+                    usable_until_ms: Some(now - 1_000),
+                    source_label: "claude-resets.com".into(),
+                    url: None,
+                },
+            ],
+        );
+        let claude_banked =
+            account_reset_availability(&claude_weekly_only, Some(&tracker), true, false, now);
+        assert_eq!(claude_banked.tile_label, "1 reset");
+        assert_eq!(claude_banked.detail_pill, "1 provider banked");
+        assert!(claude_banked.positive);
+        assert!(!claude_banked.per_account);
+        assert!(claude_banked.tooltip.contains("claude-resets.com"));
+
+        // Without active banked events, Antigravity honestly shows 0 resets (never fabricated).
+        let agy_acc = crew::Account {
+            harness: "antigravity".into(),
+            quota_status: "fresh".into(),
+            ..Default::default()
+        };
+        let agy_avail = account_reset_availability(&agy_acc, Some(&tracker), true, false, now);
+        assert_eq!(agy_avail.tile_label, "0 resets");
+        assert_eq!(agy_avail.detail_pill, "0 reported");
+        assert!(!agy_avail.positive);
+        assert!(agy_avail.tooltip.contains("antigravityreset.com"));
     }
 }

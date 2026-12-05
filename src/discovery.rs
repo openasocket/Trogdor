@@ -225,24 +225,36 @@ pub fn scan(home: &Path, config: &Path) -> Result<Discovery> {
                     pct.is_finite() && (0.0..=100.0).contains(&pct) && reset.is_none_or(|t| t > 0),
                     "Invalid Crew quota state."
                 );
-                let relative = if provider == Provider::Antigravity {
-                    if id == "local" || id == "antigravity-local" {
-                        ".".into()
+                let bare = crate::crew::strip_harness_prefixes(provider.as_str(), &id);
+                let candidates: Vec<String> = if provider == Provider::Antigravity {
+                    if bare == "local" {
+                        vec![".".into()]
                     } else {
-                        format!(".crew-homes/antigravity-{id}")
+                        vec![
+                            format!(".crew-homes/antigravity-{bare}"),
+                            format!(".crew-homes/antigravity-antigravity-{bare}"),
+                            format!(".crew-homes/antigravity-antigravity-antigravity-{bare}"),
+                        ]
                     }
-                } else if id == "local" || id == format!("{provider}-local") {
-                    format!(".{provider}")
+                } else if bare == "local" {
+                    vec![format!(".{provider}")]
                 } else {
-                    format!(".{provider}-{id}")
+                    vec![
+                        format!(".{provider}-{bare}"),
+                        format!(".{provider}-{provider}-{bare}"),
+                        format!(".{provider}-{provider}-{provider}-{bare}"),
+                    ]
                 };
-                let Ok(root) = confined_root(&home, &home.join(relative), provider) else {
+                let resolved = candidates
+                    .iter()
+                    .find_map(|rel| confined_root(&home, &home.join(rel), provider).ok());
+                let Some(root) = resolved else {
                     report.notices.push(format!(
                         "A {provider} Crew profile is missing or outside your home; it was skipped."
                     ));
                     continue;
                 };
-                let name = format!("crew-{provider}-{}", id.replace(['.', '_'], "-"));
+                let name = format!("crew-{provider}-{}", bare.replace(['.', '_'], "-"));
                 let name = name.chars().take(48).collect();
                 found.push(Candidate {
                     key: format!("crew:{provider}:{id}"),
@@ -294,10 +306,11 @@ pub fn scan(home: &Path, config: &Path) -> Result<Discovery> {
                 continue;
             }
             roots.insert((provider, root.clone()));
-            let id = managed.unwrap_or("local").to_ascii_lowercase();
+            let raw_id = managed.unwrap_or("local").to_ascii_lowercase();
+            let bare = crate::crew::strip_harness_prefixes(provider.as_str(), &raw_id);
             report.accounts.push(Candidate {
-                key: format!("profile:{provider}:{id}"),
-                suggested_name: format!("{provider}-{}", id.replace(['.', '_'], "-"))
+                key: format!("profile:{provider}:{bare}"),
+                suggested_name: format!("{provider}-{}", bare.replace(['.', '_'], "-"))
                     .chars()
                     .take(48)
                     .collect(),
@@ -342,9 +355,10 @@ pub fn scan(home: &Path, config: &Path) -> Result<Discovery> {
         if !present(&root, provider) || !roots.insert((provider, root.clone())) {
             continue;
         }
+        let bare = crate::crew::strip_harness_prefixes("antigravity", &id);
         report.accounts.push(Candidate {
-            key: format!("profile:antigravity:{id}"),
-            suggested_name: format!("antigravity-{}", id.replace(['.', '_'], "-"))
+            key: format!("profile:antigravity:{bare}"),
+            suggested_name: format!("antigravity-{}", bare.replace(['.', '_'], "-"))
                 .chars()
                 .take(48)
                 .collect(),

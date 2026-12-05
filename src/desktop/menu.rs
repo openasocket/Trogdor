@@ -457,7 +457,7 @@ impl App {
             let acc_credits = acc
                 .reset_credits
                 .as_ref()
-                .map_or(0, |rc| rc.available_count);
+                .map_or(0, |rc| accounts::effective_reset_credits(rc, now).0);
             banked_credits = banked_credits.saturating_add(acc_credits);
 
             let countdown = soonest_reset

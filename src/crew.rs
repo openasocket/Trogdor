@@ -454,48 +454,66 @@ fn has_profile_auth(base: &Path, h: &str, dir: &Path) -> bool {
     }
 }
 
+/// Strip any redundant leading `{harness}-` prefixes so a profile slug is never double- or
+/// triple-prefixed (e.g. `claude-fyc`, `claude-claude-fyc`, and `fyc` all normalize to `fyc`).
+pub(crate) fn strip_harness_prefixes<'a>(harness: &str, id: &'a str) -> &'a str {
+    let mut rest = id;
+    let prefix_len = harness.len() + 1;
+    while rest.len() > prefix_len
+        && rest[..harness.len()].eq_ignore_ascii_case(harness)
+        && rest.as_bytes()[harness.len()] == b'-'
+    {
+        let next = &rest[prefix_len..];
+        if next.is_empty() {
+            break;
+        }
+        rest = next;
+    }
+    rest
+}
+
 fn root(home: &Path, h: &str, id: &str) -> PathBuf {
-    if id == "local" || id == format!("{h}-local") {
+    let lower = id.to_ascii_lowercase();
+    let bare = strip_harness_prefixes(h, &lower);
+    if bare == "local" {
         return home.join(native(h));
     }
-    let lower = id.to_ascii_lowercase();
-    let prefix = format!("{h}-");
     if matches!(h, "codex" | "claude" | "opencode") {
-        let standard = home.join(format!(".{h}-{lower}"));
-        // Check standard path first (so re-authenticating into standard wins), then fall back
-        // to Crew Studio's double-prefixed launcher dir (e.g. `.claude-claude-claude-fyc`)
-        // when standard is an empty stub.
-        let mut candidates = vec![standard.clone()];
-        if lower.starts_with(&prefix) {
-            candidates.push(home.join(format!(".{h}-{h}-{lower}")));
-            candidates.push(home.join(format!(".{lower}")));
-        }
+        // Canonical path is ALWAYS single-prefixed (e.g. `~/.claude-fyc`).
+        // Check canonical first so clean re-auth always wins; only fall back read-only to
+        // legacy Crew Studio double/triple-prefixed directories if they already hold auth.
+        let canonical = home.join(format!(".{h}-{bare}"));
+        let candidates = [
+            canonical.clone(),
+            home.join(format!(".{h}-{h}-{bare}")),
+            home.join(format!(".{h}-{h}-{h}-{bare}")),
+        ];
         for candidate in candidates {
             if has_profile_auth(home, h, &candidate) {
                 return candidate;
             }
         }
-        standard
+        canonical
     } else {
-        let standard = home
+        let canonical = home
             .join(".crew-homes")
-            .join(format!("{h}-{lower}"))
+            .join(format!("{h}-{bare}"))
             .join(native(h));
-        let mut candidates = vec![standard.clone()];
-        if lower.starts_with(&prefix) {
-            candidates.push(
-                home.join(".crew-homes")
-                    .join(format!("{h}-{h}-{lower}"))
-                    .join(native(h)),
-            );
-            candidates.push(home.join(".crew-homes").join(&lower).join(native(h)));
-        }
+        let candidates = [
+            canonical.clone(),
+            home.join(".crew-homes")
+                .join(format!("{h}-{h}-{bare}"))
+                .join(native(h)),
+            home.join(".crew-homes")
+                .join(format!("{h}-{h}-{h}-{bare}"))
+                .join(native(h)),
+        ];
         for candidate in candidates {
             if has_profile_auth(home, h, &candidate) {
                 return candidate;
             }
         }
-        standard
+        canonical
     }
 }
 fn log_names(h: &str) -> &'static [&'static str] {
@@ -884,7 +902,11 @@ impl Observer {
                 continue;
             }
             let resolved = source_roots(l, a);
-            if resolved.is_empty() {
+            if !a.root.is_dir() {
+                a.health = "missing".into();
+                a.coverage = "Profile directory missing".into();
+                a.quota_status = "unavailable · Profile folder does not exist on disk. Click Launch CLI to recreate and sign in.".into();
+            } else if resolved.is_empty() {
                 a.coverage = "Usage source unavailable".into();
             } else {
                 let mut any_shared = false;
@@ -1402,24 +1424,49 @@ mod availability_tests {
     }
 
     #[test]
-    fn root_prefers_authenticated_double_prefixed_crew_claude_profile() {
+    fn root_prefers_single_prefixed_canonical_path_and_falls_back_only_for_legacy_auth() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let stub = home.join(".claude-claude-fyc");
-        let authed = home.join(".claude-claude-claude-fyc");
-        std::fs::create_dir(&stub).unwrap();
-        std::fs::create_dir(&authed).unwrap();
-        std::fs::write(stub.join(".claude.json"), b"{}").unwrap();
+        let clean = home.join(".claude-fyc");
+        let legacy_double = home.join(".claude-claude-fyc");
+        let legacy_triple = home.join(".claude-claude-claude-fyc");
+        std::fs::create_dir(&legacy_double).unwrap();
+        std::fs::create_dir(&legacy_triple).unwrap();
+        std::fs::write(legacy_double.join(".claude.json"), b"{}").unwrap();
         std::fs::write(
-            authed.join(".claude.json"),
-            br#"{"oauthAccount":{"accountUuid":"abc-123"}}"#,
+            legacy_triple.join(".claude.json"),
+            br#"{"oauthAccount":{"accountUuid":"legacy-123"}}"#,
         )
         .unwrap();
-        assert_eq!(root(home, "claude", "claude-fyc"), authed);
-        // Without auth in any variant, keep the standard single-prefixed path.
+        // When only a legacy triple-prefixed dir holds auth, read-only fallback finds it.
+        assert_eq!(root(home, "claude", "claude-fyc"), legacy_triple);
+        assert_eq!(root(home, "claude", "fyc"), legacy_triple);
+        assert_eq!(root(home, "claude", "claude-claude-fyc"), legacy_triple);
+
+        // Once the clean single-prefixed path is authenticated, it MUST win immediately.
+        std::fs::create_dir(&clean).unwrap();
+        std::fs::write(
+            clean.join(".claude.json"),
+            br#"{"oauthAccount":{"accountUuid":"clean-fyc-456"}}"#,
+        )
+        .unwrap();
+        assert_eq!(root(home, "claude", "claude-fyc"), clean);
+        assert_eq!(root(home, "claude", "fyc"), clean);
+        assert_eq!(root(home, "claude", "claude-claude-fyc"), clean);
+
+        // Without auth in any variant, ALWAYS default to the single-prefixed canonical path
+        // — never double- or triple-prefix.
         assert_eq!(
             root(home, "claude", "claude-empty"),
-            home.join(".claude-claude-empty")
+            home.join(".claude-empty")
+        );
+        assert_eq!(
+            root(home, "claude", "claude-claude-empty"),
+            home.join(".claude-empty")
+        );
+        assert_eq!(
+            root(home, "antigravity", "antigravity-antigravity-tablet"),
+            home.join(".crew-homes/antigravity-tablet/.gemini/antigravity-cli")
         );
     }
 
@@ -1575,5 +1622,51 @@ mod availability_tests {
         );
         assert_eq!(by_id("gamma").account_uuid.as_deref(), Some("uuid-unique"));
         assert!(by_id("gamma").duplicate_identity_of.is_empty());
+    }
+
+    #[test]
+    fn missing_crew_profile_directory_marks_account_missing_with_launch_recovery_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cfg = home.join(".config/crew");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+
+        let db = rusqlite::Connection::open(cfg.join("ledger.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE account_profiles(
+                profile_id TEXT, harness_type TEXT, slot_label TEXT, health_status TEXT,
+                routing_strategy TEXT, quota_used_pct REAL, reset_at_ms INTEGER,
+                total_tokens_consumed INTEGER, consumption_velocity_per_min REAL,
+                est_api_value_usd REAL, total_vv_produced REAL, updated_at_ms INTEGER
+            );",
+        )
+        .unwrap();
+        let now = 1_800_000_000_000_i64;
+        db.execute(
+            "INSERT INTO account_profiles VALUES (?1,'claude',?2,'healthy','least_used',10.0,?3,0,0.0,0.0,0.0,?4)",
+            rusqlite::params!["claude-local", "Claude Local", now + 3_600_000, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO account_profiles VALUES (?1,'claude',?2,'healthy','least_used',10.0,?3,0,0.0,0.0,0.0,?4)",
+            rusqlite::params!["claude-fyc", "Claude FYC", now + 3_600_000, now],
+        )
+        .unwrap();
+        drop(db);
+
+        let locations = Locations::new(home.clone(), cfg);
+        let snap = Observer::default().read(&locations, now).unwrap();
+        let local = snap
+            .accounts
+            .iter()
+            .find(|a| a.id == "claude-local")
+            .unwrap();
+        let fyc = snap.accounts.iter().find(|a| a.id == "claude-fyc").unwrap();
+        assert_eq!(local.health, "healthy");
+        assert_eq!(fyc.health, "missing");
+        assert_eq!(fyc.coverage, "Profile directory missing");
+        assert!(fyc.quota_status.contains("does not exist"));
+        assert!(fyc.quota_status.contains("Launch CLI"));
     }
 }

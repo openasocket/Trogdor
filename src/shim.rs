@@ -573,6 +573,158 @@ pub fn validate_tool_default(
     Ok((env_canon, cfg_canon))
 }
 
+fn has_parent_dir_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn is_safe_single_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(|c| c.is_control())
+}
+
+/// Strictly-validated directory initializer used ONLY by explicit Launch CLI / Launch Desktop
+/// recovery when an allowed profile folder was removed (e.g. after `reset-system`).
+/// Never called by routing, default switching, or `exec_shim` — those fail closed.
+pub(crate) fn ensure_and_validate_launch_target(
+    data_dir: &Path,
+    home: &Path,
+    tool: ShimTool,
+    entry: &ToolDefault,
+) -> Result<(PathBuf, PathBuf)> {
+    validate_account_key(&entry.account_key)?;
+    validate_strict_label(&entry.label)?;
+    ensure!(
+        entry.env_home.is_absolute() && entry.config_root.is_absolute(),
+        "Destination profile paths must be absolute."
+    );
+    ensure!(
+        !has_parent_dir_component(&entry.env_home) && !has_parent_dir_component(&entry.config_root),
+        "Destination profile paths must not traverse parent directories."
+    );
+    profiles::reject_symlink_ancestors(&entry.env_home, "Destination env_home")?;
+    profiles::reject_symlink_ancestors(&entry.config_root, "Destination config_root")?;
+
+    let env_missing = match fs::symlink_metadata(&entry.env_home) {
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            return Err(err).context("Destination profile home directory is unavailable.");
+        }
+    };
+    let cfg_missing = match fs::symlink_metadata(&entry.config_root) {
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            return Err(err).context("Destination profile config directory is unavailable.");
+        }
+    };
+
+    if env_missing || cfg_missing {
+        let home_canon = home
+            .canonicalize()
+            .context("User home directory is unavailable.")?;
+        let data_canon = data_dir.canonicalize().ok();
+        let store_profiles_base = data_canon.as_ref().map(|d| d.join("profiles"));
+
+        // Normalize lexical path prefix against canonicalized home/data_dir if the non-canonical
+        // alias (e.g. /var -> /private/var on macOS) was passed.
+        let normalize_under = |p: &Path| -> PathBuf {
+            if let Ok(rel) = p.strip_prefix(home) {
+                return home_canon.join(rel);
+            }
+            if let (Some(dc), Ok(rel)) = (data_canon.as_ref(), p.strip_prefix(data_dir)) {
+                return dc.join(rel);
+            }
+            p.to_path_buf()
+        };
+        let env_norm = normalize_under(&entry.env_home);
+        let cfg_norm = normalize_under(&entry.config_root);
+
+        let is_allowed_store_profile = |candidate: &Path| -> bool {
+            let Some(base) = store_profiles_base.as_ref() else {
+                return false;
+            };
+            let Ok(rel) = candidate.strip_prefix(base) else {
+                return false;
+            };
+            let comps: Vec<&OsStr> = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            comps.len() == 2
+                && comps[0].to_str() == Some(tool.provider_key())
+                && comps[1].to_str().is_some_and(is_safe_single_profile_name)
+        };
+
+        match tool {
+            ShimTool::Claude | ShimTool::Codex => {
+                ensure!(
+                    env_norm == cfg_norm,
+                    "For {}, env_home and config_root must be identical.",
+                    tool.display_name()
+                );
+                let native_dir = home_canon.join(tool.native_rel());
+                let prefix = format!(".{}-", tool.provider_key());
+                let allowed = env_norm == native_dir
+                    || (env_norm.parent() == Some(home_canon.as_path())
+                        && env_norm
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .is_some_and(|n| {
+                                is_safe_single_profile_name(n)
+                                    && n.starts_with(&prefix)
+                                    && n.len() > prefix.len()
+                            }))
+                    || is_allowed_store_profile(&env_norm);
+                ensure!(
+                    allowed,
+                    "Destination profile path is outside allowed {} directories.",
+                    tool.display_name()
+                );
+                if env_missing {
+                    profiles::private_dir(&env_norm)?;
+                }
+            }
+            ShimTool::Antigravity | ShimTool::Grok | ShimTool::Gemini => {
+                let crew_homes = home_canon.join(".crew-homes");
+                let allowed_home = env_norm == home_canon
+                    || (env_norm.parent() == Some(crew_homes.as_path())
+                        && env_norm
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .is_some_and(is_safe_single_profile_name))
+                    || is_allowed_store_profile(&env_norm);
+                ensure!(
+                    allowed_home,
+                    "Destination home path is outside allowed {} profile roots.",
+                    tool.display_name()
+                );
+                ensure!(
+                    cfg_norm == env_norm.join(tool.native_rel()),
+                    "Destination config_root does not match {} layout under env_home.",
+                    tool.display_name()
+                );
+                if env_missing {
+                    profiles::private_dir(&env_norm)?;
+                }
+                if cfg_missing {
+                    profiles::private_dir(&cfg_norm)?;
+                }
+            }
+        }
+    }
+
+    validate_tool_default(data_dir, home, tool, entry)
+}
+
 /// Lock-free atomic read of `active-defaults.json`. Returns `Ok(None)` if the file does not exist.
 pub fn read_defaults(data_dir: &Path) -> Result<Option<ActiveDefaults>> {
     let path = defaults_path(data_dir);
@@ -1626,6 +1778,335 @@ struct ResolvedTurnAttribution {
     account_key: Option<String>,
     account_label: Option<String>,
     config_root: Option<PathBuf>,
+    blocked_error: Option<String>,
+}
+
+fn is_safe_session_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 160
+        && !raw.starts_with('.')
+        && !raw.starts_with('-')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Extract an explicit conversation/session resume ID from CLI arguments without executing anything.
+pub(crate) fn extract_resumed_session_id(tool: ShimTool, args: &[OsString]) -> Option<String> {
+    let take_next = |i: usize| -> Option<String> {
+        let next = args.get(i + 1)?.to_str()?.trim();
+        is_safe_session_id(next).then(|| next.to_string())
+    };
+    let split_eq = |s: &str, prefix: &str| -> Option<String> {
+        let val = s.strip_prefix(prefix)?.trim();
+        is_safe_session_id(val).then(|| val.to_string())
+    };
+
+    match tool {
+        ShimTool::Antigravity => {
+            for (i, arg) in args.iter().enumerate() {
+                let Some(s) = arg.to_str() else {
+                    continue;
+                };
+                if s == "--" {
+                    break;
+                }
+                if matches!(s, "--conversation" | "--resume" | "-r") {
+                    return take_next(i);
+                }
+                if let Some(id) = split_eq(s, "--conversation=")
+                    .or_else(|| split_eq(s, "--resume="))
+                    .or_else(|| split_eq(s, "-r="))
+                {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        ShimTool::Claude | ShimTool::Gemini => {
+            for (i, arg) in args.iter().enumerate() {
+                let Some(s) = arg.to_str() else {
+                    continue;
+                };
+                if s == "--" {
+                    break;
+                }
+                if matches!(s, "--resume" | "-r") {
+                    return take_next(i);
+                }
+                if let Some(id) = split_eq(s, "--resume=").or_else(|| split_eq(s, "-r=")) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        ShimTool::Grok => {
+            for (i, arg) in args.iter().enumerate() {
+                let Some(s) = arg.to_str() else {
+                    continue;
+                };
+                if s == "--" {
+                    break;
+                }
+                if s == "--resume" {
+                    return take_next(i);
+                }
+                if let Some(id) = split_eq(s, "--resume=") {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        ShimTool::Codex => {
+            let mut i = 0;
+            while i < args.len() {
+                let Some(s) = args[i].to_str() else {
+                    i += 1;
+                    continue;
+                };
+                if s == "--" {
+                    break;
+                }
+                if s == "resume" {
+                    for candidate in args.iter().skip(i + 1) {
+                        let Some(c) = candidate.to_str() else {
+                            continue;
+                        };
+                        if c.starts_with('-') {
+                            continue;
+                        }
+                        return is_safe_session_id(c).then(|| c.to_string());
+                    }
+                    return None;
+                }
+                i += 1;
+            }
+            None
+        }
+    }
+}
+
+fn non_symlink_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !profiles::is_link(&m))
+}
+
+fn session_exists_in_profile(tool: ShimTool, config_root: &Path, session_id: &str) -> bool {
+    if !is_safe_session_id(session_id) || !non_symlink_exists(config_root) {
+        return false;
+    }
+    match tool {
+        ShimTool::Antigravity => {
+            let conv = config_root.join("conversations");
+            non_symlink_exists(&conv.join(format!("{session_id}.db")))
+                || non_symlink_exists(&conv.join(format!("{session_id}.pb")))
+                || non_symlink_exists(&config_root.join("brain").join(session_id))
+        }
+        ShimTool::Claude => {
+            if non_symlink_exists(
+                &config_root
+                    .join("sessions")
+                    .join(format!("{session_id}.json")),
+            ) {
+                return true;
+            }
+            let projects = config_root.join("projects");
+            let Ok(entries) = fs::read_dir(&projects) else {
+                return false;
+            };
+            let target_name = format!("{session_id}.jsonl");
+            for entry in entries.flatten().take(256) {
+                let path = entry.path();
+                if path.join(&target_name).is_file() {
+                    return true;
+                }
+            }
+            false
+        }
+        ShimTool::Codex => {
+            let sessions = config_root.join("sessions");
+            let mut stack = vec![(sessions, 0u8)];
+            let mut inspected = 0usize;
+            while let Some((dir, depth)) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten().take(256) {
+                    inspected += 1;
+                    if inspected > 1024 {
+                        return false;
+                    }
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    let path = entry.path();
+                    if name_str.contains(session_id) && non_symlink_exists(&path) {
+                        return true;
+                    }
+                    if depth < 4
+                        && fs::symlink_metadata(&path)
+                            .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+                    {
+                        stack.push((path, depth + 1));
+                    }
+                }
+            }
+            false
+        }
+        ShimTool::Grok => {
+            let sessions = config_root.join("sessions");
+            let Ok(entries) = fs::read_dir(&sessions) else {
+                return false;
+            };
+            for entry in entries.flatten().take(256) {
+                let path = entry.path();
+                if path.file_name().and_then(OsStr::to_str) == Some(session_id)
+                    || non_symlink_exists(&path.join(session_id))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        ShimTool::Gemini => {
+            let tmp = config_root.join("tmp");
+            let Ok(entries) = fs::read_dir(&tmp) else {
+                return false;
+            };
+            for entry in entries.flatten().take(256) {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().contains(session_id)
+                    && non_symlink_exists(&path)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn candidate_other_profile_roots(
+    tool: ShimTool,
+    data_dir: &Path,
+    real_home_canon: &Path,
+    dest_cfg_canon: &Path,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_if_other = |p: PathBuf| {
+        if out.len() >= 32 {
+            return;
+        }
+        let Ok(canon) = p.canonicalize() else {
+            return;
+        };
+        if canon != dest_cfg_canon && !out.contains(&canon) {
+            out.push(canon);
+        }
+    };
+
+    // 1. Native profile root.
+    push_if_other(real_home_canon.join(tool.native_rel()));
+
+    // 2. Sibling home profiles (e.g. ~/.claude-*, ~/.codex-*) and ~/.crew-homes/<provider>-*.
+    let prefix_dot = format!(".{}-", tool.provider_key());
+    let prefix_crew = format!("{}-", tool.provider_key());
+    if matches!(tool, ShimTool::Claude | ShimTool::Codex)
+        && let Ok(entries) = fs::read_dir(real_home_canon)
+    {
+        for entry in entries.flatten().take(128) {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(&prefix_dot)
+                && fs::symlink_metadata(entry.path())
+                    .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+            {
+                push_if_other(entry.path());
+            }
+        }
+    }
+    let crew_homes = real_home_canon.join(".crew-homes");
+    if fs::symlink_metadata(&crew_homes).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+        && let Ok(entries) = fs::read_dir(&crew_homes)
+    {
+        for entry in entries.flatten().take(128) {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(&prefix_crew)
+                && fs::symlink_metadata(entry.path())
+                    .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+            {
+                push_if_other(entry.path().join(tool.native_rel()));
+            }
+        }
+    }
+
+    // 3. Private Trogdor profiles inside data_dir/profiles/<provider>/*.
+    let priv_dir = data_dir.join("profiles").join(tool.provider_key());
+    if fs::symlink_metadata(&priv_dir).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+        && let Ok(entries) = fs::read_dir(&priv_dir)
+    {
+        for entry in entries.flatten().take(64) {
+            if fs::symlink_metadata(entry.path())
+                .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+            {
+                if matches!(tool, ShimTool::Claude | ShimTool::Codex) {
+                    push_if_other(entry.path());
+                } else {
+                    push_if_other(entry.path().join(tool.native_rel()));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Detect when a resumed session/conversation ID is absent from the destination account
+/// profile AND provably exists in another local profile (e.g., after switching accounts
+/// on an open Maestro tab). Returns a clear recovery message when confirmed; returns
+/// `None` whenever the session exists in destination or cannot be proven local elsewhere.
+fn detect_cross_account_resume_mismatch(
+    tool: ShimTool,
+    data_dir: &Path,
+    real_home_canon: &Path,
+    dest_cfg_canon: &Path,
+    dest_label: &str,
+    args: &[OsString],
+    in_maestro: bool,
+) -> Option<String> {
+    let session_id = extract_resumed_session_id(tool, args)?;
+    if session_exists_in_profile(tool, dest_cfg_canon, &session_id) {
+        return None;
+    }
+    let others = candidate_other_profile_roots(tool, data_dir, real_home_canon, dest_cfg_canon);
+    let owned_elsewhere = others
+        .iter()
+        .any(|other| session_exists_in_profile(tool, other, &session_id));
+    if !owned_elsewhere {
+        return None;
+    }
+    let safe_label = dest_label
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>();
+    if in_maestro {
+        Some(format!(
+            "Trogdor shim: {} session '{}' belongs to another account profile and does not exist in '{}'. In Maestro, run Context -> Compact on this tab (to carry context into a fresh tab on '{}') or open a New Tab.",
+            tool.display_name(),
+            session_id,
+            safe_label,
+            safe_label
+        ))
+    } else {
+        Some(format!(
+            "Trogdor shim: {} session '{}' belongs to another account profile and does not exist in '{}'. Start a new session on '{}', or run with TROGDOR_BYPASS_SHIM=1 to resume in your native profile.",
+            tool.display_name(),
+            session_id,
+            safe_label,
+            safe_label
+        ))
+    }
 }
 
 fn build_shim_command_with_attribution<F>(
@@ -1651,34 +2132,58 @@ where
     let tab_id = get_env("MAESTRO_CALLER_TAB_ID").and_then(|v| v.into_string().ok());
     let query_source = get_env("MAESTRO_QUERY_SOURCE").and_then(|v| v.into_string().ok());
 
-    let make_attr = |account_key, account_label, config_root| ResolvedTurnAttribution {
-        agent_id: maestro_agent_id.clone(),
-        tab_id: tab_id.clone(),
-        query_source: query_source.clone(),
-        account_key,
-        account_label,
-        config_root,
-    };
+    let make_attr =
+        |account_key, account_label, config_root, blocked_error| ResolvedTurnAttribution {
+            agent_id: maestro_agent_id.clone(),
+            tab_id: tab_id.clone(),
+            query_source: query_source.clone(),
+            account_key,
+            account_label,
+            config_root,
+            blocked_error,
+        };
 
     if is_truthy_env(get_env("TROGDOR_BYPASS_SHIM").as_deref())
         || is_truthy_env(get_env("TROGDOR_SHIM_BYPASS").as_deref())
     {
-        return (cmd, None, make_attr(None, None, None));
+        return (cmd, None, make_attr(None, None, None, None));
     }
 
     let real_home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     if let Some(agent_id) = maestro_agent_id.as_deref() {
         cmd.env("TROGDOR_MAESTRO_AGENT_ID", agent_id);
+    } else {
+        cmd.env_remove("TROGDOR_MAESTRO_AGENT_ID");
     }
 
     if caller_explicit_override(tool, &real_home_canon, get_env) {
-        return (cmd, None, make_attr(None, None, None));
+        return (cmd, None, make_attr(None, None, None, None));
     }
 
     if let Some(agent_id) = maestro_agent_id.as_deref()
         && let Some((target, env_canon, cfg_canon)) =
             resolve_valid_maestro_route(data_dir, home, agent_id, tool)
     {
+        if let Some(mismatch_err) = detect_cross_account_resume_mismatch(
+            tool,
+            data_dir,
+            &real_home_canon,
+            &cfg_canon,
+            &target.label,
+            args,
+            true,
+        ) {
+            return (
+                cmd,
+                None,
+                make_attr(
+                    Some(target.account_key),
+                    Some(target.label),
+                    Some(cfg_canon),
+                    Some(mismatch_err),
+                ),
+            );
+        }
         if let Err(err) =
             configure_profile_environment(&mut cmd, tool, &env_canon, &real_home_canon, get_env)
         {
@@ -1693,6 +2198,7 @@ where
                     Some(format!("native:{}", tool.provider_key())),
                     Some("Native profile".to_string()),
                     Some(real_home_canon.join(tool.native_rel())),
+                    None,
                 ),
             );
         }
@@ -1705,6 +2211,7 @@ where
                 Some(target.account_key),
                 Some(target.label),
                 Some(cfg_canon),
+                None,
             ),
         );
     }
@@ -1714,6 +2221,7 @@ where
             Some(format!("native:{}", tool.provider_key())),
             Some("Native profile".to_string()),
             Some(real_home_canon.join(tool.native_rel())),
+            None,
         )
     };
 
@@ -1752,6 +2260,27 @@ where
         }
     };
 
+    if let Some(mismatch_err) = detect_cross_account_resume_mismatch(
+        tool,
+        data_dir,
+        &real_home_canon,
+        &cfg_canon,
+        &entry.label,
+        args,
+        maestro_agent_id.is_some(),
+    ) {
+        return (
+            cmd,
+            None,
+            make_attr(
+                Some(entry.account_key.clone()),
+                Some(entry.label.clone()),
+                Some(cfg_canon),
+                Some(mismatch_err),
+            ),
+        );
+    }
+
     if let Err(err) =
         configure_profile_environment(&mut cmd, tool, &env_canon, &real_home_canon, get_env)
     {
@@ -1776,6 +2305,7 @@ where
             Some(entry.account_key.clone()),
             Some(entry.label.clone()),
             Some(cfg_canon),
+            None,
         ),
     )
 }
@@ -1903,6 +2433,10 @@ pub fn exec_shim(data_dir: &Path, tool_arg: &str, args: &[OsString]) -> u8 {
         build_shim_command_with_attribution(tool, data_dir, &home, &real_bin, args, depth, &|k| {
             std::env::var_os(k)
         });
+    if let Some(err) = attribution.blocked_error {
+        eprintln!("{err}");
+        return 2;
+    }
     if let Some(msg) = warning {
         eprintln!("{msg}");
     }
@@ -2790,5 +3324,217 @@ impl PendingDrain {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_and_launch_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn extract_resumed_session_id_parses_all_tools_and_rejects_traversal() {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            extract_resumed_session_id(
+                ShimTool::Antigravity,
+                &os(&["--conversation", "40415a37-da10-48fb-87dc-783b660f4c82"])
+            )
+            .as_deref(),
+            Some("40415a37-da10-48fb-87dc-783b660f4c82")
+        );
+        assert_eq!(
+            extract_resumed_session_id(
+                ShimTool::Antigravity,
+                &os(&["--resume=abc-123", "-p", "hi"])
+            )
+            .as_deref(),
+            Some("abc-123")
+        );
+        assert_eq!(
+            extract_resumed_session_id(ShimTool::Claude, &os(&["-r", "sess_01"])).as_deref(),
+            Some("sess_01")
+        );
+        assert_eq!(
+            extract_resumed_session_id(ShimTool::Codex, &os(&["resume", "--json", "codex-99"]))
+                .as_deref(),
+            Some("codex-99")
+        );
+        // Hostile traversal / flag injection / after `--` must be ignored.
+        assert_eq!(
+            extract_resumed_session_id(
+                ShimTool::Antigravity,
+                &os(&["--conversation", "../secret"])
+            ),
+            None
+        );
+        assert_eq!(
+            extract_resumed_session_id(ShimTool::Antigravity, &os(&["--conversation", "-evil"])),
+            None
+        );
+        assert_eq!(
+            extract_resumed_session_id(
+                ShimTool::Antigravity,
+                &os(&["--", "--conversation", "40415a37"])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cross_account_resume_mismatch_blocks_only_when_session_owned_by_other_local_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let native_cfg = home.join(".gemini/antigravity-cli");
+        let dest_home = home.join(".crew-homes/antigravity-drestablet");
+        let dest_cfg = dest_home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(native_cfg.join("conversations")).unwrap();
+        fs::create_dir_all(dest_cfg.join("conversations")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        // Session lives in native account, NOT in destination account.
+        let sid = "40415a37-da10-48fb-87dc-783b660f4c82";
+        fs::write(
+            native_cfg.join("conversations").join(format!("{sid}.db")),
+            b"db",
+        )
+        .unwrap();
+
+        let target = ToolDefault {
+            account_key: "crew:antigravity:antigravity-drestablet".into(),
+            label: "AntiGravity-DresTablet".into(),
+            env_home: dest_home.clone(),
+            config_root: dest_cfg.clone(),
+            set_at_ms: 1_000,
+        };
+        set_maestro_agent_route(
+            &data,
+            &home,
+            "agent-1",
+            ShimTool::Antigravity,
+            target,
+            true,
+            1_000,
+        )
+        .unwrap();
+
+        let real_bin = tmp.path().join("agy");
+        let args = vec![
+            OsString::from("--conversation"),
+            OsString::from(sid),
+            OsString::from("-p"),
+            OsString::from("hi"),
+        ];
+        let (_cmd, _warn, attr) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("agent-1")),
+                _ => None,
+            },
+        );
+        let err = attr
+            .blocked_error
+            .expect("cross-account resume must be blocked with recovery message");
+        assert!(err.contains(sid));
+        assert!(err.contains("Context -> Compact"));
+
+        // Unknown/remote session (present nowhere locally) must NOT false-positive block.
+        let remote_args = vec![
+            OsString::from("--conversation"),
+            OsString::from("remote-only-conv-123"),
+        ];
+        let (_cmd2, _warn2, attr2) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &remote_args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("agent-1")),
+                _ => None,
+            },
+        );
+        assert!(attr2.blocked_error.is_none());
+
+        // Once the session exists in destination profile, resuming succeeds cleanly.
+        fs::write(
+            dest_cfg.join("conversations").join(format!("{sid}.db")),
+            b"db",
+        )
+        .unwrap();
+        let (_cmd3, _warn3, attr3) = build_shim_command_with_attribution(
+            ShimTool::Antigravity,
+            &data,
+            &home,
+            &real_bin,
+            &args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("agent-1")),
+                _ => None,
+            },
+        );
+        assert!(attr3.blocked_error.is_none());
+    }
+
+    #[test]
+    fn ensure_and_validate_launch_target_recreates_missing_canonical_claude_dir_and_rejects_escapes()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        let missing_fyc = home.join(".claude-fyc");
+        let target = ToolDefault {
+            account_key: "crew:claude:claude-fyc".into(),
+            label: "Claude Code - fyc".into(),
+            env_home: missing_fyc.clone(),
+            config_root: missing_fyc.clone(),
+            set_at_ms: 1_000,
+        };
+        // Routing/default validation still fails closed when the folder is absent.
+        assert!(validate_tool_default(&data, &home, ShimTool::Claude, &target).is_err());
+
+        // Explicit Launch CLI recovery creates the canonical 0700 folder and validates it.
+        let (env_canon, cfg_canon) =
+            ensure_and_validate_launch_target(&data, &home, ShimTool::Claude, &target).unwrap();
+        assert_eq!(env_canon, missing_fyc.canonicalize().unwrap());
+        assert_eq!(cfg_canon, env_canon);
+        assert!(missing_fyc.is_dir());
+
+        // Hostile paths (traversal, outside allowed prefix) remain strictly rejected.
+        let hostile_escape = ToolDefault {
+            account_key: "crew:claude:evil".into(),
+            label: "Evil".into(),
+            env_home: home.join(".claude-fyc/../pwned"),
+            config_root: home.join(".claude-fyc/../pwned"),
+            set_at_ms: 1_000,
+        };
+        assert!(
+            ensure_and_validate_launch_target(&data, &home, ShimTool::Claude, &hostile_escape)
+                .is_err()
+        );
+        assert!(!home.join("pwned").exists());
+
+        let hostile_outside = ToolDefault {
+            account_key: "crew:claude:outside".into(),
+            label: "Outside".into(),
+            env_home: tmp.path().join("not-in-home"),
+            config_root: tmp.path().join("not-in-home"),
+            set_at_ms: 1_000,
+        };
+        assert!(
+            ensure_and_validate_launch_target(&data, &home, ShimTool::Claude, &hostile_outside)
+                .is_err()
+        );
+        assert!(!tmp.path().join("not-in-home").exists());
     }
 }

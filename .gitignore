@@ -21,3 +21,7 @@
 /assets/brand/options/*
 !/assets/brand/options/02-burninator-ink/
 !/assets/brand/options/02-burninator-ink/**
+.ai-audit/
+.agents/hooks.json
+.agents/mcp_config.json
+*.vibes-backup.json

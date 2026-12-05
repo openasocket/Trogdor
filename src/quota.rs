@@ -132,6 +132,140 @@ pub fn valid_extra_usage(eu: &ExtraUsage) -> bool {
             .is_none_or(|v| v.is_finite() && (0.0..=100.0).contains(&v))
 }
 
+fn clean_credit_text(raw: &str, max_bytes: usize) -> Option<String> {
+    let mut cleaned = String::new();
+    for c in raw.chars() {
+        if is_unsafe_quota_char(c) {
+            continue;
+        }
+        if cleaned.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        cleaned.push(c);
+    }
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Strictly read-only parser for provider reset-credit objects (e.g., Codex
+/// `/backend-api/wham/rate-limit-reset-credits` or embedded provider reset-credit blocks).
+pub(super) fn parse_reset_credits(data: &Value, now_ms: i64) -> Result<ResetCredits> {
+    ensure!(data.is_object(), "Invalid reset credits payload.");
+    let mut avail_items = Vec::new();
+    let mut other_items = Vec::new();
+    let mut counted_available: u32 = 0;
+    let list = ["credits", "items", "grants", "tokens"]
+        .iter()
+        .find_map(|k| data.get(*k).and_then(Value::as_array));
+    if let Some(arr) = list {
+        ensure!(arr.len() <= 64, "Too many reset credits reported.");
+        for item in arr {
+            if !item.is_object() {
+                continue;
+            }
+            let status = item
+                .get("status")
+                .or_else(|| item.get("state"))
+                .and_then(Value::as_str)
+                .and_then(|s| clean_credit_text(s, 32))
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "unknown".into());
+            let title = ["title", "name", "label", "description"]
+                .iter()
+                .find_map(|k| item.get(*k).and_then(Value::as_str))
+                .and_then(|s| clean_credit_text(s, 80))
+                .unwrap_or_else(|| "Quota reset credit".into());
+            let expires_at_ms = ["expires_at", "expiresAt", "usable_until", "usableUntil"]
+                .iter()
+                .find_map(|k| item.get(*k).and_then(parse_timestamp_ms));
+            let is_unexpired_avail =
+                status == "available" && expires_at_ms.is_none_or(|exp| exp > now_ms);
+            let parsed = ResetCreditItem {
+                title,
+                status,
+                expires_at_ms,
+            };
+            if is_unexpired_avail {
+                counted_available = counted_available.saturating_add(1);
+                if avail_items.len() < 16 {
+                    avail_items.push(parsed);
+                }
+            } else if other_items.len() < 16 {
+                other_items.push(parsed);
+            }
+        }
+    }
+    let mut items = avail_items;
+    let remaining_slots = 16usize.saturating_sub(items.len());
+    items.extend(other_items.into_iter().take(remaining_slots));
+
+    let count_field = [
+        "available_count",
+        "availableCount",
+        "remaining_count",
+        "remainingCount",
+        "resets_available",
+        "resetsAvailable",
+        "count",
+    ]
+    .iter()
+    .find_map(|k| data.get(*k));
+    let available_count = match count_field {
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .context("Invalid reset credits available_count.")?;
+            u32::try_from(n)
+                .ok()
+                .filter(|&c| c <= 1_000)
+                .context("Out-of-range reset credits count.")?
+        }
+        None if list.is_some() => counted_available,
+        None => anyhow::bail!("Missing reset credits count."),
+    };
+    let rc = ResetCredits {
+        available_count,
+        items,
+    };
+    ensure!(valid_reset_credits(&rc), "Invalid reset credits.");
+    Ok(rc)
+}
+
+/// Optional read-only extraction of embedded provider reset credits without ever fabricating data.
+pub(super) fn parse_embedded_reset_credits(data: &Value, now_ms: i64) -> Option<ResetCredits> {
+    const KEYS: &[&str] = &[
+        "rate_limit_reset_credits",
+        "rateLimitResetCredits",
+        "reset_credits",
+        "resetCredits",
+        "banked_resets",
+        "bankedResets",
+        "reset_tokens",
+        "resetTokens",
+    ];
+    for key in KEYS {
+        let Some(v) = data.get(*key) else {
+            continue;
+        };
+        if v.is_null() {
+            continue;
+        }
+        if let Some(n) = v.as_u64()
+            && let Ok(c) = u32::try_from(n)
+            && c <= 1_000
+        {
+            return Some(ResetCredits {
+                available_count: c,
+                items: Vec::new(),
+            });
+        }
+        if let Ok(rc) = parse_reset_credits(v, now_ms) {
+            return Some(rc);
+        }
+    }
+    None
+}
+
 /// Serializable snapshot of a direct quota probe stored in SQLite so standby cadences
 /// survive app restarts without fabricating fresh observation timestamps.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -461,6 +595,8 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
     let mut is_precise: Vec<bool> = Vec::new();
     for (field, key, name) in [
         ("five_hour", "five-hour", "5-hour · All models"),
+        ("five_hour_all", "five-hour", "5-hour · All models"),
+        ("session", "five-hour", "5-hour · All models"),
         ("seven_day", "weekly", "Weekly · All models"),
         (
             "seven_day_oauth_apps",
@@ -505,17 +641,45 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
         )?;
         next_scoped_idx = i + 1;
     }
+    let mut next_five_hour_scoped_idx: usize = 0;
     for row in limits["limits"].as_array().into_iter().flatten() {
         let Some(kind) = row["kind"].as_str() else {
             continue;
         };
+        let group = row["group"].as_str().unwrap_or("");
         let (key, name) = match kind {
-            "five_hour" => ("five-hour".to_string(), "5-hour · All models".to_string()),
+            "five_hour" | "five_hour_all" | "five_hour_window" | "session" => {
+                ("five-hour".to_string(), "5-hour · All models".to_string())
+            }
+            "five_hour_scoped" => {
+                let model = label(
+                    row["scope"]["model"]["display_name"]
+                        .as_str()
+                        .or_else(|| row["display_name"].as_str())
+                        .context("Missing model name.")?,
+                )?;
+                let lbl = format!("5-hour · {model}");
+                let key =
+                    if let Some(existing) = probe.windows.iter().find(|w| w.label == lbl) {
+                        existing.key.clone()
+                    } else {
+                        while probe.windows.iter().any(|w| {
+                            w.key == format!("five-hour-model-{next_five_hour_scoped_idx}")
+                        }) {
+                            next_five_hour_scoped_idx += 1;
+                        }
+                        let k = format!("five-hour-model-{next_five_hour_scoped_idx}");
+                        next_five_hour_scoped_idx += 1;
+                        k
+                    };
+                (key, lbl)
+            }
             "weekly_all" => ("weekly".to_string(), "Weekly · All models".to_string()),
             "weekly_scoped" => {
                 let model = label(
                     row["scope"]["model"]["display_name"]
                         .as_str()
+                        .or_else(|| row["display_name"].as_str())
                         .context("Missing model name.")?,
                 )?;
                 let lbl = format!("Weekly · {model}");
@@ -535,6 +699,31 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
                 };
                 (key, lbl)
             }
+            _ if matches!(group, "five_hour" | "session") => {
+                if let Some(model_raw) = row["scope"]["model"]["display_name"]
+                    .as_str()
+                    .or_else(|| row["display_name"].as_str())
+                {
+                    let model = label(model_raw)?;
+                    let lbl = format!("5-hour · {model}");
+                    let key = if let Some(existing) = probe.windows.iter().find(|w| w.label == lbl)
+                    {
+                        existing.key.clone()
+                    } else {
+                        while probe.windows.iter().any(|w| {
+                            w.key == format!("five-hour-model-{next_five_hour_scoped_idx}")
+                        }) {
+                            next_five_hour_scoped_idx += 1;
+                        }
+                        let k = format!("five-hour-model-{next_five_hour_scoped_idx}");
+                        next_five_hour_scoped_idx += 1;
+                        k
+                    };
+                    (key, lbl)
+                } else {
+                    ("five-hour".to_string(), "5-hour · All models".to_string())
+                }
+            }
             _ => continue,
         };
         let (used, precise) = match claude_pct(row, "percent_precise", "percent")? {
@@ -553,6 +742,9 @@ pub fn parse_claude(value: &Value) -> Result<Probe> {
         )?;
     }
     ensure!(!probe.windows.is_empty(), "Claude did not report windows.");
+    let now_ms = crate::now_ms();
+    probe.reset_credits = parse_embedded_reset_credits(limits, now_ms)
+        .or_else(|| parse_embedded_reset_credits(value, now_ms));
     if let Some(extra) = limits.get("extra_usage").filter(|v| v.is_object())
         && let Some(is_enabled) = extra["is_enabled"].as_bool()
     {
@@ -1121,6 +1313,12 @@ impl Collector {
         is_private: bool,
         account: &crate::crew::Account,
     ) -> Result<(), String> {
+        if !account.root.is_dir() {
+            return Err(
+                "Profile folder does not exist on disk. Click Launch CLI to recreate and sign in."
+                    .to_string(),
+            );
+        }
         let cached = self
             .cache
             .get(&cache_key(is_private, &account.key))
@@ -1505,6 +1703,8 @@ impl Collector {
                         cached.error.as_deref().unwrap_or("Refresh failed")
                     )
                 };
+            } else if !a.root.is_dir() {
+                a.quota_status = "unavailable · Profile folder does not exist on disk. Click Launch CLI to recreate and sign in.".into();
             }
         }
         dirty
@@ -3314,5 +3514,66 @@ Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
                 "expected fail-closed error for {bad}"
             );
         }
+
+        // 6. Claude five_hour_all, five_hour_scoped, group=five_hour, and optional reset_credits.
+        let five_h_variants = parse_claude(&json!({
+            "rate_limits_available": true,
+            "rate_limits": {
+                "five_hour": null,
+                "limits": [
+                    {
+                        "kind": "five_hour_all",
+                        "percent_precise": 18.5,
+                        "resets_at": "2026-12-06T01:00:00Z"
+                    },
+                    {
+                        "kind": "five_hour_scoped",
+                        "percent": 60,
+                        "scope": {"model": {"display_name": "Fable"}},
+                        "resets_at": "2026-12-06T01:00:00Z"
+                    },
+                    {
+                        "kind": "weekly_all",
+                        "percent_precise": 70.9,
+                        "resets_at": "2026-12-09T01:00:00Z"
+                    }
+                ],
+                "reset_credits": {
+                    "available_count": 2,
+                    "items": [
+                        {"title": "Claude promo reset", "status": "available", "expires_at": "2030-01-01T00:00:00Z"}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(five_h_variants.windows.len(), 3);
+        assert_eq!(five_h_variants.windows[0].label, "5-hour · All models");
+        assert_eq!(five_h_variants.windows[0].used_pct, 18.5);
+        assert_eq!(five_h_variants.windows[1].label, "5-hour · Fable");
+        assert_eq!(five_h_variants.windows[1].used_pct, 60.0);
+        assert_eq!(five_h_variants.windows[2].label, "Weekly · All models");
+        let rc = five_h_variants
+            .reset_credits
+            .expect("embedded reset credits");
+        assert_eq!(rc.available_count, 2);
+        assert_eq!(rc.items.len(), 1);
+        assert_eq!(rc.items[0].title, "Claude promo reset");
+
+        // 7. Unknown kind with group == "five_hour" still captures 5-hour window; oversized reset_credits ignored.
+        let group_fallback = parse_claude(&json!({
+            "rate_limits_available": true,
+            "rate_limits": {
+                "limits": [
+                    {"kind": "rolling_burst", "group": "five_hour", "percent": 33.0}
+                ],
+                "reset_credits": {"available_count": 999999}
+            }
+        }))
+        .unwrap();
+        assert_eq!(group_fallback.windows.len(), 1);
+        assert_eq!(group_fallback.windows[0].label, "5-hour · All models");
+        assert_eq!(group_fallback.windows[0].used_pct, 33.0);
+        assert!(group_fallback.reset_credits.is_none());
     }
 }

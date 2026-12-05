@@ -1261,9 +1261,10 @@ pub fn dock(rgba: &[u8]) {
     }
 }
 
-/// Iced/winit activates NSApplication even for invisible windows. Capture processes use
-/// a private application subclass whose activation request is a no-op. Run these from
-/// the LSUIElement render bundle so launch services also excludes them from the Dock.
+/// Iced/winit promotes unbundled macOS binaries to `Regular` and activates NSApplication
+/// even for invisible windows. Capture processes use a private application subclass whose
+/// activation policy is locked to `Prohibited` and whose activation calls are no-ops, so
+/// `--capture` never creates a Dock icon, menu bar takeover, or focus steal.
 #[cfg(target_os = "macos")]
 pub fn prepare_capture() {
     use objc2::{
@@ -1271,22 +1272,40 @@ pub fn prepare_capture() {
         runtime::{AnyObject, Bool, ClassBuilder, Sel},
         sel,
     };
-    extern "C" fn ignore_activation(_: *mut AnyObject, _: Sel, _: Bool) {}
-    let mut builder = ClassBuilder::new(
-        "TrogdorCaptureApplication",
-        objc2_app_kit::NSApplication::class(),
-    )
-    .expect("unique capture application class");
-    // The method exactly matches AppKit's -(void)activateIgnoringOtherApps:(BOOL).
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    extern "C" fn ignore_activation_legacy(_: *mut AnyObject, _: Sel, _: Bool) {}
+    extern "C" fn ignore_activation(_: *mut AnyObject, _: Sel) {}
+    extern "C" fn reject_policy_change(_: *mut AnyObject, _: Sel, _: isize) -> Bool {
+        Bool::NO
+    }
+    let mut builder = ClassBuilder::new("TrogdorCaptureApplication", NSApplication::class())
+        .expect("unique capture application class");
+    // Match AppKit's -(void)activateIgnoringOtherApps:(BOOL), -(void)activate,
+    // and -(BOOL)setActivationPolicy:(NSApplicationActivationPolicy).
     unsafe {
         builder.add_method(
             sel!(activateIgnoringOtherApps:),
-            ignore_activation as extern "C" fn(*mut AnyObject, Sel, Bool),
+            ignore_activation_legacy as extern "C" fn(*mut AnyObject, Sel, Bool),
+        );
+        builder.add_method(
+            sel!(activate),
+            ignore_activation as extern "C" fn(*mut AnyObject, Sel),
+        );
+        builder.add_method(
+            sel!(setActivationPolicy:),
+            reject_policy_change as extern "C" fn(*mut AnyObject, Sel, isize) -> Bool,
         );
     }
     let class = builder.register();
-    // Initialize the singleton as our capture-only subclass before winit requests it.
-    let _: *mut AnyObject = unsafe { msg_send![class, sharedApplication] };
+    // Initialize the singleton as our capture-only subclass before winit requests it,
+    // and set the real NSApplication policy to Prohibited before winit's delegate runs.
+    let app: *mut AnyObject = unsafe { msg_send![class, sharedApplication] };
+    if !app.is_null() {
+        let prohibited: isize = NSApplicationActivationPolicy::Prohibited.0;
+        let _: Bool = unsafe {
+            msg_send![super(&*app, NSApplication::class()), setActivationPolicy: prohibited]
+        };
+    }
 }
 
 #[cfg(test)]

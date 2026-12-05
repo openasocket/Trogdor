@@ -2463,6 +2463,19 @@ pub fn execute_maestro_agent_switch_with_cli(
 
     match &switch.kind {
         PendingMaestroSwitchKind::SameProviderAccount { target } => {
+            let recent_turn = shim::read_maestro_turn_record(data_dir, &switch.agent_id);
+            let recent_tab_id = recent_turn.as_ref().and_then(|rec| {
+                let fresh = now_ms.saturating_sub(rec.turn_started_at_ms) <= 15 * 60 * 1_000;
+                if !fresh {
+                    return None;
+                }
+                rec.tab_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|tid| !tid.is_empty() && shim::validate_maestro_agent_id(tid).is_ok())
+                    .map(str::to_string)
+            });
+
             shim::set_maestro_agent_route_returning_prior(
                 data_dir,
                 home,
@@ -2472,13 +2485,63 @@ pub fn execute_maestro_agent_switch_with_cli(
                 None,
                 now_ms,
             )?;
-            let summary = format!(
-                "Switched {} ({}) from {} to {} for next turn.",
-                clean_name,
-                switch.from_tool.display_name(),
-                clean_from,
-                sanitize_single_line(&target.label, 80),
-            );
+
+            // Roll over the active Maestro tab into a fresh session under the new account so
+            // existing `--conversation` / `--resume` session IDs bound to the old account home
+            // do not strand the tab. For auto-switches, only roll over agents with a recent
+            // active tab so switching many dormant agents never triggers a storm of compactions.
+            let rollover_target: Option<Option<String>> = if !switch.auto_triggered {
+                Some(recent_tab_id)
+            } else {
+                recent_tab_id.map(Some)
+            };
+            let mut rollover_note: Option<&'static str> = None;
+            if let (Some(cli), Some(maybe_tab)) =
+                (cli_path.filter(|p| p.is_file()), rollover_target)
+            {
+                let argv: Vec<&str> = match maybe_tab.as_deref() {
+                    Some(tid) => vec!["tab", "compact", tid, "--background", "--json"],
+                    None => vec![
+                        "tab",
+                        "compact",
+                        "active",
+                        "--agent",
+                        &switch.agent_id,
+                        "--background",
+                        "--json",
+                    ],
+                };
+                let rolled_over = build_maestro_cli_command(cli, &argv).is_ok_and(|cmd| {
+                    run_command_bounded(
+                        cmd,
+                        MAESTRO_UPDATE_CLI_TIMEOUT,
+                        MAX_MAESTRO_UPDATE_OUTPUT_BYTES,
+                    )
+                    .is_ok_and(|out| out.success)
+                });
+                rollover_note = Some(if rolled_over {
+                    "and rolled over active Maestro tab into a fresh session"
+                } else {
+                    "for next turn (if an open tab was started on the previous account, run Context -> Compact or open a New Tab in Maestro)"
+                });
+            }
+
+            let summary = match rollover_note {
+                Some(note) => format!(
+                    "Switched {} ({}) from {} to {} {note}.",
+                    clean_name,
+                    switch.from_tool.display_name(),
+                    clean_from,
+                    sanitize_single_line(&target.label, 80),
+                ),
+                None => format!(
+                    "Switched {} ({}) from {} to {} for next turn.",
+                    clean_name,
+                    switch.from_tool.display_name(),
+                    clean_from,
+                    sanitize_single_line(&target.label, 80),
+                ),
+            };
             let _ = append_maestro_switch_history(
                 data_dir,
                 MaestroSwitchHistoryEntry {

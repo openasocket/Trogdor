@@ -39,9 +39,12 @@ const OWNED_STORE_FILES: &[&str] = &[
     "state.sqlite3",
     "state.sqlite3-wal",
     "state.sqlite3-shm",
+    "trogdor.db",
     SETUP_STATE_FILE,
     "active-defaults.json",
     "active-defaults.lock",
+    "maestro-agent-routes.json",
+    "maestro-agent-routes.lock",
     "monitor.lock",
     "monitor.log",
     "desktop.lock",
@@ -58,7 +61,9 @@ const OWNED_STORE_DIRS: &[&str] = &[
     "conversation-locks",
     "updates",
     "maestro-backups",
+    "maestro-turns",
     "native-sign-in",
+    "quota-probes",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +117,54 @@ pub struct UninstallOptions {
     pub purge_defaults: bool,
     pub purge_data: bool,
     pub stop_monitor: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetSystemOptions {
+    pub dry_run: bool,
+    pub remove_extra_profiles: bool,
+    pub remove_extra_keychain: bool,
+    pub stop_monitor: bool,
+    #[serde(default)]
+    pub allow_active_desktop: bool,
+}
+
+impl Default for ResetSystemOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            remove_extra_profiles: true,
+            remove_extra_keychain: true,
+            stop_monitor: true,
+            allow_active_desktop: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraProfileTarget {
+    pub path: PathBuf,
+    pub kind: String,
+    pub active_session_home: bool,
+    pub keychain_service: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetSystemPlan {
+    pub steps: Vec<UninstallStep>,
+    pub extra_profiles: Vec<ExtraProfileTarget>,
+    pub keychain_services: Vec<String>,
+    pub preserves_note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetSystemOutcome {
+    pub dry_run: bool,
+    pub reverted: Vec<String>,
+    pub skipped: Vec<String>,
+    pub warnings: Vec<String>,
+    pub shell_reload_hint: Option<String>,
+    pub next_step_hint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1074,6 +1127,15 @@ pub fn execute_uninstall_at_data_dir_with_home(
     opts: UninstallOptions,
     home: &Path,
 ) -> Result<UninstallOutcome> {
+    execute_uninstall_at_data_dir_with_home_inner(data_dir, opts, home, false)
+}
+
+fn execute_uninstall_at_data_dir_with_home_inner(
+    data_dir: &Path,
+    opts: UninstallOptions,
+    home: &Path,
+    allow_active_desktop: bool,
+) -> Result<UninstallOutcome> {
     reject_protected_data_dir(data_dir, home)?;
 
     if opts.dry_run {
@@ -1236,7 +1298,7 @@ pub fn execute_uninstall_at_data_dir_with_home(
     }
 
     if opts.purge_data {
-        let removed_count = purge_owned_store_data_at_dir(data_dir, home)?;
+        let removed_count = purge_owned_store_data_at_dir(data_dir, home, allow_active_desktop)?;
         if removed_count > 0 {
             reverted.push(format!(
                 "Purged {removed_count} Trogdor-owned state item(s) inside {}.",
@@ -1259,7 +1321,505 @@ pub fn execute_uninstall_at_data_dir_with_home(
     })
 }
 
-fn purge_owned_store_data_at_dir(data_dir: &Path, home: &Path) -> Result<usize> {
+/// Compute the macOS Keychain service name (`Claude Code-credentials-<sha8>`) for a non-native
+/// extra Claude profile directory (e.g. `~/.claude-fyc`). Strictly returns `None` for native
+/// `~/.claude` or any non-`.claude-*` path so the user's primary native login is never touched.
+pub fn claude_keychain_service_for_extra_profile(dir: &Path, home: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?;
+    if !name.starts_with(".claude-") || name == ".claude" {
+        return None;
+    }
+    let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let native_claude = home_canon.join(".claude");
+    let resolved = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if resolved == native_claude || resolved == home_canon {
+        return None;
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, resolved.to_string_lossy().as_bytes());
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("Claude Code-credentials-{}", &hex[..8]))
+}
+
+fn is_active_runtime_home(candidate: &Path) -> bool {
+    let cand = candidate
+        .canonicalize()
+        .unwrap_or_else(|_| candidate.to_path_buf());
+    for var in [
+        "HOME",
+        "USERPROFILE",
+        "AGY_CONFIG_DIR",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "CREW_HOME",
+    ] {
+        if let Some(raw) = std::env::var_os(var)
+            && !raw.is_empty()
+        {
+            let env_p = PathBuf::from(raw);
+            let env_canon = env_p.canonicalize().unwrap_or(env_p);
+            if env_canon == cand || env_canon.starts_with(&cand) {
+                return true;
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_canon = cwd.canonicalize().unwrap_or(cwd);
+        if cwd_canon == cand || cwd_canon.starts_with(&cand) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Discover non-native extra multi-account profile directories under `home`
+/// (`~/.claude-*`, `~/.codex-*`, `~/.opencode-*`, and `~/.crew-homes/*`),
+/// strictly excluding all native single-account directories (`~/.claude`, `~/.codex`,
+/// `~/.grok`, `~/.gemini`, `~/.antigravity`, `~/.claude.json`, `~/.config/crew`).
+pub fn discover_extra_profile_dirs(home: &Path) -> Vec<ExtraProfileTarget> {
+    let mut found = Vec::new();
+    let Ok(home_canon) = home.canonicalize() else {
+        return found;
+    };
+
+    if let Ok(entries) = fs::read_dir(&home_canon) {
+        let mut names: Vec<_> = entries.flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        for entry in names {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if PROTECTED_HOME_DIRS.contains(&name) || name == ".claude.json" {
+                continue;
+            }
+            let kind = if name.starts_with(".claude-") {
+                "Extra Claude profile"
+            } else if name.starts_with(".codex-") {
+                "Extra Codex profile"
+            } else if name.starts_with(".opencode-") {
+                "Extra OpenCode profile"
+            } else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() && !profiles::is_link(&meta) {
+                continue;
+            }
+            let keychain_service = if name.starts_with(".claude-") && !profiles::is_link(&meta) {
+                claude_keychain_service_for_extra_profile(&path, &home_canon)
+            } else {
+                None
+            };
+            found.push(ExtraProfileTarget {
+                active_session_home: is_active_runtime_home(&path),
+                path,
+                kind: kind.to_string(),
+                keychain_service,
+            });
+        }
+    }
+
+    let crew_homes = home_canon.join(".crew-homes");
+    if let Ok(meta) = fs::symlink_metadata(&crew_homes)
+        && !profiles::is_link(&meta)
+        && meta.is_dir()
+        && let Ok(entries) = fs::read_dir(&crew_homes)
+    {
+        let mut names: Vec<_> = entries.flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        for entry in names {
+            let path = entry.path();
+            let Ok(emeta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !emeta.is_dir() && !profiles::is_link(&emeta) {
+                continue;
+            }
+            found.push(ExtraProfileTarget {
+                active_session_home: is_active_runtime_home(&path),
+                path,
+                kind: "Isolated Virtual-$HOME profile".to_string(),
+                keychain_service: None,
+            });
+        }
+    }
+
+    found
+}
+
+#[cfg(target_os = "macos")]
+fn macos_keychain_service_exists(service: &str) -> bool {
+    if !service.starts_with("Claude Code-credentials-") || service == "Claude Code-credentials" {
+        return false;
+    }
+    std::process::Command::new("security")
+        .args(["find-generic-password", "-s", service])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_keychain_service_exists(_service: &str) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn delete_macos_extra_keychain_service(service: &str) -> Result<bool> {
+    ensure!(
+        service.starts_with("Claude Code-credentials-")
+            && service != "Claude Code-credentials"
+            && service.len() == "Claude Code-credentials-".len() + 8,
+        "Refusing to delete non-hashed or default Keychain service: {service}"
+    );
+    if !macos_keychain_service_exists(service) {
+        return Ok(false);
+    }
+    let out = std::process::Command::new("security")
+        .args(["delete-generic-password", "-s", service])
+        .output()
+        .context("Failed to run macOS security tool")?;
+    ensure!(
+        out.status.success(),
+        "Could not delete Keychain item {service}: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn delete_macos_extra_keychain_service(_service: &str) -> Result<bool> {
+    Ok(false)
+}
+
+/// Build a read-only preview of resetting the local machine back to a clean single-account baseline
+/// (as if Trogdor, PATH shims, Maestro shim wiring, and extra multi-account profiles were never installed).
+pub fn plan_reset_system_at_data_dir(data_dir: &Path, opts: ResetSystemOptions) -> ResetSystemPlan {
+    match resolve_system_home() {
+        Some(home) => plan_reset_system_at_data_dir_with_home(data_dir, opts, &home),
+        None => ResetSystemPlan {
+            steps: vec![UninstallStep {
+                id: "home_unavailable".to_string(),
+                label: "Locate home directory".to_string(),
+                detail: "Could not locate user home directory.".to_string(),
+                will_modify: false,
+            }],
+            extra_profiles: Vec::new(),
+            keychain_services: Vec::new(),
+            preserves_note: reset_preserves_note(),
+        },
+    }
+}
+
+fn reset_preserves_note() -> String {
+    "Native single-account logins (~/.claude, ~/.claude.json, ~/.codex, ~/.grok, ~/.gemini, and default 'Claude Code-credentials' Keychain) are NEVER touched."
+        .to_string()
+}
+
+pub fn plan_reset_system_at_data_dir_with_home(
+    data_dir: &Path,
+    opts: ResetSystemOptions,
+    home: &Path,
+) -> ResetSystemPlan {
+    let base = plan_uninstall_at_data_dir_with_home(
+        data_dir,
+        UninstallOptions {
+            dry_run: true,
+            purge_defaults: true,
+            purge_data: true,
+            stop_monitor: opts.stop_monitor,
+        },
+        home,
+    );
+    let mut steps = base.steps;
+
+    let extra_profiles = discover_extra_profile_dirs(home);
+    let removable_profiles: Vec<&ExtraProfileTarget> = extra_profiles
+        .iter()
+        .filter(|p| !p.active_session_home)
+        .collect();
+    let skipped_active = extra_profiles
+        .len()
+        .saturating_sub(removable_profiles.len());
+
+    let profile_names: Vec<String> = removable_profiles
+        .iter()
+        .map(|p| {
+            p.path
+                .strip_prefix(home)
+                .unwrap_or(&p.path)
+                .display()
+                .to_string()
+        })
+        .collect();
+
+    steps.push(UninstallStep {
+        id: "remove_extra_profiles".to_string(),
+        label: "Remove extra multi-account profile folders".to_string(),
+        detail: if !opts.remove_extra_profiles {
+            format!(
+                "Preserved ({} extra profile folder(s) kept on disk).",
+                extra_profiles.len()
+            )
+        } else if removable_profiles.is_empty() {
+            if skipped_active > 0 {
+                format!(
+                    "No inactive extra profile folders to remove ({skipped_active} active session home skipped)."
+                )
+            } else {
+                "No extra multi-account profile folders found.".to_string()
+            }
+        } else {
+            let suffix = if skipped_active > 0 {
+                format!(" ({skipped_active} active session home skipped)")
+            } else {
+                String::new()
+            };
+            format!(
+                "Remove {} folder(s) without following symlinks: {}{suffix}",
+                removable_profiles.len(),
+                profile_names.join(", ")
+            )
+        },
+        will_modify: opts.remove_extra_profiles && !removable_profiles.is_empty(),
+    });
+
+    let mut keychain_services = Vec::new();
+    for p in &removable_profiles {
+        if let Some(svc) = &p.keychain_service
+            && macos_keychain_service_exists(svc)
+            && !keychain_services.contains(svc)
+        {
+            keychain_services.push(svc.clone());
+        }
+    }
+
+    steps.push(UninstallStep {
+        id: "remove_extra_keychain".to_string(),
+        label: "Clear non-default Claude Keychain items".to_string(),
+        detail: if !opts.remove_extra_keychain {
+            "Preserved (non-default Keychain entries kept).".to_string()
+        } else if keychain_services.is_empty() {
+            "No non-default hashed Claude Keychain items found.".to_string()
+        } else {
+            format!(
+                "Remove {} hashed Keychain item(s): {} (default 'Claude Code-credentials' stays intact).",
+                keychain_services.len(),
+                keychain_services.join(", ")
+            )
+        },
+        will_modify: opts.remove_extra_keychain && !keychain_services.is_empty(),
+    });
+
+    ResetSystemPlan {
+        steps,
+        extra_profiles,
+        keychain_services,
+        preserves_note: reset_preserves_note(),
+    }
+}
+
+pub fn execute_reset_system_at_data_dir(
+    data_dir: &Path,
+    opts: ResetSystemOptions,
+) -> Result<ResetSystemOutcome> {
+    let home = resolve_system_home().context("Could not locate user home directory.")?;
+    execute_reset_system_at_data_dir_with_home(data_dir, opts, &home)
+}
+
+pub fn execute_reset_system_at_data_dir_with_home(
+    data_dir: &Path,
+    opts: ResetSystemOptions,
+    home: &Path,
+) -> Result<ResetSystemOutcome> {
+    reject_protected_data_dir(data_dir, home)?;
+
+    let next_step_hint = "System reset to single-account baseline. Open a fresh terminal (or reload your shell) and launch Trogdor to run first-run onboarding cleanly.".to_string();
+
+    if opts.dry_run {
+        let plan = plan_reset_system_at_data_dir_with_home(data_dir, opts, home);
+        let reverted = plan
+            .steps
+            .iter()
+            .filter(|s| s.will_modify)
+            .map(|s| format!("[dry-run] {}: {}", s.label, s.detail))
+            .collect();
+        let skipped = plan
+            .steps
+            .iter()
+            .filter(|s| !s.will_modify)
+            .map(|s| format!("{}: {}", s.label, s.detail))
+            .collect();
+        let shell_reload_hint = if !cfg!(windows)
+            && plan
+                .steps
+                .iter()
+                .any(|s| s.id == "uninstall_shims" && s.will_modify)
+        {
+            Some(shim::shell_reload_snippet_for_home(home))
+        } else {
+            None
+        };
+        return Ok(ResetSystemOutcome {
+            dry_run: true,
+            reverted,
+            skipped,
+            warnings: Vec::new(),
+            shell_reload_hint,
+            next_step_hint,
+        });
+    }
+
+    ensure!(
+        !is_demo_at_data_dir(data_dir)?,
+        "Refusing reset-system on a demonstration store."
+    );
+
+    let extra_profiles = discover_extra_profile_dirs(home);
+
+    // Phase 1: Full clean-revert of monitor, Maestro shims, PATH shims, shell RC blocks,
+    // saved defaults, setup state, and Trogdor-owned store data.
+    let base = execute_uninstall_at_data_dir_with_home_inner(
+        data_dir,
+        UninstallOptions {
+            dry_run: false,
+            purge_defaults: true,
+            purge_data: true,
+            stop_monitor: opts.stop_monitor,
+        },
+        home,
+        opts.allow_active_desktop,
+    )?;
+
+    let mut reverted = base.reverted;
+    let mut skipped = base.skipped;
+    let mut warnings = base.warnings;
+
+    // Clean up empty ~/.trogdor directory after shims are removed.
+    let trogdor_dot = home.join(".trogdor");
+    if let Ok(meta) = fs::symlink_metadata(&trogdor_dot)
+        && !profiles::is_link(&meta)
+        && meta.is_dir()
+    {
+        let _ = fs::remove_file(trogdor_dot.join(".shims.lock"));
+        let _ = fs::remove_dir(trogdor_dot.join("shims"));
+        if fs::remove_dir(&trogdor_dot).is_ok() {
+            reverted.push(format!("Removed empty {}.", trogdor_dot.display()));
+        }
+    }
+
+    // Phase 2: Remove non-default hashed Claude Keychain items BEFORE deleting directories
+    // (so canonical path hashes stay exact).
+    if opts.remove_extra_keychain {
+        let mut deleted_kc = Vec::new();
+        for target in &extra_profiles {
+            if target.active_session_home {
+                continue;
+            }
+            if let Some(svc) = &target.keychain_service {
+                match delete_macos_extra_keychain_service(svc) {
+                    Ok(true) => deleted_kc.push(svc.clone()),
+                    Ok(false) => {}
+                    Err(e) => warnings.push(format!("Keychain cleanup warning ({svc}): {e}")),
+                }
+            }
+        }
+        if !deleted_kc.is_empty() {
+            reverted.push(format!(
+                "Removed {} non-default Claude Keychain item(s): {}.",
+                deleted_kc.len(),
+                deleted_kc.join(", ")
+            ));
+        } else {
+            skipped.push("No non-default Claude Keychain items to remove.".to_string());
+        }
+    } else {
+        skipped.push(
+            "Preserved non-default Keychain items (remove_extra_keychain=false).".to_string(),
+        );
+    }
+
+    // Phase 3: Remove extra multi-account profile directories without ever following symlinks.
+    if opts.remove_extra_profiles {
+        let mut removed_dirs = Vec::new();
+        let home_canon = home
+            .canonicalize()
+            .context("User home directory could not be canonicalized.")?;
+        for target in &extra_profiles {
+            if target.active_session_home {
+                warnings.push(format!(
+                    "Skipped active session home {} (close that agent first to remove it).",
+                    target.path.display()
+                ));
+                continue;
+            }
+            // Extra fail-closed protection: never remove any native protected dir.
+            let name = target
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if PROTECTED_HOME_DIRS.contains(&name) || target.path == home_canon {
+                warnings.push(format!(
+                    "Refused protected native path {}.",
+                    target.path.display()
+                ));
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&target.path) else {
+                continue;
+            };
+            let res = if profiles::is_link(&meta) {
+                fs::remove_file(&target.path).map_err(anyhow::Error::from)
+            } else {
+                let mut budget = MAX_PURGE_ENTRIES * 4;
+                remove_dir_nofollow(&target.path, 0, &mut budget)
+            };
+            match res {
+                Ok(()) => removed_dirs.push(target.path.display().to_string()),
+                Err(e) => warnings.push(format!("Could not remove {}: {e}", target.path.display())),
+            }
+        }
+        // Remove ~/.crew-homes if now empty.
+        let crew_homes = home_canon.join(".crew-homes");
+        if fs::remove_dir(&crew_homes).is_ok() {
+            reverted.push(format!("Removed empty {}.", crew_homes.display()));
+        }
+        if !removed_dirs.is_empty() {
+            reverted.push(format!(
+                "Removed {} extra profile folder(s): {}.",
+                removed_dirs.len(),
+                removed_dirs.join(", ")
+            ));
+        } else {
+            skipped.push("No extra profile folders removed.".to_string());
+        }
+    } else {
+        skipped.push("Preserved extra profile folders (remove_extra_profiles=false).".to_string());
+    }
+
+    Ok(ResetSystemOutcome {
+        dry_run: false,
+        reverted,
+        skipped,
+        warnings,
+        shell_reload_hint: base.shell_reload_hint,
+        next_step_hint,
+    })
+}
+
+fn purge_owned_store_data_at_dir(
+    data_dir: &Path,
+    home: &Path,
+    allow_active_desktop: bool,
+) -> Result<usize> {
     reject_protected_data_dir(data_dir, home)?;
 
     match fs::symlink_metadata(data_dir) {
@@ -1307,7 +1867,7 @@ fn purge_owned_store_data_at_dir(data_dir: &Path, home: &Path) -> Result<usize> 
         }
     }
 
-    if is_lock_contended(&root_canon.join("desktop.lock"))? {
+    if !allow_active_desktop && is_lock_contended(&root_canon.join("desktop.lock"))? {
         bail!("Close Trogdor Desktop before running --purge-data.");
     }
     if is_lock_contended(&root_canon.join("monitor.lock"))? {
@@ -1317,6 +1877,9 @@ fn purge_owned_store_data_at_dir(data_dir: &Path, home: &Path) -> Result<usize> 
     // Phase 2: Remove validated owned files and directories without ever following symlinks.
     let mut removed = 0usize;
     for name in OWNED_STORE_FILES {
+        if allow_active_desktop && *name == "desktop.lock" {
+            continue;
+        }
         let path = root_canon.join(name);
         if fs::symlink_metadata(&path).is_ok() {
             fs::remove_file(&path)?;

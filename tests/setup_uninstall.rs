@@ -304,6 +304,37 @@ fn cli_uninstall_dry_run_empty_dir_protected_dir_and_setup_status_json() {
     assert_eq!(status_json["auto_launch_wizard"], false);
     assert_eq!(status_json["setup_state"]["last_step"], 1);
     assert_eq!(status_json["harnesses"].as_array().unwrap().len(), 5);
+
+    // 6. reset-system without --yes (and without --dry-run) must refuse cleanly.
+    let reset_refused = Command::new(bin)
+        .args(["--data-dir", data.to_str().unwrap(), "reset-system"])
+        .output()
+        .unwrap();
+    assert!(!reset_refused.status.success());
+    let reset_err = String::from_utf8_lossy(&reset_refused.stderr);
+    assert!(reset_err.contains("--yes"), "stderr: {reset_err}");
+    assert!(data.join("state.sqlite3").is_file());
+
+    // 7. reset-system --dry-run --json succeeds without --yes and mutates nothing.
+    let reset_dry = Command::new(bin)
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "reset-system",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reset_dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&reset_dry.stderr)
+    );
+    let reset_json: serde_json::Value = serde_json::from_slice(&reset_dry.stdout).unwrap();
+    assert_eq!(reset_json["dry_run"], true);
+    assert!(reset_json["steps"].as_array().unwrap().len() >= 7);
+    assert!(data.join("state.sqlite3").is_file());
 }
 
 #[cfg(windows)]
@@ -766,6 +797,178 @@ mod unix_tests {
                 fs::read_to_string(path).unwrap(),
                 *expected,
                 "native provider file was modified: {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn reset_system_reverts_all_multi_account_artifacts_and_preserves_native_single_account() {
+        use trogdor::setup_wizard::{
+            ResetSystemOptions, claude_keychain_service_for_extra_profile,
+            discover_extra_profile_dirs, execute_reset_system_at_data_dir_with_home,
+            plan_reset_system_at_data_dir_with_home,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        let store = Store::open(&data).unwrap();
+
+        // Native single-account files & dirs that MUST NEVER be touched.
+        let native_sentinels: Vec<(PathBuf, &str)> = vec![
+            (
+                home.join(".claude/.credentials.json"),
+                r#"{"claude":"native-keep"}"#,
+            ),
+            (
+                home.join(".claude/projects/real-session.jsonl"),
+                "{\"session\":\"keep-me\"}\n",
+            ),
+            (home.join(".claude.json"), r#"{"oauthAccount":"native"}"#),
+            (home.join(".codex/auth.json"), r#"{"codex":"native-keep"}"#),
+            (home.join(".grok/config.json"), r#"{"grok":"native-keep"}"#),
+            (
+                home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+                r#"{"agy":"native-keep"}"#,
+            ),
+            (
+                home.join(".antigravity/state.json"),
+                r#"{"ag":"native-keep"}"#,
+            ),
+        ];
+        for (path, body) in &native_sentinels {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+
+        // Extra multi-account folders, including legacy triple-prefixed with a symlink back into native ~/.claude/projects!
+        let extra_fyc = home.join(".claude-fyc");
+        let extra_triple = home.join(".claude-claude-claude-fyc");
+        let extra_codex = home.join(".codex-work");
+        let extra_crew = home.join(".crew-homes/antigravity-antigravity-antigravity-extra");
+        for d in [&extra_fyc, &extra_triple, &extra_codex, &extra_crew] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("marker.json"), "{}").unwrap();
+        }
+        // Symlink inside extra profile pointing to native ~/.claude/projects MUST NOT delete native projects!
+        symlink(home.join(".claude/projects"), extra_triple.join("projects")).unwrap();
+
+        // Keychain helper MUST return None for native ~/.claude and hashed service for extra dirs.
+        assert_eq!(
+            claude_keychain_service_for_extra_profile(&home.join(".claude"), &home),
+            None
+        );
+        let svc = claude_keychain_service_for_extra_profile(&extra_fyc, &home).unwrap();
+        assert!(svc.starts_with("Claude Code-credentials-"));
+        assert_ne!(svc, "Claude Code-credentials");
+
+        let discovered = discover_extra_profile_dirs(&home);
+        assert_eq!(discovered.len(), 4);
+
+        // Seed shell RC, Maestro config, shims, active defaults, setup state.
+        let rc_targets = trogdor::shim::default_rc_targets(&home);
+        let primary_rc = rc_targets[0].clone();
+        fs::write(&primary_rc, "export KEEP_THIS_LINE=1\n").unwrap();
+        let maestro_dir = default_maestro_dir(&home);
+        fs::create_dir_all(&maestro_dir).unwrap();
+        fs::write(
+            maestro_dir.join(AGENT_CONFIGS_FILE),
+            r#"{"configs":{"claude":{"customPath":"/opt/homebrew/bin/claude"}}}"#,
+        )
+        .unwrap();
+        let fake_trogdor = root.join("bin/trogdor");
+        make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
+        apply_harness_setup_with_home(&store, &home, Some(&fake_trogdor), true, true).unwrap();
+        mark_completed(&store, 4, true, true).unwrap();
+
+        // Dry run preview mutates nothing.
+        let dry_opts = ResetSystemOptions {
+            dry_run: true,
+            remove_extra_profiles: true,
+            remove_extra_keychain: false,
+            stop_monitor: true,
+            allow_active_desktop: false,
+        };
+        let plan = plan_reset_system_at_data_dir_with_home(&data, dry_opts, &home);
+        assert!(plan.preserves_note.contains("~/.claude"));
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.id == "remove_extra_profiles" && s.will_modify)
+        );
+        let dry_outcome =
+            execute_reset_system_at_data_dir_with_home(&data, dry_opts, &home).unwrap();
+        assert!(dry_outcome.dry_run);
+        assert!(extra_triple.exists());
+        assert!(shims_dir(&home).join("claude").exists());
+
+        // Real execution with held desktop.lock succeeds ONLY when allow_active_desktop=true.
+        {
+            let _lock = trogdor::service::desktop_lock(&store).unwrap();
+            let err = execute_reset_system_at_data_dir_with_home(
+                &data,
+                ResetSystemOptions {
+                    dry_run: false,
+                    remove_extra_profiles: true,
+                    remove_extra_keychain: false,
+                    stop_monitor: true,
+                    allow_active_desktop: false,
+                },
+                &home,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("Trogdor Desktop"), "{err}");
+
+            let outcome = execute_reset_system_at_data_dir_with_home(
+                &data,
+                ResetSystemOptions {
+                    dry_run: false,
+                    remove_extra_profiles: true,
+                    remove_extra_keychain: false,
+                    stop_monitor: true,
+                    allow_active_desktop: true,
+                },
+                &home,
+            )
+            .unwrap();
+            assert!(!outcome.dry_run);
+            assert!(
+                outcome
+                    .reverted
+                    .iter()
+                    .any(|r| r.contains("Removed 4 extra profile folder(s)")),
+                "{:?}",
+                outcome.reverted
+            );
+        }
+
+        // All extra folders, shims, ~/.trogdor, and Trogdor store files are gone.
+        assert!(!extra_fyc.exists());
+        assert!(!extra_triple.exists());
+        assert!(!extra_codex.exists());
+        assert!(!extra_crew.exists());
+        assert!(!home.join(".crew-homes").exists());
+        assert!(!home.join(".trogdor").exists());
+        assert!(!data.join("state.sqlite3").exists());
+        assert!(!data.join("setup-state.json").exists());
+        assert!(!data.join("active-defaults.json").exists());
+
+        // Unrelated shell RC line and Maestro original customPath restored.
+        let rc_after = fs::read_to_string(&primary_rc).unwrap();
+        assert!(rc_after.contains("export KEEP_THIS_LINE=1"));
+        assert!(!rc_after.contains(trogdor::shim::RC_MARKER_START));
+        let maestro_after = fs::read_to_string(maestro_dir.join(AGENT_CONFIGS_FILE)).unwrap();
+        assert!(maestro_after.contains("/opt/homebrew/bin/claude"));
+
+        // Every single native single-account file (including symlinked ~/.claude/projects/real-session.jsonl) is 100% intact!
+        for (path, expected) in &native_sentinels {
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                *expected,
+                "native single-account file was modified: {}",
                 path.display()
             );
         }

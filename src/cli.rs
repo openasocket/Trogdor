@@ -224,6 +224,27 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Reset the local environment back to a clean single-account baseline as if Trogdor,
+    /// PATH shims, Maestro wiring, and extra isolated multi-account profiles were never installed.
+    /// Native single-account logins (~/.claude, ~/.codex, ~/.grok, ~/.gemini, default Keychain)
+    /// are NEVER modified.
+    ResetSystem {
+        /// Preview every reset step without modifying files, Keychain, or processes.
+        #[arg(long)]
+        dry_run: bool,
+        /// Keep extra multi-account profile folders (~/.claude-*, ~/.codex-*, ~/.crew-homes/*).
+        #[arg(long)]
+        keep_extra_profiles: bool,
+        /// Keep non-default hashed macOS Claude Keychain entries (Claude Code-credentials-<hash>).
+        #[arg(long)]
+        keep_keychain: bool,
+        /// Required to execute the reset (omit with --dry-run to preview safely).
+        #[arg(long)]
+        yes: bool,
+        /// Output the reset plan or result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -583,6 +604,37 @@ async fn execute(cli: Cli) -> Result<u8> {
             *dry_run,
             *purge_defaults,
             *purge_data,
+            *yes,
+            *json,
+        );
+    }
+    if let Commands::ResetSystem {
+        dry_run,
+        keep_extra_profiles,
+        keep_keychain,
+        yes,
+        json,
+    } = &cli.command
+    {
+        if !*dry_run && !*yes {
+            anyhow::bail!(
+                "Refusing reset-system without --yes. Preview safely with `trogdor reset-system --dry-run` or rerun with `--yes`."
+            );
+        }
+        let data_dir = cli
+            .data_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(profiles::default_data_dir)?;
+        let home = crate::shim::os_home_dir()
+            .or_else(|| directories_next::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
+            .context("Could not locate user home directory.")?;
+        crate::setup_wizard::reject_protected_data_dir(&data_dir, &home)?;
+        return reset_system_command(
+            &data_dir,
+            *dry_run,
+            !*keep_extra_profiles,
+            !*keep_keychain,
             *yes,
             *json,
         );
@@ -1063,7 +1115,8 @@ async fn execute(cli: Cli) -> Result<u8> {
         Commands::Shim { .. }
         | Commands::Shims { .. }
         | Commands::SetupStatus { .. }
-        | Commands::Uninstall { .. } => {}
+        | Commands::Uninstall { .. }
+        | Commands::ResetSystem { .. } => {}
         Commands::Update { action, channel } => {
             return update_command(&store, action, channel).await;
         }
@@ -1572,6 +1625,72 @@ fn uninstall_command(
     Ok(0)
 }
 
+fn reset_system_command(
+    data_dir: &std::path::Path,
+    dry_run: bool,
+    remove_extra_profiles: bool,
+    remove_extra_keychain: bool,
+    yes: bool,
+    json: bool,
+) -> Result<u8> {
+    if !dry_run && !yes {
+        anyhow::bail!(
+            "Refusing reset-system without --yes. Preview safely with `trogdor reset-system --dry-run` or rerun with `--yes`."
+        );
+    }
+    let opts = crate::setup_wizard::ResetSystemOptions {
+        dry_run,
+        remove_extra_profiles,
+        remove_extra_keychain,
+        stop_monitor: true,
+        allow_active_desktop: false,
+    };
+    if dry_run {
+        let plan = crate::setup_wizard::plan_reset_system_at_data_dir(data_dir, opts);
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": true,
+                    "steps": plan.steps,
+                    "extra_profiles": plan.extra_profiles,
+                    "keychain_services": plan.keychain_services,
+                    "preserves_note": plan.preserves_note,
+                }))?
+            );
+        } else {
+            println!("Trogdor Reset System Plan (dry run — nothing modified):");
+            for step in &plan.steps {
+                let marker = if step.will_modify { "change" } else { "skip  " };
+                println!("  [{marker}] {}: {}", step.label, step.detail);
+            }
+            println!("Preserved: {}", plan.preserves_note);
+        }
+        return Ok(0);
+    }
+
+    let outcome = crate::setup_wizard::execute_reset_system_at_data_dir(data_dir, opts)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        println!("Trogdor system reset complete:");
+        for item in &outcome.reverted {
+            println!("  [reset  ] {item}");
+        }
+        for item in &outcome.skipped {
+            println!("  [skipped] {item}");
+        }
+        for warning in &outcome.warnings {
+            println!("  [warning] {warning}");
+        }
+        if let Some(reload) = &outcome.shell_reload_hint {
+            println!("Reload your shell: {reload}");
+        }
+        println!("Next: {}", outcome.next_step_hint);
+    }
+    Ok(0)
+}
+
 fn print_update_check(report: &UpdateCheckReport) {
     match report.status {
         "up_to_date" => println!("Trogdor {} is up to date.", report.current),
@@ -1954,6 +2073,27 @@ fn setup_status_and_uninstall_subcommands_parse() {
             dry_run: true,
             purge_defaults: true,
             purge_data: true,
+            yes: true,
+            json: true,
+        }
+    ));
+
+    let reset = Cli::try_parse_from([
+        "trogdor",
+        "reset-system",
+        "--dry-run",
+        "--keep-extra-profiles",
+        "--keep-keychain",
+        "--yes",
+        "--json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        reset.command,
+        Commands::ResetSystem {
+            dry_run: true,
+            keep_extra_profiles: true,
+            keep_keychain: true,
             yes: true,
             json: true,
         }

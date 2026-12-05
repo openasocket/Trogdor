@@ -556,14 +556,18 @@ impl App {
                 if acc.is_active_default {
                     badges = badges.push(status_pill("Active default", c.positive, c));
                 }
-                if let Some(rc) = &acc.reset_credits
-                    && rc.available_count > 0
-                {
-                    badges = badges.push(status_pill(
-                        format!("{} banked reset", rc.available_count),
-                        c.accent,
-                        c,
-                    ));
+                if let Some(rc) = &acc.reset_credits {
+                    let (eff_count, _) = accounts::effective_reset_credits(rc, now);
+                    if eff_count > 0 {
+                        badges = badges.push(status_pill(
+                            format!(
+                                "{eff_count} banked {}",
+                                if eff_count == 1 { "reset" } else { "resets" }
+                            ),
+                            c.accent,
+                            c,
+                        ));
+                    }
                 }
                 if windows.is_empty() {
                     badges = badges.push(status_pill("Unchecked", c.muted, c));
