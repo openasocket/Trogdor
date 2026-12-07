@@ -333,7 +333,7 @@ impl App {
             container(nav).id("app-nav"),
         ]
         .spacing(10);
-        if let Some(banner) = self.limit_banner(c) {
+        if let Some(banner) = self.limit_banner(c).or_else(|| self.reauth_banner(c)) {
             root_col = root_col.push(banner);
         }
         root_col = root_col.push(container(content).id("workspace").height(Fill));

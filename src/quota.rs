@@ -26,6 +26,50 @@ pub fn is_antigravity_refresh_pending(status: &str) -> bool {
     status.contains("Antigravity 60m session token expired")
 }
 
+/// True when a quota status indicates the account's CLI session/token expired or needs
+/// re-authentication via its native CLI (`Launch CLI`). Strictly excludes transient rate
+/// limits (`HTTP 429`) and macOS Keychain ACL prompts (`Allow Keychain access`).
+pub fn needs_reauth(status: &str) -> bool {
+    if status.is_empty() || is_rate_limited(status) || needs_keychain_access(status) {
+        return false;
+    }
+    if is_antigravity_refresh_pending(status) || is_quota_forbidden(status) {
+        return true;
+    }
+    let lower = status.to_ascii_lowercase();
+    lower == "auth_required"
+        || lower.contains("http 401")
+        || lower.contains("sign-in expired")
+        || lower.contains("unauthorized")
+        || lower.contains("sign-in is required")
+        || lower.contains("sign-in is unavailable")
+        || lower.contains("sign-in not found")
+        || lower.contains("no readable sign-in")
+        || lower.contains("profile folder does not exist")
+        || lower.contains("click launch cli")
+}
+
+/// Short human-readable re-auth reason for banners and account prompts.
+pub fn reauth_reason(status: &str) -> &'static str {
+    if is_antigravity_refresh_pending(status) {
+        "60m session token expired"
+    } else if status.contains("Profile folder does not exist") {
+        "profile folder missing"
+    } else if is_quota_forbidden(status) {
+        "provider denied access (HTTP 403)"
+    } else {
+        let lower = status.to_ascii_lowercase();
+        if lower.contains("http 401")
+            || lower.contains("sign-in expired")
+            || lower.contains("unauthorized")
+        {
+            "session expired or unauthorized"
+        } else {
+            "sign-in required"
+        }
+    }
+}
+
 pub fn inspect_credential_metadata(
     provider: Provider,
     config: &Path,
@@ -67,9 +111,9 @@ pub fn is_trogdor_source(source: &str) -> bool {
         || source == SOURCE_NATIVE_CLAUDE
 }
 
-/// Inactive standby accounts default to a once-per-day check cadence so users can see
-/// overage readiness without aggressive background polling. Standby readings still cannot
-/// authorize automatic routing without a fresh check.
+/// Inactive standby accounts default to a 30-minute check-in cadence (`DEFAULT_STANDBY_QUOTA_SECS`)
+/// so connected sessions stay actively monitored, keep native CLI tokens fresh, and surface
+/// expired sign-ins promptly. Standby readings still cannot authorize automatic routing without a fresh check.
 pub const INACTIVE_QUOTA_SECS: u64 = crate::model::DEFAULT_STANDBY_QUOTA_SECS;
 
 /// Single banked quota-reset credit (e.g., Claude `cedar_ember`, Codex
@@ -1248,20 +1292,24 @@ fn native_fallback_eligible(provider: Provider, error: &anyhow::Error) -> bool {
         )
 }
 
-fn antigravity_token_file_modified_after(root: &Path, since_ms: i64, now_ms: i64) -> bool {
-    ["antigravity-oauth-token", "jetski-standalone-oauth-token"]
-        .iter()
-        .any(|name| {
-            std::fs::symlink_metadata(root.join(name))
-                .ok()
-                .filter(|m| !profiles::is_link(m) && m.is_file())
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .and_then(|d| i64::try_from(d.as_millis()).ok())
-                .is_some_and(|mtime_ms| {
-                    mtime_ms > since_ms && mtime_ms <= now_ms.saturating_add(5_000)
-                })
-        })
+fn auth_file_modified_after(harness: &str, root: &Path, since_ms: i64, now_ms: i64) -> bool {
+    let names: &[&str] = match harness {
+        "antigravity" => &["antigravity-oauth-token", "jetski-standalone-oauth-token"],
+        "claude" => &[".credentials.json", ".claude.json"],
+        "codex" | "grok" => &["auth.json"],
+        "gemini" => &["oauth_creds.json"],
+        "copilot" => &["config.json"],
+        _ => return false,
+    };
+    names.iter().any(|name| {
+        std::fs::symlink_metadata(root.join(name))
+            .ok()
+            .filter(|m| !profiles::is_link(m) && m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .is_some_and(|mtime_ms| mtime_ms > since_ms && mtime_ms <= now_ms.saturating_add(5_000))
+    })
 }
 
 /// Read only the selected concrete account in-process. No subprocess or login/refresh-token mutation.
@@ -1847,21 +1895,17 @@ impl Collector {
                 if unchecked_elapsed_reset {
                     return false;
                 }
-                let is_refresh_pending = cached
-                    .error
-                    .as_deref()
-                    .is_some_and(is_antigravity_refresh_pending);
-                if is_refresh_pending
-                    && harness == "antigravity"
-                    && antigravity_token_file_modified_after(&root, cached.checked_at_ms, now)
+                let is_reauth_error = cached.error.as_deref().is_some_and(needs_reauth);
+                if is_reauth_error
+                    && auth_file_modified_after(harness, &root, cached.checked_at_ms, now)
                 {
                     return false;
                 }
-                let deferred_auth_error = is_refresh_pending
-                    || cached.error.as_deref().is_some_and(needs_keychain_access);
-                // Failed probes or lagging elapsed resets use base_interval instead of 24h,
-                // except locally known expired Antigravity tokens / locked Keychain which back off
-                // to avoid 45s retry hammering (while force=true or a rewritten token checks immediately).
+                let deferred_auth_error =
+                    is_reauth_error || cached.error.as_deref().is_some_and(needs_keychain_access);
+                // Failed probes or lagging elapsed resets use base_interval instead of standby cadence,
+                // except locally known expired/reauth errors or locked Keychain which back off to
+                // avoid 45s retry hammering (while force=true or a rewritten auth file checks immediately).
                 let effective = if (cached.confirmed
                     || (native_reading && cached.limits.iter().all(|l| l.observed_at > 0)))
                     && !has_elapsed_reset(&cached.limits, now)
@@ -2884,10 +2928,19 @@ mod tests {
             INACTIVE_QUOTA_SECS
         );
 
-        // Inactive account was checked 4h ago -> must NOT re-probe yet, must return dirty=false
-        // (zero idle SQLite writes), must surface standby_daily, and must NEVER mark a 4h-old limit fresh.
+        // Inactive account was checked 4h ago -> with an explicit 24h standby override it must NOT
+        // re-probe yet (zero idle SQLite writes), must surface standby_daily, and must NEVER mark a
+        // 4h-old limit fresh.
         let dirty = restarted
-            .refresh_scheduled(&mut snapshot, &home, &settings, false)
+            .refresh_with_options(
+                &mut snapshot,
+                &home,
+                &settings,
+                RefreshOptions {
+                    standby_quota_secs: 86_400,
+                    ..Default::default()
+                },
+            )
             .await;
         assert!(!dirty);
         let a = &snapshot.accounts[0];
@@ -2896,6 +2949,12 @@ mod tests {
         assert_eq!(a.limits[0].used_pct, 22.0);
         assert_eq!(a.limits[0].observed_at, four_hours_ago);
         assert!(!a.limits[0].fresh(now));
+
+        // Under the default 30m keep-fresh standby cadence, a 4h-old check IS due and re-probes!
+        let dirty_default = restarted
+            .refresh_scheduled(&mut snapshot, &home, &settings, false)
+            .await;
+        assert!(dirty_default);
 
         // Activating the account switches it back to the fast configured interval immediately.
         snapshot.accounts[0].active = true;
@@ -3959,7 +4018,20 @@ Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
         let store_root = home.join("store");
         let root = store_root.join("profiles/tokenburner000/.gemini/antigravity-cli");
         std::fs::create_dir_all(&root).unwrap();
-        let now = crate::now_ms();
+        // Write an invalid credential file BEFORE seeding the prior failure so its mtime
+        // is not newer than `prior.checked_at_ms`; when a probe runs (only on force=true),
+        // it executes locally (never touching live network) and produces a distinct error
+        // ("Saved credential is invalid.") proving it re-probed.
+        let token_path = root.join("antigravity-oauth-token");
+        std::fs::write(&token_path, b"not-json").unwrap();
+        let token_mtime_ms = std::fs::metadata(&token_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let now = crate::now_ms().max(token_mtime_ms);
 
         // Seed a recent pre-sign-in failure inside base_interval.
         let prior = Cached::update(
@@ -3987,11 +4059,7 @@ Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
         };
         let settings = crate::refresh::Settings::default();
 
-        // Write an invalid credential file so a probe executes locally (never touching live network)
-        // and produces a distinct error ("Saved credential is invalid.") proving it re-probed!
-        std::fs::write(root.join("antigravity-oauth-token"), b"not-json").unwrap();
-
-        // Without force, recent failure is throttled by base_interval and stays pinned.
+        // Without force and without a newer auth file write, recent failure stays throttled.
         let changed_unforced = collector
             .refresh_with_options(
                 &mut snapshot,
@@ -4338,5 +4406,76 @@ Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
         let codex_applicable =
             parse_reset_credits(&json!({"applicable_available_count": 2}), now).unwrap();
         assert_eq!(codex_applicable.available_count, 2);
+    }
+
+    #[test]
+    fn needs_reauth_classifies_auth_expiry_excludes_429_and_keychain_and_detects_rewritten_auth() {
+        for status in [
+            "auth_required",
+            "unavailable · Provider sign-in expired or unauthorized (HTTP 401). Open the native provider to refresh sign-in.",
+            "stale · Signed in, but provider denied quota access (HTTP 403).",
+            "unavailable · Antigravity 60m session token expired (refresh token saved). Click Launch CLI once to refresh session, then Check quota now.",
+            "unavailable · Claude sign-in is unavailable.",
+            "unavailable · Claude sign-in is required. Open Claude to continue.",
+            "unavailable · Gemini CLI sign-in not found. Click Launch CLI to sign in.",
+            "unavailable · Profile folder does not exist on disk. Click Launch CLI to recreate and sign in.",
+        ] {
+            assert!(needs_reauth(status), "expected needs_reauth for: {status}");
+            assert!(!reauth_reason(status).is_empty());
+        }
+        for non_reauth in [
+            "",
+            "fresh",
+            "standby_daily",
+            "unavailable · Provider temporarily limited quota checks (HTTP 429). Next automatic check after cooldown.",
+            "unavailable · Keychain access required (macOS -25293). Choose Allow Keychain access, then approve the macOS dialog.",
+            "stale · Provider quota request failed (HTTP 503). Trogdor will check again automatically.",
+        ] {
+            assert!(
+                !needs_reauth(non_reauth),
+                "must NOT trigger reauth for: {non_reauth}"
+            );
+        }
+
+        // Auth file modification detection triggers immediate recheck after CLI re-auth and ignores symlinks.
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::now_ms();
+        let claude_root = dir.path().join(".claude-fyc");
+        std::fs::create_dir(&claude_root).unwrap();
+        std::fs::write(claude_root.join(".claude.json"), "{}").unwrap();
+        assert!(auth_file_modified_after(
+            "claude",
+            &claude_root,
+            now - 60_000,
+            now
+        ));
+        assert!(!auth_file_modified_after(
+            "claude",
+            &claude_root,
+            now + 60_000,
+            now
+        ));
+        let codex_root = dir.path().join(".codex-work");
+        std::fs::create_dir(&codex_root).unwrap();
+        std::fs::write(codex_root.join("auth.json"), "{}").unwrap();
+        assert!(auth_file_modified_after(
+            "codex",
+            &codex_root,
+            now - 60_000,
+            now
+        ));
+        #[cfg(unix)]
+        {
+            let sym_root = dir.path().join(".codex-sym");
+            std::fs::create_dir(&sym_root).unwrap();
+            std::os::unix::fs::symlink(codex_root.join("auth.json"), sym_root.join("auth.json"))
+                .unwrap();
+            assert!(!auth_file_modified_after(
+                "codex",
+                &sym_root,
+                now - 60_000,
+                now
+            ));
+        }
     }
 }

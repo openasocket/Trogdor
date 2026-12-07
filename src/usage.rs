@@ -13,8 +13,8 @@ use std::{
     time::SystemTime,
 };
 const MAX_LINE: usize = 1024 * 1024;
-const MAX_FILES: usize = 4_096;
-const MAX_FILES_PER_PROVIDER: usize = 512;
+const MAX_FILES: usize = 12_288;
+const MAX_FILES_PER_PROVIDER: usize = 4_096;
 const MAX_DIR_ENTRIES_PER_SOURCE: usize = 50_000;
 const MAX_SAMPLES: usize = 12_000;
 const MAX_ROLLED_SESSIONS: usize = 1_024;

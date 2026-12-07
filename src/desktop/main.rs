@@ -387,6 +387,9 @@ enum Message {
     ClearHandoffStatus,
     BannerSwitch(String, trogdor::harvest::Harness, String),
     DismissLimitBanner(String),
+    DismissReauthBanner(String),
+    ReauthAccount(String),
+    InspectReauthAccount(String),
     ToggleAdvancedRunner(bool),
     RefreshShimStatus,
     ShimStatusLoaded(
@@ -651,6 +654,10 @@ struct App {
     handoff_busy: bool,
     handoff_status: Option<(bool, String)>,
     dismissed_limit_alerts: std::collections::BTreeSet<String>,
+    dismissed_reauth_alerts: std::collections::BTreeSet<String>,
+    /// Active CLI re-auth flow `(full_key, label, started_at_ms, last_probe_ms)` so Trogdor
+    /// watches for completed sign-in and confirms once quota succeeds.
+    reauth_watching: Option<(String, String, i64, i64)>,
     advanced_runner: bool,
     shim_status: Option<trogdor::shim::ShimSystemStatus>,
     shim_inherited_path: Option<std::ffi::OsString>,
@@ -1412,6 +1419,8 @@ impl App {
             handoff_busy: false,
             handoff_status: None,
             dismissed_limit_alerts: Default::default(),
+            dismissed_reauth_alerts: Default::default(),
+            reauth_watching: None,
             advanced_runner: false,
             shim_status: None,
             shim_inherited_path: None,
@@ -2042,6 +2051,7 @@ impl App {
                         } else {
                             self.private_quotas = Some(quotas);
                         }
+                        self.reconcile_reauth_state();
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -2061,6 +2071,7 @@ impl App {
                     self.apply_quotas(false, &quotas);
                     self.private_quotas = Some(quotas);
                 }
+                self.reconcile_reauth_state();
                 let next_q = self.resume_quotas();
                 let auto_h = self.evaluate_auto_handoffs();
                 let maestro_sw = self.evaluate_maestro_switches();
@@ -3486,6 +3497,35 @@ impl App {
             Message::DismissLimitBanner(key) => {
                 self.dismissed_limit_alerts.insert(key);
             }
+            Message::DismissReauthBanner(key) => {
+                self.dismissed_reauth_alerts.insert(key);
+            }
+            Message::ReauthAccount(full_key) => {
+                let now = now_ms();
+                let label = self
+                    .all_accounts()
+                    .into_iter()
+                    .find(|a| a.key() == full_key)
+                    .map(|a| a.label())
+                    .unwrap_or_else(|| full_key.clone());
+                self.reauth_watching = Some((full_key.clone(), label, now, now));
+                return self.update(Message::AccountLaunch(
+                    full_key,
+                    trogdor::account_launch::LaunchKind::Cli,
+                ));
+            }
+            Message::InspectReauthAccount(full_key) => {
+                if self.dismiss_setup() {
+                    self.page = Page::Accounts;
+                    self.show_removed = false;
+                    self.account_filter.clear();
+                    self.usage_provider = "All providers".into();
+                    self.account_tab = accounts::Detail::Limits;
+                    self.inspected = Some(full_key);
+                    self.sync_account_timeframe();
+                    return self.refresh_screen_quotas();
+                }
+            }
             Message::ToggleAdvancedRunner(show) => {
                 self.advanced_runner = show;
             }
@@ -4298,7 +4338,30 @@ impl App {
                 let routes = self.load_routes();
                 let inventory = self.load_inventory(false);
                 let cloud = self.load_openrouter(false);
-                let quotas = self.load_quotas(false);
+                let quotas = if let Some((full_key, _, started, last_probe)) =
+                    self.reauth_watching.clone()
+                {
+                    let now = now_ms();
+                    if now.saturating_sub(started) > 10 * 60 * 1_000 {
+                        self.reauth_watching = None;
+                        self.load_quotas(false)
+                    } else if !self.quota_polling && now.saturating_sub(last_probe) >= 15_000 {
+                        if let Some(w) = self.reauth_watching.as_mut() {
+                            w.3 = now;
+                        }
+                        if let Some(rest) = full_key.strip_prefix("crew:") {
+                            self.load_account_quota(true, rest.to_string())
+                        } else if let Some(rest) = full_key.strip_prefix("private:") {
+                            self.load_account_quota(false, rest.to_string())
+                        } else {
+                            self.load_quotas(false)
+                        }
+                    } else {
+                        self.load_quotas(false)
+                    }
+                } else {
+                    self.load_quotas(false)
+                };
                 let usage = if self.routing_mode() == RoutingMode::Standalone && !self.args.demo {
                     self.initial_private_usage(false)
                 } else {
@@ -5002,6 +5065,7 @@ impl App {
                         return None;
                     };
                     let tool = trogdor::shim::ShimTool::parse(&acc.harness)?;
+                    let should_watch = trogdor::quota::needs_reauth(&acc.quota_status);
                     Some((
                         tool,
                         trogdor::shim::ToolDefault {
@@ -5011,15 +5075,20 @@ impl App {
                             config_root: acc.root.clone(),
                             set_at_ms: now_ms(),
                         },
+                        should_watch,
                     ))
                 });
-                let Some((tool, target)) = target else {
+                let Some((tool, target, should_watch)) = target else {
                     self.error = Some(
                         "This account is unavailable for launch. Refresh Accounts and try again."
                             .into(),
                     );
                     return Task::none();
                 };
+                if should_watch && kind == trogdor::account_launch::LaunchKind::Cli {
+                    let now = now_ms();
+                    self.reauth_watching = Some((key.clone(), target.label.clone(), now, now));
+                }
                 self.account_launching = true;
                 self.error = None;
                 let store = self.store.clone();
@@ -5053,7 +5122,10 @@ impl App {
                         self.notice = Some(reason);
                         return iced::clipboard::write(command);
                     }
-                    Err(error) => self.error = Some(error),
+                    Err(error) => {
+                        self.reauth_watching = None;
+                        self.error = Some(error);
+                    }
                 }
             }
             Message::AddAccountToggle(open) => {
@@ -11763,5 +11835,102 @@ mod ux_tests {
         let _ = app.update(Message::Navigate(Page::Providers));
         assert_eq!(app.page, Page::Providers);
         assert_eq!(app.provider_selected, None);
+    }
+
+    #[test]
+    fn reauth_banner_prompts_for_expired_accounts_watches_cli_launch_and_clears_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+        app.page = Page::Accounts;
+        app.mode = RoutingMode::Crew;
+        let now = now_ms();
+        let c = appearance::colors(DesktopTheme::Graphite);
+
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "codex:codex-alt".into(),
+                    id: "codex-alt".into(),
+                    label: "Codex Alt".into(),
+                    harness: "codex".into(),
+                    quota_status: "auth_required".into(),
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "claude:claude-fyc".into(),
+                    id: "claude-fyc".into(),
+                    label: "Claude FYC".into(),
+                    harness: "claude".into(),
+                    account_uuid: Some("uuid-fyc".into()),
+                    quota_checked_at: now - 30_000,
+                    quota_status: "stale · Provider sign-in expired or unauthorized (HTTP 401). Open the native provider to refresh sign-in.".into(),
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "claude:claude-rate-limited".into(),
+                    id: "claude-rate-limited".into(),
+                    label: "Claude 429".into(),
+                    harness: "claude".into(),
+                    quota_status: "unavailable · Provider temporarily limited quota checks (HTTP 429).".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        // Previously monitored expired Claude account takes priority; HTTP 429 is never included.
+        let alert = app.active_reauth_alert().expect("reauth alert expected");
+        assert_eq!(alert.full_key, "crew:claude:claude-fyc");
+        assert_eq!(alert.reason, "session expired or unauthorized");
+        assert_eq!(alert.extra_count, 1);
+        assert!(app.reauth_banner(c).is_some());
+
+        // Suppressed on fixed-height Settings & Providers screens.
+        app.page = Page::Settings;
+        assert!(app.reauth_banner(c).is_none());
+        app.page = Page::Providers;
+        assert!(app.reauth_banner(c).is_none());
+        app.page = Page::Accounts;
+
+        // InspectReauthAccount jumps straight to Accounts -> Limits for that account.
+        let _ = app.update(Message::InspectReauthAccount(alert.full_key.clone()));
+        assert_eq!(app.page, Page::Accounts);
+        assert_eq!(app.account_tab, accounts::Detail::Limits);
+        assert_eq!(app.inspected.as_deref(), Some("crew:claude:claude-fyc"));
+
+        // Dismiss hides the first account and surfaces the remaining account needing re-auth.
+        let _ = app.update(Message::DismissReauthBanner(alert.dismiss_key.clone()));
+        let next = app.active_reauth_alert().expect("second reauth alert");
+        assert_eq!(next.full_key, "crew:codex:codex-alt");
+        assert_eq!(next.extra_count, 0);
+
+        // Watching a CLI re-auth does NOT clear on transient HTTP 429,
+        // and clears automatically with a positive notice once confirmed/fresh.
+        app.reauth_watching = Some((
+            "crew:claude:claude-fyc".into(),
+            "Claude FYC".into(),
+            now - 5_000,
+            now - 5_000,
+        ));
+        if let Some(inv) = &mut app.crew_inventory {
+            inv.accounts[1].quota_status =
+                "unavailable · Provider temporarily limited quota checks (HTTP 429).".into();
+        }
+        app.reconcile_reauth_state();
+        assert!(app.reauth_watching.is_some());
+        if let Some(inv) = &mut app.crew_inventory {
+            inv.accounts[1].quota_status = "fresh".into();
+        }
+        app.reconcile_reauth_state();
+        assert!(app.reauth_watching.is_none());
+        assert!(!app.dismissed_reauth_alerts.contains(&alert.dismiss_key));
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("re-authenticated"))
+        );
     }
 }

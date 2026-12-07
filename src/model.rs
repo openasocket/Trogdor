@@ -120,16 +120,22 @@ impl ChartPreferences {
     }
 }
 
-pub const MIN_STANDBY_QUOTA_SECS: u64 = 900;
-pub const DEFAULT_STANDBY_QUOTA_SECS: u64 = 86_400;
+pub const MIN_STANDBY_QUOTA_SECS: u64 = 300;
+pub const DEFAULT_STANDBY_QUOTA_SECS: u64 = 1_800;
 pub const MAX_STANDBY_QUOTA_SECS: u64 = 86_400;
-pub const STANDBY_QUOTA_PRESETS: &[(u64, &str)] =
-    &[(900, "15m"), (3_600, "1h"), (21_600, "6h"), (86_400, "24h")];
+pub const STANDBY_QUOTA_PRESETS: &[(u64, &str)] = &[
+    (300, "5m"),
+    (900, "15m"),
+    (1_800, "30m"),
+    (3_600, "1h"),
+    (21_600, "6h"),
+    (86_400, "24h"),
+];
 
 pub fn validate_standby_quota_secs(secs: u64) -> Result<()> {
     ensure!(
         (MIN_STANDBY_QUOTA_SECS..=MAX_STANDBY_QUOTA_SECS).contains(&secs),
-        "Standby quota interval must be between 15 minutes and 24 hours."
+        "Standby quota interval must be between 5 minutes and 24 hours."
     );
     Ok(())
 }

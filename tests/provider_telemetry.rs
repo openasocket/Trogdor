@@ -2014,3 +2014,93 @@ fn private_inactive_claude_accounts_scan_direct_and_nested_projects_with_uuid_at
     assert_eq!(b.account_uuid.as_deref(), Some("priv-b"));
     assert_eq!(b.account_org.as_deref(), Some("Org B"));
 }
+
+#[cfg(unix)]
+#[test]
+fn inactive_claude_account_in_shared_projects_is_not_starved_past_512_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let config = home.join(".config/crew");
+    fs::create_dir_all(&config).unwrap();
+    let now_ms = trogdor::now_ms();
+
+    let native_root = home.join(".claude");
+    let native_projects = native_root.join("projects/busy");
+    fs::create_dir_all(&native_projects).unwrap();
+    fs::write(native_root.join(".claude.json"), "{}").unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"uuid-local"}}"#,
+    )
+    .unwrap();
+
+    let fyc_root = home.join(".claude-fyc");
+    fs::create_dir_all(&fyc_root).unwrap();
+    fs::write(
+        fyc_root.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"uuid-fyc"}}"#,
+    )
+    .unwrap();
+
+    // Older inactive fyc session written first (will rank > 600th newest by mtime).
+    let fyc_ts = iso_ms(now_ms - 4 * DAY);
+    fs::write(
+        native_projects.join("s-fyc-older.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"system","sessionId":"s-fyc-older","accountUuid":"uuid-fyc"}),
+            json!({"timestamp":fyc_ts,"sessionId":"s-fyc-older","message":{"id":"m-fyc","model":"claude-sonnet-5-5","usage":{"input_tokens":5000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let recent_ts = iso_ms(now_ms - 10 * MINUTE);
+    for i in 0..600 {
+        fs::write(
+            native_projects.join(format!("s-local-{i:04}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                json!({"type":"system","sessionId":format!("s-local-{i:04}"),"accountUuid":"uuid-local"}),
+                json!({"timestamp":recent_ts,"sessionId":format!("s-local-{i:04}"),"message":{"id":format!("m-l-{i}"),"model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+            ),
+        )
+        .unwrap();
+    }
+
+    let ledger_path = config.join("ledger.db");
+    let db = rusqlite::Connection::open(&ledger_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE account_profiles(
+            profile_id TEXT, harness_type TEXT, slot_label TEXT, health_status TEXT,
+            routing_strategy TEXT, quota_used_pct REAL, reset_at_ms INTEGER,
+            total_tokens_consumed INTEGER, consumption_velocity_per_min REAL,
+            est_api_value_usd REAL, total_vv_produced REAL, updated_at_ms INTEGER
+        );",
+    )
+    .unwrap();
+    for (id, label) in [
+        ("claude-local", "Claude Local"),
+        ("claude-fyc", "Claude FYC"),
+    ] {
+        db.execute(
+            "INSERT INTO account_profiles VALUES (?1,'claude',?2,'healthy','least_used',0.0,NULL,0,0.0,0.0,0.0,?3)",
+            rusqlite::params![id, label, now_ms],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let locs = Locations::new(home, config);
+    let snap = Observer::default().read_independent(&locs, now_ms).unwrap();
+    let fyc = snap
+        .accounts
+        .iter()
+        .find(|a| a.key == "claude:claude-fyc")
+        .unwrap();
+    assert_eq!(
+        fyc.metrics.tokens_7d, 6_000,
+        "inactive claude-fyc sitting behind 600 newer sibling files in ~/.claude/projects must still be scanned"
+    );
+    assert_eq!(fyc.coverage, "Shared local logs");
+}

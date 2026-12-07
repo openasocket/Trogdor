@@ -1345,6 +1345,10 @@ fn aggregate(
         }
         if scan.partial.contains(&a.harness) {
             a.coverage = "Partial local history".into();
+        } else if a.coverage == "Usage source unavailable"
+            && (a.metrics.tokens_7d > 0 || a.metrics.windows.y1.tokens > 0)
+        {
+            a.coverage = "Shared local logs".into();
         }
     }
     for h in HARNESSES {

@@ -475,9 +475,9 @@ fn limits_recovery_plan(
     quota_polling: bool,
     quota_status: &str,
 ) -> LimitsRecoveryPlan {
-    let is_missing_profile = quota_status.contains("Profile folder does not exist");
+    let needs_reauth = trogdor::quota::needs_reauth(quota_status);
     let crew_cli_recovery =
-        owner && unconfirmed_limits && (is_refresh_pending || is_403 || is_missing_profile);
+        owner && unconfirmed_limits && (is_refresh_pending || is_403 || needs_reauth);
     let private_auth = !owner && (is_private_authenticated || is_refresh_pending);
     let private_actions_check =
         private_auth && unconfirmed_limits && (is_403 || is_refresh_pending || !quota_polling);
@@ -4545,7 +4545,7 @@ impl App {
                         body = body.push(actions);
                     } else if is_refresh_pending
                         || is_403
-                        || a.quota_status.contains("Profile folder does not exist")
+                        || trogdor::quota::needs_reauth(&a.quota_status)
                     {
                         let is_missing_profile =
                             a.quota_status.contains("Profile folder does not exist");
@@ -4553,15 +4553,19 @@ impl App {
                             "Profile folder does not exist on disk yet. Click Launch CLI to create this isolated profile and sign in, then Check quota now."
                         } else if is_refresh_pending {
                             ANTIGRAVITY_REFRESH_PENDING_GUIDANCE
-                        } else {
+                        } else if is_403 {
                             "Signed in — provider returned HTTP 403 for quota. Click Launch CLI once to complete first-run setup/terms, then Check quota now."
+                        } else {
+                            "Authentication expired or sign-in required. Click Launch CLI to re-authenticate this profile; Trogdor will re-check automatically."
                         };
                         let launch_tip = if is_missing_profile {
                             "Create this isolated profile directory and open its CLI in a new terminal to sign in."
                         } else if is_refresh_pending {
                             "Open this profile in a new terminal to refresh Antigravity's 60m session token."
-                        } else {
+                        } else if is_403 {
                             "Open this profile in a new terminal to finish first-run setup or terms."
+                        } else {
+                            "Open this isolated profile in a new terminal to re-authenticate."
                         };
                         body = body.push(text(guidance).size(13).color(c.warning));
                         let mut actions = row![].spacing(8).align_y(Alignment::Center);

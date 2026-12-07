@@ -410,9 +410,11 @@ fn standby_quota_interval_migrates_persists_and_enforces_bounds() {
 
     for valid in [
         MIN_STANDBY_QUOTA_SECS,
+        900,
+        DEFAULT_STANDBY_QUOTA_SECS,
         3_600,
         21_600,
-        DEFAULT_STANDBY_QUOTA_SECS,
+        86_400,
     ] {
         prefs.standby_quota_secs = valid;
         store.save_desktop_preferences(&prefs).unwrap();
@@ -426,7 +428,7 @@ fn standby_quota_interval_migrates_persists_and_enforces_bounds() {
         );
     }
 
-    for invalid in [0, 899, 86_401, u64::MAX] {
+    for invalid in [0, MIN_STANDBY_QUOTA_SECS - 1, 86_401, u64::MAX] {
         prefs.standby_quota_secs = invalid;
         assert!(store.save_desktop_preferences(&prefs).is_err());
     }

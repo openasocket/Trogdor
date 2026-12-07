@@ -45,6 +45,16 @@ fn format_tok_k(n: u64) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReauthAlert {
+    pub full_key: String,
+    pub label: String,
+    pub harness: String,
+    pub reason: &'static str,
+    pub extra_count: usize,
+    pub dismiss_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DestChoice {
     pub key: String,
     pub label: String,
@@ -1188,6 +1198,201 @@ impl App {
         Some(
             container(bar_row)
                 .id("limit-banner")
+                .padding([7, 12])
+                .height(48)
+                .width(Fill)
+                .center_y(48)
+                .style(move |_| container::Style {
+                    background: Some(fill_col.into()),
+                    border: Border {
+                        width: 1.5,
+                        color: border_col,
+                        radius: 8.into(),
+                    },
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+
+    pub(super) fn reconcile_reauth_state(&mut self) {
+        let accounts: Vec<(String, bool, bool)> = self
+            .all_accounts()
+            .into_iter()
+            .filter_map(|a| match a {
+                accounts::Account::Local(_, acc) => {
+                    let needs = trogdor::quota::needs_reauth(&acc.quota_status);
+                    let recovered = !needs
+                        && (acc.limits.iter().any(|l| !l.local_budget && !l.unconfirmed)
+                            || acc.quota_status.eq_ignore_ascii_case("fresh")
+                            || acc.quota_status.starts_with("live")
+                            || acc.quota_status.starts_with("stale · Native Claude quota"));
+                    Some((a.key(), needs, recovered))
+                }
+                accounts::Account::Cloud => None,
+            })
+            .collect();
+        self.dismissed_reauth_alerts.retain(|dismiss_key| {
+            accounts.iter().any(|(full_key, needs, _)| {
+                *needs && dismiss_key.starts_with(&format!("{full_key}:"))
+            })
+        });
+        if let Some((watch_key, label, _, _)) = &self.reauth_watching
+            && accounts
+                .iter()
+                .any(|(full_key, _, recovered)| full_key == watch_key && *recovered)
+        {
+            let msg = format!("{label}: re-authenticated and quota refreshed.");
+            self.reauth_watching = None;
+            self.error = None;
+            self.notice = Some(msg);
+        }
+    }
+
+    pub(super) fn active_reauth_alert(&self) -> Option<ReauthAlert> {
+        if self.args.demo || self.args.capture.is_some() {
+            return None;
+        }
+        let mut candidates: Vec<(bool, ReauthAlert)> = Vec::new();
+        for a in self.all_accounts() {
+            let accounts::Account::Local(_, acc) = a else {
+                continue;
+            };
+            if trogdor::shim::ShimTool::parse(&acc.harness).is_none()
+                || !trogdor::quota::needs_reauth(&acc.quota_status)
+            {
+                continue;
+            }
+            let full_key = a.key();
+            let reason = trogdor::quota::reauth_reason(&acc.quota_status);
+            let dismiss_key = format!("{full_key}:{reason}");
+            if self.dismissed_reauth_alerts.contains(&dismiss_key) {
+                continue;
+            }
+            let previously_monitored =
+                !acc.limits.is_empty() || acc.quota_checked_at > 0 || acc.account_uuid.is_some();
+            candidates.push((
+                previously_monitored,
+                ReauthAlert {
+                    full_key,
+                    label: a.label(),
+                    harness: acc.harness.clone(),
+                    reason,
+                    extra_count: 0,
+                    dismiss_key,
+                },
+            ));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|(a_mon, a), (b_mon, b)| {
+            b_mon.cmp(a_mon).then_with(|| a.full_key.cmp(&b.full_key))
+        });
+        let extra = candidates.len().saturating_sub(1);
+        let mut first = candidates.remove(0).1;
+        first.extra_count = extra;
+        Some(first)
+    }
+
+    /// Compact 48px re-authentication prompt banner rendered above `#workspace` when no
+    /// limit-reached banner is active. Guides the user directly into `Launch CLI` to restore auth.
+    pub(super) fn reauth_banner(&self, c: Colors) -> Option<Element<'_, Message>> {
+        if matches!(self.page, Page::Settings | Page::Providers) {
+            return None;
+        }
+        let alert = self.active_reauth_alert()?;
+        let watching = self
+            .reauth_watching
+            .as_ref()
+            .is_some_and(|(k, _, _, _)| k == &alert.full_key);
+        let (border_col, fill_col, dot_col) = ember_banner(self.theme);
+        let dot = container(Space::new().width(8).height(8)).style(move |_| container::Style {
+            background: Some(dot_col.into()),
+            border: Border {
+                radius: 4.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let provider_label = provider_name(&alert.harness);
+        let suffix = if alert.extra_count > 0 {
+            format!(" (+{} more)", alert.extra_count)
+        } else {
+            String::new()
+        };
+        let msg = if watching {
+            format!(
+                "Waiting for {} CLI sign-in… finish login in terminal, then Trogdor re-checks automatically.",
+                compact(&alert.label, 22)
+            )
+        } else {
+            format!(
+                "{}{suffix} needs re-auth ({}) — launch {provider_label} CLI to sign in.",
+                compact(&alert.label, 20),
+                alert.reason,
+            )
+        };
+        let full_tip = format!(
+            "{} ({provider_label}) reported: {}. Click Re-auth (Launch CLI) to open this isolated profile in a terminal and restore authentication.",
+            alert.label, alert.reason
+        );
+        let mut bar_row = row![
+            dot,
+            container(hint(compact(&msg, 78), full_tip, c)).width(Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if watching {
+            let check_msg = if let Some(rest) = alert.full_key.strip_prefix("crew:") {
+                Some(Message::CheckAccountQuota(true, rest.to_string()))
+            } else {
+                alert
+                    .full_key
+                    .strip_prefix("private:")
+                    .map(|rest| Message::CheckAccountQuota(false, rest.to_string()))
+            };
+            bar_row = bar_row.push(
+                button(if self.quota_polling {
+                    "Checking…"
+                } else {
+                    "Check quota now"
+                })
+                .padding([6, 11])
+                .style(primary)
+                .on_press_maybe((!self.quota_polling).then_some(check_msg).flatten()),
+            );
+        } else {
+            bar_row = bar_row.push(
+                button(if self.account_launching {
+                    "Opening…"
+                } else {
+                    "Re-auth (Launch CLI)"
+                })
+                .padding([6, 11])
+                .style(primary)
+                .on_press_maybe(
+                    (!self.account_launching)
+                        .then(|| Message::ReauthAccount(alert.full_key.clone())),
+                ),
+            );
+        }
+        bar_row = bar_row
+            .push(
+                button("View account")
+                    .padding([6, 10])
+                    .style(secondary)
+                    .on_press(Message::InspectReauthAccount(alert.full_key)),
+            )
+            .push(
+                button("Dismiss")
+                    .padding([6, 8])
+                    .style(button::text)
+                    .on_press(Message::DismissReauthBanner(alert.dismiss_key)),
+            );
+        Some(
+            container(bar_row)
+                .id("reauth-banner")
                 .padding([7, 12])
                 .height(48)
                 .width(Fill)

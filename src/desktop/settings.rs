@@ -151,10 +151,10 @@ impl App {
                 column![
                     row![
                         column![
-                            text("Standby account checks")
+                            text("Standby account check-ins")
                                 .size(13)
                                 .font(appearance::font_semibold()),
-                            text("Inactive accounts · read-only overage readiness")
+                            text("Connected standby accounts · keeps sessions monitored & catches expired sign-ins")
                                 .size(11)
                                 .color(c.muted),
                         ]
