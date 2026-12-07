@@ -297,7 +297,9 @@ pub(super) fn apply(result: &mut Snapshot, cache: &mut BTreeMap<String, Observat
         let local_has_usage = local_prev.tokens_1m > 0
             || local_prev.tokens_1h > 0
             || local_prev.tokens_24h > 0
-            || local_prev.tokens_7d > 0;
+            || local_prev.tokens_7d > 0
+            || local_prev.windows.y1.tokens > 0
+            || local_prev.daily_burn_365d.iter().any(|&v| v > 0);
         let crew_is_zero = merged.tokens_1m == 0
             && merged.tokens_1h == 0
             && merged.tokens_24h == 0
@@ -353,35 +355,46 @@ pub(super) fn apply(result: &mut Snapshot, cache: &mut BTreeMap<String, Observat
                     merged.windows.y1 = local_prev.windows.y1;
                 }
             }
+            if let Some(la) = local_prev.last_activity {
+                merged.last_activity = Some(merged.last_activity.map_or(la, |ca| ca.max(la)));
+            }
             account.metrics = merged;
-            account.coverage = format!(
-                "Crew telemetry · {}",
-                match observation.data_source.as_str() {
-                    "provider_rate_limits" => "provider quota and local history",
-                    "local_session_logs" => "local session history",
-                    _ => "Crew ledger",
-                }
-            );
+            if account.root.is_dir() {
+                account.coverage = format!(
+                    "Crew telemetry · {}",
+                    match observation.data_source.as_str() {
+                        "provider_rate_limits" => "provider quota and local history",
+                        "local_session_logs" => "local session history",
+                        _ => "Crew ledger",
+                    }
+                );
+            }
         }
-        account.plan_type = observation.plan_type.as_ref().map(|s| safe_text(s, 100));
-        account.quota_status = observation.quota_status.clone();
-        account.quota_summary = observation
-            .vendor_unit_summary
-            .as_ref()
-            .map(|s| safe_text(s, 512));
-        account.vendor_source = "Crew live collector".into();
-        account.limits = observation
-            .vendor_limits
-            .iter()
-            .map(|w| Limit {
-                label: safe_text(&format!("{} · {}", w.group, w.window_label), 160),
-                used_pct: w.used_pct,
-                reset_at: w.reset_at_ms.and_then(crate::quota::valid_timestamp_ms),
-                observed_at: observation.quota_observed_at_ms.unwrap_or(0),
-                local_budget: false,
-                unconfirmed: observation.quota_status != "fresh",
-            })
-            .collect();
+        // Never let empty Crew `auth_required` telemetry clobber Trogdor's missing-directory
+        // diagnostic when an inactive profile folder does not exist on disk.
+        let missing_dir_without_vendor =
+            !account.root.is_dir() && observation.vendor_limits.is_empty();
+        if !missing_dir_without_vendor {
+            account.plan_type = observation.plan_type.as_ref().map(|s| safe_text(s, 100));
+            account.quota_status = observation.quota_status.clone();
+            account.quota_summary = observation
+                .vendor_unit_summary
+                .as_ref()
+                .map(|s| safe_text(s, 512));
+            account.vendor_source = "Crew live collector".into();
+            account.limits = observation
+                .vendor_limits
+                .iter()
+                .map(|w| Limit {
+                    label: safe_text(&format!("{} · {}", w.group, w.window_label), 160),
+                    used_pct: w.used_pct,
+                    reset_at: w.reset_at_ms.and_then(crate::quota::valid_timestamp_ms),
+                    observed_at: observation.quota_observed_at_ms.unwrap_or(0),
+                    local_budget: false,
+                    unconfirmed: observation.quota_status != "fresh",
+                })
+                .collect();
+        }
     }
     for provider in &mut result.providers {
         let accounts: Vec<_> = result

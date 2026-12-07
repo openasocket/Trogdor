@@ -138,12 +138,20 @@ pub struct Source {
     pub harness: String,
     pub accounts: Vec<String>,
 }
+pub type AccountUuidRollup = (
+    String,
+    std::sync::Arc<Vec<String>>,
+    String,
+    i64,
+    DailyRollup,
+);
+
 pub struct Scan {
     pub refreshed_at: BTreeMap<String, i64>,
     pub samples: Vec<(String, std::sync::Arc<Vec<String>>, Sample)>,
     pub daily_rollups: Vec<(String, std::sync::Arc<Vec<String>>, i64, DailyRollup)>,
     pub session_account_uuids: BTreeMap<String, BTreeSet<String>>,
-    pub daily_rollups_by_account_uuid: Vec<(String, String, i64, DailyRollup)>,
+    pub daily_rollups_by_account_uuid: Vec<AccountUuidRollup>,
     pub limits: BTreeMap<String, Vec<Limit>>,
     pub partial: BTreeSet<String>,
     pub files: usize,
@@ -1245,7 +1253,8 @@ impl Scanner {
         let provider_caps = water_fill_caps(&provider_sample_counts, sample_budget);
 
         let mut merged_rollups: BTreeMap<(String, Vec<String>, i64), DailyRollup> = BTreeMap::new();
-        let mut merged_uuid_rollups: BTreeMap<(String, String, i64), DailyRollup> = BTreeMap::new();
+        let mut merged_uuid_rollups: BTreeMap<(String, Vec<String>, String, i64), DailyRollup> =
+            BTreeMap::new();
         for (h, list) in by_provider {
             let mut rem_samples = provider_caps.get(&h).copied().unwrap_or(0);
             for (path, (_, owners, _)) in list {
@@ -1262,7 +1271,7 @@ impl Scanner {
                 let owners_vec: Vec<String> = owners.into_iter().collect();
                 let owners = std::sync::Arc::new(owners_vec.clone());
                 rem_samples = rem_samples.saturating_sub(p.samples.len());
-                if let Some(au) = &p.account_uuid {
+                let routed_rollups_by_uuid = if let Some(au) = &p.account_uuid {
                     if !p.session.is_empty() {
                         out.session_account_uuids
                             .entry(p.session.clone())
@@ -1277,23 +1286,30 @@ impl Scanner {
                                 .insert(au.clone());
                         }
                     }
-                    if owners_vec.is_empty() {
+                    if h == "claude" {
                         for (&day_bucket, rollup) in &p.daily_rollups {
                             merged_uuid_rollups
-                                .entry((h.clone(), au.clone(), day_bucket))
+                                .entry((h.clone(), owners_vec.clone(), au.clone(), day_bucket))
                                 .or_default()
                                 .merge(rollup);
                         }
+                        true
+                    } else {
+                        false
                     }
-                }
+                } else {
+                    false
+                };
                 for s in p.samples.values() {
                     out.samples.push((h.clone(), owners.clone(), s.clone()));
                 }
-                for (&day_bucket, rollup) in &p.daily_rollups {
-                    merged_rollups
-                        .entry((h.clone(), owners_vec.clone(), day_bucket))
-                        .or_default()
-                        .merge(rollup);
+                if !routed_rollups_by_uuid {
+                    for (&day_bucket, rollup) in &p.daily_rollups {
+                        merged_rollups
+                            .entry((h.clone(), owners_vec.clone(), day_bucket))
+                            .or_default()
+                            .merge(rollup);
+                    }
                 }
                 // Provider quotas in shared logs cannot be assigned to the current account.
                 if owners.len() == 1 && !p.limits.is_empty() {
@@ -1316,9 +1332,13 @@ impl Scanner {
                 .clone();
             out.daily_rollups.push((h, owners, day_bucket, rollup));
         }
-        for ((h, au, day_bucket), rollup) in merged_uuid_rollups {
+        for ((h, owners_vec, au, day_bucket), rollup) in merged_uuid_rollups {
+            let owners = owners_cache
+                .entry(owners_vec.clone())
+                .or_insert_with(|| std::sync::Arc::new(owners_vec))
+                .clone();
             out.daily_rollups_by_account_uuid
-                .push((h, au, day_bucket, rollup));
+                .push((h, owners, au, day_bucket, rollup));
         }
         ensure!(
             out.samples.len() <= sample_budget,

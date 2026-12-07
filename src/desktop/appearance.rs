@@ -623,13 +623,21 @@ pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::St
     move |theme, status| {
         let c = themed_colors(theme);
         if active {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
-                background: Some(c.raised.into()),
+                background: Some(
+                    if hovered {
+                        mix(c.raised, c.accent, 0.12)
+                    } else {
+                        c.raised
+                    }
+                    .into(),
+                ),
                 text_color: c.ink,
                 border: Border {
                     radius: 7.into(),
                     width: 1.0,
-                    color: mix(c.border_subtle, c.accent, 0.55),
+                    color: mix(c.border_subtle, c.accent, if hovered { 0.80 } else { 0.55 }),
                 },
                 ..Default::default()
             }

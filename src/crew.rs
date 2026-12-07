@@ -442,6 +442,12 @@ fn has_profile_auth(base: &Path, h: &str, dir: &Path) -> bool {
         "claude" => {
             is_regular_nonempty(&dir.join(".credentials.json"))
                 || claude_json_has_oauth(&dir.join(".claude.json"))
+                || (dir.file_name().and_then(|s| s.to_str()) == Some(".claude")
+                    && dir.parent().is_some_and(|p| {
+                        p != base
+                            && p.starts_with(base.join(".crew-homes"))
+                            && claude_json_has_oauth(&p.join(".claude.json"))
+                    }))
         }
         "codex" | "opencode" | "grok" | "pi" => is_regular_nonempty(&dir.join("auth.json")),
         "antigravity" => {
@@ -481,13 +487,26 @@ fn root(home: &Path, h: &str, id: &str) -> PathBuf {
     if matches!(h, "codex" | "claude" | "opencode") {
         // Canonical path is ALWAYS single-prefixed (e.g. `~/.claude-fyc`).
         // Check canonical first so clean re-auth always wins; only fall back read-only to
-        // legacy Crew Studio double/triple-prefixed directories if they already hold auth.
+        // legacy Crew Studio double/triple-prefixed directories or `.crew-homes` slots if
+        // they already hold auth.
         let canonical = home.join(format!(".{h}-{bare}"));
-        let candidates = [
+        let mut candidates = vec![
             canonical.clone(),
             home.join(format!(".{h}-{h}-{bare}")),
             home.join(format!(".{h}-{h}-{h}-{bare}")),
         ];
+        if h == "claude" {
+            candidates.push(
+                home.join(".crew-homes")
+                    .join(format!("{h}-{bare}"))
+                    .join(".claude"),
+            );
+            candidates.push(
+                home.join(".crew-homes")
+                    .join(format!("{h}-{h}-{bare}"))
+                    .join(".claude"),
+            );
+        }
         for candidate in candidates {
             if has_profile_auth(home, h, &candidate) {
                 return candidate;
@@ -598,6 +617,8 @@ impl Observer {
         let state = store.snapshot(now)?;
         let mut accounts = BTreeMap::new();
         let mut sources = vec![];
+        let mut assignments: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut uuid_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for view in state.accounts {
             let a = view.account;
             let h = a.provider.to_string();
@@ -605,9 +626,25 @@ impl Observer {
             let root = profiles::config_dir(&store.root.join("profiles").join(&a.id), a.provider);
             for rel in log_names(&h) {
                 let logs = root.join(rel);
-                if logs.is_dir() {
+                if logs.is_dir()
+                    && std::fs::symlink_metadata(&logs).is_ok_and(|m| !profiles::is_link(&m))
+                {
                     sources.push(Source {
                         root: logs,
+                        harness: h.clone(),
+                        accounts: vec![key.clone()],
+                    });
+                }
+            }
+            if h == "claude" {
+                // Also inspect `profiles/<id>/.claude/projects` if Claude ran under overridden HOME.
+                let nested_logs = root.join(".claude/projects");
+                if nested_logs.is_dir()
+                    && std::fs::symlink_metadata(&nested_logs).is_ok_and(|m| !profiles::is_link(&m))
+                    && !sources.iter().any(|s| s.root == nested_logs)
+                {
+                    sources.push(Source {
+                        root: nested_logs,
                         harness: h.clone(),
                         accounts: vec![key.clone()],
                     });
@@ -630,9 +667,43 @@ impl Observer {
                 })
                 .unwrap_or_default();
             let (account_uuid, account_org) = if h == "claude" {
-                crate::quota::claude_account_identity(&root, false)
-                    .map(|id| (Some(id.account_uuid), id.org_name))
-                    .unwrap_or((None, None))
+                let identity = crate::quota::claude_account_identity(&root, false).or_else(|| {
+                    crate::quota::claude_account_identity(&root.join(".claude"), false)
+                });
+                collect_claude_session_files(&root, &a.id, &mut assignments);
+                collect_claude_session_files(&root.join(".claude"), &a.id, &mut assignments);
+                for hist in [
+                    root.join("history.jsonl"),
+                    root.join(".claude/history.jsonl"),
+                ] {
+                    if let Ok(bytes) = profiles::read_bounded(&hist, 8 * 1024 * 1024) {
+                        for line in bytes.split(|b| *b == b'\n') {
+                            if line.len() > 256 * 1024 {
+                                continue;
+                            }
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(line)
+                                && let Some(sid) = v
+                                    .get("sessionId")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| s.len() <= 160)
+                            {
+                                assignments
+                                    .entry(sid.into())
+                                    .or_default()
+                                    .insert(a.id.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(id) = identity {
+                    uuid_owners
+                        .entry(id.account_uuid.clone())
+                        .or_default()
+                        .insert(a.id.clone());
+                    (Some(id.account_uuid), id.org_name)
+                } else {
+                    (None, None)
+                }
             } else {
                 (None, None)
             };
@@ -674,8 +745,8 @@ impl Observer {
             &mut result,
             accounts,
             &scan,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
+            &assignments,
+            &uuid_owners,
             now,
         );
         result.scan_ms = started.elapsed().as_millis() as u64;
@@ -1167,8 +1238,30 @@ fn aggregate(
         } else {
             None
         };
+        let uuid_blocks_fallback = h == "claude"
+            && scan
+                .session_account_uuids
+                .get(&s.session)
+                .is_some_and(|set| {
+                    if set.len() > 1 {
+                        return true;
+                    }
+                    let Some(uuid) = set.first() else {
+                        return false;
+                    };
+                    if uuid_owners.get(uuid).is_some_and(|u| u.len() > 1) {
+                        return true;
+                    }
+                    owners.first().is_some_and(|owner_key| {
+                        accounts
+                            .get(owner_key)
+                            .and_then(|a| a.account_uuid.as_deref())
+                            .is_some_and(|owner_uuid| owner_uuid != uuid)
+                    })
+                });
         let owner = explicit.or(by_uuid).or_else(|| {
-            (!assignments.contains_key(&s.session) && owners.len() == 1).then(|| owners[0].clone())
+            (!uuid_blocks_fallback && !assignments.contains_key(&s.session) && owners.len() == 1)
+                .then(|| owners[0].clone())
         });
         if let Some(owner) = owner {
             by_account.entry(owner).or_default().push(s);
@@ -1188,16 +1281,31 @@ fn aggregate(
                 .push((*day_bucket, rollup));
         }
     }
-    for (h, uuid, day_bucket, rollup) in &scan.daily_rollups_by_account_uuid {
-        if h == "claude"
-            && let Some(set) = uuid_owners.get(uuid)
-            && set.len() == 1
-            && let Some(id) = set.first()
-        {
-            let key = format!("{h}:{id}");
-            if accounts.contains_key(&key) {
+    for (h, owners, uuid, day_bucket, rollup) in &scan.daily_rollups_by_account_uuid {
+        rollups_by_provider
+            .entry(h.clone())
+            .or_default()
+            .push((*day_bucket, rollup));
+        if h == "claude" {
+            if let Some(set) = uuid_owners.get(uuid) {
+                if set.len() == 1
+                    && let Some(id) = set.first()
+                {
+                    let key = format!("{h}:{id}");
+                    if accounts.contains_key(&key) {
+                        rollups_by_account
+                            .entry(key)
+                            .or_default()
+                            .push((*day_bucket, rollup));
+                    }
+                }
+            } else if owners.len() == 1
+                && accounts
+                    .get(&owners[0])
+                    .is_some_and(|a| a.account_uuid.is_none())
+            {
                 rollups_by_account
-                    .entry(key)
+                    .entry(owners[0].clone())
                     .or_default()
                     .push((*day_bucket, rollup));
             }

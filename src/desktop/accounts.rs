@@ -475,7 +475,9 @@ fn limits_recovery_plan(
     quota_polling: bool,
     quota_status: &str,
 ) -> LimitsRecoveryPlan {
-    let crew_cli_recovery = owner && unconfirmed_limits && (is_refresh_pending || is_403);
+    let is_missing_profile = quota_status.contains("Profile folder does not exist");
+    let crew_cli_recovery =
+        owner && unconfirmed_limits && (is_refresh_pending || is_403 || is_missing_profile);
     let private_auth = !owner && (is_private_authenticated || is_refresh_pending);
     let private_actions_check =
         private_auth && unconfirmed_limits && (is_403 || is_refresh_pending || !quota_polling);
@@ -1485,7 +1487,10 @@ impl App {
             s.accounts.iter().any(|a| {
                 a.key == key
                     && a.harness.parse::<Provider>().is_ok()
-                    && trogdor::quota::needs_keychain_access(&a.quota_status)
+                    && (trogdor::quota::needs_keychain_access(&a.quota_status)
+                        || (cfg!(target_os = "macos")
+                            && a.harness == "claude"
+                            && a.vendor_source == trogdor::quota::SOURCE_NATIVE_CLAUDE))
             })
         });
         if !eligible {
@@ -4339,7 +4344,12 @@ impl App {
                     a.harness.as_str(),
                     "claude" | "codex" | "antigravity" | "gemini" | "copilot" | "grok"
                 ) {
-                    if trogdor::quota::needs_keychain_access(&a.quota_status) {
+                    let can_authorize_keychain =
+                        trogdor::quota::needs_keychain_access(&a.quota_status)
+                            || (cfg!(target_os = "macos")
+                                && a.harness == "claude"
+                                && a.vendor_source == trogdor::quota::SOURCE_NATIVE_CLAUDE);
+                    if can_authorize_keychain {
                         let authorizing = self
                             .quota_authorizing
                             .as_ref()
@@ -4350,7 +4360,11 @@ impl App {
                             } else {
                                 "Allow Keychain access"
                             })
-                            .style(primary)
+                            .style(if trogdor::quota::needs_keychain_access(&a.quota_status) {
+                                primary
+                            } else {
+                                secondary
+                            })
                             .padding([6, 12])
                             .on_press_maybe(
                                 (!self.quota_polling)
@@ -4529,13 +4543,22 @@ impl App {
                             );
                         }
                         body = body.push(actions);
-                    } else if is_refresh_pending || is_403 {
-                        let guidance = if is_refresh_pending {
+                    } else if is_refresh_pending
+                        || is_403
+                        || a.quota_status.contains("Profile folder does not exist")
+                    {
+                        let is_missing_profile =
+                            a.quota_status.contains("Profile folder does not exist");
+                        let guidance = if is_missing_profile {
+                            "Profile folder does not exist on disk yet. Click Launch CLI to create this isolated profile and sign in, then Check quota now."
+                        } else if is_refresh_pending {
                             ANTIGRAVITY_REFRESH_PENDING_GUIDANCE
                         } else {
                             "Signed in — provider returned HTTP 403 for quota. Click Launch CLI once to complete first-run setup/terms, then Check quota now."
                         };
-                        let launch_tip = if is_refresh_pending {
+                        let launch_tip = if is_missing_profile {
+                            "Create this isolated profile directory and open its CLI in a new terminal to sign in."
+                        } else if is_refresh_pending {
                             "Open this profile in a new terminal to refresh Antigravity's 60m session token."
                         } else {
                             "Open this profile in a new terminal to finish first-run setup or terms."
@@ -8046,6 +8069,52 @@ mod tests {
         let claude_w_avail = account_reset_availability(&claude_weighted, None, true, false, now);
         assert_eq!(claude_w_avail.tile_label, "2 resets");
         assert!(claude_w_avail.tooltip.contains("(×2)"));
+
+        // Missing Crew Claude profile activates Launch CLI + Check quota now recovery, and merge_quotas propagates it.
+        let missing_plan = limits_recovery_plan(
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            "unavailable · Profile folder does not exist on disk. Click Launch CLI to recreate and sign in.",
+        );
+        assert!(missing_plan.show_launch_cli_action);
+        assert!(missing_plan.show_actions_check_quota);
+        assert!(!missing_plan.show_plan_row_check_quota);
+
+        let missing_root = std::path::PathBuf::from("/tmp/nonexistent-claude-iquint");
+        let mut current_missing = crew::Snapshot {
+            accounts: vec![crew::Account {
+                key: "claude:claude-iquint".into(),
+                id: "claude-iquint".into(),
+                harness: "claude".into(),
+                root: missing_root.clone(),
+                vendor_source: "Crew live collector".into(),
+                quota_status: "auth_required".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let quotas_missing = crew::Snapshot {
+            accounts: vec![crew::Account {
+                key: "claude:claude-iquint".into(),
+                id: "claude-iquint".into(),
+                harness: "claude".into(),
+                root: missing_root,
+                vendor_source: trogdor::quota::SOURCE.into(),
+                quota_status: "unavailable · Profile folder does not exist on disk. Click Launch CLI to recreate and sign in.".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        merge_quotas(&mut current_missing, &quotas_missing);
+        assert!(
+            current_missing.accounts[0]
+                .quota_status
+                .contains("Profile folder does not exist")
+        );
     }
 
     #[test]

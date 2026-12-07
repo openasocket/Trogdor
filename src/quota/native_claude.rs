@@ -278,7 +278,7 @@ async fn probe_with_bin(
     if outcome.is_ok() {
         // Let the native client finish its own credential/cache writes before hard cleanup.
         // This is a lifecycle control message, never a prompt or an inference request.
-        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+        let _ = tokio::time::timeout(Duration::from_millis(800), async {
             let _ = stdin.write_all(b"{\"type\":\"control_request\",\"request_id\":\"trogdor-end\",\"request\":{\"subtype\":\"end_session\"}}\n").await;
             let _ = stdin.shutdown().await;
             let _ = child.wait().await;

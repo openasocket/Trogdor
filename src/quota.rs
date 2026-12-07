@@ -1243,6 +1243,7 @@ fn native_fallback_eligible(provider: Provider, error: &anyhow::Error) -> bool {
             Some(
                 http::CredentialAccessError::KeychainLocked(_)
                     | http::CredentialAccessError::TokenUnauthorized { .. }
+                    | http::CredentialAccessError::ClaudeAuthNeedsNativeProbe(_)
             )
         )
 }
@@ -1937,52 +1938,67 @@ impl Collector {
             let ckey = cache_key(is_private, &a.key);
             if opts.allow_native_fallback
                 && a.harness == "claude"
-                && let Some(cached) = self.cache.get_mut(&ckey)
-                && !cached.confirmed
-                && a.root.canonicalize().is_ok_and(|root| {
-                    root == cached.root
-                        && allowed_root(
-                            &home_canon,
-                            store_profiles_canon.as_deref(),
-                            "claude",
-                            &root,
-                        )
-                })
-                && let Some((probe, observed)) = native_claude::cached(
-                    &cached.root,
-                    !is_private
-                        && (a.id == "local" || a.id == "claude-local")
-                        && cached.root == home_canon.join(".claude"),
-                    proj_now,
+                && let Ok(root) = a.root.canonicalize()
+                && allowed_root(
+                    &home_canon,
+                    store_profiles_canon.as_deref(),
+                    "claude",
+                    &root,
                 )
-                && observed
-                    > cached
-                        .limits
-                        .iter()
-                        .map(|l| l.observed_at)
-                        .max()
-                        .unwrap_or(0)
-                && (cached.error.is_some()
-                    || cached.limits.is_empty()
-                    || cached.limits.iter().all(|l| l.observed_at > 0)
-                    || observed > cached.checked_at_ms)
             {
-                let snapshot = Cached::update(
-                    cached.root.clone(),
-                    None,
-                    Ok((probe, SOURCE_NATIVE_CLAUDE)),
-                    proj_now,
-                );
-                cached.limits = snapshot.limits;
-                for limit in &mut cached.limits {
-                    limit.observed_at = observed;
+                let native_home_claude = !is_private
+                    && (a.id == "local" || a.id == "claude-local")
+                    && root == home_canon.join(".claude");
+                if let Some(cached) = self.cache.get_mut(&ckey) {
+                    if !cached.confirmed
+                        && root == cached.root
+                        && let Some((probe, observed)) =
+                            native_claude::cached(&cached.root, native_home_claude, proj_now)
+                        && observed
+                            > cached
+                                .limits
+                                .iter()
+                                .map(|l| l.observed_at)
+                                .max()
+                                .unwrap_or(0)
+                        && (cached.error.is_some()
+                            || cached.limits.is_empty()
+                            || cached.limits.iter().all(|l| l.observed_at > 0)
+                            || observed > cached.checked_at_ms)
+                    {
+                        let snapshot = Cached::update(
+                            cached.root.clone(),
+                            None,
+                            Ok((probe, SOURCE_NATIVE_CLAUDE)),
+                            proj_now,
+                        );
+                        cached.limits = snapshot.limits;
+                        for limit in &mut cached.limits {
+                            limit.observed_at = observed;
+                        }
+                        if snapshot.reset_credits.is_some() {
+                            cached.reset_credits = snapshot.reset_credits;
+                        }
+                        cached.extra_usage = snapshot.extra_usage;
+                        cached.source = SOURCE_NATIVE_CLAUDE;
+                        cached.checked_at_ms = cached.checked_at_ms.max(observed);
+                        // Preserve the failure, retry deadline and attempt counters. This read is local.
+                        cached.confirmed = false;
+                        dirty = true;
+                    }
+                } else if let Some((probe, observed)) =
+                    native_claude::cached(&root, native_home_claude, proj_now)
+                {
+                    let mut entry =
+                        Cached::update(root, None, Ok((probe, SOURCE_NATIVE_CLAUDE)), proj_now);
+                    for limit in &mut entry.limits {
+                        limit.observed_at = observed;
+                    }
+                    entry.checked_at_ms = observed;
+                    entry.confirmed = false;
+                    self.cache.insert(ckey.clone(), entry);
+                    dirty = true;
                 }
-                cached.extra_usage = snapshot.extra_usage;
-                cached.source = SOURCE_NATIVE_CLAUDE;
-                cached.checked_at_ms = cached.checked_at_ms.max(observed);
-                // Preserve the failure, retry deadline and attempt counters. This read is local.
-                cached.confirmed = false;
-                dirty = true;
             }
             if let Some(cached) = self.cache.get(&ckey).filter(|c| {
                 a.root.canonicalize().is_ok_and(|root| {
@@ -2050,6 +2066,8 @@ impl Collector {
                     )
                 };
             } else if !a.root.is_dir() {
+                a.vendor_source = SOURCE.into();
+                a.quota_summary = None;
                 a.quota_status = "unavailable · Profile folder does not exist on disk. Click Launch CLI to recreate and sign in.".into();
             }
         }
@@ -2134,6 +2152,7 @@ mod tests {
             http::CredentialAccessError::TokenUnauthorized { status: 401 },
             http::CredentialAccessError::TokenUnauthorized { status: 403 },
             http::CredentialAccessError::KeychainLocked("locked".into()),
+            http::CredentialAccessError::ClaudeAuthNeedsNativeProbe("keychain miss".into()),
         ] {
             let error = anyhow::Error::new(error);
             assert!(native_fallback_eligible(Provider::Claude, &error));

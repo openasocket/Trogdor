@@ -2840,6 +2840,17 @@ impl App {
                     self.fire_preview_stage = None;
                 }
                 if self.dismiss_setup() {
+                    if page == Page::Accounts {
+                        self.inspected = None;
+                        self.budget_edit = None;
+                        self.shim_confirm_account = None;
+                        self.show_removed = false;
+                        if !self.add_account_busy {
+                            self.close_add_account();
+                        }
+                    } else if page == Page::Providers {
+                        self.provider_selected = None;
+                    }
                     self.page = page;
                     if page == Page::Conversation {
                         return Task::batch([
@@ -11710,5 +11721,47 @@ mod ux_tests {
         assert!(!app.quota_reload_pending);
         assert!(app.private_auth_detail("agy-a").is_some());
         assert!(app.private_auth_detail("agy-b").is_some());
+    }
+
+    #[test]
+    fn clicking_accounts_or_providers_nav_returns_to_main_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+        app.page = Page::Accounts;
+
+        // 1. From account detail view, clicking Accounts tab returns to main Accounts grid.
+        app.inspected = Some("crew:claude:claude-local".into());
+        app.budget_edit = Some(("crew:claude:claude-local".into(), "50000".into()));
+        app.shim_confirm_account = Some("crew:claude:claude-local".into());
+        let _ = app.update(Message::Navigate(Page::Accounts));
+        assert_eq!(app.page, Page::Accounts);
+        assert_eq!(app.inspected, None);
+        assert_eq!(app.budget_edit, None);
+        assert_eq!(app.shim_confirm_account, None);
+
+        // 2. From Removed accounts or idle Add Account, clicking Accounts returns to main grid.
+        app.show_removed = true;
+        app.add_account_open = true;
+        app.add_account_busy = false;
+        let _ = app.update(Message::Navigate(Page::Accounts));
+        assert!(!app.show_removed);
+        assert!(!app.add_account_open);
+
+        // 3. While Add Account is mid-operation (busy), clicking Accounts does not clobber it.
+        app.add_account_open = true;
+        app.add_account_busy = true;
+        let _ = app.update(Message::Navigate(Page::Accounts));
+        assert!(app.add_account_open);
+        app.add_account_busy = false;
+
+        // 4. Sibling Providers tab also returns from provider detail to main Providers grid.
+        app.page = Page::Providers;
+        app.provider_selected = Some("claude".into());
+        let _ = app.update(Message::Navigate(Page::Providers));
+        assert_eq!(app.page, Page::Providers);
+        assert_eq!(app.provider_selected, None);
     }
 }

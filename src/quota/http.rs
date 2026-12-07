@@ -12,8 +12,14 @@ pub(super) const ANTIGRAVITY_REFRESH_PENDING_MSG: &str = "Antigravity 60m sessio
 #[derive(Debug)]
 pub(super) enum CredentialAccessError {
     KeychainLocked(String),
-    TokenUnauthorized { status: u16 },
+    TokenUnauthorized {
+        status: u16,
+    },
     AntigravityTokenRefreshPending,
+    /// A signed-in Claude profile (verified via `.claude.json` `oauthAccount` or Keychain
+    /// overflow pointer) could not be read directly via Keychain; native Claude CLI fallback
+    /// should probe the exact isolated profile instead of giving up.
+    ClaudeAuthNeedsNativeProbe(String),
 }
 impl std::fmt::Display for CredentialAccessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -27,6 +33,7 @@ impl std::fmt::Display for CredentialAccessError {
                 "Provider sign-in expired or unauthorized (HTTP {status}). Open the native provider to refresh sign-in."
             ),
             Self::AntigravityTokenRefreshPending => f.write_str(ANTIGRAVITY_REFRESH_PENDING_MSG),
+            Self::ClaudeAuthNeedsNativeProbe(msg) => f.write_str(msg),
         }
     }
 }
@@ -219,6 +226,33 @@ fn jwt_exp_ms(raw_token: &str) -> Option<i64> {
     parse_expiry_value(&json["exp"])
 }
 
+fn claude_keychain_user() -> String {
+    let env_user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|u| !u.is_empty());
+    if let Some(u) = env_user {
+        return u;
+    }
+    #[cfg(unix)]
+    {
+        // Match Claude CLI's `os.userInfo().username` fallback when GUI launches omit `USER`.
+        let uid = unsafe { libc::geteuid() };
+        let pw = unsafe { libc::getpwuid(uid) };
+        if !pw.is_null() {
+            let name_ptr = unsafe { (*pw).pw_name };
+            if !name_ptr.is_null()
+                && let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_str()
+                && !name.is_empty()
+            {
+                return name.to_string();
+            }
+        }
+    }
+    "claude-code-user".into()
+}
+
 fn account_credentials_with_source(
     provider: Provider,
     config: &Path,
@@ -247,12 +281,31 @@ fn account_credentials_with_source(
             } else {
                 format!("-{}", &config_hash(config)[..8])
             };
-            let user = std::env::var("USER")
-                .or_else(|_| std::env::var("USERNAME"))
-                .unwrap_or_else(|_| "claude-code-user".into());
-            saved(&format!("Claude Code-credentials{suffix}"), &user, access)?
-                .map(|c| (c, "OS Keychain"))
-                .context("Claude sign-in is unavailable.")
+            let user = claude_keychain_user();
+            if let Some(cred) = saved(&format!("Claude Code-credentials{suffix}"), &user, access)? {
+                // Claude CLI 2.1.x may move OAuth tokens into a Keychain overflow slot;
+                // hand off to native Claude CLI probe rather than failing as unsigned-out.
+                if token(&cred["claudeAiOauth"]["accessToken"]).is_err()
+                    && cred.get("keychainOverflow").is_some_and(Value::is_object)
+                {
+                    return Err(anyhow::Error::new(
+                        CredentialAccessError::ClaudeAuthNeedsNativeProbe(
+                            "Claude credentials use Keychain overflow storage; checking via native Claude CLI.".into(),
+                        ),
+                    ));
+                }
+                return Ok((cred, "OS Keychain"));
+            }
+            // If `.claude.json` proves this exact profile is signed in (`oauthAccount`),
+            // allow native Claude CLI fallback to read quota for this profile.
+            if super::native_claude::read_account_identity(config, native).is_some() {
+                return Err(anyhow::Error::new(
+                    CredentialAccessError::ClaudeAuthNeedsNativeProbe(
+                        "Claude sign-in was not found directly in Keychain for this profile; checking via native Claude CLI.".into(),
+                    ),
+                ));
+            }
+            anyhow::bail!("Claude sign-in is unavailable.")
         }
         Provider::Antigravity => {
             for name in ["antigravity-oauth-token", "jetski-standalone-oauth-token"] {
@@ -1372,5 +1425,54 @@ mod tests {
         assert_eq!(rc.available_count, 2);
         assert_eq!(rc.items[0].title, "Weekly banked reset");
         assert_eq!(rc.items[0].remaining_count, Some(2));
+    }
+
+    #[test]
+    fn inactive_claude_profile_triggers_native_probe_only_when_signed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let signed_in = dir.path().join(".claude-signed-in-no-keychain");
+        let unsigned = dir.path().join(".claude-unsigned-empty");
+        std::fs::create_dir(&signed_in).unwrap();
+        std::fs::create_dir(&unsigned).unwrap();
+
+        std::fs::write(
+            signed_in.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"inactive-uuid-1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(unsigned.join(".claude.json"), "{}").unwrap();
+
+        let err_signed = account_credentials_with_source(
+            Provider::Claude,
+            &signed_in,
+            false,
+            KeychainAccess::Silent,
+        )
+        .err()
+        .expect("missing keychain must error");
+        assert!(
+            matches!(
+                err_signed.downcast_ref::<CredentialAccessError>(),
+                Some(CredentialAccessError::ClaudeAuthNeedsNativeProbe(_))
+                    | Some(CredentialAccessError::KeychainLocked(_))
+            ),
+            "signed-in inactive Claude profile must trigger native fallback, got: {err_signed:#}"
+        );
+
+        let err_unsigned = account_credentials_with_source(
+            Provider::Claude,
+            &unsigned,
+            false,
+            KeychainAccess::Silent,
+        )
+        .err()
+        .expect("unsigned profile must error");
+        assert!(
+            !matches!(
+                err_unsigned.downcast_ref::<CredentialAccessError>(),
+                Some(CredentialAccessError::ClaudeAuthNeedsNativeProbe(_))
+            ),
+            "unsigned empty Claude profile must fail fast without native CLI fallback"
+        );
     }
 }

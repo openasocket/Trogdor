@@ -1648,3 +1648,369 @@ fn claude_shared_projects_attributes_sessions_via_account_uuid_and_sessions_dir(
     assert_eq!(claude.metrics.tokens_24h, 1_500 + 2_500 + 900 + 3_000);
     assert_eq!(claude.unassigned_tokens_24h, 3_000);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inactive_claude_accounts_attribute_hot_and_cold_stats_and_survive_zero_crew_telemetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let config = home.join(".config/crew");
+    fs::create_dir_all(&config).unwrap();
+    let now = crate::iso_ms(trogdor::now_ms());
+    let _ = now;
+    let now_ms = trogdor::now_ms();
+
+    // 1. Native active Claude (~/.claude)
+    let native_root = home.join(".claude");
+    let native_projects = native_root.join("projects/proj-main");
+    fs::create_dir_all(&native_projects).unwrap();
+    fs::write(native_root.join(".claude.json"), "{}").unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        serde_json::to_vec(&json!({
+            "oauthAccount": { "accountUuid": "uuid-local", "organizationName": "Local Org" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Inactive Crew Claude (~/.claude-fyc): own >7d cold logs + UUID-bound cached quota/resets
+    //    AND hot + cold sessions inside ~/.claude/projects (NO symlink!).
+    let fyc_root = home.join(".claude-fyc");
+    let fyc_projects = fyc_root.join("projects/proj-fyc");
+    fs::create_dir_all(&fyc_projects).unwrap();
+    fs::write(
+        fyc_root.join(".claude.json"),
+        serde_json::to_vec(&json!({
+            "oauthAccount": { "accountUuid": "uuid-fyc", "organizationName": "FYC Org" },
+            "cachedUsageUtilization": {
+                "accountUuid": "uuid-fyc",
+                "fetchedAtMs": now_ms - 600_000,
+                "utilization": {
+                    "seven_day": { "utilization": 14.0, "resets_at": iso_ms(now_ms + 3 * DAY) },
+                    "cedar_ember": {
+                        "eligible": true,
+                        "grants": [{
+                            "id": "grant-fyc",
+                            "label": "Weekly reset",
+                            "resets_left": 2,
+                            "paused": false,
+                            "ends_at": iso_ms(now_ms + 14 * DAY)
+                        }]
+                    },
+                    "extra_usage": { "is_enabled": true, "used_credits": 4.0, "monthly_limit": 50.0, "utilization": 8.0 }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 3. Inactive Claude under ~/.crew-homes/claude-reserve/.claude with .claude.json at slot home
+    let reserve_home = home.join(".crew-homes/claude-reserve");
+    let reserve_root = reserve_home.join(".claude");
+    let reserve_projects = reserve_root.join("projects/proj-reserve");
+    fs::create_dir_all(&reserve_projects).unwrap();
+    fs::write(
+        reserve_home.join(".claude.json"),
+        serde_json::to_vec(&json!({
+            "oauthAccount": { "accountUuid": "uuid-reserve", "organizationName": "Reserve Org" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        reserve_root.join(".claude.json"),
+        serde_json::to_vec(&json!({
+            "oauthAccount": { "accountUuid": "uuid-reserve", "organizationName": "Reserve Org" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 4. Missing inactive Crew Claude (claude-iquint): directory does NOT exist on disk.
+
+    // Write transcripts:
+    let recent = iso_ms(now_ms - 10 * MINUTE);
+    let cold_12d = iso_ms(now_ms - 12 * DAY);
+    let cold_20d = iso_ms(now_ms - 20 * DAY);
+
+    // Native project has:
+    // - local's own hot session (1,000 tokens)
+    // - fyc's hot session (2,500 tokens) + cold 12d session (4,000 tokens) tagged with uuid-fyc
+    // - unregistered third-party session (9,000 hot + 7,000 cold) tagged with uuid-stranger
+    fs::write(
+        native_projects.join("s-local.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"system","sessionId":"s-local","accountUuid":"uuid-local"}),
+            json!({"timestamp":recent,"sessionId":"s-local","message":{"id":"m-l1","model":"claude-opus-5-5","usage":{"input_tokens":800,"output_tokens":200,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        native_projects.join("s-fyc-in-native.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"type":"system","sessionId":"s-fyc-in-native","accountUuid":"uuid-fyc"}),
+            json!({"timestamp":recent,"sessionId":"s-fyc-in-native","message":{"id":"m-f1","model":"claude-sonnet-5-5","usage":{"input_tokens":2000,"output_tokens":500,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+            json!({"timestamp":cold_12d,"sessionId":"s-fyc-in-native","message":{"id":"m-f2","model":"claude-sonnet-5-5","usage":{"input_tokens":3500,"output_tokens":500,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        native_projects.join("s-stranger.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"type":"system","sessionId":"s-stranger","accountUuid":"uuid-stranger"}),
+            json!({"timestamp":recent,"sessionId":"s-stranger","message":{"id":"m-s1","model":"claude-opus-5-5","usage":{"input_tokens":8000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+            json!({"timestamp":cold_12d,"sessionId":"s-stranger","message":{"id":"m-s2","model":"claude-opus-5-5","usage":{"input_tokens":6000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    // fyc's own isolated directory has 20-day-old cold activity (3,000 tokens).
+    fs::write(
+        fyc_projects.join("s-fyc-own-cold.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"system","sessionId":"s-fyc-own-cold","accountUuid":"uuid-fyc"}),
+            json!({"timestamp":cold_20d,"sessionId":"s-fyc-own-cold","message":{"id":"m-f3","model":"claude-sonnet-5-5","usage":{"input_tokens":2500,"output_tokens":500,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    // reserve's own isolated directory under .crew-homes has recent activity (1,800 tokens).
+    fs::write(
+        reserve_projects.join("s-reserve.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"system","sessionId":"s-reserve","accountUuid":"uuid-reserve"}),
+            json!({"timestamp":recent,"sessionId":"s-reserve","message":{"id":"m-r1","model":"claude-opus-5-5","usage":{"input_tokens":1500,"output_tokens":300,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    // Seed Crew ledger.db with zeroed/auth_required telemetry for inactive accounts (exact production shape).
+    let ledger_path = config.join("ledger.db");
+    let db = rusqlite::Connection::open(&ledger_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE account_profiles(
+            profile_id TEXT, harness_type TEXT, slot_label TEXT, health_status TEXT,
+            routing_strategy TEXT, quota_used_pct REAL, reset_at_ms INTEGER,
+            total_tokens_consumed INTEGER, consumption_velocity_per_min REAL,
+            est_api_value_usd REAL, total_vv_produced REAL, updated_at_ms INTEGER
+        );
+        CREATE TABLE account_telemetry_cache(
+            profile_id TEXT, harness_type TEXT, schema_version INTEGER,
+            observed_at_ms INTEGER, body TEXT
+        );",
+    )
+    .unwrap();
+    let zero_body = |id: &str| {
+        json!({
+            "harness": "claude",
+            "profileId": id,
+            "dataSource": "crew_ledger",
+            "vendorLimits": [],
+            "quotaStatus": "auth_required",
+            "quotaObservedAtMs": null,
+            "vendorUnitSummary": "Local token logs (vendor % limit not exposed by CLI)",
+            "planType": null,
+            "tokens1m": 0, "tokensPrev1m": 0,
+            "tokens1h": 0, "tokensPrev1h": 0,
+            "tokens5h": 0, "tokensPrev5h": 0,
+            "tokens24h": 0, "tokensPrev24h": 0,
+            "tokens7d": 0,
+            "dailyBurn7d": [0,0,0,0,0,0,0],
+            "minuteBurn1h": vec![0u64; 60],
+            "fiveHourAnalysis": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"reasoning":0,"turns":0,"sessions":0,"estimatedApiUsd":0.0,"cacheSavingsUsd":0.0,"models":[]},
+            "burnTokensPerSec": 0.0,
+            "burnVelocityTokensPerMin": 0.0,
+            "estApiValue7dUsd": 0.0,
+            "lastActivityAtMs": null,
+            "observedAtMs": now_ms - 5_000
+        })
+        .to_string()
+    };
+    for (id, label) in [
+        ("claude-local", "Claude Native"),
+        ("claude-fyc", "Claude FYC"),
+        ("claude-iquint", "Claude iQuint"),
+        ("claude-reserve", "Claude Reserve"),
+    ] {
+        db.execute(
+            "INSERT INTO account_profiles VALUES (?1,'claude',?2,'healthy','least_used',0.0,NULL,0,0.0,0.0,0.0,?3)",
+            rusqlite::params![id, label, now_ms - 5_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO account_telemetry_cache VALUES (?1,'claude',1,?2,?3)",
+            rusqlite::params![id, now_ms - 5_000, zero_body(id)],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let locs = Locations::new(home.clone(), config);
+    let mut snap = Observer::default().read(&locs, now_ms).unwrap();
+
+    let find = |s: &trogdor::crew::Snapshot, key: &str| {
+        s.accounts
+            .iter()
+            .find(|a| a.key == key)
+            .unwrap_or_else(|| panic!("missing account {key}"))
+            .clone()
+    };
+
+    // Assert exact per-account stats attribution (no stealing by claude-local, no wiping by zero Crew telemetry!)
+    let local = find(&snap, "claude:claude-local");
+    assert_eq!(local.metrics.tokens_24h, 1_000);
+    assert_eq!(
+        local
+            .metrics
+            .window(trogdor::analytics::Timeframe::Days30)
+            .tokens,
+        1_000,
+        "claude-local must NEVER steal fyc or stranger cold rollups from ~/.claude/projects"
+    );
+
+    let fyc = find(&snap, "claude:claude-fyc");
+    assert_eq!(fyc.metrics.tokens_24h, 2_500);
+    assert_eq!(
+        fyc.metrics
+            .window(trogdor::analytics::Timeframe::Days30)
+            .tokens,
+        2_500 + 4_000 + 3_000,
+        "inactive claude-fyc must pull BOTH hot+cold sessions from ~/.claude/projects and its own ~/.claude-fyc/projects"
+    );
+    assert!(fyc.metrics.last_activity.is_some());
+
+    let reserve = find(&snap, "claude:claude-reserve");
+    assert_eq!(reserve.root, reserve_root);
+    assert_eq!(reserve.metrics.tokens_24h, 1_800);
+
+    // Missing inactive profile MUST keep its missing-directory diagnostic, never clobbered to auth_required!
+    let iquint = find(&snap, "claude:claude-iquint");
+    assert_eq!(iquint.health, "missing");
+    assert!(
+        iquint
+            .quota_status
+            .contains("Profile folder does not exist"),
+        "missing profile quota_status was clobbered: {}",
+        iquint.quota_status
+    );
+
+    // Provider totals still account for ALL Claude tokens including unregistered stranger.
+    let claude_prov = snap
+        .providers
+        .iter()
+        .find(|p| p.harness == "claude")
+        .unwrap();
+    assert_eq!(
+        claude_prov.metrics.tokens_24h,
+        1_000 + 2_500 + 9_000 + 1_800
+    );
+    assert_eq!(claude_prov.unassigned_tokens_24h, 9_000);
+
+    // Running quota Collector with allow_native_fallback recovers fyc's cached windows + reset_credits + extra_usage
+    // and marks missing iquint with SOURCE so desktop merge_quotas propagates it.
+    let mut collector = Collector::default();
+    collector
+        .refresh_with_options(
+            &mut snap,
+            &home,
+            &Default::default(),
+            RefreshOptions {
+                allow_native_fallback: true,
+                only_key: Some("claude:claude-iquint"),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let fyc_after = find(&snap, "claude:claude-fyc");
+    assert_eq!(fyc_after.limits.len(), 1);
+    assert_eq!(fyc_after.limits[0].used_pct, 14.0);
+    assert!(fyc_after.limits[0].unconfirmed);
+    assert_eq!(
+        fyc_after.reset_credits.as_ref().map(|r| r.available_count),
+        Some(2),
+        "native Claude cache fallback must preserve cedar_ember reset_credits"
+    );
+    assert!(fyc_after.extra_usage.as_ref().is_some_and(|e| e.is_enabled));
+
+    let iquint_after = find(&snap, "claude:claude-iquint");
+    assert!(trogdor::quota::is_trogdor_source(
+        &iquint_after.vendor_source
+    ));
+    assert!(
+        iquint_after
+            .quota_status
+            .contains("Profile folder does not exist")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn private_inactive_claude_accounts_scan_direct_and_nested_projects_with_uuid_attribution() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = trogdor::store::Store::open(dir.path()).unwrap();
+    let now = 1_796_400_000_000_i64;
+    let recent = iso_ms(now - 5 * MINUTE);
+
+    for id in ["claude-a", "claude-b"] {
+        store.add(Provider::Claude, id, None).unwrap();
+        store.mark_authenticated(id).unwrap();
+    }
+
+    // claude-a uses direct CLAUDE_CONFIG_DIR layout (profiles/claude-a/projects/)
+    let root_a = dir.path().join("profiles/claude-a");
+    fs::create_dir_all(root_a.join("projects/p1")).unwrap();
+    fs::write(
+        root_a.join(".claude.json"),
+        serde_json::to_vec(&json!({
+            "oauthAccount": { "accountUuid": "priv-a", "organizationName": "Org A" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root_a.join("projects/p1/s-a.jsonl"),
+        format!(
+            "{}\n",
+            json!({"timestamp":recent,"sessionId":"s-a","accountUuid":"priv-a","message":{"id":"ma1","model":"claude-opus-5-5","usage":{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    // claude-b uses overridden-HOME nested layout (profiles/claude-b/.claude/projects/)
+    let root_b = dir.path().join("profiles/claude-b");
+    fs::create_dir_all(root_b.join(".claude/projects/p2")).unwrap();
+    fs::write(
+        root_b.join(".claude/.claude.json"),
+        serde_json::to_vec(&json!({
+            "oauthAccount": { "accountUuid": "priv-b", "organizationName": "Org B" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root_b.join(".claude/projects/p2/s-b.jsonl"),
+        format!(
+            "{}\n",
+            json!({"timestamp":recent,"sessionId":"s-b","accountUuid":"priv-b","message":{"id":"mb1","model":"claude-sonnet-5-5","usage":{"input_tokens":2200,"output_tokens":400,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+        ),
+    )
+    .unwrap();
+
+    let snap = Observer::default().standalone(&store, now).unwrap();
+    let a = snap.accounts.iter().find(|x| x.id == "claude-a").unwrap();
+    let b = snap.accounts.iter().find(|x| x.id == "claude-b").unwrap();
+    assert_eq!(a.metrics.tokens_24h, 1_500);
+    assert_eq!(a.account_uuid.as_deref(), Some("priv-a"));
+    assert_eq!(a.account_org.as_deref(), Some("Org A"));
+    assert_eq!(b.metrics.tokens_24h, 2_600);
+    assert_eq!(b.account_uuid.as_deref(), Some("priv-b"));
+    assert_eq!(b.account_org.as_deref(), Some("Org B"));
+}
