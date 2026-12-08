@@ -105,6 +105,12 @@ const MAESTRO_FLEET_CLI_TIMEOUT: Duration = Duration::from_secs(4);
 const MAESTRO_UPDATE_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKUP_VERSION: u32 = 1;
 const MAX_BACKUP_BYTES: usize = MAX_MAESTRO_CONFIG_BYTES * 2 + 4096;
+const MAX_MAESTRO_CAPABILITY_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+const MAESTRO_CAPABILITY_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_MAESTRO_CAPABILITIES_MANIFEST_BYTES: usize = 16 * 1024;
+const MAESTRO_CAPABILITIES_MANIFEST_FILE: &str = "trogdor-capabilities.json";
+const MAESTRO_ROLLOVER_MARKERS: [&[u8]; 2] =
+    [b"MAESTRO_SESSION_ROLLOVER", b"maestro_session_rollover"];
 
 /// Maestro's provider key for a shim tool. Gemini is `gemini-cli`, not `gemini`.
 pub fn maestro_tool_type(tool: ShimTool) -> &'static str {
@@ -217,6 +223,187 @@ pub enum MaestroConnection {
     Partial,
     /// Every supported provider `customPath` is `~/.trogdor/shims/<binary>`.
     Connected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaestroRolloverSupport {
+    /// Installed Maestro advertises `MAESTRO_SESSION_ROLLOVER` / handles `maestro_session_rollover` frames (Option 1).
+    NativeHandshake,
+    /// Installed Maestro was detected, but does not advertise native rollover; Trogdor shim uses session-ID aliasing fallback (Option 2).
+    ShimAliasingFallback,
+    /// Maestro installation/bundle could not be located on disk; runtime env detection in the shim still applies when launched by Maestro.
+    Unknown,
+}
+
+impl MaestroRolloverSupport {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::NativeHandshake => "native_handshake",
+            Self::ShimAliasingFallback => "shim_aliasing_fallback",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NativeHandshake => "Native handshake",
+            Self::ShimAliasingFallback => "Shim aliasing fallback",
+            Self::Unknown => "Unknown (runtime-detected)",
+        }
+    }
+}
+
+/// Probe the installed Maestro bundle for native session rollover handshake support.
+/// Read-only, bounded (max 32 MiB streaming scan, zero subprocesses, never reads `app.asar`),
+/// and fails closed to `Unknown` on missing files, directories, symlinks, or read errors.
+pub fn detect_maestro_rollover_support() -> MaestroRolloverSupport {
+    let cli_path = default_maestro_cli_path();
+    detect_maestro_rollover_support_at(cli_path.as_deref())
+}
+
+/// Probe a Maestro CLI script path (and optional sibling `trogdor-capabilities.json`)
+/// for native session rollover handshake support.
+pub fn detect_maestro_rollover_support_at(cli_path: Option<&Path>) -> MaestroRolloverSupport {
+    let Some(path) = cli_path else {
+        return MaestroRolloverSupport::Unknown;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return MaestroRolloverSupport::Unknown;
+    };
+    if profiles::is_link(&meta) || !meta.is_file() {
+        return MaestroRolloverSupport::Unknown;
+    }
+    if profiles::reject_symlink_ancestors(path, "Maestro CLI").is_err() {
+        return MaestroRolloverSupport::Unknown;
+    }
+    let Ok(file) = profiles::read_file(path) else {
+        return MaestroRolloverSupport::Unknown;
+    };
+    match stream_contains_any_marker(
+        file,
+        &MAESTRO_ROLLOVER_MARKERS,
+        MAX_MAESTRO_CAPABILITY_SCAN_BYTES,
+        MAESTRO_CAPABILITY_CHUNK_BYTES,
+    ) {
+        Ok(true) => MaestroRolloverSupport::NativeHandshake,
+        Ok(false) => {
+            if probe_sibling_capabilities_manifest(path) {
+                MaestroRolloverSupport::NativeHandshake
+            } else {
+                MaestroRolloverSupport::ShimAliasingFallback
+            }
+        }
+        Err(_) => MaestroRolloverSupport::Unknown,
+    }
+}
+
+fn probe_sibling_capabilities_manifest(cli_path: &Path) -> bool {
+    let Some(dir) = cli_path.parent() else {
+        return false;
+    };
+    let manifest_path = dir.join(MAESTRO_CAPABILITIES_MANIFEST_FILE);
+    let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
+        return false;
+    };
+    if profiles::is_link(&meta) || !meta.is_file() {
+        return false;
+    }
+    if profiles::reject_symlink_ancestors(&manifest_path, "Maestro capabilities manifest").is_err()
+    {
+        return false;
+    }
+    let Ok(bytes) = profiles::read_bounded(&manifest_path, MAX_MAESTRO_CAPABILITIES_MANIFEST_BYTES)
+    else {
+        return false;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+
+    const BOOL_KEYS: [&str; 4] = [
+        "MAESTRO_SESSION_ROLLOVER",
+        "maestro_session_rollover",
+        "sessionRollover",
+        "session_rollover",
+    ];
+    if BOOL_KEYS
+        .iter()
+        .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(true))
+    {
+        return true;
+    }
+    if obj
+        .get("rollover")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode == "native_handshake" || mode == "native")
+    {
+        return true;
+    }
+    if let Some(caps) = obj.get("capabilities").and_then(Value::as_array)
+        && caps.iter().filter_map(Value::as_str).any(|cap| {
+            cap == "MAESTRO_SESSION_ROLLOVER"
+                || cap == "maestro_session_rollover"
+                || cap == "native_handshake"
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let mut idx = 0;
+    while idx <= last_start {
+        let Some(rel) = haystack[idx..=last_start].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = idx + rel;
+        if haystack[pos + 1..pos + needle.len()] == *rest {
+            return true;
+        }
+        idx = pos + 1;
+    }
+    false
+}
+
+fn stream_contains_any_marker<R: Read>(
+    reader: R,
+    markers: &[&[u8]],
+    max_bytes: u64,
+    chunk_bytes: usize,
+) -> std::io::Result<bool> {
+    let max_marker_len = markers.iter().map(|m| m.len()).max().unwrap_or(0);
+    if max_marker_len == 0 {
+        return Ok(false);
+    }
+    let overlap = max_marker_len.saturating_sub(1);
+    let chunk = chunk_bytes.max(1);
+    let mut limited = reader.take(max_bytes);
+    let mut buf = vec![0u8; overlap + chunk];
+    let mut carry = 0usize;
+
+    loop {
+        let read = match limited.read(&mut buf[carry..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let window_len = carry + read;
+        let window = &buf[..window_len];
+        if markers.iter().any(|marker| contains_bytes(window, marker)) {
+            return Ok(true);
+        }
+        let next_carry = window_len.min(overlap);
+        buf.copy_within(window_len - next_carry..window_len, 0);
+        carry = next_carry;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2817,5 +3004,213 @@ mod maestro_env_tests {
         assert_eq!(agy.env_bypass_vars, vec!["HOME"]);
         let codex = st.tools.iter().find(|t| t.tool == ShimTool::Codex).unwrap();
         assert!(codex.env_bypass_vars.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod maestro_rollover_support_tests {
+    use super::*;
+    use std::io::{self, Cursor};
+
+    struct TrickleReader<R> {
+        inner: R,
+        step: usize,
+    }
+
+    impl<R: Read> Read for TrickleReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let cap = buf.len().min(self.step);
+            self.inner.read(&mut buf[..cap])
+        }
+    }
+
+    #[test]
+    fn slugs_and_labels_match_contract() {
+        assert_eq!(
+            MaestroRolloverSupport::NativeHandshake.slug(),
+            "native_handshake"
+        );
+        assert_eq!(
+            MaestroRolloverSupport::ShimAliasingFallback.slug(),
+            "shim_aliasing_fallback"
+        );
+        assert_eq!(MaestroRolloverSupport::Unknown.slug(), "unknown");
+
+        assert_eq!(
+            MaestroRolloverSupport::NativeHandshake.label(),
+            "Native handshake"
+        );
+        assert_eq!(
+            MaestroRolloverSupport::ShimAliasingFallback.label(),
+            "Shim aliasing fallback"
+        );
+        assert_eq!(
+            MaestroRolloverSupport::Unknown.label(),
+            "Unknown (runtime-detected)"
+        );
+    }
+
+    #[test]
+    fn stream_scanner_handles_chunk_boundaries_trickle_reads_and_exact_cap() {
+        let marker = b"MAESTRO_SESSION_ROLLOVER";
+        // Marker straddling a 64 KiB chunk boundary (11 bytes before, 13 bytes after).
+        let mut payload = vec![b'x'; MAESTRO_CAPABILITY_CHUNK_BYTES - 11];
+        payload.extend_from_slice(marker);
+        payload.extend_from_slice(b";console.log('ok');");
+
+        assert!(
+            stream_contains_any_marker(
+                Cursor::new(&payload),
+                &MAESTRO_ROLLOVER_MARKERS,
+                MAX_MAESTRO_CAPABILITY_SCAN_BYTES,
+                MAESTRO_CAPABILITY_CHUNK_BYTES,
+            )
+            .unwrap()
+        );
+
+        // Single-byte trickle reads across the lowercase frame marker.
+        let trickle = TrickleReader {
+            inner: Cursor::new(b"prefix_maestro_session_rollover_suffix"),
+            step: 1,
+        };
+        assert!(stream_contains_any_marker(trickle, &MAESTRO_ROLLOVER_MARKERS, 1024, 8).unwrap());
+
+        // Marker ending exactly at the byte cap is found; extending 1 byte past cap is not.
+        let mut at_cap = vec![b'a'; 100 - marker.len()];
+        at_cap.extend_from_slice(marker);
+        assert!(
+            stream_contains_any_marker(Cursor::new(&at_cap), &MAESTRO_ROLLOVER_MARKERS, 100, 16)
+                .unwrap()
+        );
+        assert!(
+            !stream_contains_any_marker(Cursor::new(&at_cap), &MAESTRO_ROLLOVER_MARKERS, 99, 16)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn probe_handles_markers_manifests_and_missing_or_invalid_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("maestro-cli.js");
+
+        // None & missing & directory -> Unknown
+        assert_eq!(
+            detect_maestro_rollover_support_at(None),
+            MaestroRolloverSupport::Unknown
+        );
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&cli)),
+            MaestroRolloverSupport::Unknown
+        );
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(dir.path())),
+            MaestroRolloverSupport::Unknown
+        );
+
+        // File without marker -> ShimAliasingFallback
+        fs::write(&cli, "function buildChildProcessEnv() { return {}; }\n").unwrap();
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&cli)),
+            MaestroRolloverSupport::ShimAliasingFallback
+        );
+
+        // Sibling trogdor-capabilities.json with false -> still ShimAliasingFallback
+        let manifest = dir.path().join(MAESTRO_CAPABILITIES_MANIFEST_FILE);
+        fs::write(&manifest, r#"{"MAESTRO_SESSION_ROLLOVER": false}"#).unwrap();
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&cli)),
+            MaestroRolloverSupport::ShimAliasingFallback
+        );
+
+        // Sibling trogdor-capabilities.json advertising support -> NativeHandshake
+        fs::write(&manifest, r#"{"sessionRollover": true}"#).unwrap();
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&cli)),
+            MaestroRolloverSupport::NativeHandshake
+        );
+        fs::remove_file(&manifest).unwrap();
+
+        // Direct env marker straddling 64 KiB chunk boundary -> NativeHandshake
+        let mut straddling = vec![b' '; MAESTRO_CAPABILITY_CHUNK_BYTES - 7];
+        straddling.extend_from_slice(b"MAESTRO_SESSION_ROLLOVER");
+        straddling.extend_from_slice(b"=1;\n");
+        fs::write(&cli, &straddling).unwrap();
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&cli)),
+            MaestroRolloverSupport::NativeHandshake
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_rejects_symlinks_and_symlinked_ancestors() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real_cli = real_dir.join("maestro-cli.js");
+        fs::write(&real_cli, "const flag = 'MAESTRO_SESSION_ROLLOVER';\n").unwrap();
+
+        // Direct symlink to valid file -> Unknown
+        let link_cli = dir.path().join("link-cli.js");
+        symlink(&real_cli, &link_cli).unwrap();
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&link_cli)),
+            MaestroRolloverSupport::Unknown
+        );
+
+        // Symlinked ancestor directory -> Unknown
+        let link_dir = dir.path().join("link-dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&link_dir.join("maestro-cli.js"))),
+            MaestroRolloverSupport::Unknown
+        );
+
+        // Symlink to /dev/zero -> Unknown (must never hang or read)
+        let dev_zero_link = dir.path().join("zero-cli.js");
+        symlink(Path::new("/dev/zero"), &dev_zero_link).unwrap();
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&dev_zero_link)),
+            MaestroRolloverSupport::Unknown
+        );
+
+        // Symlinked sibling capabilities manifest is ignored (fails closed)
+        let plain_dir = dir.path().join("plain");
+        fs::create_dir_all(&plain_dir).unwrap();
+        let plain_cli = plain_dir.join("maestro-cli.js");
+        fs::write(&plain_cli, "console.log('old maestro');\n").unwrap();
+        let outside_manifest = dir.path().join("outside.json");
+        fs::write(&outside_manifest, r#"{"MAESTRO_SESSION_ROLLOVER": true}"#).unwrap();
+        symlink(
+            &outside_manifest,
+            plain_dir.join(MAESTRO_CAPABILITIES_MANIFEST_FILE),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&plain_cli)),
+            MaestroRolloverSupport::ShimAliasingFallback
+        );
+    }
+
+    #[test]
+    fn probe_enforces_32_mib_scan_cap_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let huge = dir.path().join("huge-maestro-cli.js");
+        let mut f = File::create(&huge).unwrap();
+        let block = vec![b' '; 1024 * 1024];
+        for _ in 0..32 {
+            f.write_all(&block).unwrap();
+        }
+        // Marker starts strictly beyond 32 MiB cap.
+        f.write_all(b"MAESTRO_SESSION_ROLLOVER").unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        assert_eq!(
+            detect_maestro_rollover_support_at(Some(&huge)),
+            MaestroRolloverSupport::ShimAliasingFallback
+        );
     }
 }

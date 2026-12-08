@@ -10,11 +10,12 @@ use trogdor::{
         read_maestro_switch_history,
     },
     shim::{
-        ActiveDefaults, MaestroTurnRecord, ShimTool, ToolDefault, clear_maestro_agent_route,
-        is_turn_pid_alive, maestro_agent_routes_path, maestro_turns_dir, os_home_dir,
-        read_maestro_agent_routes, read_maestro_turn_record, read_maestro_turn_records,
-        record_maestro_turn, set_default, set_maestro_agent_auto_switch, set_maestro_agent_route,
-        validate_maestro_agent_id,
+        ActiveDefaults, MaestroSessionAlias, MaestroTurnRecord, ShimTool, ToolDefault,
+        clear_maestro_agent_route, is_pid_alive, is_turn_pid_alive, maestro_agent_routes_path,
+        maestro_session_alias_key, maestro_session_aliases_path, maestro_turns_dir, os_home_dir,
+        read_maestro_agent_routes, read_maestro_session_aliases, read_maestro_turn_record,
+        read_maestro_turn_records, record_maestro_turn, set_default, set_maestro_agent_auto_switch,
+        set_maestro_agent_route, upsert_maestro_session_alias, validate_maestro_agent_id,
     },
 };
 
@@ -1685,6 +1686,8 @@ printf '{{"event":"result","result":{{"conversation_id":"new-conv-999","status":
             "shim",
             "agy",
             "--",
+            "--output-format",
+            "stream-json",
             "--conversation",
             sym_sid,
             "-p",
@@ -1699,4 +1702,1351 @@ printf '{{"event":"result","result":{{"conversation_id":"new-conv-999","status":
         "symlinked transcript outside profile must never be read: {sym_cap}"
     );
     assert!(sym_cap.contains("check status"));
+}
+
+fn clean_shim_cmd(bin: &str, os_home: &Path, test_path: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("HOME", os_home)
+        .env("PATH", test_path)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("AGY_CONFIG_DIR")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+        .env_remove("GEMINI_CLI_HOME")
+        .env_remove("GEMINI_CONFIG_DIR")
+        .env_remove("GROK_HOME")
+        .env_remove("TROGDOR_BYPASS_SHIM")
+        .env_remove("TROGDOR_SHIM_BYPASS")
+        .env_remove("TROGDOR_SHIM_PINNED_TOOL")
+        .env_remove("TROGDOR_SHIM_DEPTH")
+        .env_remove("TROGDOR_MAESTRO_AGENT_ID")
+        .env_remove("MAESTRO_CALLER_AGENT_ID")
+        .env_remove("MAESTRO_CALLER_TAB_ID")
+        .env_remove("MAESTRO_QUERY_SOURCE")
+        .env_remove("MAESTRO_SESSION_ROLLOVER");
+    cmd
+}
+
+#[test]
+fn option1_native_rollover_emits_control_frame_for_agy_codex_gemini_claude_and_upgrades_obsolete_alias()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let real_bin = root.join("real-bin");
+    fs::create_dir_all(&real_bin).unwrap();
+    let os_home = os_home_dir().expect("os home dir");
+    let now = 1_796_500_000_000i64;
+    let bin = env!("CARGO_BIN_EXE_trogdor");
+    let test_path = format!("{}:/usr/bin:/bin", real_bin.display());
+
+    // 1. Antigravity Option 1
+    let agy_a = data.join("profiles/agy-a");
+    let agy_a_cfg = agy_a.join(".gemini/antigravity-cli");
+    let agy_b = data.join("profiles/agy-b");
+    let agy_b_cfg = agy_b.join(".gemini/antigravity-cli");
+    let agy_c = data.join("profiles/agy-c");
+    let agy_c_cfg = agy_c.join(".gemini/antigravity-cli");
+    fs::create_dir_all(agy_a_cfg.join("conversations")).unwrap();
+    fs::create_dir_all(agy_b_cfg.join("conversations")).unwrap();
+    fs::create_dir_all(agy_c_cfg.join("conversations")).unwrap();
+
+    let agy_sid_a = "agy-orig-001";
+    fs::write(
+        agy_a_cfg
+            .join("conversations")
+            .join(format!("{agy_sid_a}.db")),
+        b"db",
+    )
+    .unwrap();
+    let agy_a_logs = agy_a_cfg
+        .join("brain")
+        .join(agy_sid_a)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&agy_a_logs).unwrap();
+    fs::write(
+        agy_a_logs.join("transcript.jsonl"),
+        "{\"type\":\"PLANNER_RESPONSE\",\"response\":\"CONTEXT_FROM_AGY_A\"}\n",
+    )
+    .unwrap();
+
+    let agy_argv_log = root.join("agy-opt1.argv");
+    make_exec(
+        &real_bin.join("agy"),
+        &format!(
+            r#"#!/bin/sh
+printf 'PID=%s\n' "$$" > '{}'
+for a in "$@"; do printf 'ARG=%s\n' "$a" >> '{}'; done
+printf '{{"event":"init","init":{{"model":"gemini-2.5-pro"}}}}\n'
+printf '{{"event":"step_update","step_update":{{"conversation_id":"agy-fresh-001","status":"running"}}}}\n'
+printf '{{"event":"result","result":{{"conversation_id":"agy-fresh-001","status":"success"}}}}\n'
+"#,
+            agy_argv_log.display(),
+            agy_argv_log.display()
+        ),
+    );
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "opt1-agy",
+        ShimTool::Antigravity,
+        ToolDefault {
+            account_key: "private:antigravity:agy-b".into(),
+            label: "Agy \"Quoted\" B".into(),
+            env_home: agy_b.clone(),
+            config_root: agy_b_cfg.clone(),
+            set_at_ms: now,
+        },
+        true,
+        now,
+    )
+    .unwrap();
+
+    let agy_out = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt1-agy")
+        .env("MAESTRO_SESSION_ROLLOVER", "1")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            agy_sid_a,
+            "-p",
+            "continue agy",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        agy_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&agy_out.stderr)
+    );
+    let agy_stdout = String::from_utf8(agy_out.stdout).unwrap();
+    let agy_lines: Vec<&str> = agy_stdout.lines().collect();
+    assert_eq!(agy_lines.len(), 4, "stdout={agy_stdout}");
+    let frame: serde_json::Value = serde_json::from_str(agy_lines[0]).unwrap();
+    assert_eq!(
+        frame,
+        json!({
+            "type": "maestro_session_rollover",
+            "version": 1,
+            "previous_session_id": agy_sid_a,
+            "to_account": "Agy \"Quoted\" B",
+        })
+    );
+    let child_init: serde_json::Value = serde_json::from_str(agy_lines[1]).unwrap();
+    assert_eq!(child_init["event"], "init");
+    let child_step: serde_json::Value = serde_json::from_str(agy_lines[2]).unwrap();
+    assert_eq!(
+        child_step["step_update"]["conversation_id"],
+        "agy-fresh-001"
+    );
+    let child_res: serde_json::Value = serde_json::from_str(agy_lines[3]).unwrap();
+    assert_eq!(child_res["result"]["conversation_id"], "agy-fresh-001");
+    let agy_cap = fs::read_to_string(&agy_argv_log).unwrap();
+    assert!(!agy_cap.contains("ARG=--conversation"));
+    assert!(agy_cap.contains("CONTEXT_FROM_AGY_A"));
+    assert!(agy_cap.contains("continue agy"));
+    // Direct exec() preserves exact PID in maestro-turns record!
+    let turn_rec = read_maestro_turn_record(&data, "opt1-agy").unwrap();
+    assert!(agy_cap.contains(&format!("PID={}", turn_rec.pid)));
+    // Option 1 must NEVER create an alias entry!
+    assert!(
+        read_maestro_session_aliases(&data).unwrap().is_none(),
+        "Option 1 must not create maestro-session-aliases.json"
+    );
+
+    // 2. Codex Option 1
+    let codex_a = data.join("profiles/codex-a");
+    let codex_b = data.join("profiles/codex-b");
+    fs::create_dir_all(codex_a.join("sessions/2026/12/08")).unwrap();
+    fs::create_dir_all(codex_b.join("sessions")).unwrap();
+    let codex_sid = "codex-orig-001";
+    fs::write(
+        codex_a
+            .join("sessions/2026/12/08")
+            .join(format!("rollout-2026-12-08-{codex_sid}.jsonl")),
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"CONTEXT_FROM_CODEX_A\"}]}}\n",
+    )
+    .unwrap();
+    let codex_argv_log = root.join("codex-opt1.argv");
+    make_exec(
+        &real_bin.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+: > '{}'
+for a in "$@"; do printf 'ARG=%s\n' "$a" >> '{}'; done
+printf '{{"type":"thread.started","thread_id":"codex-fresh-001"}}\n'
+"#,
+            codex_argv_log.display(),
+            codex_argv_log.display()
+        ),
+    );
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "opt1-codex",
+        ShimTool::Codex,
+        ToolDefault {
+            account_key: "private:codex:codex-b".into(),
+            label: "Codex B".into(),
+            env_home: codex_b.clone(),
+            config_root: codex_b.clone(),
+            set_at_ms: now,
+        },
+        true,
+        now,
+    )
+    .unwrap();
+    let codex_out = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt1-codex")
+        .env("MAESTRO_SESSION_ROLLOVER", "1")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "codex",
+            "--",
+            "exec",
+            "--json",
+            "resume",
+            codex_sid,
+            "continue codex",
+        ])
+        .output()
+        .unwrap();
+    assert!(codex_out.status.success());
+    let codex_lines: Vec<String> = String::from_utf8(codex_out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(codex_lines.len(), 2);
+    let c_frame: serde_json::Value = serde_json::from_str(&codex_lines[0]).unwrap();
+    assert_eq!(c_frame["type"], "maestro_session_rollover");
+    assert_eq!(c_frame["previous_session_id"], codex_sid);
+    assert_eq!(c_frame["to_account"], "Codex B");
+    let codex_cap = fs::read_to_string(&codex_argv_log).unwrap();
+    assert!(!codex_cap.contains("ARG=resume"));
+    assert!(codex_cap.contains("CONTEXT_FROM_CODEX_A"));
+    assert!(codex_cap.contains("continue codex"));
+
+    // 3. Gemini Option 1
+    let gem_a = data.join("profiles/gem-a");
+    let gem_a_cfg = gem_a.join(".gemini");
+    let gem_b = data.join("profiles/gem-b");
+    let gem_b_cfg = gem_b.join(".gemini");
+    fs::create_dir_all(gem_a_cfg.join("tmp")).unwrap();
+    fs::create_dir_all(gem_b_cfg.join("tmp")).unwrap();
+    let gem_sid = "gem-orig-001";
+    fs::write(gem_a_cfg.join("tmp").join(gem_sid), b"session").unwrap();
+    let gem_argv_log = root.join("gem-opt1.argv");
+    make_exec(
+        &real_bin.join("gemini"),
+        &format!(
+            r#"#!/bin/sh
+: > '{}'
+for a in "$@"; do printf 'ARG=%s\n' "$a" >> '{}'; done
+printf '{{"type":"init","session_id":"gem-fresh-001"}}\n'
+"#,
+            gem_argv_log.display(),
+            gem_argv_log.display()
+        ),
+    );
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "opt1-gem",
+        ShimTool::Gemini,
+        ToolDefault {
+            account_key: "private:gemini:gem-b".into(),
+            label: "Gemini B".into(),
+            env_home: gem_b.clone(),
+            config_root: gem_b_cfg.clone(),
+            set_at_ms: now,
+        },
+        true,
+        now,
+    )
+    .unwrap();
+    let gem_out = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt1-gem")
+        .env("MAESTRO_SESSION_ROLLOVER", "1")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "gemini",
+            "--",
+            "--output-format=stream-json",
+            "--resume",
+            gem_sid,
+            "-p",
+            "continue gemini",
+        ])
+        .output()
+        .unwrap();
+    assert!(gem_out.status.success());
+    let gem_lines: Vec<String> = String::from_utf8(gem_out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(gem_lines.len(), 2);
+    let g_frame: serde_json::Value = serde_json::from_str(&gem_lines[0]).unwrap();
+    assert_eq!(g_frame["type"], "maestro_session_rollover");
+    assert_eq!(g_frame["previous_session_id"], gem_sid);
+    assert_eq!(g_frame["to_account"], "Gemini B");
+    let gem_cap = fs::read_to_string(&gem_argv_log).unwrap();
+    assert!(!gem_cap.contains("ARG=--resume"));
+    assert!(gem_cap.contains("continue gemini"));
+
+    // 4. Headless Claude Option 1 (with transcript harvest!)
+    let cl_a = data.join("profiles/claude-a");
+    let cl_b = data.join("profiles/claude-b");
+    fs::create_dir_all(cl_a.join("projects/demo")).unwrap();
+    fs::create_dir_all(cl_b.join("projects")).unwrap();
+    let cl_sid = "claude-orig-001";
+    fs::write(
+        cl_a.join("projects/demo").join(format!("{cl_sid}.jsonl")),
+        concat!(
+            "{\"type\":\"user\",\"sessionId\":\"claude-orig-001\",\"message\":{\"role\":\"user\",\"content\":\"fix auth\"}}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"claude-orig-001\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"CONTEXT_FROM_CLAUDE_A\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let cl_argv_log = root.join("claude-opt1.argv");
+    make_exec(
+        &real_bin.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+: > '{}'
+for a in "$@"; do printf 'ARG=%s\n' "$a" >> '{}'; done
+printf '{{"type":"system","session_id":"claude-fresh-001"}}\n'
+"#,
+            cl_argv_log.display(),
+            cl_argv_log.display()
+        ),
+    );
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "opt1-claude",
+        ShimTool::Claude,
+        ToolDefault {
+            account_key: "private:claude:claude-b".into(),
+            label: "Claude B".into(),
+            env_home: cl_b.clone(),
+            config_root: cl_b.clone(),
+            set_at_ms: now,
+        },
+        true,
+        now,
+    )
+    .unwrap();
+    let cl_out = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt1-claude")
+        .env("MAESTRO_SESSION_ROLLOVER", "1")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "claude",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            cl_sid,
+            "-p",
+            "continue claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(cl_out.status.success());
+    let cl_lines: Vec<String> = String::from_utf8(cl_out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(cl_lines.len(), 2);
+    let cl_frame: serde_json::Value = serde_json::from_str(&cl_lines[0]).unwrap();
+    assert_eq!(cl_frame["type"], "maestro_session_rollover");
+    assert_eq!(cl_frame["previous_session_id"], cl_sid);
+    assert_eq!(cl_frame["to_account"], "Claude B");
+    let cl_cap = fs::read_to_string(&cl_argv_log).unwrap();
+    assert!(!cl_cap.contains("ARG=--resume"));
+    assert!(cl_cap.contains("CONTEXT_FROM_CLAUDE_A"));
+    assert!(cl_cap.contains("continue claude"));
+    assert!(read_maestro_session_aliases(&data).unwrap().is_none());
+
+    // 5. Option 2 -> Option 1 upgrade: existing alias (agy_sid_a -> agy-b/agy-real-b) harvests
+    //    latest transcript from B (NOT stale A!), emits control frame, and keeps alias intact
+    //    across exec() so a retry still targets B instead of resurrecting stale A!
+    let agy_real_b = "agy-real-b-777";
+    fs::write(
+        agy_b_cfg
+            .join("conversations")
+            .join(format!("{agy_real_b}.db")),
+        b"db",
+    )
+    .unwrap();
+    let agy_b_logs = agy_b_cfg
+        .join("brain")
+        .join(agy_real_b)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&agy_b_logs).unwrap();
+    fs::write(
+        agy_b_logs.join("transcript.jsonl"),
+        "{\"type\":\"PLANNER_RESPONSE\",\"response\":\"LATEST_CONTEXT_FROM_AGY_B\"}\n",
+    )
+    .unwrap();
+    upsert_maestro_session_alias(
+        &data,
+        MaestroSessionAlias {
+            tool: ShimTool::Antigravity,
+            virtual_session_id: agy_sid_a.into(),
+            real_session_id: agy_real_b.into(),
+            account_key: "private:antigravity:agy-b".into(),
+            config_root: agy_b_cfg.clone(),
+            updated_at_ms: now + 10,
+        },
+    )
+    .unwrap();
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "opt1-agy",
+        ShimTool::Antigravity,
+        ToolDefault {
+            account_key: "private:antigravity:agy-c".into(),
+            label: "Agy C".into(),
+            env_home: agy_c.clone(),
+            config_root: agy_c_cfg.clone(),
+            set_at_ms: now + 20,
+        },
+        true,
+        now + 20,
+    )
+    .unwrap();
+    let up_out = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt1-agy")
+        .env("MAESTRO_SESSION_ROLLOVER", "1")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            agy_sid_a,
+            "-p",
+            "upgrade to C",
+        ])
+        .output()
+        .unwrap();
+    assert!(up_out.status.success());
+    let up_stdout = String::from_utf8(up_out.stdout).unwrap();
+    let up_frame: serde_json::Value =
+        serde_json::from_str(up_stdout.lines().next().unwrap()).unwrap();
+    assert_eq!(up_frame["type"], "maestro_session_rollover");
+    assert_eq!(up_frame["previous_session_id"], agy_sid_a);
+    assert_eq!(up_frame["to_account"], "Agy C");
+    let up_cap = fs::read_to_string(&agy_argv_log).unwrap();
+    assert!(
+        up_cap.contains("LATEST_CONTEXT_FROM_AGY_B"),
+        "upgrade to Option 1 must harvest from latest aliased session B, not stale A: {up_cap}"
+    );
+    assert!(!up_cap.contains("CONTEXT_FROM_AGY_A"));
+    let remaining = read_maestro_session_aliases(&data).unwrap().unwrap();
+    let kept_alias = remaining
+        .aliases
+        .get(&maestro_session_alias_key(ShimTool::Antigravity, agy_sid_a))
+        .expect("Option 2 -> Option 1 upgrade must keep alias intact across exec()");
+    assert_eq!(kept_alias.real_session_id, agy_real_b);
+
+    // Simulated retry on agy_sid_a (e.g. if exec/turn failed before Maestro rebound session ID)
+    // must STILL target B (never resurrect stale A!).
+    let retry_out = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt1-agy")
+        .env("MAESTRO_SESSION_ROLLOVER", "1")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            agy_sid_a,
+            "-p",
+            "retry upgrade to C",
+        ])
+        .output()
+        .unwrap();
+    assert!(retry_out.status.success());
+    let retry_cap = fs::read_to_string(&agy_argv_log).unwrap();
+    assert!(
+        retry_cap.contains("LATEST_CONTEXT_FROM_AGY_B"),
+        "simulated retry after Option 2 -> Option 1 upgrade must still harvest B, not stale A: {retry_cap}"
+    );
+    assert!(!retry_cap.contains("CONTEXT_FROM_AGY_A"));
+}
+
+#[test]
+fn option2_aliased_streaming_proxy_handles_ab_turn2_chain_bc_bounce_ba_field_scope_nonjson_and_exit_code()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let real_bin = root.join("real-bin");
+    fs::create_dir_all(&real_bin).unwrap();
+    let os_home = os_home_dir().expect("os home dir");
+    let now = 1_796_600_000_000i64;
+    let bin = env!("CARGO_BIN_EXE_trogdor");
+    let test_path = format!("{}:/usr/bin:/bin", real_bin.display());
+
+    let agy_a = data.join("profiles/acct-a");
+    let agy_a_cfg = agy_a.join(".gemini/antigravity-cli");
+    let agy_b = data.join("profiles/acct-b");
+    let agy_b_cfg = agy_b.join(".gemini/antigravity-cli");
+    let agy_c = data.join("profiles/acct-c");
+    let agy_c_cfg = agy_c.join(".gemini/antigravity-cli");
+    fs::create_dir_all(agy_a_cfg.join("conversations")).unwrap();
+    fs::create_dir_all(agy_b_cfg.join("conversations")).unwrap();
+    fs::create_dir_all(agy_c_cfg.join("conversations")).unwrap();
+
+    // Seed original session S_a on account A.
+    let sid_a = "sess-a-orig-001";
+    fs::write(
+        agy_a_cfg.join("conversations").join(format!("{sid_a}.db")),
+        b"db",
+    )
+    .unwrap();
+    let logs_a = agy_a_cfg
+        .join("brain")
+        .join(sid_a)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&logs_a).unwrap();
+    fs::write(
+        logs_a.join("transcript.jsonl"),
+        "{\"type\":\"PLANNER_RESPONSE\",\"response\":\"STATE_ONLY_ON_ACCOUNT_A\"}\n",
+    )
+    .unwrap();
+
+    // Fake `agy` inspects TROGDOR_SHIM_ACCOUNT, creates the real session file + transcript
+    // for new sessions, emits non-JSON banner + real `agy --output-format stream-json` frames
+    // (`event: "init"` with no top-level ID, `event: "step_update"`, non-result `assistant` frame
+    // with nested `result.conversation_id` that must stay untouched, and `event: "result"`),
+    // and respects FAKE_EXIT_CODE.
+    let argv_log = root.join("opt2-agy.argv");
+    make_exec(
+        &real_bin.join("agy"),
+        &format!(
+            r#"#!/bin/sh
+: > '{}'
+RESUMED=""
+PREV=""
+for a in "$@"; do
+  printf 'ARG=%s\n' "$a" >> '{}'
+  if [ "$PREV" = "--conversation" ]; then
+    RESUMED="$a"
+  fi
+  PREV="$a"
+done
+CFG="$HOME/.gemini/antigravity-cli"
+if [ -n "$RESUMED" ]; then
+  SID="$RESUMED"
+else
+  case "$TROGDOR_SHIM_ACCOUNT" in
+    *acct-b) SID="sess-b-new-002"; MARKER="LATEST_WORK_ON_ACCOUNT_B" ;;
+    *acct-c) SID="sess-c-new-003"; MARKER="LATEST_WORK_ON_ACCOUNT_C" ;;
+    *acct-a) SID="sess-a-bounce-004"; MARKER="LATEST_WORK_ON_BOUNCE_A" ;;
+    *) SID="sess-unknown-999"; MARKER="UNKNOWN" ;;
+  esac
+  mkdir -p "$CFG/conversations" "$CFG/brain/$SID/.system_generated/logs"
+  printf 'db' > "$CFG/conversations/$SID.db"
+  printf '{{"type":"PLANNER_RESPONSE","response":"%s"}}\n' "$MARKER" > "$CFG/brain/$SID/.system_generated/logs/transcript.jsonl"
+fi
+printf 'non-json diagnostic line mentioning %s\n' "$SID"
+printf '{{"event":"init","init":{{"model":"gemini-2.5-pro"}}}}\n'
+printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","text":"Real ID inside step text is %s"}}}}\n' "$SID" "$SID"
+printf '{{"event":"assistant","text":"Real ID inside text is %s","message":{{"content":"%s"}},"result":{{"conversation_id":"%s"}}}}\n' "$SID" "$SID" "$SID"
+printf '{{"event":"result","result":{{"conversation_id":"%s","status":"success"}}}}\n' "$SID"
+exit "${{FAKE_EXIT_CODE:-0}}"
+"#,
+            argv_log.display(),
+            argv_log.display()
+        ),
+    );
+
+    let set_route = |acct: &str, label: &str, home_p: &Path, cfg_p: &Path, ts: i64| {
+        set_maestro_agent_route(
+            &data,
+            &os_home,
+            "opt2-agy",
+            ShimTool::Antigravity,
+            ToolDefault {
+                account_key: format!("private:antigravity:{acct}"),
+                label: label.into(),
+                env_home: home_p.to_path_buf(),
+                config_root: cfg_p.to_path_buf(),
+                set_at_ms: ts,
+            },
+            true,
+            ts,
+        )
+        .unwrap();
+    };
+
+    // --- Turn 1: Rollover A -> B (no MAESTRO_SESSION_ROLLOVER) ---
+    set_route("acct-b", "Account B", &agy_b, &agy_b_cfg, now);
+    let out1 = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt2-agy")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            sid_a,
+            "-p",
+            "turn 1 on B",
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success());
+    let stdout1 = String::from_utf8(out1.stdout).unwrap();
+    let lines1: Vec<&str> = stdout1.lines().collect();
+    assert_eq!(lines1.len(), 5, "stdout1={stdout1}");
+    assert_eq!(
+        lines1[0], "non-json diagnostic line mentioning sess-b-new-002",
+        "non-JSON line must pass through verbatim"
+    );
+    let init1: serde_json::Value = serde_json::from_str(lines1[1]).unwrap();
+    assert_eq!(init1["event"], "init");
+    assert!(init1.get("conversation_id").is_none());
+    let step1: serde_json::Value = serde_json::from_str(lines1[2]).unwrap();
+    assert_eq!(
+        step1["step_update"]["conversation_id"], sid_a,
+        "Maestro must see S_a in step_update.conversation_id!"
+    );
+    assert_eq!(
+        step1["step_update"]["text"], "Real ID inside step text is sess-b-new-002",
+        "step_update.text must NOT be mutated!"
+    );
+    let msg1: serde_json::Value = serde_json::from_str(lines1[3]).unwrap();
+    assert_eq!(
+        msg1["text"], "Real ID inside text is sess-b-new-002",
+        "text field must NOT be mutated!"
+    );
+    assert_eq!(
+        msg1["message"]["content"], "sess-b-new-002",
+        "nested message.content must NOT be mutated!"
+    );
+    assert_eq!(
+        msg1["result"]["conversation_id"], "sess-b-new-002",
+        "nested result.conversation_id must NOT be mutated when event != result!"
+    );
+    let res1: serde_json::Value = serde_json::from_str(lines1[4]).unwrap();
+    assert_eq!(
+        res1["result"]["conversation_id"], sid_a,
+        "Maestro must see S_a in event=result result.conversation_id!"
+    );
+    let cap1 = fs::read_to_string(&argv_log).unwrap();
+    assert!(!cap1.contains("ARG=--conversation"));
+    assert!(cap1.contains("STATE_ONLY_ON_ACCOUNT_A"));
+    assert!(cap1.contains("turn 1 on B"));
+
+    // Verify alias persisted with mode 0600.
+    let alias_mode = fs::metadata(maestro_session_aliases_path(&data))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(alias_mode, 0o600);
+    let store1 = read_maestro_session_aliases(&data).unwrap().unwrap();
+    let entry1 = &store1.aliases[&maestro_session_alias_key(ShimTool::Antigravity, sid_a)];
+    assert_eq!(entry1.real_session_id, "sess-b-new-002");
+    assert_eq!(entry1.account_key, "private:antigravity:acct-b");
+
+    // --- Turn 2: Steady-state Turn 2 on B (Maestro still passes S_a) ---
+    let out2 = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt2-agy")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            sid_a,
+            "-p",
+            "turn 2 on B verbatim",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let cap2 = fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        cap2.contains("ARG=--conversation\nARG=sess-b-new-002\n"),
+        "Turn 2 on B must genuinely resume sess-b-new-002: {cap2}"
+    );
+    assert!(
+        cap2.contains("ARG=-p\nARG=turn 2 on B verbatim\n"),
+        "Turn 2 on B must preserve prompt verbatim (no rollover header): {cap2}"
+    );
+    let stdout2 = String::from_utf8(out2.stdout).unwrap();
+    let lines2: Vec<&str> = stdout2.lines().collect();
+    let step2: serde_json::Value = serde_json::from_str(lines2[2]).unwrap();
+    assert_eq!(step2["step_update"]["conversation_id"], sid_a);
+    let res2: serde_json::Value = serde_json::from_str(lines2[4]).unwrap();
+    assert_eq!(res2["result"]["conversation_id"], sid_a);
+
+    // --- Turn 3: Chain rollover B -> C (must harvest from B's S_b, NOT stale A's S_a!) ---
+    set_route("acct-c", "Account C", &agy_c, &agy_c_cfg, now + 100);
+    let out3 = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt2-agy")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            sid_a,
+            "-p",
+            "turn 3 on C",
+        ])
+        .output()
+        .unwrap();
+    assert!(out3.status.success());
+    let cap3 = fs::read_to_string(&argv_log).unwrap();
+    assert!(!cap3.contains("ARG=--conversation"));
+    assert!(
+        cap3.contains("LATEST_WORK_ON_ACCOUNT_B"),
+        "Chain B->C must harvest from B's transcript: {cap3}"
+    );
+    assert!(
+        !cap3.contains("STATE_ONLY_ON_ACCOUNT_A"),
+        "Chain B->C must NOT harvest stale A transcript: {cap3}"
+    );
+    let stdout3 = String::from_utf8(out3.stdout).unwrap();
+    let lines3: Vec<&str> = stdout3.lines().collect();
+    let step3: serde_json::Value = serde_json::from_str(lines3[2]).unwrap();
+    assert_eq!(step3["step_update"]["conversation_id"], sid_a);
+    let res3: serde_json::Value = serde_json::from_str(lines3[4]).unwrap();
+    assert_eq!(res3["result"]["conversation_id"], sid_a);
+    let store3 = read_maestro_session_aliases(&data).unwrap().unwrap();
+    assert_eq!(
+        store3.aliases[&maestro_session_alias_key(ShimTool::Antigravity, sid_a)].real_session_id,
+        "sess-c-new-003"
+    );
+
+    // --- Turn 4: Bounce-back C -> A (S_a STILL exists on A, but alias points to C!) ---
+    // Must harvest from C (NOT silently resume stale S_a!), create fresh S_a2, update alias,
+    // keep returning S_a to Maestro, AND preserve non-zero child exit code 42!
+    set_route("acct-a", "Account A", &agy_a, &agy_a_cfg, now + 200);
+    let out4 = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt2-agy")
+        .env("FAKE_EXIT_CODE", "42")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "agy",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            sid_a,
+            "-p",
+            "turn 4 bounce back to A",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out4.status.code(),
+        Some(42),
+        "proxy must preserve child non-zero exit code 42"
+    );
+    let cap4 = fs::read_to_string(&argv_log).unwrap();
+    assert!(!cap4.contains("ARG=--conversation"));
+    assert!(
+        cap4.contains("LATEST_WORK_ON_ACCOUNT_C"),
+        "Bounce-back C->A must harvest from C's transcript, not resume stale A: {cap4}"
+    );
+    assert!(!cap4.contains("STATE_ONLY_ON_ACCOUNT_A"));
+    let stdout4 = String::from_utf8(out4.stdout).unwrap();
+    let lines4: Vec<&str> = stdout4.lines().collect();
+    let step4: serde_json::Value = serde_json::from_str(lines4[2]).unwrap();
+    assert_eq!(step4["step_update"]["conversation_id"], sid_a);
+    let res4: serde_json::Value = serde_json::from_str(lines4[4]).unwrap();
+    assert_eq!(res4["result"]["conversation_id"], sid_a);
+    let store4 = read_maestro_session_aliases(&data).unwrap().unwrap();
+    let entry4 = &store4.aliases[&maestro_session_alias_key(ShimTool::Antigravity, sid_a)];
+    assert_eq!(entry4.real_session_id, "sess-a-bounce-004");
+    assert_eq!(entry4.account_key, "private:antigravity:acct-a");
+}
+
+#[test]
+fn option2_proxy_forwards_sigterm_and_keeps_grok_interactive_and_non_maestro_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let real_bin = root.join("real-bin");
+    fs::create_dir_all(&real_bin).unwrap();
+    let os_home = os_home_dir().expect("os home dir");
+    let now = 1_796_700_000_000i64;
+    let bin = env!("CARGO_BIN_EXE_trogdor");
+    let test_path = format!("{}:/usr/bin:/bin", real_bin.display());
+
+    // 1. SIGTERM forwarding + early alias persistence mid-turn!
+    let cl_a = data.join("profiles/cl-a");
+    let cl_b = data.join("profiles/cl-b");
+    fs::create_dir_all(cl_a.join("sessions")).unwrap();
+    fs::create_dir_all(cl_b.join("sessions")).unwrap();
+    let cl_sid_a = "claude-sig-a";
+    fs::write(
+        cl_a.join("sessions").join(format!("{cl_sid_a}.json")),
+        b"{}",
+    )
+    .unwrap();
+    let child_pid_file = root.join("claude-child.pid");
+    let ready_file = root.join("claude-child.ready");
+    make_exec(
+        &real_bin.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+echo "$$" > '{}'
+printf '{{"type":"system","session_id":"claude-sig-b-new"}}\n'
+touch '{}'
+exec sleep 30
+"#,
+            child_pid_file.display(),
+            ready_file.display()
+        ),
+    );
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "sig-claude",
+        ShimTool::Claude,
+        ToolDefault {
+            account_key: "private:claude:cl-b".into(),
+            label: "Claude B".into(),
+            env_home: cl_b.clone(),
+            config_root: cl_b.clone(),
+            set_at_ms: now,
+        },
+        true,
+        now,
+    )
+    .unwrap();
+
+    let mut proxy_child = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "sig-claude")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "claude",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            cl_sid_a,
+            "-p",
+            "long task",
+        ])
+        .spawn()
+        .unwrap();
+
+    // Wait until the real child emitted its init frame and alias was persisted mid-turn!
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if ready_file.exists()
+            && read_maestro_session_aliases(&data)
+                .ok()
+                .flatten()
+                .is_some_and(|s| {
+                    s.aliases
+                        .contains_key(&maestro_session_alias_key(ShimTool::Claude, cl_sid_a))
+                })
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let mid_aliases = read_maestro_session_aliases(&data)
+        .unwrap()
+        .expect("alias must be persisted mid-turn immediately upon first sighting");
+    assert_eq!(
+        mid_aliases.aliases[&maestro_session_alias_key(ShimTool::Claude, cl_sid_a)].real_session_id,
+        "claude-sig-b-new"
+    );
+
+    // Send SIGTERM to the proxy process (simulating Maestro Stop button).
+    let proxy_pid = proxy_child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(proxy_pid, libc::SIGTERM);
+    }
+    let start_wait = std::time::Instant::now();
+    let status = proxy_child.wait().unwrap();
+    assert!(
+        start_wait.elapsed() < std::time::Duration::from_secs(5),
+        "SIGTERM must be forwarded immediately without waiting 30s"
+    );
+    assert!(!status.success());
+    let real_child_pid: u32 = fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !is_pid_alive(real_child_pid),
+        "forwarded SIGTERM must terminate child PID {real_child_pid}"
+    );
+
+    // 2. Grok MUST stay fail-closed in both Option 1 and Option 2!
+    let grok_a = data.join("profiles/grok-a");
+    let grok_a_cfg = grok_a.join(".grok");
+    let grok_b = data.join("profiles/grok-b");
+    let grok_b_cfg = grok_b.join(".grok");
+    fs::create_dir_all(grok_a_cfg.join("sessions/grok-sess-1")).unwrap();
+    fs::create_dir_all(grok_b_cfg.join("sessions")).unwrap();
+    make_exec(&real_bin.join("grok"), "#!/bin/sh\nexit 0\n");
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "fail-grok",
+        ShimTool::Grok,
+        ToolDefault {
+            account_key: "private:grok:grok-b".into(),
+            label: "Grok B".into(),
+            env_home: grok_b.clone(),
+            config_root: grok_b_cfg.clone(),
+            set_at_ms: now,
+        },
+        true,
+        now,
+    )
+    .unwrap();
+    for native_flag in [None, Some("1")] {
+        let mut c = clean_shim_cmd(bin, &os_home, &test_path);
+        c.env("MAESTRO_CALLER_AGENT_ID", "fail-grok");
+        if let Some(v) = native_flag {
+            c.env("MAESTRO_SESSION_ROLLOVER", v);
+        }
+        let g_out = c
+            .args([
+                "--data-dir",
+                data.to_str().unwrap(),
+                "shim",
+                "grok",
+                "--",
+                "--output-format",
+                "stream-json",
+                "--resume",
+                "grok-sess-1",
+                "-p",
+                "hi",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            g_out.status.code(),
+            Some(2),
+            "Grok must stay fail-closed (native={native_flag:?})"
+        );
+    }
+
+    // 3. Interactive Claude (no -p) and non-Maestro CLI Claude remain fail-closed!
+    let int_out = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "sig-claude")
+        .env("MAESTRO_SESSION_ROLLOVER", "1")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "claude",
+            "--",
+            "--resume",
+            cl_sid_a,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(int_out.status.code(), Some(2));
+
+    set_default(
+        &data,
+        &os_home,
+        ShimTool::Claude,
+        ToolDefault {
+            account_key: "private:claude:cl-b".into(),
+            label: "Claude B".into(),
+            env_home: cl_b.clone(),
+            config_root: cl_b.clone(),
+            set_at_ms: now,
+        },
+        None,
+        now,
+    )
+    .unwrap();
+    let cli_out = clean_shim_cmd(bin, &os_home, &test_path)
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "claude",
+            "--",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            cl_sid_a,
+            "-p",
+            "hi",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&cli_out.stderr).contains("TROGDOR_BYPASS_SHIM=1"));
+}
+
+#[test]
+fn option2_codex_flags_after_resume_deleted_alias_fail_closed_and_broken_pipe_termination() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let real_bin = root.join("real-bin");
+    fs::create_dir_all(&real_bin).unwrap();
+    let os_home = os_home_dir().expect("os home dir");
+    let now = 1_796_800_000_000i64;
+    let bin = env!("CARGO_BIN_EXE_trogdor");
+    let test_path = format!("{}:/usr/bin:/bin", real_bin.display());
+
+    // 1. Codex Option 2 end-to-end with flags after `resume`:
+    //    `codex exec --json resume -m gpt-5.3-codex <id> -- <prompt>`
+    let codex_a = data.join("profiles/codex-flag-a");
+    let codex_b = data.join("profiles/codex-flag-b");
+    let codex_c = data.join("profiles/codex-flag-c");
+    fs::create_dir_all(codex_a.join("sessions/2026/12/08")).unwrap();
+    fs::create_dir_all(codex_b.join("sessions")).unwrap();
+    fs::create_dir_all(codex_c.join("sessions")).unwrap();
+
+    let codex_sid_a = "019ab123-4567-7890-abcd-ef0123456789";
+    fs::write(
+        codex_a
+            .join("sessions/2026/12/08")
+            .join(format!("rollout-2026-12-08-{codex_sid_a}.jsonl")),
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"CODEX_A_CONTEXT_MARKER\"}]}}\n",
+    )
+    .unwrap();
+
+    let codex_argv_log = root.join("codex-opt2.argv");
+    make_exec(
+        &real_bin.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+: > '{}'
+for a in "$@"; do printf 'ARG=%s\n' "$a" >> '{}'; done
+if printf '%s\n' "$@" | grep -qx 'resume'; then
+  SID="codex-b-real-002"
+else
+  SID="codex-b-real-002"
+  mkdir -p "$CODEX_HOME/sessions/2026/12/08"
+  printf '{{"type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"CODEX_B_CONTEXT_MARKER"}}]}}}}\n' > "$CODEX_HOME/sessions/2026/12/08/rollout-2026-12-08-$SID.jsonl"
+fi
+printf '{{"type":"thread.started","thread_id":"%s"}}\n' "$SID"
+"#,
+            codex_argv_log.display(),
+            codex_argv_log.display()
+        ),
+    );
+
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "opt2-codex",
+        ShimTool::Codex,
+        ToolDefault {
+            account_key: "private:codex:codex-flag-b".into(),
+            label: "Codex B".into(),
+            env_home: codex_b.clone(),
+            config_root: codex_b.clone(),
+            set_at_ms: now,
+        },
+        true,
+        now,
+    )
+    .unwrap();
+
+    // Turn 1: A -> B rollover with `-m gpt-5.3-codex` after `resume`.
+    let c_out1 = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt2-codex")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "codex",
+            "--",
+            "exec",
+            "--json",
+            "resume",
+            "-m",
+            "gpt-5.3-codex",
+            codex_sid_a,
+            "--",
+            "turn 1 codex",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        c_out1.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&c_out1.stderr)
+    );
+    let c_ev1: serde_json::Value = serde_json::from_slice(&c_out1.stdout).unwrap();
+    assert_eq!(c_ev1["thread_id"], codex_sid_a);
+    let c_cap1 = fs::read_to_string(&codex_argv_log).unwrap();
+    assert!(!c_cap1.contains("ARG=resume\n"));
+    assert!(c_cap1.contains("ARG=-m\nARG=gpt-5.3-codex\n"));
+    assert!(c_cap1.contains("CODEX_A_CONTEXT_MARKER"));
+    assert!(c_cap1.contains("turn 1 codex"));
+
+    // Turn 2: steady-state on B replaces `<id>` in place while keeping `-m gpt-5.3-codex` & `-- turn 2 codex`.
+    let c_out2 = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt2-codex")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "codex",
+            "--",
+            "exec",
+            "--json",
+            "resume",
+            "-m",
+            "gpt-5.3-codex",
+            codex_sid_a,
+            "--",
+            "turn 2 codex",
+        ])
+        .output()
+        .unwrap();
+    assert!(c_out2.status.success());
+    let c_ev2: serde_json::Value = serde_json::from_slice(&c_out2.stdout).unwrap();
+    assert_eq!(c_ev2["thread_id"], codex_sid_a);
+    let c_cap2 = fs::read_to_string(&codex_argv_log).unwrap();
+    assert!(
+        c_cap2.contains(
+            "ARG=exec\nARG=--json\nARG=resume\nARG=-m\nARG=gpt-5.3-codex\nARG=codex-b-real-002\nARG=--\nARG=turn 2 codex\n"
+        ),
+        "Turn 2 Codex args must preserve -m gpt-5.3-codex and replace only session ID: {c_cap2}"
+    );
+
+    // 2. Delete S_b on profile B (while stale S_a still exists on A): MUST fail closed (exit 2)
+    //    for both same-account B resume AND chained B->C rollover — NEVER resurrect stale A!
+    fs::remove_file(codex_b.join("sessions/2026/12/08/rollout-2026-12-08-codex-b-real-002.jsonl"))
+        .unwrap();
+    let del_b = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt2-codex")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "codex",
+            "--",
+            "exec",
+            "--json",
+            "resume",
+            codex_sid_a,
+            "--",
+            "must fail closed",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        del_b.status.code(),
+        Some(2),
+        "deleted S_b on B must fail closed rather than resurrecting stale A"
+    );
+
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "opt2-codex",
+        ShimTool::Codex,
+        ToolDefault {
+            account_key: "private:codex:codex-flag-c".into(),
+            label: "Codex C".into(),
+            env_home: codex_c.clone(),
+            config_root: codex_c.clone(),
+            set_at_ms: now + 50,
+        },
+        true,
+        now + 50,
+    )
+    .unwrap();
+    let del_bc = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt2-codex")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "codex",
+            "--",
+            "exec",
+            "--json",
+            "resume",
+            codex_sid_a,
+            "--",
+            "must fail closed on chain",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        del_bc.status.code(),
+        Some(2),
+        "chained B->C with deleted S_b must fail closed"
+    );
+
+    fs::remove_dir_all(&codex_b).unwrap();
+    let del_prof_b = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "opt2-codex")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "codex",
+            "--",
+            "exec",
+            "--json",
+            "resume",
+            codex_sid_a,
+            "--",
+            "must fail closed with deleted profile B",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        del_prof_b.status.code(),
+        Some(2),
+        "deleted profile B must fail closed rather than resurrecting stale A"
+    );
+
+    // 3. Broken stdout pipe (EPIPE) in Option 2 proxy: child ignores SIGPIPE and sleeps,
+    //    parent closes stdout after line 1; proxy MUST terminate child and exit promptly (<5s).
+    let cl_a = data.join("profiles/epipe-cl-a");
+    let cl_b = data.join("profiles/epipe-cl-b");
+    fs::create_dir_all(cl_a.join("sessions")).unwrap();
+    fs::create_dir_all(cl_b.join("sessions")).unwrap();
+    let cl_sid_a = "claude-epipe-a";
+    fs::write(
+        cl_a.join("sessions").join(format!("{cl_sid_a}.json")),
+        b"{}",
+    )
+    .unwrap();
+
+    let epipe_pid_file = root.join("epipe-child.pid");
+    make_exec(
+        &real_bin.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+trap '' PIPE
+echo "$$" > '{}'
+printf '{{"type":"system","session_id":"claude-epipe-b-new"}}\n'
+i=0
+while [ "$i" -lt 200 ]; do
+  printf '{{"type":"progress","session_id":"claude-epipe-b-new","n":%d}}\n' "$i"
+  sleep 0.02
+  i=$((i + 1))
+done
+exec sleep 30
+"#,
+            epipe_pid_file.display()
+        ),
+    );
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "epipe-claude",
+        ShimTool::Claude,
+        ToolDefault {
+            account_key: "private:claude:epipe-cl-b".into(),
+            label: "Claude EPIPE B".into(),
+            env_home: cl_b.clone(),
+            config_root: cl_b.clone(),
+            set_at_ms: now + 100,
+        },
+        true,
+        now + 100,
+    )
+    .unwrap();
+
+    let mut proxy = clean_shim_cmd(bin, &os_home, &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "epipe-claude")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "claude",
+            "--",
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            cl_sid_a,
+            "--",
+            "stream until closed",
+        ])
+        .spawn()
+        .unwrap();
+
+    let stdout_pipe = proxy.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let first_json: serde_json::Value = serde_json::from_str(&first_line).unwrap();
+    assert_eq!(first_json["session_id"], cl_sid_a);
+
+    // Close the read end of the pipe (simulating Maestro closing stdout).
+    drop(reader);
+
+    let start_wait = std::time::Instant::now();
+    let _status = proxy.wait().unwrap();
+    assert!(
+        start_wait.elapsed() < std::time::Duration::from_secs(5),
+        "Option 2 proxy must terminate child promptly on EPIPE without hanging"
+    );
+    let child_pid: u32 = fs::read_to_string(&epipe_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !is_pid_alive(child_pid),
+        "child PID {child_pid} must be terminated on EPIPE"
+    );
 }

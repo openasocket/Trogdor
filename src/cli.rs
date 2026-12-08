@@ -1351,7 +1351,32 @@ fn report_maestro_agents(fleet: &crate::maestro::MaestroFleetSnapshot, json: boo
     Ok(())
 }
 
-fn maestro_status_json(status: &crate::maestro::MaestroShimStatus) -> serde_json::Value {
+fn maestro_rollover_detail(rollover: crate::maestro::MaestroRolloverSupport) -> String {
+    match rollover {
+        crate::maestro::MaestroRolloverSupport::NativeHandshake => {
+            format!("{} (MAESTRO_SESSION_ROLLOVER)", rollover.label())
+        }
+        crate::maestro::MaestroRolloverSupport::ShimAliasingFallback => {
+            format!("{} (stock Maestro — no resume warning)", rollover.label())
+        }
+        crate::maestro::MaestroRolloverSupport::Unknown => rollover.label().to_string(),
+    }
+}
+
+fn detect_rollover_for_status(
+    status: &crate::maestro::MaestroShimStatus,
+) -> crate::maestro::MaestroRolloverSupport {
+    if status.connection == crate::maestro::MaestroConnection::NotInstalled {
+        crate::maestro::MaestroRolloverSupport::Unknown
+    } else {
+        crate::maestro::detect_maestro_rollover_support()
+    }
+}
+
+fn maestro_status_json(
+    status: &crate::maestro::MaestroShimStatus,
+    rollover: crate::maestro::MaestroRolloverSupport,
+) -> serde_json::Value {
     let tools: Vec<_> = status
         .tools
         .iter()
@@ -1374,6 +1399,8 @@ fn maestro_status_json(status: &crate::maestro::MaestroShimStatus) -> serde_json
     serde_json::json!({
         "connection": crate::maestro::connection_slug(status.connection),
         "pill": crate::maestro::connection_pill(status.connection),
+        "rollover_mode": rollover.slug(),
+        "rollover_label": rollover.label(),
         "maestro_dir": status.maestro_dir,
         "config_path": status.config_path,
         "shims_dir": status.shims_dir,
@@ -1397,44 +1424,64 @@ fn wire_label(state: &crate::maestro::ToolWireState) -> String {
     }
 }
 
-fn report_maestro_shims(
+fn format_maestro_shims_report(
     action: &MaestroShimsAction,
     status: &crate::maestro::MaestroShimStatus,
-) -> Result<()> {
-    if matches!(action, MaestroShimsAction::Status { json: true }) {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&maestro_status_json(status))?
-        );
-        return Ok(());
-    }
+    rollover: crate::maestro::MaestroRolloverSupport,
+) -> String {
+    let mut lines = Vec::new();
     match action {
         MaestroShimsAction::Enable => {
-            println!("Connected Maestro provider paths to ~/.trogdor/shims.");
+            lines.push("Connected Maestro provider paths to ~/.trogdor/shims.".to_string());
         }
         MaestroShimsAction::Disable => {
-            println!("Removed Trogdor shim paths from Maestro.");
+            lines.push("Removed Trogdor shim paths from Maestro.".to_string());
         }
         MaestroShimsAction::Status { .. }
         | MaestroShimsAction::Agents { .. }
         | MaestroShimsAction::ClearRoute { .. } => {}
     }
-    println!("Maestro directory: {}", status.maestro_dir.display());
+    lines.push(format!(
+        "Maestro directory: {}",
+        status.maestro_dir.display()
+    ));
     let pill = crate::maestro::connection_pill(status.connection);
     if status.connection == crate::maestro::MaestroConnection::Partial {
-        println!("Status: {pill} (partial)");
+        lines.push(format!("Status: {pill} (partial)"));
     } else {
-        println!("Status: {pill}");
+        lines.push(format!("Status: {pill}"));
+    }
+    if status.connection != crate::maestro::MaestroConnection::NotInstalled {
+        lines.push(format!("Rollover: {}", maestro_rollover_detail(rollover)));
     }
     for tool in &status.tools {
-        println!(
+        lines.push(format!(
             "  {:<8}  {:<12}  {}",
             tool.tool.binary_name(),
             tool.tool_type,
             wire_label(&tool.state)
-        );
+        ));
     }
-    println!("New Maestro turns use Trogdor's system default. Already-running agents stay pinned.");
+    lines.push(
+        "New Maestro turns use Trogdor's system default. Already-running agents stay pinned."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+fn report_maestro_shims(
+    action: &MaestroShimsAction,
+    status: &crate::maestro::MaestroShimStatus,
+) -> Result<()> {
+    let rollover = detect_rollover_for_status(status);
+    if matches!(action, MaestroShimsAction::Status { json: true }) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&maestro_status_json(status, rollover))?
+        );
+        return Ok(());
+    }
+    println!("{}", format_maestro_shims_report(action, status, rollover));
     Ok(())
 }
 
@@ -1477,7 +1524,10 @@ fn setup_status_command(data_dir: &std::path::Path, json: bool) -> Result<u8> {
                 "defaults_error": status.defaults_error,
             })
         });
-        let maestro_status = scan.maestro_status.as_ref().map(maestro_status_json);
+        let maestro_status = scan
+            .maestro_status
+            .as_ref()
+            .map(|status| maestro_status_json(status, detect_rollover_for_status(status)));
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -1987,9 +2037,15 @@ mod maestro_cli_tests {
         let maestro = root.path().join("maestro");
         std::fs::create_dir_all(&home).unwrap();
         let status = crate::maestro::detect_maestro_shim_status(&home, &maestro).unwrap();
-        let json = maestro_status_json(&status);
+        assert_eq!(
+            detect_rollover_for_status(&status),
+            crate::maestro::MaestroRolloverSupport::Unknown
+        );
+        let json = maestro_status_json(&status, crate::maestro::MaestroRolloverSupport::Unknown);
         assert_eq!(json["connection"], "not_installed");
         assert_eq!(json["pill"], "Maestro not found");
+        assert_eq!(json["rollover_mode"], "unknown");
+        assert_eq!(json["rollover_label"], "Unknown (runtime-detected)");
         let tools = json["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 5);
         assert!(tools.iter().any(|tool| {
@@ -1997,6 +2053,80 @@ mod maestro_cli_tests {
                 && tool["tool_type"] == "gemini-cli"
                 && tool["state"] == "unavailable"
         }));
+
+        for rollover in [
+            crate::maestro::MaestroRolloverSupport::NativeHandshake,
+            crate::maestro::MaestroRolloverSupport::ShimAliasingFallback,
+            crate::maestro::MaestroRolloverSupport::Unknown,
+        ] {
+            let rendered = format_maestro_shims_report(
+                &MaestroShimsAction::Status { json: false },
+                &status,
+                rollover,
+            );
+            assert!(rendered.contains("Status: Maestro not found"), "{rendered}");
+            assert!(
+                !rendered.contains("Rollover:"),
+                "NotInstalled state should omit Rollover line: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn maestro_status_reports_all_rollover_modes_in_text_and_json() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let maestro = root.path().join("maestro");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&maestro).unwrap();
+        let status = crate::maestro::detect_maestro_shim_status(&home, &maestro).unwrap();
+        assert_ne!(
+            status.connection,
+            crate::maestro::MaestroConnection::NotInstalled
+        );
+
+        let cases = [
+            (
+                crate::maestro::MaestroRolloverSupport::NativeHandshake,
+                "native_handshake",
+                "Native handshake",
+                "Rollover: Native handshake (MAESTRO_SESSION_ROLLOVER)",
+            ),
+            (
+                crate::maestro::MaestroRolloverSupport::ShimAliasingFallback,
+                "shim_aliasing_fallback",
+                "Shim aliasing fallback",
+                "Rollover: Shim aliasing fallback (stock Maestro — no resume warning)",
+            ),
+            (
+                crate::maestro::MaestroRolloverSupport::Unknown,
+                "unknown",
+                "Unknown (runtime-detected)",
+                "Rollover: Unknown (runtime-detected)",
+            ),
+        ];
+
+        for (mode, expected_slug, expected_label, expected_line) in cases {
+            let json = maestro_status_json(&status, mode);
+            assert_eq!(json["connection"], "disconnected");
+            assert_eq!(json["pill"], "Not connected");
+            assert_eq!(json["rollover_mode"], expected_slug);
+            assert_eq!(json["rollover_label"], expected_label);
+            assert!(json["maestro_dir"].is_string());
+            assert!(json["config_path"].is_string());
+            assert!(json["shims_dir"].is_string());
+            assert_eq!(json["tools"].as_array().unwrap().len(), 5);
+
+            let rendered = format_maestro_shims_report(
+                &MaestroShimsAction::Status { json: false },
+                &status,
+                mode,
+            );
+            assert!(
+                rendered.lines().any(|line| line == expected_line),
+                "expected `{expected_line}` in:\n{rendered}"
+            );
+        }
     }
 
     #[cfg(unix)]

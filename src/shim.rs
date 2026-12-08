@@ -13,9 +13,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
-    io::Read,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -23,6 +23,10 @@ pub const MAX_DEFAULTS_BYTES: usize = 16 * 1024;
 pub const MAESTRO_ROUTES_VERSION: u32 = 1;
 pub const MAX_MAESTRO_ROUTES_BYTES: usize = 256 * 1024;
 pub const MAX_MAESTRO_AGENT_ROUTES: usize = 512;
+pub const MAESTRO_SESSION_ALIASES_VERSION: u32 = 1;
+pub const MAX_MAESTRO_SESSION_ALIASES: usize = 512;
+pub const MAX_MAESTRO_SESSION_ALIASES_BYTES: usize = 256 * 1024;
+const MAX_PROXY_JSON_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MAESTRO_TURN_BYTES: usize = 16 * 1024;
 pub const MAX_RC_BYTES: usize = 1024 * 1024;
 pub const SHIM_MAGIC_HEADER: &str = "# trogdor-shim-v1:";
@@ -285,6 +289,14 @@ pub fn maestro_agent_routes_path(data_dir: &Path) -> PathBuf {
 
 fn maestro_agent_routes_lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join("maestro-agent-routes.lock")
+}
+
+pub fn maestro_session_aliases_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("maestro-session-aliases.json")
+}
+
+fn maestro_session_aliases_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("maestro-session-aliases.lock")
 }
 
 pub fn maestro_turns_dir(data_dir: &Path) -> PathBuf {
@@ -1352,6 +1364,236 @@ pub fn read_maestro_turn_records(data_dir: &Path) -> Vec<MaestroTurnRecord> {
     records
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaestroSessionAlias {
+    pub tool: ShimTool,
+    pub virtual_session_id: String,
+    pub real_session_id: String,
+    pub account_key: String,
+    pub config_root: PathBuf,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaestroSessionAliases {
+    pub version: u32,
+    pub updated_at_ms: i64,
+    /// Keyed by `"{tool.provider_key()}:{virtual_session_id}"`.
+    pub aliases: BTreeMap<String, MaestroSessionAlias>,
+}
+
+impl MaestroSessionAliases {
+    pub fn empty(now_ms: i64) -> Self {
+        Self {
+            version: MAESTRO_SESSION_ALIASES_VERSION,
+            updated_at_ms: now_ms,
+            aliases: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn maestro_session_alias_key(tool: ShimTool, virtual_session_id: &str) -> String {
+    format!("{}:{virtual_session_id}", tool.provider_key())
+}
+
+/// Lock-free atomic read of `maestro-session-aliases.json`. Returns `Ok(None)` if absent.
+/// Rejects symlinks, oversized files, unknown fields, and unsafe session IDs.
+pub fn read_maestro_session_aliases(data_dir: &Path) -> Result<Option<MaestroSessionAliases>> {
+    let path = maestro_session_aliases_path(data_dir);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => {
+            ensure!(
+                !profiles::is_link(&meta) && meta.is_file(),
+                "maestro-session-aliases.json must be a regular file."
+            );
+        }
+    }
+    profiles::reject_symlink_ancestors(&path, "maestro-session-aliases.json")?;
+    let bytes = profiles::read_bounded(&path, MAX_MAESTRO_SESSION_ALIASES_BYTES)?;
+    let parsed: MaestroSessionAliases =
+        serde_json::from_slice(&bytes).context("maestro-session-aliases.json is malformed.")?;
+    ensure!(
+        parsed.version == MAESTRO_SESSION_ALIASES_VERSION,
+        "Unsupported maestro-session-aliases.json schema version."
+    );
+    ensure!(
+        parsed.aliases.len() <= MAX_MAESTRO_SESSION_ALIASES,
+        "maestro-session-aliases.json exceeds maximum alias count."
+    );
+    for (key, entry) in &parsed.aliases {
+        ensure!(
+            is_safe_session_id(&entry.virtual_session_id),
+            "Invalid virtual_session_id in maestro-session-aliases.json."
+        );
+        ensure!(
+            is_safe_session_id(&entry.real_session_id),
+            "Invalid real_session_id in maestro-session-aliases.json."
+        );
+        ensure!(
+            maestro_session_alias_key(entry.tool, &entry.virtual_session_id) == *key,
+            "Mismatched alias key in maestro-session-aliases.json."
+        );
+        validate_account_key(&entry.account_key)?;
+        ensure!(
+            entry.config_root.is_absolute() && !has_parent_dir_component(&entry.config_root),
+            "Invalid config_root in maestro-session-aliases.json."
+        );
+    }
+    Ok(Some(parsed))
+}
+
+fn acquire_maestro_session_aliases_lock(data_dir: &Path) -> Result<fs::File> {
+    ensure_private_dir(data_dir, "Trogdor data directory")?;
+    let lock_path = maestro_session_aliases_lock_path(data_dir);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        ensure!(
+            !profiles::is_link(&meta) && meta.is_file(),
+            "maestro-session-aliases.lock must not be a symbolic link."
+        );
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(&lock_path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "maestro-session-aliases.lock must be a regular file."
+    );
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+fn write_maestro_session_aliases_atomic(
+    data_dir: &Path,
+    store: &MaestroSessionAliases,
+) -> Result<()> {
+    let dst = maestro_session_aliases_path(data_dir);
+    profiles::reject_symlink_ancestors(&dst, "maestro-session-aliases.json")?;
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        ensure!(
+            !profiles::is_link(&meta) && meta.is_file(),
+            "maestro-session-aliases.json must be a regular file."
+        );
+    }
+    let bytes = serde_json::to_vec_pretty(store)?;
+    ensure!(
+        bytes.len() <= MAX_MAESTRO_SESSION_ALIASES_BYTES,
+        "maestro-session-aliases.json exceeds size limit."
+    );
+    let tmp = data_dir.join(format!(
+        ".maestro-session-aliases.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    profiles::write_private_new(&tmp, &bytes)?;
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Atomically persist or update a session alias in `maestro-session-aliases.json` (mode `0600`),
+/// applying LRU eviction by `updated_at_ms` when exceeding `MAX_MAESTRO_SESSION_ALIASES` (512)
+/// or `MAX_MAESTRO_SESSION_ALIASES_BYTES` (256 KiB).
+pub fn upsert_maestro_session_alias(
+    data_dir: &Path,
+    mut alias: MaestroSessionAlias,
+) -> Result<MaestroSessionAliases> {
+    ensure!(
+        is_safe_session_id(&alias.virtual_session_id),
+        "Invalid virtual_session_id."
+    );
+    ensure!(
+        is_safe_session_id(&alias.real_session_id),
+        "Invalid real_session_id."
+    );
+    validate_account_key(&alias.account_key)?;
+    ensure!(
+        alias.config_root.is_absolute() && !has_parent_dir_component(&alias.config_root),
+        "Alias config_root must be an absolute path without parent traversal."
+    );
+    profiles::reject_symlink_ancestors(&alias.config_root, "Alias config_root")?;
+
+    let _lock = acquire_maestro_session_aliases_lock(data_dir)?;
+    let mut current =
+        read_maestro_session_aliases(data_dir)?.unwrap_or_else(|| MaestroSessionAliases::empty(0));
+
+    let key = maestro_session_alias_key(alias.tool, &alias.virtual_session_id);
+    let now_ts = alias
+        .updated_at_ms
+        .max(current.updated_at_ms.saturating_add(1));
+    if alias.updated_at_ms <= 0 {
+        alias.updated_at_ms = now_ts;
+    }
+    current.version = MAESTRO_SESSION_ALIASES_VERSION;
+    current.updated_at_ms = now_ts;
+    current.aliases.insert(key.clone(), alias);
+
+    while current.aliases.len() > MAX_MAESTRO_SESSION_ALIASES {
+        let Some(oldest_key) = current
+            .aliases
+            .iter()
+            .filter(|(k, _)| *k != &key)
+            .min_by_key(|(k, v)| (v.updated_at_ms, k.as_str()))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        current.aliases.remove(&oldest_key);
+    }
+
+    while serde_json::to_vec_pretty(&current)?.len() > MAX_MAESTRO_SESSION_ALIASES_BYTES {
+        let Some(oldest_key) = current
+            .aliases
+            .iter()
+            .filter(|(k, _)| *k != &key)
+            .min_by_key(|(k, v)| (v.updated_at_ms, k.as_str()))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        current.aliases.remove(&oldest_key);
+    }
+
+    write_maestro_session_aliases_atomic(data_dir, &current)?;
+    Ok(current)
+}
+
+/// Atomically remove an obsolete session alias (e.g., when Maestro upgrades to native rollover).
+pub fn remove_maestro_session_alias(
+    data_dir: &Path,
+    tool: ShimTool,
+    virtual_session_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    ensure!(
+        is_safe_session_id(virtual_session_id),
+        "Invalid virtual_session_id."
+    );
+    let _lock = acquire_maestro_session_aliases_lock(data_dir)?;
+    let Some(mut current) = read_maestro_session_aliases(data_dir)? else {
+        return Ok(false);
+    };
+    let key = maestro_session_alias_key(tool, virtual_session_id);
+    if current.aliases.remove(&key).is_none() {
+        return Ok(false);
+    }
+    current.version = MAESTRO_SESSION_ALIASES_VERSION;
+    current.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
+    write_maestro_session_aliases_atomic(data_dir, &current)?;
+    Ok(true)
+}
+
 #[cfg(target_os = "macos")]
 fn macos_live_owned_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
     if pid <= 1 {
@@ -1772,6 +2014,28 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeRolloverHandshake {
+    previous_session_id: String,
+    to_account: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AliasedStreamProxyPlan {
+    tool: ShimTool,
+    virtual_session_id: String,
+    known_real_session_id: Option<String>,
+    dest_account_key: String,
+    dest_cfg_canon: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShimExecMode {
+    DirectExec,
+    NativeRollover(NativeRolloverHandshake),
+    AliasedProxy(AliasedStreamProxyPlan),
+}
+
 struct ResolvedTurnAttribution {
     agent_id: Option<String>,
     tab_id: Option<String>,
@@ -1784,6 +2048,7 @@ struct ResolvedTurnAttribution {
     /// (`depth > 0` or `TROGDOR_SHIM_PINNED_TOOL` matches `tool`), so it must not
     /// clobber the parent turn's live PID and account attribution in `maestro-turns/`.
     suppress_turn_record: bool,
+    exec_mode: ShimExecMode,
 }
 
 fn is_safe_session_id(raw: &str) -> bool {
@@ -1863,32 +2128,8 @@ pub(crate) fn extract_resumed_session_id(tool: ShimTool, args: &[OsString]) -> O
             }
             None
         }
-        ShimTool::Codex => {
-            let mut i = 0;
-            while i < args.len() {
-                let Some(s) = args[i].to_str() else {
-                    i += 1;
-                    continue;
-                };
-                if s == "--" {
-                    break;
-                }
-                if s == "resume" {
-                    for candidate in args.iter().skip(i + 1) {
-                        let Some(c) = candidate.to_str() else {
-                            continue;
-                        };
-                        if c.starts_with('-') {
-                            continue;
-                        }
-                        return is_safe_session_id(c).then(|| c.to_string());
-                    }
-                    return None;
-                }
-                i += 1;
-            }
-            None
-        }
+        ShimTool::Codex => find_codex_resume_tokens(args, false)
+            .and_then(|(_, s_idx)| args.get(s_idx)?.to_str().map(str::to_string)),
     }
 }
 
@@ -1916,13 +2157,23 @@ fn session_exists_in_profile(tool: ShimTool, config_root: &Path, session_id: &st
                 return true;
             }
             let projects = config_root.join("projects");
+            if !fs::symlink_metadata(&projects).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+            {
+                return false;
+            }
             let Ok(entries) = fs::read_dir(&projects) else {
                 return false;
             };
             let target_name = format!("{session_id}.jsonl");
             for entry in entries.flatten().take(256) {
                 let path = entry.path();
-                if path.join(&target_name).is_file() {
+                if !fs::symlink_metadata(&path).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+                {
+                    continue;
+                }
+                if fs::symlink_metadata(path.join(&target_name))
+                    .is_ok_and(|m| !profiles::is_link(&m) && m.is_file())
+                {
                     return true;
                 }
             }
@@ -1974,15 +2225,29 @@ fn session_exists_in_profile(tool: ShimTool, config_root: &Path, session_id: &st
         }
         ShimTool::Gemini => {
             let tmp = config_root.join("tmp");
-            let Ok(entries) = fs::read_dir(&tmp) else {
-                return false;
-            };
-            for entry in entries.flatten().take(256) {
-                let path = entry.path();
-                if entry.file_name().to_string_lossy().contains(session_id)
-                    && non_symlink_exists(&path)
-                {
-                    return true;
+            let mut stack = vec![(tmp, 0u8)];
+            let mut inspected = 0usize;
+            while let Some((dir, depth)) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten().take(256) {
+                    inspected += 1;
+                    if inspected > 512 {
+                        return false;
+                    }
+                    let path = entry.path();
+                    if entry.file_name().to_string_lossy().contains(session_id)
+                        && non_symlink_exists(&path)
+                    {
+                        return true;
+                    }
+                    if depth < 3
+                        && fs::symlink_metadata(&path)
+                            .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+                    {
+                        stack.push((path, depth + 1));
+                    }
                 }
             }
             false
@@ -2085,9 +2350,17 @@ fn candidate_other_profile_roots(
 const MAX_SHIM_ROLLOVER_HANDOFF_BYTES: usize = 24 * 1024;
 const MAX_SHIM_ROLLOVER_COMBINED_PROMPT_BYTES: usize = 192 * 1024;
 
+#[derive(Debug)]
 enum CrossAccountResumeOutcome {
     Proceed,
-    SeamlessRollover { rewritten_args: Vec<OsString> },
+    NativeRollover {
+        rewritten_args: Vec<OsString>,
+        handshake: NativeRolloverHandshake,
+    },
+    AliasedProxy {
+        rewritten_args: Vec<OsString>,
+        proxy: AliasedStreamProxyPlan,
+    },
     Blocked(String),
 }
 
@@ -2167,7 +2440,33 @@ fn find_session_transcript_in_profile(
             }
             None
         }
-        ShimTool::Claude | ShimTool::Gemini | ShimTool::Grok => None,
+        ShimTool::Claude => {
+            let projects = source_cfg_canon.join("projects");
+            if !fs::symlink_metadata(&projects).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+            {
+                return None;
+            }
+            let Ok(entries) = fs::read_dir(&projects) else {
+                return None;
+            };
+            let target_name = format!("{session_id}.jsonl");
+            for entry in entries.flatten().take(256) {
+                let proj_dir = entry.path();
+                if !fs::symlink_metadata(&proj_dir)
+                    .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+                {
+                    continue;
+                }
+                let candidate = proj_dir.join(&target_name);
+                if fs::symlink_metadata(&candidate)
+                    .is_ok_and(|m| !profiles::is_link(&m) && m.is_file())
+                {
+                    return Some((crate::harvest::Harness::Claude, candidate));
+                }
+            }
+            None
+        }
+        ShimTool::Gemini | ShimTool::Grok => None,
     }
 }
 
@@ -2263,8 +2562,9 @@ fn build_rollover_prompt(
 }
 
 fn is_known_cli_flag_not_prompt(s: &str) -> bool {
+    let flag = s.split('=').next().unwrap_or(s);
     matches!(
-        s,
+        flag,
         "--conversation"
             | "--resume"
             | "-r"
@@ -2284,6 +2584,23 @@ fn is_known_cli_flag_not_prompt(s: &str) -> bool {
             | "--continue"
             | "-c"
             | "-y"
+            | "--verbose"
+            | "-v"
+            | "--json"
+            | "--include-partial-messages"
+            | "--permission-mode"
+            | "--allowedTools"
+            | "--disallowedTools"
+            | "--max-turns"
+            | "--system-prompt"
+            | "--append-system-prompt"
+            | "--no-session-persistence"
+            | "--fork-session"
+            | "--mcp-config"
+            | "--strict-mcp-config"
+            | "--setting-sources"
+            | "--debug"
+            | "-d"
             | "--"
     )
 }
@@ -2319,24 +2636,295 @@ fn has_stream_json_input_format(args: &[OsString]) -> bool {
     false
 }
 
-/// Rewrite Maestro headless CLI arguments so a cross-account session resume smoothly rolls over
-/// into a fresh session on the destination account with carried-over bounded context.
-/// Only enabled for providers where Maestro updates `tab.agentSessionId` on a new `session-id`
-/// (`Antigravity`, `Gemini`, `Codex`) and only when an inline prompt argument is present.
-fn rewrite_args_for_seamless_rollover(
+fn has_stream_json_output_format(args: &[OsString]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if s == "--output-format" {
+            if args
+                .get(i + 1)
+                .and_then(|v| v.to_str())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("stream-json"))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("--output-format=")
+            && val.trim().eq_ignore_ascii_case("stream-json")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_claude_print_flag(args: &[OsString]) -> bool {
+    for arg in args {
+        let Some(s) = arg.to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if matches!(s, "-p" | "--print") || s.starts_with("-p=") || s.starts_with("--print=") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_codex_exec_json_output(args: &[OsString]) -> bool {
+    let mut saw_exec = false;
+    let mut saw_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if codex_flag_takes_value(s) {
+            i += 2;
+            continue;
+        }
+        if s == "exec" {
+            saw_exec = true;
+        } else if s == "--json" {
+            saw_json = true;
+        }
+        i += 1;
+    }
+    saw_exec && saw_json
+}
+
+fn is_supported_headless_json_turn(tool: ShimTool, args: &[OsString]) -> bool {
+    if has_stream_json_input_format(args) {
+        return false;
+    }
+    match tool {
+        ShimTool::Antigravity | ShimTool::Gemini => has_stream_json_output_format(args),
+        ShimTool::Claude => has_stream_json_output_format(args) && has_claude_print_flag(args),
+        ShimTool::Codex => has_codex_exec_json_output(args),
+        // Maestro enforces strict nativeSessionBinding for Grok; keep Grok fail-closed.
+        ShimTool::Grok => false,
+    }
+}
+
+fn maestro_supports_native_rollover<F>(get_env: &F) -> bool
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    get_env("MAESTRO_SESSION_ROLLOVER")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|v| v.trim() == "1")
+}
+
+fn is_allowed_store_profile_for_tool(
+    path: &Path,
+    store_profiles_canon: Option<&Path>,
+    tool: ShimTool,
+) -> bool {
+    if is_store_profile_dir(path, store_profiles_canon) {
+        return true;
+    }
+    let Some(profiles_dir) = store_profiles_canon else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    parent.parent() == Some(profiles_dir)
+        && parent.file_name().and_then(OsStr::to_str) == Some(tool.provider_key())
+        && path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|id| validate_id(id).is_ok())
+}
+
+fn is_allowed_profile_config_root(
+    tool: ShimTool,
+    data_dir: &Path,
+    real_home_canon: &Path,
+    cfg_canon: &Path,
+) -> bool {
+    let store_profiles_canon = data_dir.join("profiles").canonicalize().ok();
+    let crew_homes_canon = real_home_canon.join(".crew-homes");
+    match tool {
+        ShimTool::Claude | ShimTool::Codex => {
+            let native_dir = real_home_canon.join(tool.native_rel());
+            let prefix = format!(".{}-", tool.provider_key());
+            cfg_canon == native_dir
+                || (cfg_canon.parent() == Some(real_home_canon)
+                    && cfg_canon
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|n| n.starts_with(&prefix) && n.len() > prefix.len()))
+                || is_allowed_store_profile_for_tool(
+                    cfg_canon,
+                    store_profiles_canon.as_deref(),
+                    tool,
+                )
+        }
+        ShimTool::Antigravity | ShimTool::Grok | ShimTool::Gemini => {
+            let env_canon = tool.env_home_from_config_root(cfg_canon);
+            let allowed_home = env_canon == real_home_canon
+                || is_single_direct_child_under(&env_canon, &crew_homes_canon)
+                || is_allowed_store_profile_for_tool(
+                    &env_canon,
+                    store_profiles_canon.as_deref(),
+                    tool,
+                );
+            allowed_home && cfg_canon == env_canon.join(tool.native_rel())
+        }
+    }
+}
+
+enum SessionAliasLookup {
+    NotFound,
+    Valid(MaestroSessionAlias, PathBuf),
+    BrokenTarget,
+}
+
+fn lookup_session_alias(
+    data_dir: &Path,
+    tool: ShimTool,
+    virtual_session_id: &str,
+    real_home_canon: &Path,
+) -> SessionAliasLookup {
+    let Ok(Some(store)) = read_maestro_session_aliases(data_dir) else {
+        return SessionAliasLookup::NotFound;
+    };
+    let key = maestro_session_alias_key(tool, virtual_session_id);
+    let Some(alias) = store.aliases.get(&key).cloned() else {
+        return SessionAliasLookup::NotFound;
+    };
+    if alias.tool != tool
+        || alias.virtual_session_id != virtual_session_id
+        || !is_safe_session_id(&alias.real_session_id)
+    {
+        return SessionAliasLookup::BrokenTarget;
+    }
+    if profiles::reject_symlink_ancestors(&alias.config_root, "Alias config_root").is_err() {
+        return SessionAliasLookup::BrokenTarget;
+    }
+    let Ok(meta) = fs::symlink_metadata(&alias.config_root) else {
+        return SessionAliasLookup::BrokenTarget;
+    };
+    if profiles::is_link(&meta) || !meta.is_dir() {
+        return SessionAliasLookup::BrokenTarget;
+    }
+    let Ok(cfg_canon) = alias.config_root.canonicalize() else {
+        return SessionAliasLookup::BrokenTarget;
+    };
+    if !is_allowed_profile_config_root(tool, data_dir, real_home_canon, &cfg_canon) {
+        return SessionAliasLookup::BrokenTarget;
+    }
+    if !session_exists_in_profile(tool, &cfg_canon, &alias.real_session_id) {
+        return SessionAliasLookup::BrokenTarget;
+    }
+    SessionAliasLookup::Valid(alias, cfg_canon)
+}
+
+fn codex_flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-m" | "--model"
+            | "-c"
+            | "--config"
+            | "-C"
+            | "--cd"
+            | "-i"
+            | "--image"
+            | "-s"
+            | "--sandbox"
+            | "-p"
+            | "--profile"
+            | "--add-dir"
+            | "--color"
+            | "--output-last-message"
+            | "-o"
+            | "--output-schema"
+    )
+}
+
+/// Locate `(resume_idx, session_idx)` in Codex CLI arguments, skipping value-taking flags
+/// before and after `resume`, stopping at `--`, and validating `is_safe_session_id`.
+fn find_codex_resume_tokens(args: &[OsString], require_exec: bool) -> Option<(usize, usize)> {
+    let mut saw_exec = false;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if codex_flag_takes_value(s) {
+            i += 2;
+            continue;
+        }
+        if s.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if s == "exec" && !saw_exec {
+            saw_exec = true;
+            i += 1;
+            continue;
+        }
+        if s == "resume" && (!require_exec || saw_exec) {
+            let mut j = i + 1;
+            while j < args.len() {
+                let Some(cs) = args[j].to_str() else {
+                    j += 1;
+                    continue;
+                };
+                if cs == "--" {
+                    break;
+                }
+                if codex_flag_takes_value(cs) {
+                    j += 2;
+                    continue;
+                }
+                if cs.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                return is_safe_session_id(cs).then_some((i, j));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replace ONLY the resumed session ID token in CLI arguments from `old_id` to `new_id`,
+/// preserving all other flags and the prompt verbatim.
+fn rewrite_args_replace_session_id(
     tool: ShimTool,
     args: &[OsString],
-    session_id: &str,
-    source_cfg_canon: &Path,
-    safe_dest_label: &str,
+    old_id: &str,
+    new_id: &str,
 ) -> Option<Vec<OsString>> {
-    if has_stream_json_input_format(args) {
+    if !is_safe_session_id(old_id) || !is_safe_session_id(new_id) {
         return None;
     }
     match tool {
-        ShimTool::Antigravity | ShimTool::Gemini => {
-            let mut stripped_resume = false;
-            let mut prompt_slot: Option<(usize, Option<&'static str>, String)> = None;
+        ShimTool::Antigravity | ShimTool::Gemini | ShimTool::Claude => {
+            let mut replaced = false;
             let mut out = Vec::with_capacity(args.len());
             let mut i = 0;
             let mut after_double_dash = false;
@@ -2359,14 +2947,117 @@ fn rewrite_args_for_seamless_rollover(
                 }
                 let is_resume_pair = match tool {
                     ShimTool::Antigravity => matches!(s, "--conversation" | "--resume" | "-r"),
-                    ShimTool::Gemini => matches!(s, "--resume" | "-r"),
+                    ShimTool::Gemini | ShimTool::Claude => matches!(s, "--resume" | "-r"),
                     _ => false,
                 };
                 if is_resume_pair
                     && args
                         .get(i + 1)
                         .and_then(|v| v.to_str())
-                        .is_some_and(|v| v.trim() == session_id)
+                        .is_some_and(|v| v.trim() == old_id)
+                {
+                    out.push(args[i].clone());
+                    out.push(OsString::from(new_id));
+                    replaced = true;
+                    i += 2;
+                    continue;
+                }
+                let eq_match: Option<(&'static str, &str)> = match tool {
+                    ShimTool::Antigravity => s
+                        .strip_prefix("--conversation=")
+                        .map(|v| ("--conversation=", v))
+                        .or_else(|| s.strip_prefix("--resume=").map(|v| ("--resume=", v)))
+                        .or_else(|| s.strip_prefix("-r=").map(|v| ("-r=", v))),
+                    ShimTool::Gemini | ShimTool::Claude => s
+                        .strip_prefix("--resume=")
+                        .map(|v| ("--resume=", v))
+                        .or_else(|| s.strip_prefix("-r=").map(|v| ("-r=", v))),
+                    _ => None,
+                };
+                if let Some((prefix, val)) = eq_match
+                    && val.trim() == old_id
+                {
+                    out.push(OsString::from(format!("{prefix}{new_id}")));
+                    replaced = true;
+                    i += 1;
+                    continue;
+                }
+                out.push(args[i].clone());
+                i += 1;
+            }
+            replaced.then_some(out)
+        }
+        ShimTool::Codex => {
+            let (_, s_idx) = find_codex_resume_tokens(args, true)?;
+            if args.get(s_idx).and_then(|v| v.to_str()) != Some(old_id) {
+                return None;
+            }
+            let mut out = args.to_vec();
+            out[s_idx] = OsString::from(new_id);
+            Some(out)
+        }
+        ShimTool::Grok => None,
+    }
+}
+
+/// Rewrite Maestro headless JSON-stream CLI arguments so a cross-account session resume smoothly
+/// rolls over into a fresh session on the destination account with carried-over bounded context.
+/// Enabled for `Antigravity`, `Gemini`, `Codex`, and headless `Claude` (`--output-format stream-json`
+/// without `--input-format stream-json` and with an inline prompt). `Grok` stays fail-closed.
+fn rewrite_args_for_seamless_rollover(
+    tool: ShimTool,
+    args: &[OsString],
+    arg_session_id: &str,
+    source_cfg_canon: &Path,
+    source_session_id: &str,
+    safe_dest_label: &str,
+) -> Option<Vec<OsString>> {
+    if !is_supported_headless_json_turn(tool, args) {
+        return None;
+    }
+    match tool {
+        ShimTool::Antigravity | ShimTool::Gemini | ShimTool::Claude => {
+            let mut stripped_resume = false;
+            let mut saw_print_bool = false;
+            let mut prompt_slot: Option<(usize, Option<&'static str>, String)> = None;
+            let mut out = Vec::with_capacity(args.len());
+            let mut i = 0;
+            let mut after_double_dash = false;
+            while i < args.len() {
+                if after_double_dash {
+                    if saw_print_bool
+                        && prompt_slot.is_none()
+                        && let Some(s) = args[i].to_str()
+                        && !s.is_empty()
+                        && s != "-"
+                    {
+                        prompt_slot = Some((out.len(), None, s.to_string()));
+                    }
+                    out.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                let Some(s) = args[i].to_str() else {
+                    out.push(args[i].clone());
+                    i += 1;
+                    continue;
+                };
+                if s == "--" {
+                    after_double_dash = true;
+                    out.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                let is_resume_pair = match tool {
+                    ShimTool::Antigravity => matches!(s, "--conversation" | "--resume" | "-r"),
+                    ShimTool::Gemini | ShimTool::Claude => matches!(s, "--resume" | "-r"),
+                    _ => false,
+                };
+                if is_resume_pair
+                    && args
+                        .get(i + 1)
+                        .and_then(|v| v.to_str())
+                        .is_some_and(|v| v.trim() == arg_session_id)
                 {
                     stripped_resume = true;
                     i += 2;
@@ -2377,36 +3068,47 @@ fn rewrite_args_for_seamless_rollover(
                         .strip_prefix("--conversation=")
                         .or_else(|| s.strip_prefix("--resume="))
                         .or_else(|| s.strip_prefix("-r=")),
-                    ShimTool::Gemini => s
+                    ShimTool::Gemini | ShimTool::Claude => s
                         .strip_prefix("--resume=")
                         .or_else(|| s.strip_prefix("-r=")),
                     _ => None,
                 };
-                if is_resume_eq.is_some_and(|v| v.trim() == session_id) {
+                if is_resume_eq.is_some_and(|v| v.trim() == arg_session_id) {
                     stripped_resume = true;
                     i += 1;
                     continue;
                 }
                 let is_prompt_flag = match tool {
                     ShimTool::Antigravity => matches!(s, "-p" | "--print" | "--prompt"),
+                    ShimTool::Claude => matches!(s, "-p" | "--print"),
                     ShimTool::Gemini => matches!(s, "-p" | "--prompt"),
                     _ => false,
                 };
-                if is_prompt_flag
-                    && let Some(next_str) = args.get(i + 1).and_then(|v| v.to_str())
-                    && !is_known_cli_flag_not_prompt(next_str)
-                {
+                if is_prompt_flag {
+                    if let Some(next_str) = args.get(i + 1).and_then(|v| v.to_str())
+                        && !is_known_cli_flag_not_prompt(next_str)
+                        && next_str != "-"
+                    {
+                        out.push(args[i].clone());
+                        prompt_slot = Some((out.len(), None, next_str.to_string()));
+                        out.push(args[i + 1].clone());
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(s, "-p" | "--print")
+                        && matches!(tool, ShimTool::Antigravity | ShimTool::Claude)
+                    {
+                        saw_print_bool = true;
+                    }
                     out.push(args[i].clone());
-                    prompt_slot = Some((out.len(), None, next_str.to_string()));
-                    out.push(args[i + 1].clone());
-                    i += 2;
+                    i += 1;
                     continue;
                 }
-                let eq_prompt = s
-                    .strip_prefix("--prompt=")
-                    .map(|v| ("--prompt=", v))
+                let eq_prompt = matches!(tool, ShimTool::Antigravity | ShimTool::Gemini)
+                    .then(|| s.strip_prefix("--prompt=").map(|v| ("--prompt=", v)))
+                    .flatten()
                     .or_else(|| {
-                        (tool == ShimTool::Antigravity)
+                        matches!(tool, ShimTool::Antigravity | ShimTool::Claude)
                             .then(|| s.strip_prefix("--print=").map(|v| ("--print=", v)))
                             .flatten()
                     })
@@ -2427,7 +3129,7 @@ fn rewrite_args_for_seamless_rollover(
             let rewritten = build_rollover_prompt(
                 tool,
                 source_cfg_canon,
-                session_id,
+                source_session_id,
                 safe_dest_label,
                 &orig_prompt,
             );
@@ -2438,71 +3140,11 @@ fn rewrite_args_for_seamless_rollover(
             Some(out)
         }
         ShimTool::Codex => {
-            // Only rewrite non-interactive `codex exec ... resume <id> ... <prompt>` turns.
-            let takes_value = |flag: &str| {
-                matches!(
-                    flag,
-                    "-m" | "--model"
-                        | "-c"
-                        | "--config"
-                        | "-C"
-                        | "--cd"
-                        | "-i"
-                        | "--image"
-                        | "-s"
-                        | "--sandbox"
-                        | "-p"
-                        | "--profile"
-                        | "--add-dir"
-                        | "--color"
-                        | "--output-last-message"
-                        | "-o"
-                        | "--output-schema"
-                )
-            };
-            let mut saw_exec = false;
-            let mut resume_idx: Option<usize> = None;
-            let mut session_idx: Option<usize> = None;
-            let mut i = 0;
-            while i < args.len() {
-                let Some(s) = args[i].to_str() else {
-                    i += 1;
-                    continue;
-                };
-                if s == "--" {
-                    break;
-                }
-                if s == "exec" && resume_idx.is_none() {
-                    saw_exec = true;
-                } else if s == "resume" && saw_exec && resume_idx.is_none() {
-                    resume_idx = Some(i);
-                    let mut j = i + 1;
-                    while j < args.len() {
-                        let Some(cs) = args[j].to_str() else {
-                            j += 1;
-                            continue;
-                        };
-                        if cs == "--" {
-                            break;
-                        }
-                        if takes_value(cs) {
-                            j += 2;
-                            continue;
-                        }
-                        if cs.starts_with('-') {
-                            j += 1;
-                            continue;
-                        }
-                        if cs == session_id {
-                            session_idx = Some(j);
-                        }
-                        break;
-                    }
-                    break;
-                }
-                i += 1;
+            // Only rewrite non-interactive `codex exec ... --json ... resume <id> ... <prompt>` turns.
+            let (r_idx, s_idx) = find_codex_resume_tokens(args, true)?;
+            if args.get(s_idx).and_then(|v| v.to_str()) != Some(arg_session_id) {
+                return None;
             }
-            let (r_idx, s_idx) = (resume_idx?, session_idx?);
 
             // Locate inline positional prompt after `session_idx`, ignoring flags & `-` stdin.
             let mut prompt_idx: Option<usize> = None;
@@ -2519,7 +3161,7 @@ fn rewrite_args_for_seamless_rollover(
                         k += 1;
                         continue;
                     }
-                    if takes_value(s) {
+                    if codex_flag_takes_value(s) {
                         k += 2;
                         continue;
                     }
@@ -2538,7 +3180,7 @@ fn rewrite_args_for_seamless_rollover(
             let rewritten = build_rollover_prompt(
                 tool,
                 source_cfg_canon,
-                session_id,
+                source_session_id,
                 safe_dest_label,
                 orig_prompt,
             );
@@ -2555,57 +3197,17 @@ fn rewrite_args_for_seamless_rollover(
             }
             Some(out)
         }
-        // Maestro retains old tab.agentSessionId for Claude Code and hard-errors on Grok
-        // if a resumed turn returns a different session ID, so never silently strip resume.
-        ShimTool::Claude | ShimTool::Grok => None,
+        // Maestro enforces strict nativeSessionBinding for Grok; never silently strip resume.
+        ShimTool::Grok => None,
     }
 }
 
-/// Resolve when a resumed session/conversation ID is absent from the destination account
-/// profile AND provably exists in another local profile (e.g., after switching accounts
-/// on an open Maestro tab).
-/// - For Maestro-managed headless turns on providers where Maestro rebinds `tab.agentSessionId`
-///   (`Antigravity`, `Gemini`, `Codex`), seamlessly rolls over to a fresh session on the
-///   destination account with bounded, secret-redacted continuity context from the prior profile.
-/// - Otherwise returns a concise fail-closed recovery message.
-fn resolve_cross_account_resume(
+fn blocked_resume_message(
     tool: ShimTool,
-    data_dir: &Path,
-    real_home_canon: &Path,
-    dest_cfg_canon: &Path,
-    dest_label: &str,
-    args: &[OsString],
+    session_id: &str,
+    safe_label: &str,
     in_maestro: bool,
 ) -> CrossAccountResumeOutcome {
-    let Some(session_id) = extract_resumed_session_id(tool, args) else {
-        return CrossAccountResumeOutcome::Proceed;
-    };
-    if session_exists_in_profile(tool, dest_cfg_canon, &session_id) {
-        return CrossAccountResumeOutcome::Proceed;
-    }
-    let others = candidate_other_profile_roots(tool, data_dir, real_home_canon, dest_cfg_canon);
-    let Some(source_cfg_canon) = others
-        .into_iter()
-        .find(|other| session_exists_in_profile(tool, other, &session_id))
-    else {
-        return CrossAccountResumeOutcome::Proceed;
-    };
-    let safe_label = dest_label
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(80)
-        .collect::<String>();
-    if in_maestro
-        && let Some(rewritten_args) = rewrite_args_for_seamless_rollover(
-            tool,
-            args,
-            &session_id,
-            &source_cfg_canon,
-            &safe_label,
-        )
-    {
-        return CrossAccountResumeOutcome::SeamlessRollover { rewritten_args };
-    }
     if in_maestro {
         CrossAccountResumeOutcome::Blocked(format!(
             "Trogdor shim: {} session '{}' belongs to another account, not '{}'. Open a New Tab or run Context -> Compact.",
@@ -2621,6 +3223,646 @@ fn resolve_cross_account_resume(
             safe_label,
             safe_label
         ))
+    }
+}
+
+/// Resolve cross-account session resume in dual mode:
+/// - **Option 1 (`in_maestro && native_rollover`):** Emit a single-line `maestro_session_rollover`
+///   JSON control frame before `exec()`ing the real provider binary (zero wrapper overhead).
+/// - **Option 2 (`in_maestro && !native_rollover`):** Use persistent session-ID aliasing +
+///   field-scoped streaming JSON proxy so older Maestro builds never show resume-failed warnings.
+/// - **Non-Maestro CLI / Grok / interactive turns:** Strictly fail-closed.
+#[allow(clippy::too_many_arguments)]
+fn resolve_cross_account_resume(
+    tool: ShimTool,
+    data_dir: &Path,
+    real_home_canon: &Path,
+    dest_account_key: &str,
+    dest_cfg_canon: &Path,
+    dest_label: &str,
+    args: &[OsString],
+    in_maestro: bool,
+    native_rollover: bool,
+) -> CrossAccountResumeOutcome {
+    let Some(requested_id) = extract_resumed_session_id(tool, args) else {
+        return CrossAccountResumeOutcome::Proceed;
+    };
+    let safe_label = dest_label
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>();
+
+    // Step A: Check existing alias FIRST (handles steady-state B, chained B->C, bounce-back B->A,
+    // and seamless Option 2 -> Option 1 upgrades). If a persisted alias exists for (tool, requested_id)
+    // but its target profile or real_session_id is missing/invalid on disk, fail closed — NEVER fall
+    // through to Step B where stale Account A would silently resurrect old context.
+    if in_maestro {
+        match lookup_session_alias(data_dir, tool, &requested_id, real_home_canon) {
+            SessionAliasLookup::BrokenTarget => {
+                return blocked_resume_message(tool, &requested_id, &safe_label, true);
+            }
+            SessionAliasLookup::Valid(alias, alias_cfg_canon) => {
+                if alias_cfg_canon == dest_cfg_canon {
+                    if is_supported_headless_json_turn(tool, args)
+                        && let Some(rewritten_args) = rewrite_args_replace_session_id(
+                            tool,
+                            args,
+                            &requested_id,
+                            &alias.real_session_id,
+                        )
+                    {
+                        if native_rollover {
+                            return CrossAccountResumeOutcome::NativeRollover {
+                                rewritten_args,
+                                handshake: NativeRolloverHandshake {
+                                    previous_session_id: requested_id,
+                                    to_account: safe_label,
+                                },
+                            };
+                        }
+                        return CrossAccountResumeOutcome::AliasedProxy {
+                            rewritten_args,
+                            proxy: AliasedStreamProxyPlan {
+                                tool,
+                                virtual_session_id: requested_id,
+                                known_real_session_id: Some(alias.real_session_id),
+                                dest_account_key: dest_account_key.to_string(),
+                                dest_cfg_canon: dest_cfg_canon.to_path_buf(),
+                            },
+                        };
+                    }
+                    return blocked_resume_message(tool, &requested_id, &safe_label, true);
+                } else {
+                    // Chained rollover (B->C) or bounce-back (B->A): harvest from latest real session on B.
+                    if let Some(rewritten_args) = rewrite_args_for_seamless_rollover(
+                        tool,
+                        args,
+                        &requested_id,
+                        &alias_cfg_canon,
+                        &alias.real_session_id,
+                        &safe_label,
+                    ) {
+                        if native_rollover {
+                            return CrossAccountResumeOutcome::NativeRollover {
+                                rewritten_args,
+                                handshake: NativeRolloverHandshake {
+                                    previous_session_id: requested_id,
+                                    to_account: safe_label,
+                                },
+                            };
+                        }
+                        return CrossAccountResumeOutcome::AliasedProxy {
+                            rewritten_args,
+                            proxy: AliasedStreamProxyPlan {
+                                tool,
+                                virtual_session_id: requested_id,
+                                known_real_session_id: None,
+                                dest_account_key: dest_account_key.to_string(),
+                                dest_cfg_canon: dest_cfg_canon.to_path_buf(),
+                            },
+                        };
+                    }
+                    return blocked_resume_message(tool, &requested_id, &safe_label, true);
+                }
+            }
+            SessionAliasLookup::NotFound => {}
+        }
+    }
+
+    // Step B: No applicable alias yet — check destination profile first (zero wrapper overhead).
+    if session_exists_in_profile(tool, dest_cfg_canon, &requested_id) {
+        return CrossAccountResumeOutcome::Proceed;
+    }
+    let others = candidate_other_profile_roots(tool, data_dir, real_home_canon, dest_cfg_canon);
+    let Some(source_cfg_canon) = others
+        .into_iter()
+        .find(|other| session_exists_in_profile(tool, other, &requested_id))
+    else {
+        return CrossAccountResumeOutcome::Proceed;
+    };
+
+    if in_maestro
+        && let Some(rewritten_args) = rewrite_args_for_seamless_rollover(
+            tool,
+            args,
+            &requested_id,
+            &source_cfg_canon,
+            &requested_id,
+            &safe_label,
+        )
+    {
+        if native_rollover {
+            return CrossAccountResumeOutcome::NativeRollover {
+                rewritten_args,
+                handshake: NativeRolloverHandshake {
+                    previous_session_id: requested_id,
+                    to_account: safe_label,
+                },
+            };
+        }
+        return CrossAccountResumeOutcome::AliasedProxy {
+            rewritten_args,
+            proxy: AliasedStreamProxyPlan {
+                tool,
+                virtual_session_id: requested_id,
+                known_real_session_id: None,
+                dest_account_key: dest_account_key.to_string(),
+                dest_cfg_canon: dest_cfg_canon.to_path_buf(),
+            },
+        };
+    }
+
+    blocked_resume_message(tool, &requested_id, &safe_label, in_maestro)
+}
+
+fn format_maestro_rollover_control_frame(previous_session_id: &str, to_account: &str) -> String {
+    serde_json::json!({
+        "type": "maestro_session_rollover",
+        "version": 1,
+        "previous_session_id": previous_session_id,
+        "to_account": to_account,
+    })
+    .to_string()
+}
+
+struct AliasStreamRewriter {
+    tool: ShimTool,
+    virtual_session_id: String,
+    active_real_session_id: Option<String>,
+    needs_persist: bool,
+}
+
+impl AliasStreamRewriter {
+    fn new(
+        tool: ShimTool,
+        virtual_session_id: String,
+        known_real_session_id: Option<String>,
+    ) -> Self {
+        let needs_persist = known_real_session_id.is_none();
+        Self {
+            tool,
+            virtual_session_id,
+            active_real_session_id: known_real_session_id,
+            needs_persist,
+        }
+    }
+
+    /// Inspect a single stdout line (without exceeding `MAX_PROXY_JSON_LINE_BYTES`).
+    /// Returns `Some(rewritten_bytes)` only when a valid JSON object's allowlisted provider
+    /// session-ID field was rewritten. Invokes `on_capture` at most once on the first valid
+    /// `new_real_id` sighting in rollover mode.
+    fn rewrite_line<F>(&mut self, raw_line: &[u8], mut on_capture: F) -> Option<Vec<u8>>
+    where
+        F: FnMut(&str),
+    {
+        let has_nl = raw_line.ends_with(b"\n");
+        let trimmed = raw_line
+            .strip_suffix(b"\n")
+            .unwrap_or(raw_line)
+            .strip_suffix(b"\r")
+            .unwrap_or_else(|| raw_line.strip_suffix(b"\n").unwrap_or(raw_line));
+        if trimmed.is_empty() || !trimmed.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
+        let mut val: serde_json::Value = serde_json::from_slice(trimmed).ok()?;
+        let obj = val.as_object_mut()?;
+
+        let mut mutated = false;
+        let mut captured_now: Option<String> = None;
+
+        let mut inspect_field = |slot: &mut serde_json::Value| {
+            let Some(current) = slot.as_str() else {
+                return;
+            };
+            if !is_safe_session_id(current) {
+                return;
+            }
+            if self.active_real_session_id.is_none() {
+                self.active_real_session_id = Some(current.to_string());
+                if self.needs_persist {
+                    self.needs_persist = false;
+                    captured_now = Some(current.to_string());
+                }
+            }
+            if self.active_real_session_id.as_deref() == Some(current)
+                && current != self.virtual_session_id
+            {
+                *slot = serde_json::Value::String(self.virtual_session_id.clone());
+                mutated = true;
+            }
+        };
+
+        match self.tool {
+            ShimTool::Antigravity => {
+                if let Some(v) = obj.get_mut("conversation_id") {
+                    inspect_field(v);
+                }
+                if let Some(v) = obj.get_mut("session_id") {
+                    inspect_field(v);
+                }
+                let nested_key = match obj.get("event").and_then(serde_json::Value::as_str) {
+                    Some("step_update") => Some("step_update"),
+                    Some("result") => Some("result"),
+                    _ => None,
+                };
+                if let Some(key) = nested_key
+                    && let Some(v) = obj
+                        .get_mut(key)
+                        .and_then(serde_json::Value::as_object_mut)
+                        .and_then(|nested| nested.get_mut("conversation_id"))
+                {
+                    inspect_field(v);
+                }
+            }
+            ShimTool::Codex => {
+                if let Some(v) = obj.get_mut("thread_id") {
+                    inspect_field(v);
+                }
+                if let Some(v) = obj.get_mut("session_id") {
+                    inspect_field(v);
+                }
+                let is_session_meta =
+                    obj.get("type").and_then(serde_json::Value::as_str) == Some("session_meta");
+                if is_session_meta
+                    && let Some(payload) = obj
+                        .get_mut("payload")
+                        .and_then(serde_json::Value::as_object_mut)
+                    && let Some(v) = payload.get_mut("id")
+                {
+                    inspect_field(v);
+                }
+            }
+            ShimTool::Gemini | ShimTool::Claude => {
+                if let Some(v) = obj.get_mut("session_id") {
+                    inspect_field(v);
+                }
+                if let Some(v) = obj.get_mut("sessionId") {
+                    inspect_field(v);
+                }
+            }
+            ShimTool::Grok => {}
+        }
+
+        if let Some(ref real_id) = captured_now {
+            on_capture(real_id);
+        }
+
+        if !mutated {
+            return None;
+        }
+        let mut out = serde_json::to_vec(&val).ok()?;
+        if has_nl {
+            out.push(b'\n');
+        }
+        Some(out)
+    }
+}
+
+/// Stream `reader` line-by-line to `writer` with strict `MAX_PROXY_JSON_LINE_BYTES` (4 MiB) OOM
+/// guard, immediate flush per line, and field-scoped session-ID rewriting.
+/// Returns `true` when `writer` fails with `ErrorKind::BrokenPipe`.
+fn stream_rewrite_aliased_stdout<R, W, F>(
+    reader: R,
+    writer: &mut W,
+    rewriter: &mut AliasStreamRewriter,
+    mut on_capture: F,
+) -> bool
+where
+    R: Read,
+    W: Write,
+    F: FnMut(&str),
+{
+    let mut br = BufReader::new(reader);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut passthrough_oversized = false;
+    let mut broken_pipe = false;
+
+    loop {
+        let chunk = match br.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if chunk.is_empty() {
+            if !line_buf.is_empty() {
+                let write_res = match rewriter.rewrite_line(&line_buf, &mut on_capture) {
+                    Some(rewritten) => writer.write_all(&rewritten),
+                    None => writer.write_all(&line_buf),
+                };
+                line_buf.clear();
+                if let Err(err) = write_res.and_then(|()| writer.flush()) {
+                    broken_pipe = err.kind() == std::io::ErrorKind::BrokenPipe;
+                }
+            }
+            break;
+        }
+
+        let (take_len, found_nl) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+
+        if passthrough_oversized {
+            if let Err(err) = writer
+                .write_all(&chunk[..take_len])
+                .and_then(|()| writer.flush())
+            {
+                broken_pipe = err.kind() == std::io::ErrorKind::BrokenPipe;
+                break;
+            }
+            if found_nl {
+                passthrough_oversized = false;
+            }
+            br.consume(take_len);
+            continue;
+        }
+
+        if line_buf.len().saturating_add(take_len) > MAX_PROXY_JSON_LINE_BYTES {
+            if !line_buf.is_empty() {
+                if let Err(err) = writer.write_all(&line_buf) {
+                    broken_pipe = err.kind() == std::io::ErrorKind::BrokenPipe;
+                    break;
+                }
+                line_buf.clear();
+            }
+            if let Err(err) = writer
+                .write_all(&chunk[..take_len])
+                .and_then(|()| writer.flush())
+            {
+                broken_pipe = err.kind() == std::io::ErrorKind::BrokenPipe;
+                break;
+            }
+            if !found_nl {
+                passthrough_oversized = true;
+            }
+            br.consume(take_len);
+            continue;
+        }
+
+        line_buf.extend_from_slice(&chunk[..take_len]);
+        br.consume(take_len);
+
+        if found_nl {
+            let write_res = match rewriter.rewrite_line(&line_buf, &mut on_capture) {
+                Some(rewritten) => writer.write_all(&rewritten),
+                None => writer.write_all(&line_buf),
+            };
+            line_buf.clear();
+            if let Err(err) = write_res.and_then(|()| writer.flush()) {
+                broken_pipe = err.kind() == std::io::ErrorKind::BrokenPipe;
+                break;
+            }
+        }
+    }
+
+    broken_pipe
+}
+
+#[cfg(unix)]
+static PROXY_CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(unix)]
+static PENDING_PROXY_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+#[inline]
+unsafe fn proxy_errno_ptr() -> Option<*mut libc::c_int> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(unsafe { libc::__error() })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some(unsafe { libc::__errno_location() })
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn forward_proxy_signal(sig: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    let pid = PROXY_CHILD_PID.load(Ordering::Acquire);
+    if pid > 0 {
+        unsafe {
+            let err_ptr = proxy_errno_ptr();
+            let saved_errno = err_ptr.map(|p| *p);
+            libc::kill(pid, sig);
+            if let (Some(p), Some(saved)) = (err_ptr, saved_errno) {
+                *p = saved;
+            }
+        }
+    } else {
+        PENDING_PROXY_SIGNAL.store(sig, Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+struct ProxySignalGuard {
+    old_term: Option<libc::sigaction>,
+    old_int: Option<libc::sigaction>,
+}
+
+#[cfg(unix)]
+impl ProxySignalGuard {
+    fn install() -> Self {
+        use std::sync::atomic::Ordering;
+        PROXY_CHILD_PID.store(0, Ordering::SeqCst);
+        PENDING_PROXY_SIGNAL.store(0, Ordering::SeqCst);
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = forward_proxy_signal as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut sa.sa_mask);
+        }
+        let mut old_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        let term_ok = unsafe { libc::sigaction(libc::SIGTERM, &sa, &mut old_term) == 0 };
+        let mut old_int: libc::sigaction = unsafe { std::mem::zeroed() };
+        let int_ok = unsafe { libc::sigaction(libc::SIGINT, &sa, &mut old_int) == 0 };
+        Self {
+            old_term: term_ok.then_some(old_term),
+            old_int: int_ok.then_some(old_int),
+        }
+    }
+
+    fn bind_child(&self, child_pid: u32) {
+        use std::sync::atomic::Ordering;
+        if let Ok(pid_i32) = i32::try_from(child_pid)
+            && pid_i32 > 0
+        {
+            PROXY_CHILD_PID.store(pid_i32, Ordering::SeqCst);
+            let pending = PENDING_PROXY_SIGNAL.swap(0, Ordering::SeqCst);
+            if pending > 0 {
+                unsafe {
+                    libc::kill(pid_i32, pending);
+                }
+            }
+        }
+    }
+
+    fn unbind_child(&self) {
+        use std::sync::atomic::Ordering;
+        PROXY_CHILD_PID.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProxySignalGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        PROXY_CHILD_PID.store(0, Ordering::SeqCst);
+        PENDING_PROXY_SIGNAL.store(0, Ordering::SeqCst);
+        if let Some(old) = self.old_term {
+            unsafe {
+                libc::sigaction(libc::SIGTERM, &old, std::ptr::null_mut());
+            }
+        }
+        if let Some(old) = self.old_int {
+            unsafe {
+                libc::sigaction(libc::SIGINT, &old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+fn terminate_proxy_child(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(child.id())
+            && pid > 0
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        for _ in 0..30 {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        None
+    }
+}
+
+fn run_aliased_stream_proxy(
+    data_dir: &Path,
+    real_bin: &Path,
+    mut cmd: Command,
+    plan: AliasedStreamProxyPlan,
+) -> u8 {
+    cmd.stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .stdout(Stdio::piped());
+
+    #[cfg(unix)]
+    let sig_guard = ProxySignalGuard::install();
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "Trogdor shim: failed to start {}: {err}",
+                real_bin.display()
+            );
+            return 126;
+        }
+    };
+
+    #[cfg(unix)]
+    sig_guard.bind_child(child.id());
+
+    let broken_pipe = if let Some(child_stdout) = child.stdout.take() {
+        let mut rewriter = AliasStreamRewriter::new(
+            plan.tool,
+            plan.virtual_session_id.clone(),
+            plan.known_real_session_id.clone(),
+        );
+        let stdout = std::io::stdout();
+        let mut stdout_lock = stdout.lock();
+        stream_rewrite_aliased_stdout(child_stdout, &mut stdout_lock, &mut rewriter, |real_id| {
+            let _ = upsert_maestro_session_alias(
+                data_dir,
+                MaestroSessionAlias {
+                    tool: plan.tool,
+                    virtual_session_id: plan.virtual_session_id.clone(),
+                    real_session_id: real_id.to_string(),
+                    account_key: plan.dest_account_key.clone(),
+                    config_root: plan.dest_cfg_canon.clone(),
+                    updated_at_ms: crate::now_ms(),
+                },
+            );
+        })
+    } else {
+        false
+    };
+
+    let early_status = if broken_pipe {
+        terminate_proxy_child(&mut child)
+    } else {
+        None
+    };
+
+    let status = match early_status {
+        Some(s) => s,
+        None => loop {
+            match child.wait() {
+                Ok(s) => break s,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    #[cfg(unix)]
+                    sig_guard.unbind_child();
+                    eprintln!(
+                        "Trogdor shim: failed waiting for {}: {err}",
+                        real_bin.display()
+                    );
+                    return 1;
+                }
+            }
+        },
+    };
+
+    #[cfg(unix)]
+    sig_guard.unbind_child();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(code) = status.code() {
+            return code.clamp(0, 255) as u8;
+        }
+        if let Some(sig) = status.signal() {
+            return 128u8.saturating_add(sig.clamp(0, 127) as u8);
+        }
+        1
+    }
+    #[cfg(not(unix))]
+    {
+        status.code().unwrap_or(1).clamp(0, 255) as u8
     }
 }
 
@@ -2724,8 +3966,8 @@ where
             .and_then(|v| v.into_string().ok())
             .is_some_and(|pinned| pinned == tool.provider_key());
 
-    let make_attr =
-        |account_key, account_label, config_root, blocked_error| ResolvedTurnAttribution {
+    let make_attr = |account_key, account_label, config_root, blocked_error, exec_mode| {
+        ResolvedTurnAttribution {
             agent_id: maestro_agent_id.clone(),
             tab_id: tab_id.clone(),
             query_source: query_source.clone(),
@@ -2734,7 +3976,11 @@ where
             config_root,
             blocked_error,
             suppress_turn_record: is_pinned_nested,
-        };
+            exec_mode,
+        }
+    };
+
+    let native_rollover = maestro_agent_id.is_some() && maestro_supports_native_rollover(get_env);
 
     let rebuild_cmd_with_args = |effective_args: &[OsString]| -> Command {
         let mut c = Command::new(real_bin);
@@ -2752,7 +3998,11 @@ where
     if is_truthy_env(get_env("TROGDOR_BYPASS_SHIM").as_deref())
         || is_truthy_env(get_env("TROGDOR_SHIM_BYPASS").as_deref())
     {
-        return (cmd, None, make_attr(None, None, None, None));
+        return (
+            cmd,
+            None,
+            make_attr(None, None, None, None, ShimExecMode::DirectExec),
+        );
     }
 
     scrub_dead_ephemeral_proxy_env(&mut cmd, get_env);
@@ -2765,25 +4015,43 @@ where
     }
 
     if caller_explicit_override(tool, &real_home_canon, get_env) {
-        return (cmd, None, make_attr(None, None, None, None));
+        return (
+            cmd,
+            None,
+            make_attr(None, None, None, None, ShimExecMode::DirectExec),
+        );
     }
 
     if let Some(agent_id) = maestro_agent_id.as_deref()
         && let Some((target, env_canon, cfg_canon)) =
             resolve_valid_maestro_route(data_dir, home, agent_id, tool)
     {
+        let mut exec_mode = ShimExecMode::DirectExec;
         match resolve_cross_account_resume(
             tool,
             data_dir,
             &real_home_canon,
+            &target.account_key,
             &cfg_canon,
             &target.label,
             args,
             true,
+            native_rollover,
         ) {
             CrossAccountResumeOutcome::Proceed => {}
-            CrossAccountResumeOutcome::SeamlessRollover { rewritten_args } => {
+            CrossAccountResumeOutcome::NativeRollover {
+                rewritten_args,
+                handshake,
+            } => {
                 cmd = rebuild_cmd_with_args(&rewritten_args);
+                exec_mode = ShimExecMode::NativeRollover(handshake);
+            }
+            CrossAccountResumeOutcome::AliasedProxy {
+                rewritten_args,
+                proxy,
+            } => {
+                cmd = rebuild_cmd_with_args(&rewritten_args);
+                exec_mode = ShimExecMode::AliasedProxy(proxy);
             }
             CrossAccountResumeOutcome::Blocked(mismatch_err) => {
                 return (
@@ -2794,6 +4062,7 @@ where
                         Some(target.label),
                         Some(cfg_canon),
                         Some(mismatch_err),
+                        ShimExecMode::DirectExec,
                     ),
                 );
             }
@@ -2802,7 +4071,7 @@ where
             configure_profile_environment(&mut cmd, tool, &env_canon, &real_home_canon, get_env)
         {
             return (
-                cmd,
+                rebuild_cmd_with_args(args),
                 Some(format!(
                     "Trogdor shim warning: could not initialize isolated profile for {} ({err}); running native {}. Set TROGDOR_BYPASS_SHIM=1 to bypass.",
                     tool.binary_name(),
@@ -2813,6 +4082,7 @@ where
                     Some("Native profile".to_string()),
                     Some(real_home_canon.join(tool.native_rel())),
                     None,
+                    ShimExecMode::DirectExec,
                 ),
             );
         }
@@ -2826,22 +4096,85 @@ where
                 Some(target.label),
                 Some(cfg_canon),
                 None,
+                exec_mode,
             ),
         );
     }
 
-    let native_attr = || {
+    let native_attr = |exec_mode, blocked_error| {
         make_attr(
             Some(format!("native:{}", tool.provider_key())),
             Some("Native profile".to_string()),
             Some(real_home_canon.join(tool.native_rel())),
+            blocked_error,
+            exec_mode,
+        )
+    };
+
+    let resolve_native_fallback = |mut native_cmd: Command| {
+        if maestro_agent_id.is_some()
+            && let Ok(native_cfg_canon) = real_home_canon.join(tool.native_rel()).canonicalize()
+        {
+            let native_key = format!("native:{}", tool.provider_key());
+            match resolve_cross_account_resume(
+                tool,
+                data_dir,
+                &real_home_canon,
+                &native_key,
+                &native_cfg_canon,
+                "Native profile",
+                args,
+                true,
+                native_rollover,
+            ) {
+                CrossAccountResumeOutcome::Proceed => {
+                    return (
+                        native_cmd,
+                        None,
+                        native_attr(ShimExecMode::DirectExec, None),
+                    );
+                }
+                CrossAccountResumeOutcome::NativeRollover {
+                    rewritten_args,
+                    handshake,
+                } => {
+                    native_cmd = rebuild_cmd_with_args(&rewritten_args);
+                    return (
+                        native_cmd,
+                        None,
+                        native_attr(ShimExecMode::NativeRollover(handshake), None),
+                    );
+                }
+                CrossAccountResumeOutcome::AliasedProxy {
+                    rewritten_args,
+                    proxy,
+                } => {
+                    native_cmd = rebuild_cmd_with_args(&rewritten_args);
+                    return (
+                        native_cmd,
+                        None,
+                        native_attr(ShimExecMode::AliasedProxy(proxy), None),
+                    );
+                }
+                CrossAccountResumeOutcome::Blocked(mismatch_err) => {
+                    return (
+                        native_cmd,
+                        None,
+                        native_attr(ShimExecMode::DirectExec, Some(mismatch_err)),
+                    );
+                }
+            }
+        }
+        (
+            native_cmd,
             None,
+            native_attr(ShimExecMode::DirectExec, None),
         )
     };
 
     let defaults = match read_defaults(data_dir) {
         Ok(Some(d)) => d,
-        Ok(None) => return (cmd, None, native_attr()),
+        Ok(None) => return resolve_native_fallback(cmd),
         Err(err) => {
             return (
                 cmd,
@@ -2849,13 +4182,13 @@ where
                     "Trogdor shim warning: could not read active-defaults.json ({err}); running native {}. Run 'trogdor shims clear' or set TROGDOR_BYPASS_SHIM=1.",
                     tool.binary_name()
                 )),
-                native_attr(),
+                native_attr(ShimExecMode::DirectExec, None),
             );
         }
     };
 
     let Some(entry) = defaults.get(tool) else {
-        return (cmd, None, native_attr());
+        return resolve_native_fallback(cmd);
     };
 
     let (env_canon, cfg_canon) = match validate_tool_default(data_dir, home, tool, entry) {
@@ -2869,23 +4202,37 @@ where
                     tool.binary_name(),
                     tool.binary_name()
                 )),
-                native_attr(),
+                native_attr(ShimExecMode::DirectExec, None),
             );
         }
     };
 
+    let mut exec_mode = ShimExecMode::DirectExec;
     match resolve_cross_account_resume(
         tool,
         data_dir,
         &real_home_canon,
+        &entry.account_key,
         &cfg_canon,
         &entry.label,
         args,
         maestro_agent_id.is_some(),
+        native_rollover,
     ) {
         CrossAccountResumeOutcome::Proceed => {}
-        CrossAccountResumeOutcome::SeamlessRollover { rewritten_args } => {
+        CrossAccountResumeOutcome::NativeRollover {
+            rewritten_args,
+            handshake,
+        } => {
             cmd = rebuild_cmd_with_args(&rewritten_args);
+            exec_mode = ShimExecMode::NativeRollover(handshake);
+        }
+        CrossAccountResumeOutcome::AliasedProxy {
+            rewritten_args,
+            proxy,
+        } => {
+            cmd = rebuild_cmd_with_args(&rewritten_args);
+            exec_mode = ShimExecMode::AliasedProxy(proxy);
         }
         CrossAccountResumeOutcome::Blocked(mismatch_err) => {
             return (
@@ -2896,6 +4243,7 @@ where
                     Some(entry.label.clone()),
                     Some(cfg_canon),
                     Some(mismatch_err),
+                    ShimExecMode::DirectExec,
                 ),
             );
         }
@@ -2905,14 +4253,14 @@ where
         configure_profile_environment(&mut cmd, tool, &env_canon, &real_home_canon, get_env)
     {
         return (
-            cmd,
+            rebuild_cmd_with_args(args),
             Some(format!(
                 "Trogdor shim warning: could not initialize isolated profile for {} ({err}); running native {}. Run 'trogdor shims clear {}' or set TROGDOR_BYPASS_SHIM=1.",
                 tool.binary_name(),
                 tool.binary_name(),
                 tool.binary_name()
             )),
-            native_attr(),
+            native_attr(ShimExecMode::DirectExec, None),
         );
     }
 
@@ -2926,6 +4274,7 @@ where
             Some(entry.label.clone()),
             Some(cfg_canon),
             None,
+            exec_mode,
         ),
     )
 }
@@ -3173,6 +4522,23 @@ pub fn exec_shim(data_dir: &Path, tool_arg: &str, args: &[OsString]) -> u8 {
             turn_count: 1,
         };
         let _ = record_maestro_turn(data_dir, &record);
+    }
+    match attribution.exec_mode {
+        ShimExecMode::AliasedProxy(plan) => {
+            return run_aliased_stream_proxy(data_dir, &real_bin, cmd, plan);
+        }
+        ShimExecMode::NativeRollover(handshake) => {
+            let frame = format_maestro_rollover_control_frame(
+                &handshake.previous_session_id,
+                &handshake.to_account,
+            );
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            let _ = lock.write_all(frame.as_bytes());
+            let _ = lock.write_all(b"\n");
+            let _ = lock.flush();
+        }
+        ShimExecMode::DirectExec => {}
     }
     #[cfg(unix)]
     {
@@ -4342,6 +5708,8 @@ mod session_and_launch_recovery_tests {
 
         let real_bin = tmp.path().join("agy");
         let args = vec![
+            OsString::from("--output-format"),
+            OsString::from("stream-json"),
             OsString::from("--conversation"),
             OsString::from(sid),
             OsString::from("-p"),
@@ -4360,23 +5728,26 @@ mod session_and_launch_recovery_tests {
             },
         );
         assert!(attr.blocked_error.is_none());
+        assert!(matches!(attr.exec_mode, ShimExecMode::AliasedProxy(_)));
         let out_args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(out_args.len(), 2);
-        assert_eq!(out_args[0], "-p");
+        assert_eq!(out_args.len(), 4);
+        assert_eq!(out_args[0], "--output-format");
+        assert_eq!(out_args[1], "stream-json");
+        assert_eq!(out_args[2], "-p");
         assert!(
-            out_args[1].contains("Prepared the v1.2.3 release checklist"),
+            out_args[3].contains("Prepared the v1.2.3 release checklist"),
             "harvested prior turn must be carried over: {}",
-            out_args[1]
+            out_args[3]
         );
         assert!(
-            !out_args[1].contains("SUPERSECRET1234567890abcdef"),
+            !out_args[3].contains("SUPERSECRET1234567890abcdef"),
             "secrets from prior transcript MUST be redacted: {}",
-            out_args[1]
+            out_args[3]
         );
-        assert!(out_args[1].ends_with("- proceed with publish"));
+        assert!(out_args[3].ends_with("- proceed with publish"));
 
         // Reverse direction: session created in flat `data/profiles/tokenburner000` is found
         // when switching back to `drestablet`!
@@ -4404,6 +5775,7 @@ mod session_and_launch_recovery_tests {
         )
         .unwrap();
         let rev_args = vec![
+            OsString::from("--output-format=stream-json"),
             OsString::from("--conversation"),
             OsString::from(sid2),
             OsString::from("-p"),
@@ -4427,7 +5799,7 @@ mod session_and_launch_recovery_tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!rev_out.iter().any(|a| a == "--conversation"));
-        assert!(rev_out[1].contains(sid2));
+        assert!(rev_out[2].contains(sid2));
 
         // Non-Maestro CLI invocation with `-p` must still fail closed (never silently strip).
         set_default(
@@ -4465,6 +5837,8 @@ mod session_and_launch_recovery_tests {
         // Huge prompt (>192 KiB) must stay bounded and never inject a huge transcript.
         let huge_prompt = "x".repeat(200 * 1024);
         let huge_args = vec![
+            OsString::from("--output-format"),
+            OsString::from("stream-json"),
             OsString::from("--conversation"),
             OsString::from(sid),
             OsString::from("-p"),
@@ -4505,11 +5879,12 @@ mod session_and_launch_recovery_tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(
-            huge_out[1].len() < huge_prompt.len() + 512,
+            huge_out[3].len() < huge_prompt.len() + 512,
             "huge prompt must only get concise rollover header"
         );
 
-        // Codex exec resume <id> <prompt> rolls over; Claude remains fail-closed (Maestro does not rebind Claude tab IDs).
+        // Codex exec --json resume <id> <prompt> rolls over; non-stream-json Claude stays fail-closed,
+        // while headless stream-json Claude rolls over cleanly in both Option 1 and Option 2.
         let codex_a = home.join(".codex");
         let codex_b = data.join("profiles/codex-alt");
         fs::create_dir_all(codex_a.join("sessions/2026/12/05")).unwrap();
@@ -4568,7 +5943,7 @@ mod session_and_launch_recovery_tests {
         assert!(codex_out[2].contains("Trogdor automatic account rollover"));
         assert!(codex_out[2].ends_with("ship the fix"));
 
-        // Claude in Maestro must stay fail-closed with concise message.
+        // Claude without `--output-format stream-json` must stay fail-closed with concise message.
         let claude_a = home.join(".claude");
         let claude_b = data.join("profiles/claude-alt");
         fs::create_dir_all(claude_a.join("sessions")).unwrap();
@@ -4615,8 +5990,43 @@ mod session_and_launch_recovery_tests {
         );
         let cl_err = cl_attr
             .blocked_error
-            .expect("Claude Maestro resume mismatch must remain fail-closed");
+            .expect("Claude non-stream-json Maestro resume mismatch must remain fail-closed");
         assert!(cl_err.len() <= 200);
+
+        // Headless Claude WITH `--output-format stream-json` (and without `--input-format stream-json`)
+        // rolls over cleanly in both Option 1 and Option 2.
+        let claude_headless_args = vec![
+            OsString::from("--output-format"),
+            OsString::from("stream-json"),
+            OsString::from("--resume"),
+            OsString::from(claude_sid),
+            OsString::from("-p"),
+            OsString::from("continue claude"),
+        ];
+        let (cl_h_cmd, _, cl_h_attr) = build_shim_command_with_attribution(
+            ShimTool::Claude,
+            &data,
+            &home,
+            &tmp.path().join("claude"),
+            &claude_headless_args,
+            0,
+            &|k| match k {
+                "MAESTRO_CALLER_AGENT_ID" => Some(OsString::from("claude-agent")),
+                "MAESTRO_SESSION_ROLLOVER" => Some(OsString::from("1")),
+                _ => None,
+            },
+        );
+        assert!(cl_h_attr.blocked_error.is_none());
+        assert!(matches!(
+            cl_h_attr.exec_mode,
+            ShimExecMode::NativeRollover(_)
+        ));
+        let cl_h_out: Vec<String> = cl_h_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!cl_h_out.iter().any(|a| a == "--resume"));
+        assert!(cl_h_out.last().unwrap().ends_with("continue claude"));
 
         // Nested pinned shim invocation must suppress turn record overwrite so parent PID/account stay intact.
         let (_nested_cmd, _, nested_attr) = build_shim_command_with_attribution(
@@ -4977,6 +6387,679 @@ mod session_and_launch_recovery_tests {
                 );
                 assert_eq!(sock, "/var/run/docker.sock");
             }
+        }
+    }
+
+    #[test]
+    fn alias_store_rejects_symlinks_unsafe_ids_and_enforces_lru_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let data = root.join("data");
+        let cfg = data.join("profiles/acct-b/.gemini/antigravity-cli");
+        fs::create_dir_all(&cfg).unwrap();
+
+        // 1. Unsafe session IDs are rejected fail-closed.
+        for bad in ["../escape", "-flag", ".hidden", "bad/id", "with space", ""] {
+            assert!(
+                upsert_maestro_session_alias(
+                    &data,
+                    MaestroSessionAlias {
+                        tool: ShimTool::Antigravity,
+                        virtual_session_id: bad.into(),
+                        real_session_id: "good-real-1".into(),
+                        account_key: "private:antigravity:b".into(),
+                        config_root: cfg.clone(),
+                        updated_at_ms: 100,
+                    },
+                )
+                .is_err(),
+                "must reject unsafe virtual_session_id {bad:?}"
+            );
+            assert!(
+                upsert_maestro_session_alias(
+                    &data,
+                    MaestroSessionAlias {
+                        tool: ShimTool::Antigravity,
+                        virtual_session_id: "good-virt-1".into(),
+                        real_session_id: bad.into(),
+                        account_key: "private:antigravity:b".into(),
+                        config_root: cfg.clone(),
+                        updated_at_ms: 100,
+                    },
+                )
+                .is_err(),
+                "must reject unsafe real_session_id {bad:?}"
+            );
+        }
+
+        // 2. LRU cap: write 514 aliases via locked atomic store; oldest 2 evicted, newest 512 kept.
+        for i in 0..(MAX_MAESTRO_SESSION_ALIASES + 2) {
+            upsert_maestro_session_alias(
+                &data,
+                MaestroSessionAlias {
+                    tool: ShimTool::Antigravity,
+                    virtual_session_id: format!("virt-{i:04}"),
+                    real_session_id: format!("real-{i:04}"),
+                    account_key: "private:antigravity:b".into(),
+                    config_root: cfg.clone(),
+                    updated_at_ms: 1_000 + i as i64,
+                },
+            )
+            .unwrap();
+        }
+        let loaded = read_maestro_session_aliases(&data)
+            .unwrap()
+            .expect("aliases file exists");
+        assert_eq!(loaded.aliases.len(), MAX_MAESTRO_SESSION_ALIASES);
+        assert!(!loaded.aliases.contains_key(&maestro_session_alias_key(
+            ShimTool::Antigravity,
+            "virt-0000"
+        )));
+        assert!(!loaded.aliases.contains_key(&maestro_session_alias_key(
+            ShimTool::Antigravity,
+            "virt-0001"
+        )));
+        assert!(loaded.aliases.contains_key(&maestro_session_alias_key(
+            ShimTool::Antigravity,
+            "virt-0002"
+        )));
+        assert!(loaded.aliases.contains_key(&maestro_session_alias_key(
+            ShimTool::Antigravity,
+            &format!("virt-{:04}", MAX_MAESTRO_SESSION_ALIASES + 1)
+        )));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(maestro_session_aliases_path(&data))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // 3. Symlinked alias file is rejected fail-closed on both read and write.
+            let sym_data = root.join("sym-data");
+            fs::create_dir_all(&sym_data).unwrap();
+            let outside = root.join("outside.json");
+            fs::write(&outside, b"{}").unwrap();
+            std::os::unix::fs::symlink(&outside, maestro_session_aliases_path(&sym_data)).unwrap();
+            assert!(read_maestro_session_aliases(&sym_data).is_err());
+            assert!(
+                upsert_maestro_session_alias(
+                    &sym_data,
+                    MaestroSessionAlias {
+                        tool: ShimTool::Claude,
+                        virtual_session_id: "v1".into(),
+                        real_session_id: "r1".into(),
+                        account_key: "private:claude:b".into(),
+                        config_root: cfg.clone(),
+                        updated_at_ms: 5_000,
+                    },
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn alias_stream_rewriter_is_strictly_field_scoped_handles_non_json_and_oversized_lines() {
+        // 1. Antigravity: real `agy --output-format stream-json` emits `event: "init"` (no top-level ID),
+        //    `event: "step_update"` (`step_update.conversation_id`), and `event: "result"` (`result.conversation_id`),
+        //    plus top-level `conversation_id`/`session_id`. Non-`event=="result"`/`"step_update"` nested
+        //    objects and text/content/message/input/output fields must NEVER be touched.
+        let mut agy_rw = AliasStreamRewriter::new(ShimTool::Antigravity, "S_old".into(), None);
+        let mut captured = Vec::new();
+        let input = concat!(
+            "plain non-json banner line with S_new\n",
+            "{\"event\":\"init\",\"init\":{\"model\":\"gemini-2.5-pro\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"S_new\",\"text\":\"Mentioning S_new in step\"}}\n",
+            "{\"type\":\"assistant\",\"conversation_id\":\"S_new\",\"session_id\":\"S_new\",\"text\":\"Mentioning S_new in text\",\"content\":\"S_new\",\"message\":{\"text\":\"S_new\"},\"result\":{\"conversation_id\":\"S_new\"},\"step_update\":{\"conversation_id\":\"S_new\"},\"input\":\"S_new\",\"output\":\"S_new\"}\n",
+            "  {\"event\":\"result\",\"result\":{\"conversation_id\":\"S_new\",\"output\":\"S_new\"}}\n",
+            "{\"type\":\"bad_id\",\"conversation_id\":\"../evil\"}\n",
+        );
+        let mut out = Vec::new();
+        let bp = stream_rewrite_aliased_stdout(input.as_bytes(), &mut out, &mut agy_rw, |id| {
+            captured.push(id.to_string());
+        });
+        assert!(!bp, "normal EOF must return broken_pipe=false");
+        assert_eq!(
+            captured,
+            vec!["S_new"],
+            "must capture once on first valid ID (from event=step_update)"
+        );
+        let lines: Vec<&str> = std::str::from_utf8(&out).unwrap().lines().collect();
+        assert_eq!(lines[0], "plain non-json banner line with S_new");
+        let l1: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(l1["event"], "init");
+        assert!(l1.get("conversation_id").is_none());
+        let l2: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(l2["step_update"]["conversation_id"], "S_old");
+        assert_eq!(l2["step_update"]["text"], "Mentioning S_new in step");
+        let l3: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(l3["conversation_id"], "S_old");
+        assert_eq!(l3["session_id"], "S_old");
+        assert_eq!(l3["text"], "Mentioning S_new in text");
+        assert_eq!(l3["content"], "S_new");
+        assert_eq!(l3["message"]["text"], "S_new");
+        assert_eq!(
+            l3["result"]["conversation_id"], "S_new",
+            "nested result.conversation_id must NOT be rewritten when event != result"
+        );
+        assert_eq!(
+            l3["step_update"]["conversation_id"], "S_new",
+            "nested step_update.conversation_id must NOT be rewritten when event != step_update"
+        );
+        assert_eq!(l3["input"], "S_new");
+        assert_eq!(l3["output"], "S_new");
+        let l4: serde_json::Value = serde_json::from_str(lines[4]).unwrap();
+        assert_eq!(
+            l4["result"]["conversation_id"], "S_old",
+            "leading ASCII whitespace before event=result must still rewrite result.conversation_id"
+        );
+        assert_eq!(l4["result"]["output"], "S_new");
+        let l5: serde_json::Value = serde_json::from_str(lines[5]).unwrap();
+        assert_eq!(l5["conversation_id"], "../evil");
+
+        // 1b. EOF JSON line without trailing `\n` must be rewritten + captured with NO spurious `\n`.
+        let mut eof_rw = AliasStreamRewriter::new(ShimTool::Antigravity, "S_old".into(), None);
+        let mut eof_cap = Vec::new();
+        let eof_in = "{\"event\":\"result\",\"result\":{\"conversation_id\":\"S_eof\"}}";
+        let mut eof_out = Vec::new();
+        let eof_bp =
+            stream_rewrite_aliased_stdout(eof_in.as_bytes(), &mut eof_out, &mut eof_rw, |id| {
+                eof_cap.push(id.to_string());
+            });
+        assert!(!eof_bp);
+        assert_eq!(eof_cap, vec!["S_eof"]);
+        assert!(
+            !eof_out.ends_with(b"\n"),
+            "EOF line without trailing newline must not gain a spurious newline"
+        );
+        let eof_val: serde_json::Value = serde_json::from_slice(&eof_out).unwrap();
+        assert_eq!(eof_val["result"]["conversation_id"], "S_old");
+
+        // 1c. BrokenPipe writer returns broken_pipe=true.
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut bp_rw = AliasStreamRewriter::new(ShimTool::Claude, "CL_old".into(), None);
+        let mut bp_writer = BrokenPipeWriter;
+        let is_bp = stream_rewrite_aliased_stdout(
+            b"{\"type\":\"system\",\"session_id\":\"CL_new\"}\n".as_slice(),
+            &mut bp_writer,
+            &mut bp_rw,
+            |_| {},
+        );
+        assert!(is_bp, "BrokenPipe write must return true");
+
+        // 2. Codex: rewrites top-level thread_id, session_id, and payload.id ONLY when type == "session_meta".
+        let mut codex_rw = AliasStreamRewriter::new(ShimTool::Codex, "C_old".into(), None);
+        let mut codex_cap = Vec::new();
+        let codex_in = concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"C_new\"}}\n",
+            "{\"type\":\"thread.started\",\"thread_id\":\"C_new\"}\n",
+            "{\"type\":\"item.completed\",\"payload\":{\"id\":\"C_new\",\"text\":\"C_new\"}}\n",
+        );
+        let mut codex_out = Vec::new();
+        stream_rewrite_aliased_stdout(codex_in.as_bytes(), &mut codex_out, &mut codex_rw, |id| {
+            codex_cap.push(id.to_string());
+        });
+        assert_eq!(codex_cap, vec!["C_new"]);
+        let clines: Vec<&str> = std::str::from_utf8(&codex_out).unwrap().lines().collect();
+        let c0: serde_json::Value = serde_json::from_str(clines[0]).unwrap();
+        assert_eq!(c0["payload"]["id"], "C_old");
+        let c1: serde_json::Value = serde_json::from_str(clines[1]).unwrap();
+        assert_eq!(c1["thread_id"], "C_old");
+        let c2: serde_json::Value = serde_json::from_str(clines[2]).unwrap();
+        assert_eq!(
+            c2["payload"]["id"], "C_new",
+            "payload.id must NOT be touched unless type == session_meta"
+        );
+        assert_eq!(c2["payload"]["text"], "C_new");
+
+        // 3. Claude / Gemini: rewrites top-level session_id and sessionId only.
+        let mut claude_rw = AliasStreamRewriter::new(ShimTool::Claude, "CL_old".into(), None);
+        let claude_in = "{\"type\":\"system\",\"session_id\":\"CL_new\",\"sessionId\":\"CL_new\",\"message\":\"CL_new\"}\n";
+        let mut claude_out = Vec::new();
+        stream_rewrite_aliased_stdout(
+            claude_in.as_bytes(),
+            &mut claude_out,
+            &mut claude_rw,
+            |_| {},
+        );
+        let clv: serde_json::Value = serde_json::from_slice(&claude_out).unwrap();
+        assert_eq!(clv["session_id"], "CL_old");
+        assert_eq!(clv["sessionId"], "CL_old");
+        assert_eq!(clv["message"], "CL_new");
+
+        // 4. Oversized line (> 4 MiB) passes through verbatim without OOM/panic, and subsequent
+        //    normal JSON line is still rewritten cleanly.
+        let mut big_rw =
+            AliasStreamRewriter::new(ShimTool::Antigravity, "S_old".into(), Some("S_new".into()));
+        let mut big_input = Vec::with_capacity(MAX_PROXY_JSON_LINE_BYTES + 2048);
+        big_input.extend_from_slice(b"{\"conversation_id\":\"S_new\",\"pad\":\"");
+        big_input.resize(MAX_PROXY_JSON_LINE_BYTES + 128, b'a');
+        big_input.extend_from_slice(b"\"}\n{\"conversation_id\":\"S_new\"}\n");
+        let mut big_out = Vec::new();
+        stream_rewrite_aliased_stdout(&big_input[..], &mut big_out, &mut big_rw, |_| {});
+        assert!(
+            big_out.ends_with(b"{\"conversation_id\":\"S_old\"}\n"),
+            "normal line following oversized passthrough line must still be rewritten"
+        );
+        assert!(big_out.len() > MAX_PROXY_JSON_LINE_BYTES);
+    }
+
+    #[test]
+    fn claude_headless_gate_and_flag_normalization_enforce_print_and_preserve_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src_cfg = root.join("claude-a");
+        fs::create_dir_all(src_cfg.join("sessions")).unwrap();
+        let sid = "claude-flag-test-01";
+        fs::write(src_cfg.join("sessions").join(format!("{sid}.json")), b"{}").unwrap();
+
+        let mk = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+
+        // 1. `--print --verbose --output-format stream-json --resume <id> -- <prompt>`
+        let args_verbose = mk(&[
+            "--print",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            sid,
+            "--",
+            "ship the fix",
+        ]);
+        let rw_verbose = rewrite_args_for_seamless_rollover(
+            ShimTool::Claude,
+            &args_verbose,
+            sid,
+            &src_cfg,
+            sid,
+            "Claude B",
+        )
+        .expect("--print --verbose must roll over");
+        let s_verbose: Vec<String> = rw_verbose
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(s_verbose[0], "--print");
+        assert_eq!(s_verbose[1], "--verbose");
+        assert!(!s_verbose.iter().any(|a| a == "--resume"));
+        assert!(s_verbose.last().unwrap().ends_with("ship the fix"));
+
+        // 2. `--print --output-format=stream-json --resume <id> -- <prompt>`
+        let args_eq = mk(&[
+            "--print",
+            "--output-format=stream-json",
+            "--resume",
+            sid,
+            "--",
+            "eq prompt",
+        ]);
+        let rw_eq = rewrite_args_for_seamless_rollover(
+            ShimTool::Claude,
+            &args_eq,
+            sid,
+            &src_cfg,
+            sid,
+            "Claude B",
+        )
+        .expect("--print --output-format=stream-json must not mistake flag for prompt");
+        let s_eq: Vec<String> = rw_eq
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(s_eq[1], "--output-format=stream-json");
+        assert!(s_eq.last().unwrap().ends_with("eq prompt"));
+
+        // 3. `--print --fork-session --output-format stream-json --resume <id> -- <prompt>`
+        let args_fork = mk(&[
+            "--print",
+            "--fork-session",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            sid,
+            "--",
+            "forked prompt",
+        ]);
+        let rw_fork = rewrite_args_for_seamless_rollover(
+            ShimTool::Claude,
+            &args_fork,
+            sid,
+            &src_cfg,
+            sid,
+            "Claude B",
+        )
+        .expect("--print --fork-session must not mistake --fork-session for prompt");
+        let s_fork: Vec<String> = rw_fork
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(s_fork[1], "--fork-session");
+        assert!(s_fork.last().unwrap().ends_with("forked prompt"));
+
+        // 4. Missing `-p`/`--print`: MUST fail closed!
+        let args_no_print = mk(&["--output-format", "stream-json", "--resume", sid]);
+        assert!(!is_supported_headless_json_turn(
+            ShimTool::Claude,
+            &args_no_print
+        ));
+        assert!(
+            rewrite_args_for_seamless_rollover(
+                ShimTool::Claude,
+                &args_no_print,
+                sid,
+                &src_cfg,
+                sid,
+                "Claude B",
+            )
+            .is_none()
+        );
+
+        // 5. `--prompt` is NOT a valid Claude CLI flag and cannot satisfy `-p`/`--print`.
+        let args_bad_prompt = mk(&[
+            "--output-format",
+            "stream-json",
+            "--resume",
+            sid,
+            "--prompt",
+            "hi",
+        ]);
+        assert!(!is_supported_headless_json_turn(
+            ShimTool::Claude,
+            &args_bad_prompt
+        ));
+        assert!(
+            rewrite_args_for_seamless_rollover(
+                ShimTool::Claude,
+                &args_bad_prompt,
+                sid,
+                &src_cfg,
+                sid,
+                "Claude B",
+            )
+            .is_none()
+        );
+
+        // 6. Symlinked Claude project dir and symlinked .jsonl must be rejected in session_exists_in_profile.
+        #[cfg(unix)]
+        {
+            let cl_sym = root.join("claude-sym");
+            let outside_proj = root.join("outside-proj");
+            let outside_file = root.join("outside.jsonl");
+            fs::create_dir_all(cl_sym.join("projects/real-proj")).unwrap();
+            fs::create_dir_all(&outside_proj).unwrap();
+            fs::write(outside_proj.join("sym-dir-sess.jsonl"), b"{}\n").unwrap();
+            fs::write(&outside_file, b"{}\n").unwrap();
+            std::os::unix::fs::symlink(&outside_proj, cl_sym.join("projects/sym-proj")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside_file,
+                cl_sym.join("projects/real-proj/sym-file-sess.jsonl"),
+            )
+            .unwrap();
+            assert!(!session_exists_in_profile(
+                ShimTool::Claude,
+                &cl_sym,
+                "sym-dir-sess"
+            ));
+            assert!(!session_exists_in_profile(
+                ShimTool::Claude,
+                &cl_sym,
+                "sym-file-sess"
+            ));
+        }
+    }
+
+    #[test]
+    fn codex_shared_resume_parser_handles_flags_after_resume_and_rejects_profile_exec_spoof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src_cfg = root.join("codex-a");
+        fs::create_dir_all(src_cfg.join("sessions")).unwrap();
+        let sid = "019ab123-4567-7890-abcd-ef0123456789";
+
+        let mk = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        let args = mk(&[
+            "exec",
+            "--json",
+            "resume",
+            "-m",
+            "gpt-5.3-codex",
+            sid,
+            "--",
+            "continue work",
+        ]);
+
+        // 1. Extraction finds `<id>`, NOT `-m` or `gpt-5.3-codex`.
+        assert_eq!(
+            extract_resumed_session_id(ShimTool::Codex, &args).as_deref(),
+            Some(sid)
+        );
+
+        // 2. Turn 2 session-ID replacement replaces `<id>` in place and keeps `-m gpt-5.3-codex -- continue work`.
+        let replaced =
+            rewrite_args_replace_session_id(ShimTool::Codex, &args, sid, "codex-real-b-002")
+                .expect("Turn 2 replace must succeed");
+        let r_str: Vec<String> = replaced
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            r_str,
+            vec![
+                "exec",
+                "--json",
+                "resume",
+                "-m",
+                "gpt-5.3-codex",
+                "codex-real-b-002",
+                "--",
+                "continue work"
+            ]
+        );
+
+        // 3. Seamless rollover strips `resume` and `<id>`, preserves `-m gpt-5.3-codex --`, and rewrites prompt.
+        let rolled = rewrite_args_for_seamless_rollover(
+            ShimTool::Codex,
+            &args,
+            sid,
+            &src_cfg,
+            sid,
+            "Codex B",
+        )
+        .expect("Codex rollover with -m after resume must succeed");
+        let ro_str: Vec<String> = rolled
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &ro_str[..5],
+            &["exec", "--json", "-m", "gpt-5.3-codex", "--"]
+        );
+        assert!(ro_str[5].ends_with("continue work"));
+
+        // 4. `--profile exec` MUST NOT spoof `exec`!
+        let spoof = mk(&["--profile", "exec", "--json", "resume", sid, "hi"]);
+        assert!(!has_codex_exec_json_output(&spoof));
+        assert!(!is_supported_headless_json_turn(ShimTool::Codex, &spoof));
+        assert!(rewrite_args_replace_session_id(ShimTool::Codex, &spoof, sid, "new-id").is_none());
+        assert!(
+            rewrite_args_for_seamless_rollover(
+                ShimTool::Codex,
+                &spoof,
+                sid,
+                &src_cfg,
+                sid,
+                "Codex B",
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn deleted_alias_target_or_profile_fails_closed_never_resurrecting_stale_account_a() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let data = root.join("data");
+        let cfg_a = data.join("profiles/agy-a/.gemini/antigravity-cli");
+        let cfg_b = data.join("profiles/agy-b/.gemini/antigravity-cli");
+        let cfg_c = data.join("profiles/agy-c/.gemini/antigravity-cli");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(cfg_a.join("conversations")).unwrap();
+        fs::create_dir_all(cfg_b.join("conversations")).unwrap();
+        fs::create_dir_all(cfg_c.join("conversations")).unwrap();
+
+        let sid_a = "sess-stale-a-001";
+        let sid_b = "sess-active-b-002";
+        fs::write(
+            cfg_a.join("conversations").join(format!("{sid_a}.db")),
+            b"a",
+        )
+        .unwrap();
+        let db_b = cfg_b.join("conversations").join(format!("{sid_b}.db"));
+        fs::write(&db_b, b"b").unwrap();
+
+        upsert_maestro_session_alias(
+            &data,
+            MaestroSessionAlias {
+                tool: ShimTool::Antigravity,
+                virtual_session_id: sid_a.into(),
+                real_session_id: sid_b.into(),
+                account_key: "private:antigravity:agy-b".into(),
+                config_root: cfg_b.clone(),
+                updated_at_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+        let args: Vec<OsString> = [
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            sid_a,
+            "-p",
+            "continue",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+
+        // 1. Delete S_b on profile B while stale S_a still exists on A.
+        fs::remove_file(&db_b).unwrap();
+        for (dest_key, dest_cfg, label) in [
+            ("private:antigravity:agy-b", &cfg_b, "Agy B"),
+            ("private:antigravity:agy-c", &cfg_c, "Agy C"),
+            ("private:antigravity:agy-a", &cfg_a, "Agy A"),
+        ] {
+            for native in [false, true] {
+                let outcome = resolve_cross_account_resume(
+                    ShimTool::Antigravity,
+                    &data,
+                    &home,
+                    dest_key,
+                    dest_cfg,
+                    label,
+                    &args,
+                    true,
+                    native,
+                );
+                assert!(
+                    matches!(outcome, CrossAccountResumeOutcome::Blocked(_)),
+                    "deleted S_b must fail closed (dest={label}, native={native}), got {outcome:?}"
+                );
+            }
+        }
+
+        // 2. Delete entire profile B directory while stale S_a still exists on A.
+        fs::remove_dir_all(data.join("profiles/agy-b")).unwrap();
+        for (dest_key, dest_cfg, label) in [
+            ("private:antigravity:agy-c", &cfg_c, "Agy C"),
+            ("private:antigravity:agy-a", &cfg_a, "Agy A"),
+        ] {
+            for native in [false, true] {
+                let outcome = resolve_cross_account_resume(
+                    ShimTool::Antigravity,
+                    &data,
+                    &home,
+                    dest_key,
+                    dest_cfg,
+                    label,
+                    &args,
+                    true,
+                    native,
+                );
+                assert!(
+                    matches!(outcome, CrossAccountResumeOutcome::Blocked(_)),
+                    "deleted profile B must fail closed (dest={label}, native={native}), got {outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alias_store_handles_20_concurrent_threads_without_lost_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let data = root.join("data");
+        let cfg = data.join("profiles/acct-b/.gemini/antigravity-cli");
+        fs::create_dir_all(&cfg).unwrap();
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..20usize {
+                let data_ref = &data;
+                let cfg_ref = &cfg;
+                handles.push(s.spawn(move || {
+                    upsert_maestro_session_alias(
+                        data_ref,
+                        MaestroSessionAlias {
+                            tool: ShimTool::Antigravity,
+                            virtual_session_id: format!("concurrent-virt-{i:02}"),
+                            real_session_id: format!("concurrent-real-{i:02}"),
+                            account_key: "private:antigravity:b".into(),
+                            config_root: cfg_ref.clone(),
+                            updated_at_ms: 10_000 + i as i64,
+                        },
+                    )
+                    .unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        let loaded = read_maestro_session_aliases(&data)
+            .unwrap()
+            .expect("aliases store must exist");
+        assert_eq!(
+            loaded.aliases.len(),
+            20,
+            "all 20 concurrent upserts must persist without lost updates"
+        );
+        for i in 0..20usize {
+            let key = maestro_session_alias_key(
+                ShimTool::Antigravity,
+                &format!("concurrent-virt-{i:02}"),
+            );
+            assert_eq!(
+                loaded.aliases.get(&key).map(|e| e.real_session_id.as_str()),
+                Some(format!("concurrent-real-{i:02}").as_str())
+            );
         }
     }
 }

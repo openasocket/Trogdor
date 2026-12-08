@@ -2,13 +2,16 @@
 
 use std::{
     fs,
+    io::Write,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 use trogdor::{
     maestro::{
-        AGENT_CONFIGS_FILE, MaestroConnection, ToolWireState, detect_maestro_shim_status,
-        disable_maestro_shims, enable_maestro_shims, maestro_backup_dir, maestro_tool_type,
+        AGENT_CONFIGS_FILE, MaestroConnection, MaestroRolloverSupport, ToolWireState,
+        detect_maestro_rollover_support, detect_maestro_rollover_support_at,
+        detect_maestro_shim_status, disable_maestro_shims, enable_maestro_shims,
+        maestro_backup_dir, maestro_tool_type,
     },
     shim::{ShimTool, install_shims, shims_dir},
 };
@@ -367,4 +370,116 @@ fn relative_roots_are_rejected() {
     let error =
         detect_maestro_shim_status(Path::new("home"), Path::new("/tmp/maestro")).unwrap_err();
     assert!(error.to_string().contains("absolute"), "{error}");
+}
+
+#[test]
+fn rollover_capability_probe_detects_native_fallback_and_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let resources = dir.path().canonicalize().unwrap().join("Resources");
+    fs::create_dir_all(&resources).unwrap();
+    let cli = resources.join("maestro-cli.js");
+
+    // Unknown for None, missing file, and directory.
+    assert_eq!(
+        detect_maestro_rollover_support_at(None),
+        MaestroRolloverSupport::Unknown
+    );
+    assert_eq!(
+        detect_maestro_rollover_support_at(Some(&cli)),
+        MaestroRolloverSupport::Unknown
+    );
+    assert_eq!(
+        detect_maestro_rollover_support_at(Some(&resources)),
+        MaestroRolloverSupport::Unknown
+    );
+
+    // File without marker -> ShimAliasingFallback (even if sibling app.asar has the marker,
+    // because the probe must never read app.asar).
+    fs::write(&cli, "function buildChildProcessEnv() { return {}; }\n").unwrap();
+    fs::write(resources.join("app.asar"), "MAESTRO_SESSION_ROLLOVER").unwrap();
+    assert_eq!(
+        detect_maestro_rollover_support_at(Some(&cli)),
+        MaestroRolloverSupport::ShimAliasingFallback
+    );
+
+    // Marker straddling a 64 KiB chunk boundary -> NativeHandshake.
+    let mut chunk_straddle = vec![b'a'; 64 * 1024 - 10];
+    chunk_straddle.extend_from_slice(b"MAESTRO_SESSION_ROLLOVER");
+    chunk_straddle.extend_from_slice(b"=1;\n");
+    fs::write(&cli, &chunk_straddle).unwrap();
+    let native = detect_maestro_rollover_support_at(Some(&cli));
+    assert_eq!(native, MaestroRolloverSupport::NativeHandshake);
+    assert_eq!(native.slug(), "native_handshake");
+    assert_eq!(native.label(), "Native handshake");
+
+    // Lowercase frame marker -> NativeHandshake.
+    fs::write(&cli, "handleFrame({ type: 'maestro_session_rollover' });\n").unwrap();
+    assert_eq!(
+        detect_maestro_rollover_support_at(Some(&cli)),
+        MaestroRolloverSupport::NativeHandshake
+    );
+}
+
+#[test]
+fn rollover_capability_probe_rejects_symlinks_and_respects_size_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let real_dir = base.join("real");
+    fs::create_dir_all(&real_dir).unwrap();
+    let real_cli = real_dir.join("maestro-cli.js");
+    fs::write(&real_cli, "process.env.MAESTRO_SESSION_ROLLOVER = '1';\n").unwrap();
+
+    // Symlink to CLI file -> Unknown.
+    let link_cli = base.join("link-cli.js");
+    symlink(&real_cli, &link_cli).unwrap();
+    assert_eq!(
+        detect_maestro_rollover_support_at(Some(&link_cli)),
+        MaestroRolloverSupport::Unknown
+    );
+
+    // Symlinked ancestor directory -> Unknown.
+    let link_dir = base.join("link-dir");
+    symlink(&real_dir, &link_dir).unwrap();
+    assert_eq!(
+        detect_maestro_rollover_support_at(Some(&link_dir.join("maestro-cli.js"))),
+        MaestroRolloverSupport::Unknown
+    );
+
+    // Size cap enforcement: marker placed strictly past 32 MiB is not scanned (no OOM).
+    let huge_cli = base.join("huge-maestro-cli.js");
+    {
+        let mut f = fs::File::create(&huge_cli).unwrap();
+        let zero_mib = vec![b'x'; 1024 * 1024];
+        for _ in 0..32 {
+            f.write_all(&zero_mib).unwrap();
+        }
+        f.write_all(b"MAESTRO_SESSION_ROLLOVER").unwrap();
+        f.flush().unwrap();
+    }
+    let capped = detect_maestro_rollover_support_at(Some(&huge_cli));
+    assert_eq!(capped, MaestroRolloverSupport::ShimAliasingFallback);
+    assert_eq!(capped.slug(), "shim_aliasing_fallback");
+    assert_eq!(capped.label(), "Shim aliasing fallback");
+}
+
+#[test]
+fn rollover_capability_probe_handles_installed_maestro_non_flakily() {
+    let support = detect_maestro_rollover_support();
+    assert!(matches!(
+        support,
+        MaestroRolloverSupport::NativeHandshake
+            | MaestroRolloverSupport::ShimAliasingFallback
+            | MaestroRolloverSupport::Unknown
+    ));
+
+    let installed = Path::new("/Applications/Maestro.app/Contents/Resources/maestro-cli.js");
+    if fs::symlink_metadata(installed)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+    {
+        let probed = detect_maestro_rollover_support_at(Some(installed));
+        assert!(matches!(
+            probed,
+            MaestroRolloverSupport::NativeHandshake | MaestroRolloverSupport::ShimAliasingFallback
+        ));
+    }
 }
