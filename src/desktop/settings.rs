@@ -1760,6 +1760,76 @@ impl App {
         ]
         .spacing(12);
 
+        let streak_days = self.current_streak_days();
+        let hearth_tier = self.active_streak_tier();
+        let tier_label = match hearth_tier {
+            3 => "Tier 3 · Dragon Breath",
+            2 => "Tier 2 · 30d Golden Core",
+            1 => "Tier 1 · 7d Embers",
+            _ => "Standard hearth",
+        };
+        let streak_caption = if streak_days > 0 {
+            format!("Current hearth tier: {tier_label} ({streak_days}d streak)")
+        } else {
+            format!("Current hearth tier: {tier_label}")
+        };
+        let preview_enabled = self.routing_target.is_none();
+        let mut preview_header = row![
+            appearance::kicker("Milestone animation previews", c),
+            Space::new().width(Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if self.celebrations.is_active() {
+            preview_header = preview_header.push(
+                button(text("Stop").size(11).font(appearance::font_semibold()))
+                    .padding([4, 10])
+                    .style(secondary)
+                    .on_press(Message::DismissCelebration),
+            );
+        }
+        let mut preview_rows = column![].spacing(6);
+        for kind in celebrations::CelebrationKind::ALL {
+            let is_playing = self
+                .celebrations
+                .active()
+                .is_some_and(|active| active.kind == kind);
+            let raw_btn = button(
+                text(if is_playing { "Playing" } else { "Preview" })
+                    .size(11)
+                    .font(appearance::font_semibold()),
+            )
+            .padding([5, 10])
+            .style(secondary)
+            .on_press_maybe(preview_enabled.then_some(Message::PreviewCelebration(kind)));
+            let action_btn: Element<'_, Message> = if preview_enabled {
+                raw_btn.into()
+            } else {
+                appearance::tip(
+                    raw_btn,
+                    "Wait for routing switch to finish before previewing.",
+                    iced::widget::tooltip::Position::Left,
+                    c,
+                )
+            };
+            preview_rows = preview_rows.push(
+                row![
+                    column![
+                        text(kind.title())
+                            .size(12)
+                            .font(appearance::font_semibold())
+                            .color(c.ink),
+                        text(kind.trigger_hint()).size(11).color(c.muted),
+                    ]
+                    .spacing(1)
+                    .width(Fill),
+                    action_btn,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
         let mut appearance = column![
             text("Appearance & experience")
                 .size(20)
@@ -1773,21 +1843,66 @@ impl App {
                         .label("Animate token burn")
                         .on_toggle(Message::Motion),
                     row![
+                        column![
+                            text("Milestone animations")
+                                .size(12)
+                                .font(appearance::font_semibold()),
+                            appearance::tip(
+                                text(self.celebration_level.description())
+                                    .size(11)
+                                    .color(c.muted),
+                                "Full plays all GPU spectacles and flourishes; Subtle shows quiet corner badges without full-screen motion; Off silences overlays while keeping personal records saved.",
+                                iced::widget::tooltip::Position::Top,
+                                c,
+                            ),
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        pick_list(
+                            trogdor::model::CelebrationLevel::ALL,
+                            Some(self.celebration_level),
+                            Message::CelebrationLevelChanged,
+                        )
+                        .width(104)
+                        .padding([6, 10]),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
                         checkbox(self.burnination_splash)
                             .label("Celebrate 1M+ tok/min burnination")
                             .on_toggle(Message::BurninationSplash)
                             .width(Fill),
-                        button(text("Preview").size(11).font(appearance::font_semibold()))
+                        {
+                            let raw_btn = button(
+                                text("Preview").size(11).font(appearance::font_semibold()),
+                            )
                             .padding([5, 10])
                             .style(secondary)
                             .on_press_maybe(
-                                self.routing_target
-                                    .is_none()
-                                    .then_some(Message::PreviewBurnination),
-                            ),
+                                preview_enabled.then_some(Message::PreviewBurnination),
+                            );
+                            if preview_enabled {
+                                Element::from(raw_btn)
+                            } else {
+                                appearance::tip(
+                                    raw_btn,
+                                    "Wait for routing switch to finish before previewing.",
+                                    iced::widget::tooltip::Position::Left,
+                                    c,
+                                )
+                            }
+                        },
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
+                    column![
+                        checkbox(self.milestone_records.dragon_breath_hearth)
+                            .label("Dragon Breath hearth (twin plumes)")
+                            .on_toggle(Message::DragonBreathHearth),
+                        text(streak_caption).size(11).color(c.muted),
+                    ]
+                    .spacing(2),
                     checkbox(self.menu_bar_enabled)
                         .label(if cfg!(target_os = "macos") {
                             "Show menu-bar status"
@@ -1828,6 +1943,17 @@ impl App {
             ),
             appearance::sub_card(
                 column![
+                    preview_header,
+                    text("Preview any milestone animation on demand (respects Animate token burn).")
+                        .size(11)
+                        .color(c.muted),
+                    preview_rows,
+                ]
+                .spacing(8),
+                c,
+            ),
+            appearance::sub_card(
+                column![
                     row![
                         appearance::kicker("Routing engine", c),
                         Space::new().width(Fill),
@@ -1855,9 +1981,7 @@ impl App {
         ]
         .spacing(10);
         if self.preferences_saving {
-            appearance = appearance
-                .push(Space::new().height(Fill))
-                .push(text("Saving preferences…").size(11).color(c.muted));
+            appearance = appearance.push(text("Saving preferences…").size(11).color(c.muted));
         }
 
         let valid = self.fire_values();
@@ -1950,7 +2074,8 @@ impl App {
                         self.theme,
                         !self.motion || self.args.capture.is_some(),
                     )
-                    .with_capture_stick(self.args.capture_stick),
+                    .with_capture_stick(self.args.capture_stick)
+                    .with_streak_tier(self.active_streak_tier()),
                 )
                 .width(Fill)
                 .height(62),
@@ -2207,18 +2332,30 @@ impl App {
                         ]
                         .spacing(2)
                         .width(Fill),
-                        button(
-                            text("Test celebration")
-                                .size(11)
-                                .font(appearance::font_semibold())
-                        )
-                        .padding([6, 12])
-                        .style(secondary)
-                        .on_press_maybe(
-                            self.routing_target
-                                .is_none()
-                                .then_some(Message::PreviewBurnination),
-                        ),
+                        {
+                            let raw_btn = button(
+                                text("Test celebration")
+                                    .size(11)
+                                    .font(appearance::font_semibold()),
+                            )
+                            .padding([6, 12])
+                            .style(secondary)
+                            .on_press_maybe(
+                                self.routing_target
+                                    .is_none()
+                                    .then_some(Message::PreviewBurnination),
+                            );
+                            if self.routing_target.is_none() {
+                                Element::from(raw_btn)
+                            } else {
+                                appearance::tip(
+                                    raw_btn,
+                                    "Wait for routing switch to finish before previewing.",
+                                    iced::widget::tooltip::Position::Left,
+                                    c,
+                                )
+                            }
+                        },
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -2330,7 +2467,13 @@ impl App {
             .into(),
             SettingsTab::Appearance => row![
                 panel(fire, c).width(Fill).height(Fill),
-                panel(appearance, c).width(Fill).height(Fill)
+                panel(
+                    scrollable(container(appearance).padding(iced::padding::right(14)))
+                        .height(Fill),
+                    c,
+                )
+                .width(Fill)
+                .height(Fill)
             ]
             .spacing(14)
             .height(Fill)

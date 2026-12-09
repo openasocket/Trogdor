@@ -14,6 +14,10 @@ struct Burn {
     wind_y: f32,     // 3D airflow +y up / -y down
     wind_z: f32,     // 3D airflow +z toward viewer / -z away into depth
     fullscreen_mode: f32, // 1.0 = fullscreen high-detail 3D volumetric hearth
+    streak_tier: f32,     // 0.0 = standard, 1.0 = 7d Embers, 2.0 = 30d Golden Core, 3.0 = 100d Dragon Breath
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 }
 
 @group(0) @binding(0) var<uniform> burn: Burn;
@@ -216,6 +220,132 @@ fn micro_sparks(uv: vec2f, t: f32, intensity: f32, x_min: f32, x_max: f32, aspec
     return vec2f(clamp(bright, 0.0, 1.25) * scale, clamp(heat, 0.0, 1.35));
 }
 
+// Theme-matched incandescent inner-core highlight for 30d+ Golden Core streak tier.
+fn streak_core_tint(theme_mode: f32) -> vec3f {
+    if (theme_mode > 0.5 && theme_mode < 1.5) {
+        // Midnight — radiant ice-cyan plasma core.
+        return vec3f(0.92, 2.30, 3.45);
+    }
+    if (theme_mode >= 1.5 && theme_mode < 2.5) {
+        // Paper — sculptural burnished amber-gold core (restrained for light surface contrast).
+        return vec3f(2.70, 1.60, 0.34);
+    }
+    if (theme_mode >= 2.5 && theme_mode < 3.5) {
+        // Dre-Synth — luminous cyber-mint core.
+        return vec3f(1.30, 3.25, 2.60);
+    }
+    if (theme_mode >= 3.5) {
+        // Pedurple — radiant ultraviolet-lavender starlight core.
+        return vec3f(2.40, 1.65, 3.40);
+    }
+    // Graphite — molten gold-white hearth core.
+    return vec3f(3.30, 2.25, 0.68);
+}
+
+// Deterministic streak micro-ember motes (tier >= 1: 7d Embers) and soaring twin-plume spark arcs
+// (tier >= 3: 100d Dragon Breath). Pure function of (uv, t, intensity, tier) for frozen determinism.
+fn streak_embers(
+    uv: vec2f,
+    t: f32,
+    intensity: f32,
+    x_min: f32,
+    x_max: f32,
+    aspect: f32,
+    tier: f32,
+) -> vec2f {
+    if (tier < 0.5 || !(intensity > 0.08)) {
+        return vec2f(0.0);
+    }
+    let h = 1.0 - uv.y;
+    let is_fs = burn.fullscreen_mode > 0.5;
+    let px = 1.0 / max(burn.height, 64.0);
+    let stage_w = max(x_max - x_min, 0.1);
+    let center_x = 0.5 * (x_min + x_max) - burn.wind_x * 0.05 * stage_w;
+    let span_x = stage_w * select(0.76, 0.68, is_fs);
+
+    // Tier >= 1 (7d Embers): crisp subtle micro-ember motes drifting gently above the flame bed.
+    let mote_r = max(select(0.88, 1.28, is_fs) * px, select(0.0023, 0.0018, is_fs));
+    let mote_count = select(10, 16, is_fs);
+    var bright = 0.0;
+    var heat = 0.0;
+    for (var i = 0; i < 16; i = i + 1) {
+        if (i >= mote_count) {
+            break;
+        }
+        let fi = f32(i);
+        let seed_a = hash21(vec2f(fi * 1.73 + 3.1, 11.7));
+        let speed = (0.16 + 0.17 * seed_a) * (1.0 + burn.wind_y * 0.28);
+        let cycle = t * max(speed, 0.08) + fi * 0.213 + seed_a * 0.41;
+        let phase = fract(cycle);
+        let id = floor(cycle);
+
+        let rnd_x = hash21(vec2f(fi * 7.13 + 0.5, id * 3.71 + 1.9)) - 0.5;
+        let drift = (hash21(vec2f(fi * 4.91 + 2.3, id * 6.17 + 0.7)) - 0.5) * 0.12;
+        let wind_drift = burn.wind_x * stage_w * phase * 0.36;
+        let sway = sin(phase * 8.5 + fi * 3.1 + t * 1.35) * 0.014 * stage_w * phase;
+
+        let z_depth = clamp(1.0 + burn.wind_z * phase * 0.70, 0.48, 1.68);
+        let sx = center_x + (rnd_x * span_x + drift * stage_w * phase + sway) * z_depth + wind_drift;
+        let sy = clamp(0.16 + phase * (0.78 + burn.wind_y * 0.10), 0.04, 0.97);
+
+        let r = mote_r * (0.78 + 0.42 * hash21(vec2f(fi + 9.2, id + 2.1))) * z_depth;
+        let d = length(vec2f((uv.x - sx) * aspect, h - sy));
+        let life = smoothstep(0.06, 0.22, phase) * (1.0 - smoothstep(0.58, 0.96, phase));
+        let twinkle = 0.68 + 0.32 * sin(t * 11.0 + fi * 6.3 + id * 4.1);
+        let core = exp(-(d * d) / max(r * r, 1e-6));
+        let energy = core * life * twinkle * 0.72;
+        bright = bright + energy;
+        heat = max(heat, energy * (1.08 - 0.32 * phase));
+    }
+
+    // Tier >= 3 (100d Dragon Breath): extra soaring spark arcs rising from twin flame plumes.
+    if (tier >= 2.5) {
+        let arc_r = max(select(1.00, 1.42, is_fs) * px, select(0.0026, 0.0020, is_fs));
+        let arc_count = select(6, 10, is_fs);
+        for (var j = 0; j < 10; j = j + 1) {
+            if (j >= arc_count) {
+                break;
+            }
+            let fj = f32(j);
+            let side = select(-1.0, 1.0, (j % 2) == 0);
+            let seed_b = hash21(vec2f(fj * 2.91 + 19.3, 5.7));
+            let speed = (0.34 + 0.22 * seed_b) * (1.0 + burn.wind_y * 0.35);
+            let cycle = t * max(speed, 0.12) + fj * 0.191 + 0.37;
+            let phase = fract(cycle);
+            let id = floor(cycle);
+
+            let spread = 0.10 + 0.14 * hash21(vec2f(fj * 5.3 + 1.1, id * 4.7 + 2.9));
+            let launch_x = side * (0.08 + 0.08 * seed_b) * stage_w;
+            let arc_out = side * spread * stage_w * (phase * (1.35 - 0.55 * phase));
+            let wind_drift = burn.wind_x * stage_w * phase * 0.42;
+            let z_depth = clamp(1.0 + burn.wind_z * phase * 0.78, 0.46, 1.75);
+
+            let sx = center_x + (launch_x + arc_out) * z_depth + wind_drift;
+            let sy = clamp(0.14 + (phase * (1.15 - 0.22 * phase)) * (0.80 + burn.wind_y * 0.10), 0.04, 0.97);
+
+            // Crisp spark head + subtle short trailing wake along the arc.
+            let prev_p = max(phase - 0.032, 0.0);
+            let prev_out = side * spread * stage_w * (prev_p * (1.35 - 0.55 * prev_p));
+            let tx = center_x + (launch_x + prev_out) * z_depth + burn.wind_x * stage_w * prev_p * 0.42;
+            let ty = clamp(0.14 + (prev_p * (1.15 - 0.22 * prev_p)) * (0.80 + burn.wind_y * 0.10), 0.04, 0.97);
+
+            let r = arc_r * z_depth;
+            let d_head = length(vec2f((uv.x - sx) * aspect, h - sy));
+            let d_tail = length(vec2f((uv.x - tx) * aspect, h - ty));
+            let life = smoothstep(0.04, 0.16, phase) * (1.0 - smoothstep(0.60, 0.95, phase));
+            let twinkle = 0.76 + 0.24 * sin(t * 16.0 + fj * 4.7 + id * 2.9);
+            let head = exp(-(d_head * d_head) / max(r * r, 1e-6));
+            let tail = exp(-(d_tail * d_tail) / max((r * 1.35) * (r * 1.35), 1e-6)) * 0.36;
+            let energy = (head + tail) * life * twinkle * 0.80;
+            bright = bright + energy;
+            heat = max(heat, energy * (1.28 - 0.28 * phase));
+        }
+    }
+
+    let scale = smoothstep(0.08, 0.72, intensity);
+    return vec2f(clamp(bright, 0.0, 1.15) * scale, clamp(heat, 0.0, 1.35));
+}
+
 @fragment fn fragment(in: Vertex) -> @location(0) vec4f {
     let intensity = clamp(burn.intensity, 0.0, 1.0);
     let aspect = clamp(max(burn.width, 1.0) / max(burn.height, 1.0), 0.1, 16.0);
@@ -298,14 +428,64 @@ fn micro_sparks(uv: vec2f, t: f32, intensity: f32, x_min: f32, x_max: f32, aspec
     let sp = micro_sparks(in.uv, burn.time, intensity, x_min, x_max, aspect);
     let spark_e = sp.x * edge_l * edge_r * edge_t;
 
-    let fire_alpha = clamp(max(flame_vis * 0.98 * stage_mask, spark_e * 0.95), 0.0, 1.0);
+    let streak_tier = clamp(burn.streak_tier, 0.0, 3.0);
+    let is_paper = burn.theme_mode >= 1.5 && burn.theme_mode < 2.5;
+    var streak_ember_e = 0.0;
+    var streak_ember_heat = 0.0;
+    if (streak_tier >= 0.5) {
+        let em = streak_embers(in.uv, burn.time, intensity, x_min, x_max, aspect, streak_tier);
+        streak_ember_e = em.x * edge_l * edge_r * edge_t;
+        streak_ember_heat = em.y;
+    }
+
+    let fire_alpha = clamp(
+        max(
+            max(flame_vis * 0.98 * stage_mask, spark_e * 0.95),
+            streak_ember_e * select(0.88, 0.72, is_paper),
+        ),
+        0.0,
+        1.0,
+    );
     if (fire_alpha <= 0.003) {
         return vec4f(0.0);
     }
 
     var hdr = theme_blackbody_hdr(eff_temp, burn.theme_mode) * flame_vis;
+    if (streak_tier >= 1.5) {
+        // Tier 2+ (30d Golden Core): richer incandescent inner core tongue matched to theme palette.
+        let core_mask = smoothstep(0.56, 1.02, eff_temp)
+            * (1.0 - smoothstep(0.52, 0.90, base_v))
+            * flame_vis
+            * stage_mask;
+        let core_pulse = 0.90 + 0.10 * sin(burn.time * 2.4 + sim_u * 4.2);
+        let core_gain = select(0.46, 0.24, is_paper) * smoothstep(0.08, 0.65, intensity);
+        hdr = hdr + streak_core_tint(burn.theme_mode) * core_mask * core_pulse * core_gain;
+    }
+    if (streak_tier >= 2.5) {
+        // Tier 3 (100d Dragon Breath): subtle twin-plume harmonic shimmer inside active flame body.
+        let u_rel = base_u - anchor_u;
+        let lobe_d = (abs(u_rel) - 0.16) / 0.14;
+        let twin_lobe = exp(-(lobe_d * lobe_d))
+            * smoothstep(0.10, 0.34, base_v)
+            * (1.0 - smoothstep(0.68, 0.96, base_v));
+        let shimmer_wave = 0.5
+            + 0.5 * sin(base_v * 18.0 - burn.time * 5.2 + abs(u_rel) * 14.0)
+                * cos(u_rel * 16.0 + burn.time * 2.1);
+        let plume_shimmer = twin_lobe * shimmer_wave * flame_vis * stage_mask
+            * smoothstep(0.10, 0.70, intensity);
+        hdr = hdr
+            + theme_blackbody_hdr(min(eff_temp + 0.28, 1.42), burn.theme_mode)
+                * plume_shimmer
+                * select(0.42, 0.22, is_paper);
+    }
     if (spark_e > 0.01) {
         hdr = hdr + theme_blackbody_hdr(0.95 + 0.35 * sp.y, burn.theme_mode) * spark_e * 1.4;
+    }
+    if (streak_ember_e > 0.01) {
+        hdr = hdr
+            + theme_blackbody_hdr(0.88 + 0.36 * streak_ember_heat, burn.theme_mode)
+                * streak_ember_e
+                * select(1.25, 0.92, is_paper);
     }
 
     let linear_rgb = aces_filmic(hdr);

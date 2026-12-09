@@ -477,6 +477,35 @@ fn remap_breath_pixel(rgb: [f32; 3], intensity: f32, theme: DesktopTheme) -> [f3
     lerp_rgb(rgb, target, mix)
 }
 
+/// Smooth warm ember intensity lift for 1.5s menu-bar/dock pulse on background rollover/reset/cooldown.
+pub fn ember_pulse_intensity(base_intensity: f32, pulse: f32) -> f32 {
+    let base = if base_intensity.is_finite() {
+        base_intensity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let p = if pulse.is_finite() {
+        pulse.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if p <= 0.0 {
+        return base;
+    }
+    (base + p * (0.72 - 0.35 * base)).clamp(0.0, 1.0)
+}
+
+/// Crisp 3-tongue analytical flame backdrop for small tray/menu-bar icons with an optional ember pulse boost.
+#[allow(dead_code)]
+pub fn tray_rgba_with_pulse(size: u32, intensity: f32, pulse: f32, theme: DesktopTheme) -> Vec<u8> {
+    tray_rgba(size, ember_pulse_intensity(intensity, pulse), theme)
+}
+
+/// Dock/window icon renderer with an optional warm ember pulse boost (`pulse` in `0.0..=1.0`).
+pub fn pixels_with_pulse(time: f32, intensity: f32, pulse: f32, theme: DesktopTheme) -> Vec<u8> {
+    pixels(time, ember_pulse_intensity(intensity, pulse), theme)
+}
+
 /// Crisp 3-tongue analytical flame backdrop for small tray/menu-bar icons (zero cloudy smog).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn tray_rgba(size: u32, intensity: f32, theme: DesktopTheme) -> Vec<u8> {
@@ -1653,5 +1682,27 @@ mod tests {
         // Hostile huge size must clamp cleanly without u32 overflow or OOM.
         let clamped = tray_rgba(u32::MAX, f32::NAN, DesktopTheme::Midnight);
         assert_eq!(clamped.len(), 512 * 512 * 4);
+    }
+
+    #[test]
+    fn ember_pulse_boosts_calm_icons_and_sanitizes_inputs() {
+        assert_eq!(ember_pulse_intensity(0.0, 0.0), 0.0);
+        assert_eq!(ember_pulse_intensity(0.4, 0.0), 0.4);
+        assert_eq!(ember_pulse_intensity(f32::NAN, f32::INFINITY), 0.0);
+        assert_eq!(ember_pulse_intensity(f32::NAN, 2.0), 0.72);
+        assert_eq!(ember_pulse_intensity(f32::NEG_INFINITY, f32::NAN), 0.0);
+        let mid = ember_pulse_intensity(0.0, 0.5);
+        let peak = ember_pulse_intensity(0.0, 1.0);
+        assert!(mid > 0.2 && peak > mid && peak <= 1.0);
+
+        let calm_tray = tray_rgba(32, 0.0, DesktopTheme::Graphite);
+        let pulsed_tray = tray_rgba_with_pulse(32, 0.0, 1.0, DesktopTheme::Graphite);
+        assert_eq!(calm_tray.len(), pulsed_tray.len());
+        assert_ne!(calm_tray, pulsed_tray);
+
+        let calm_dock = pixels(0.0, 0.0, DesktopTheme::Graphite);
+        let pulsed_dock = pixels_with_pulse(0.0, 0.0, 1.0, DesktopTheme::Graphite);
+        assert_eq!(calm_dock.len(), pulsed_dock.len());
+        assert_ne!(calm_dock, pulsed_dock);
     }
 }

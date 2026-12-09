@@ -556,3 +556,140 @@ fn status_bar_view_defaults_to_token_burn_persists_all_variants_and_rejects_inva
         assert!(store.desktop_preferences().is_err(), "{bad}");
     }
 }
+
+#[test]
+fn celebrations_and_milestone_records_migrate_round_trip_and_reject_hostile_values() {
+    use trogdor::model::{CelebrationLevel, MilestoneRecords};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let policy = store.policy().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+
+    // Legacy preferences JSON without `celebration_level` or `milestone_records` loads defaults cleanly.
+    db.execute(
+        "INSERT OR REPLACE INTO metadata VALUES('desktop-preferences',?1)",
+        [r#"{"theme":"graphite","motion":true}"#],
+    )
+    .unwrap();
+    let mut prefs = store.desktop_preferences().unwrap();
+    assert_eq!(prefs.celebration_level, CelebrationLevel::Full);
+    assert_eq!(prefs.milestone_records, MilestoneRecords::default());
+    assert!(prefs.celebration_level.is_default());
+    assert!(prefs.milestone_records.is_default());
+
+    // Default values omit both keys to keep saved JSON compact.
+    let default_json = serde_json::to_string(&prefs).unwrap();
+    assert!(!default_json.contains("\"celebration_level\""));
+    assert!(!default_json.contains("\"milestone_records\""));
+
+    // Every CelebrationLevel variant + populated MilestoneRecords round-trips through SQLite.
+    let populated = MilestoneRecords {
+        best_tpm: 42_500.75,
+        highest_token_tier: 100_000_000,
+        highest_streak_tier: 100,
+        dragon_breath_hearth: true,
+    };
+    prefs.milestone_records = populated.clone();
+    for level in CelebrationLevel::ALL {
+        prefs.celebration_level = level;
+        store.save_desktop_preferences(&prefs).unwrap();
+        let reloaded = Store::open(dir.path())
+            .unwrap()
+            .desktop_preferences()
+            .unwrap();
+        assert_eq!(reloaded.celebration_level, level);
+        assert_eq!(reloaded.milestone_records, populated);
+    }
+    // Policy remains completely untouched.
+    assert_eq!(store.policy().unwrap(), policy);
+
+    // Serialized payload with populated records remains compact and well under 4096 bytes.
+    prefs.celebration_level = CelebrationLevel::Subtle;
+    let serialized = serde_json::to_string(&prefs).unwrap();
+    assert!(serialized.contains("\"celebration_level\":\"subtle\""));
+    assert!(serialized.contains("\"milestone_records\""));
+    assert!(serialized.len() < 1024, "got {} bytes", serialized.len());
+    store.save_desktop_preferences(&prefs).unwrap();
+
+    // Invalid MilestoneRecords are rejected before write without clobbering saved state.
+    for invalid in [
+        MilestoneRecords {
+            best_tpm: f64::NAN,
+            ..Default::default()
+        },
+        MilestoneRecords {
+            best_tpm: f64::INFINITY,
+            ..Default::default()
+        },
+        MilestoneRecords {
+            best_tpm: f64::NEG_INFINITY,
+            ..Default::default()
+        },
+        MilestoneRecords {
+            best_tpm: -1.0,
+            ..Default::default()
+        },
+        MilestoneRecords {
+            best_tpm: 1_000_000_000_001.0,
+            ..Default::default()
+        },
+        MilestoneRecords {
+            highest_token_tier: 1_000_000_000_000_001,
+            ..Default::default()
+        },
+        MilestoneRecords {
+            highest_streak_tier: 36_501,
+            ..Default::default()
+        },
+    ] {
+        let mut bad_prefs = prefs.clone();
+        bad_prefs.milestone_records = invalid;
+        assert!(store.save_desktop_preferences(&bad_prefs).is_err());
+    }
+    let still_valid = store.desktop_preferences().unwrap();
+    assert_eq!(still_valid.celebration_level, CelebrationLevel::Subtle);
+    assert_eq!(still_valid.milestone_records, populated);
+
+    // Hostile DB payloads fail closed on load.
+    for bad in [
+        r#"{"theme":"graphite","motion":true,"celebration_level":"ludicrous"}"#,
+        r#"{"theme":"graphite","motion":true,"celebration_level":1}"#,
+        r#"{"theme":"graphite","motion":true,"celebration_level":null}"#,
+        r#"{"theme":"graphite","motion":true,"milestone_records":{"best_tpm":-5.0}}"#,
+        r#"{"theme":"graphite","motion":true,"milestone_records":{"best_tpm":1e13}}"#,
+        r#"{"theme":"graphite","motion":true,"milestone_records":{"highest_token_tier":1000000000000001}}"#,
+        r#"{"theme":"graphite","motion":true,"milestone_records":{"highest_streak_tier":36501}}"#,
+        r#"{"theme":"graphite","motion":true,"milestone_records":{"best_tpm":10.0,"extra":"evil"}}"#,
+    ] {
+        db.execute(
+            "UPDATE metadata SET value=?1 WHERE name='desktop-preferences'",
+            [bad],
+        )
+        .unwrap();
+        assert!(store.desktop_preferences().is_err(), "{bad}");
+    }
+
+    // Streak hearth tier thresholds and dragon_breath_hearth override.
+    for (days, dragon_breath, expected) in [
+        (0, false, 0),
+        (6, false, 0),
+        (7, false, 1),
+        (29, false, 1),
+        (30, false, 2),
+        (99, false, 2),
+        (100, false, 3),
+        (0, true, 3),
+        (6, true, 3),
+        (7, true, 3),
+        (29, true, 3),
+        (30, true, 3),
+        (99, true, 3),
+        (100, true, 3),
+    ] {
+        assert_eq!(
+            MilestoneRecords::streak_hearth_tier(days, dragon_breath),
+            expected,
+            "days={days}, dragon_breath={dragon_breath}"
+        );
+    }
+}

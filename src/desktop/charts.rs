@@ -303,6 +303,39 @@ fn thermal_palette(theme: DesktopTheme) -> (Color, Color, Color) {
 const AREA_SAMPLE_VECS: usize = 360;
 const MAX_AREA_SAMPLES: usize = AREA_SAMPLE_VECS * 4;
 
+fn sanitize_convection(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_chart_time(t: f32) -> f32 {
+    if t.is_finite() {
+        t.rem_euclid(6000.0)
+    } else {
+        0.0
+    }
+}
+
+/// Maps live tokens-per-minute burn rate to chart thermal convection intensity `[0.0..=1.0]`:
+/// - `0..100k` (or `!enabled`, negative, `NaN`, `Inf`) -> `0.0`
+/// - `100k..1M` -> smooth Hermite ramp `0.15..1.0`
+/// - `>= 1M` (finite) -> `1.0`
+#[allow(dead_code)]
+pub fn convection_for_burn_rate(tpm: f64, enabled: bool) -> f32 {
+    if !enabled || !tpm.is_finite() || tpm < 100_000.0 {
+        return 0.0;
+    }
+    if tpm >= 1_000_000.0 {
+        return 1.0;
+    }
+    let t = ((tpm - 100_000.0) / 900_000.0).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    (0.15 + 0.85 * smooth) as f32
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct AreaUniform {
@@ -314,6 +347,10 @@ struct AreaUniform {
     height: f32,
     unobs_count: u32,
     viz_style: u32,
+    convection_intensity: f32,
+    time: f32,
+    _pad0: f32,
+    _pad1: f32,
     cool_color: [f32; 4],
     mid_color: [f32; 4],
     hot_color: [f32; 4],
@@ -322,15 +359,47 @@ struct AreaUniform {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct AreaChart {
+pub struct AreaChart {
     pub values: Vec<u64>,
     pub unobs: usize,
     pub style: u32,
     pub theme: DesktopTheme,
     pub colors: Colors,
+    pub convection_intensity: f32,
+    pub time: f32,
 }
 
 impl AreaChart {
+    pub fn new(
+        values: Vec<u64>,
+        unobs: usize,
+        style: u32,
+        theme: DesktopTheme,
+        colors: Colors,
+    ) -> Self {
+        Self {
+            values,
+            unobs,
+            style,
+            theme,
+            colors,
+            convection_intensity: 0.0,
+            time: 0.0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_convection(mut self, intensity: f32) -> Self {
+        self.convection_intensity = sanitize_convection(intensity);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_time(mut self, time: f32) -> Self {
+        self.time = sanitize_chart_time(time);
+        self
+    }
+
     fn uniform(&self, bounds: Rectangle, is_srgb: bool) -> AreaUniform {
         let skipped = self.values.len().saturating_sub(MAX_AREA_SAMPLES);
         let slice: &[u64] = &self.values[skipped..];
@@ -376,6 +445,10 @@ impl AreaChart {
             },
             unobs_count,
             viz_style: self.style,
+            convection_intensity: sanitize_convection(self.convection_intensity),
+            time: sanitize_chart_time(self.time),
+            _pad0: 0.0,
+            _pad1: 0.0,
             cool_color: color_vec(cool, is_srgb),
             mid_color: color_vec(mid, is_srgb),
             hot_color: color_vec(hot, is_srgb),
@@ -386,7 +459,7 @@ impl AreaChart {
 }
 
 #[derive(Debug)]
-pub(crate) struct AreaPrimitive {
+pub struct AreaPrimitive {
     chart: AreaChart,
     slot: AtomicUsize,
 }
@@ -402,7 +475,7 @@ impl<Message> shader::Program<Message> for AreaChart {
     }
 }
 
-pub(crate) struct AreaPipeline {
+pub struct AreaPipeline {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     slots: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
@@ -1176,18 +1249,44 @@ pub(crate) fn time_series_chart<'a, M: 'a>(
     theme: DesktopTheme,
     c: Colors,
 ) -> Element<'a, M> {
+    time_series_chart_with_convection(
+        viz,
+        values,
+        labels,
+        unobserved_prefix,
+        unit_short,
+        height,
+        theme,
+        c,
+        0.0,
+        0.0,
+    )
+}
+
+/// Live-usage variant of [`time_series_chart`] with optional GPU thermal convection shimmer/motes.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn time_series_chart_with_convection<'a, M: 'a>(
+    viz: TimeSeriesViz,
+    values: &[u64],
+    labels: &[String],
+    unobserved_prefix: usize,
+    unit_short: &str,
+    height: Length,
+    theme: DesktopTheme,
+    c: Colors,
+    convection_intensity: f32,
+    time: f32,
+) -> Element<'a, M> {
     let style = match viz {
         TimeSeriesViz::Area => 0,
         TimeSeriesViz::Bars => 1,
         TimeSeriesViz::Lollipop => 2,
     };
-    let gpu = shader(AreaChart {
-        values: values.to_vec(),
-        unobs: unobserved_prefix,
-        style,
-        theme,
-        colors: c,
-    })
+    let gpu = shader(
+        AreaChart::new(values.to_vec(), unobserved_prefix, style, theme, c)
+            .with_convection(convection_intensity)
+            .with_time(time),
+    )
     .width(Fill)
     .height(height);
     let overlay = dense_hover_overlay(values, labels, unobserved_prefix, unit_short, height, c);
@@ -1221,16 +1320,10 @@ pub(crate) fn usd_series_chart<'a, M: 'a>(
     let max = clean.iter().copied().fold(0.0f64, f64::max);
     if matches!(viz, TimeSeriesViz::Area) {
         let scaled = scale_usd_for_area(&clean, max);
-        return shader(AreaChart {
-            values: scaled,
-            unobs: 0,
-            style: 0,
-            theme,
-            colors: c,
-        })
-        .width(Fill)
-        .height(height)
-        .into();
+        return shader(AreaChart::new(scaled, 0, 0, theme, c))
+            .width(Fill)
+            .height(height)
+            .into();
     }
     let len = clean.len();
     if len == 0 {
@@ -1421,13 +1514,13 @@ mod tests {
         assert!((hu.shares_lo[0] - 0.5).abs() < 1e-5);
         assert!((hu.shares_lo[1] - 0.5).abs() < 1e-5);
 
-        let area = AreaChart {
-            values: vec![0, 10, 50, 25],
-            unobs: 99,
-            style: 0,
-            theme: DesktopTheme::Paper,
-            colors: colors(DesktopTheme::Paper),
-        };
+        let area = AreaChart::new(
+            vec![0, 10, 50, 25],
+            99,
+            0,
+            DesktopTheme::Paper,
+            colors(DesktopTheme::Paper),
+        );
         let au = area.uniform(
             Rectangle::new(iced::Point::ORIGIN, iced::Size::new(500.0, 90.0)),
             true,
@@ -1436,6 +1529,10 @@ mod tests {
         assert_eq!(au.peak_idx, 2);
         assert_eq!(au.theme_mode, 2);
         assert_eq!(au.unobs_count, 4, "unobs_count must clamp to count");
+        assert_eq!(au.convection_intensity, 0.0);
+        assert_eq!(au.time, 0.0);
+        assert_eq!(au._pad0, 0.0);
+        assert_eq!(au._pad1, 0.0);
         assert!((au.samples[0][2] - 1.0).abs() < 1e-5);
 
         // Full 24h per-minute timeline (1,440 samples) must pack without truncation.
@@ -1443,13 +1540,13 @@ mod tests {
         day_mins[0] = 250;
         day_mins[720] = 1_000;
         day_mins[1439] = 500;
-        let dense = AreaChart {
-            values: day_mins,
-            unobs: 0,
-            style: 1,
-            theme: DesktopTheme::DreSynth,
-            colors: colors(DesktopTheme::DreSynth),
-        };
+        let dense = AreaChart::new(
+            day_mins,
+            0,
+            1,
+            DesktopTheme::DreSynth,
+            colors(DesktopTheme::DreSynth),
+        );
         let du24 = dense.uniform(
             Rectangle::new(iced::Point::ORIGIN, iced::Size::new(600.0, 140.0)),
             true,
@@ -1479,5 +1576,101 @@ mod tests {
         // Subnormal/tiny positive USD values must preserve exact proportions without +Inf overflow.
         let sub = [0.0, 1e-306, 2e-306];
         assert_eq!(scale_usd_for_area(&sub, 2e-306), vec![0, 50_000, 100_000]);
+    }
+
+    #[test]
+    fn convection_for_burn_rate_boundaries_and_sanitization() {
+        // Disabled or non-finite or below 100k -> 0.0.
+        assert_eq!(convection_for_burn_rate(500_000.0, false), 0.0);
+        assert_eq!(convection_for_burn_rate(2_000_000.0, false), 0.0);
+        assert_eq!(convection_for_burn_rate(f64::NAN, true), 0.0);
+        assert_eq!(convection_for_burn_rate(f64::INFINITY, true), 0.0);
+        assert_eq!(convection_for_burn_rate(f64::NEG_INFINITY, true), 0.0);
+        assert_eq!(convection_for_burn_rate(-10_000.0, true), 0.0);
+        assert_eq!(convection_for_burn_rate(0.0, true), 0.0);
+        assert_eq!(convection_for_burn_rate(99_999.9, true), 0.0);
+
+        // 100k..1M smooth ramp from 0.15..1.0.
+        let at_100k = convection_for_burn_rate(100_000.0, true);
+        let at_250k = convection_for_burn_rate(250_000.0, true);
+        let at_550k = convection_for_burn_rate(550_000.0, true);
+        let at_850k = convection_for_burn_rate(850_000.0, true);
+        let at_1m = convection_for_burn_rate(1_000_000.0, true);
+        let at_5m = convection_for_burn_rate(5_000_000.0, true);
+
+        assert!((at_100k - 0.15).abs() < 1e-6);
+        assert!((at_550k - 0.575).abs() < 1e-6);
+        assert_eq!(at_1m, 1.0);
+        assert_eq!(at_5m, 1.0);
+        assert!(at_100k < at_250k && at_250k < at_550k && at_550k < at_850k && at_850k < at_1m);
+    }
+
+    #[test]
+    fn area_chart_convection_builder_sanitizes_hostile_inputs_and_alignment() {
+        assert_eq!(std::mem::size_of::<AreaUniform>(), 5872);
+        assert_eq!(std::mem::size_of::<AreaUniform>() % 16, 0);
+
+        let bounds = Rectangle::new(iced::Point::ORIGIN, iced::Size::new(480.0, 120.0));
+        let c = colors(DesktopTheme::Graphite);
+
+        // Hostile NaN/Inf/negative/out-of-range inputs fail closed cleanly.
+        let hostile = AreaChart::new(vec![10, 40, 20], 0, 0, DesktopTheme::Graphite, c)
+            .with_convection(f32::NAN)
+            .with_time(f32::INFINITY);
+        let hu = hostile.uniform(bounds, true);
+        assert_eq!(hu.convection_intensity, 0.0);
+        assert_eq!(hu.time, 0.0);
+
+        let clamped_hi = AreaChart::new(vec![10, 40, 20], 0, 0, DesktopTheme::Midnight, c)
+            .with_convection(9.5)
+            .with_time(6012.5);
+        let cu = clamped_hi.uniform(bounds, true);
+        assert_eq!(cu.convection_intensity, 1.0);
+        assert!((cu.time - 12.5).abs() < 1e-4);
+
+        let clamped_lo = AreaChart::new(vec![10, 40, 20], 0, 1, DesktopTheme::Paper, c)
+            .with_convection(-3.0)
+            .with_time(-1.5);
+        let lu = clamped_lo.uniform(bounds, true);
+        assert_eq!(lu.convection_intensity, 0.0);
+        assert!((lu.time - 5998.5).abs() < 1e-3);
+
+        // Direct field mutation with NaN/Inf also sanitizes at the uniform boundary.
+        let mut mutated = AreaChart::new(vec![10, 40, 20], 0, 0, DesktopTheme::Pedurple, c);
+        mutated.convection_intensity = f32::INFINITY;
+        mutated.time = f32::NAN;
+        let mu = mutated.uniform(bounds, false);
+        assert_eq!(mu.convection_intensity, 0.0);
+        assert_eq!(mu.time, 0.0);
+    }
+
+    #[tokio::test]
+    async fn charts_wgsl_compiles_for_donut_and_area_pipelines() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+        else {
+            return;
+        };
+        let Ok((device, queue)) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+        else {
+            return;
+        };
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _donut = <DonutPipeline as shader::Pipeline>::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        );
+        let _area = <AreaPipeline as shader::Pipeline>::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        );
+        let err = device.pop_error_scope().await;
+        assert!(err.is_none(), "charts.wgsl validation failed: {err:?}");
     }
 }

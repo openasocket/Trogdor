@@ -119,7 +119,10 @@ impl App {
     pub fn view(&self) -> Element<'_, Message> {
         if self.flame_fullscreen {
             let c = appearance::colors(self.theme);
-            return self.with_burnination_overlay(self.fullscreen_flame_view(c), c);
+            return self.with_burnination_overlay(
+                self.with_celebration_overlay(self.fullscreen_flame_view(c), c),
+                c,
+            );
         }
         if self.routing_mode() == RoutingMode::Crew {
             return self.monitoring_view();
@@ -341,7 +344,7 @@ impl App {
             root_col = root_col.push(container(footer).id("app-footer"));
         }
         let base = container(root_col).padding(16).width(Fill).height(Fill);
-        container(self.with_burnination_overlay(base.into(), c))
+        container(self.with_burnination_overlay(self.with_celebration_overlay(base.into(), c), c))
             .width(Fill)
             .height(Fill)
             .id("viewport")

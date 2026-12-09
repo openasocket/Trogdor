@@ -202,6 +202,114 @@ impl std::fmt::Display for StatusBarView {
     }
 }
 
+/// Intensity of in-app milestone celebrations (token tiers, peak TPM records, and streaks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CelebrationLevel {
+    #[default]
+    Full,
+    Subtle,
+    Off,
+}
+
+impl CelebrationLevel {
+    pub const ALL: [Self; 3] = [Self::Full, Self::Subtle, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full",
+            Self::Subtle => "Subtle",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Full => {
+                "Animated banners, hearth upgrades, and celebratory bursts on milestones."
+            }
+            Self::Subtle => "Quiet milestone badges and record updates without full-screen motion.",
+            Self::Off => "No celebration overlays; personal records are still saved silently.",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Full
+    }
+}
+
+impl std::fmt::Display for CelebrationLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+const MAX_MILESTONE_TPM: f64 = 1_000_000_000_000.0;
+const MAX_MILESTONE_TOKEN_TIER: u64 = 1_000_000_000_000_000;
+const MAX_MILESTONE_STREAK_TIER: u32 = 36_500;
+
+/// Persisted personal milestone records across sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MilestoneRecords {
+    #[serde(default)]
+    pub best_tpm: f64,
+    #[serde(default)]
+    pub highest_token_tier: u64,
+    #[serde(default)]
+    pub highest_streak_tier: u32,
+    #[serde(default)]
+    pub dragon_breath_hearth: bool,
+}
+
+impl Default for MilestoneRecords {
+    fn default() -> Self {
+        Self {
+            best_tpm: 0.0,
+            highest_token_tier: 0,
+            highest_streak_tier: 0,
+            dragon_breath_hearth: false,
+        }
+    }
+}
+
+impl MilestoneRecords {
+    pub fn is_default(&self) -> bool {
+        self.best_tpm == 0.0
+            && self.highest_token_tier == 0
+            && self.highest_streak_tier == 0
+            && !self.dragon_breath_hearth
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.best_tpm.is_finite() && (0.0..=MAX_MILESTONE_TPM).contains(&self.best_tpm),
+            "Best tokens/minute record must be finite and between 0 and 1,000,000,000,000."
+        );
+        ensure!(
+            self.highest_token_tier <= MAX_MILESTONE_TOKEN_TIER,
+            "Highest token tier record exceeds the maximum allowed value."
+        );
+        ensure!(
+            self.highest_streak_tier <= MAX_MILESTONE_STREAK_TIER,
+            "Highest streak tier record must be at most 36,500 days."
+        );
+        Ok(())
+    }
+
+    pub fn streak_hearth_tier(streak_days: u32, dragon_breath_hearth: bool) -> u8 {
+        if dragon_breath_hearth || streak_days >= 100 {
+            3
+        } else if streak_days >= 30 {
+            2
+        } else if streak_days >= 7 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPreferences {
     pub theme: DesktopTheme,
@@ -231,6 +339,10 @@ pub struct DesktopPreferences {
     pub standby_quota_secs: u64,
     #[serde(default, skip_serializing_if = "ChartPreferences::is_default")]
     pub charts: ChartPreferences,
+    #[serde(default, skip_serializing_if = "CelebrationLevel::is_default")]
+    pub celebration_level: CelebrationLevel,
+    #[serde(default, skip_serializing_if = "MilestoneRecords::is_default")]
+    pub milestone_records: MilestoneRecords,
 }
 impl Default for DesktopPreferences {
     fn default() -> Self {
@@ -247,6 +359,8 @@ impl Default for DesktopPreferences {
             refresh: Default::default(),
             standby_quota_secs: DEFAULT_STANDBY_QUOTA_SECS,
             charts: ChartPreferences::default(),
+            celebration_level: CelebrationLevel::default(),
+            milestone_records: MilestoneRecords::default(),
         }
     }
 }
@@ -260,6 +374,7 @@ impl DesktopPreferences {
         self.refresh.validate()?;
         validate_standby_quota_secs(self.standby_quota_secs)?;
         self.charts.validate()?;
+        self.milestone_records.validate()?;
         ensure!(
             self.music.volume <= 100,
             "Music volume must be between 0 and 100."
@@ -1695,5 +1810,122 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn celebration_level_labels_display_and_serde() {
+        assert_eq!(CelebrationLevel::default(), CelebrationLevel::Full);
+        assert_eq!(
+            CelebrationLevel::ALL,
+            [
+                CelebrationLevel::Full,
+                CelebrationLevel::Subtle,
+                CelebrationLevel::Off
+            ]
+        );
+        for (level, label, wire) in [
+            (CelebrationLevel::Full, "Full", "\"full\""),
+            (CelebrationLevel::Subtle, "Subtle", "\"subtle\""),
+            (CelebrationLevel::Off, "Off", "\"off\""),
+        ] {
+            assert_eq!(level.label(), label);
+            assert_eq!(level.to_string(), label);
+            assert!(!level.description().is_empty());
+            assert_eq!(level.is_default(), level == CelebrationLevel::Full);
+            assert_eq!(serde_json::to_string(&level).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<CelebrationLevel>(wire).unwrap(),
+                level
+            );
+        }
+    }
+
+    #[test]
+    fn milestone_records_validate_boundaries_and_reject_hostile_values() {
+        let default_rec = MilestoneRecords::default();
+        assert!(default_rec.is_default());
+        default_rec.validate().unwrap();
+
+        let max_valid = MilestoneRecords {
+            best_tpm: 1_000_000_000_000.0,
+            highest_token_tier: 1_000_000_000_000_000,
+            highest_streak_tier: 36_500,
+            dragon_breath_hearth: true,
+        };
+        assert!(!max_valid.is_default());
+        max_valid.validate().unwrap();
+
+        let bad_records = [
+            MilestoneRecords {
+                best_tpm: f64::NAN,
+                ..Default::default()
+            },
+            MilestoneRecords {
+                best_tpm: f64::INFINITY,
+                ..Default::default()
+            },
+            MilestoneRecords {
+                best_tpm: f64::NEG_INFINITY,
+                ..Default::default()
+            },
+            MilestoneRecords {
+                best_tpm: -0.01,
+                ..Default::default()
+            },
+            MilestoneRecords {
+                best_tpm: 1_000_000_000_000.5,
+                ..Default::default()
+            },
+            MilestoneRecords {
+                highest_token_tier: 1_000_000_000_000_001,
+                ..Default::default()
+            },
+            MilestoneRecords {
+                highest_streak_tier: 36_501,
+                ..Default::default()
+            },
+        ];
+        for bad in bad_records {
+            assert!(bad.validate().is_err(), "expected rejection for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn milestone_streak_hearth_tier_boundaries_and_dragon_breath_override() {
+        for (days, dragon_breath, expected) in [
+            (0, false, 0),
+            (6, false, 0),
+            (7, false, 1),
+            (29, false, 1),
+            (30, false, 2),
+            (99, false, 2),
+            (100, false, 3),
+            (365, false, 3),
+            (0, true, 3),
+            (6, true, 3),
+            (7, true, 3),
+            (30, true, 3),
+            (99, true, 3),
+            (100, true, 3),
+        ] {
+            assert_eq!(
+                MilestoneRecords::streak_hearth_tier(days, dragon_breath),
+                expected,
+                "days={days}, dragon_breath={dragon_breath}"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_preferences_backwards_compat_and_compact_defaults_for_celebrations() {
+        let legacy: DesktopPreferences =
+            serde_json::from_str(r#"{"theme":"graphite","motion":true}"#).unwrap();
+        assert_eq!(legacy.celebration_level, CelebrationLevel::Full);
+        assert_eq!(legacy.milestone_records, MilestoneRecords::default());
+        legacy.validate().unwrap();
+
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("celebration_level"));
+        assert!(!serialized.contains("milestone_records"));
     }
 }

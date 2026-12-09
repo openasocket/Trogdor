@@ -45,6 +45,9 @@ pub struct Flame {
     pub capture_stick: Option<CaptureStick>,
     /// 3D spherical ambient wind breeze direction & strength.
     pub wind: Wind3D,
+    /// Hearth streak visual upgrade tier (`0` = standard, `1` = 7d Embers, `2` = 30d Golden Core,
+    /// `3` = 100d Dragon Breath).
+    pub streak_tier: u8,
 }
 
 impl Flame {
@@ -61,6 +64,7 @@ impl Flame {
             blowing: false,
             capture_stick: None,
             wind: Wind3D::CALM,
+            streak_tier: 0,
         }
     }
 
@@ -77,6 +81,7 @@ impl Flame {
             blowing: false,
             capture_stick: None,
             wind: Wind3D::CALM,
+            streak_tier: 0,
         }
     }
 
@@ -93,6 +98,7 @@ impl Flame {
             blowing: false,
             capture_stick: None,
             wind: Wind3D::CALM,
+            streak_tier: 0,
         }
     }
 
@@ -103,6 +109,12 @@ impl Flame {
 
     pub fn with_wind(mut self, wind: Wind3D) -> Self {
         self.wind = wind.sanitized();
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_streak_tier(mut self, tier: u8) -> Self {
+        self.streak_tier = tier.min(3);
         self
     }
 
@@ -135,6 +147,14 @@ struct BurnUniform {
     wind_y: f32,
     wind_z: f32,
     fullscreen_mode: f32,
+    streak_tier: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+fn sanitize_streak_tier(tier: u8) -> f32 {
+    f32::from(tier.min(3))
 }
 
 fn sanitize_intensity(v: f32) -> f32 {
@@ -198,6 +218,10 @@ impl Flame {
             wind_y,
             wind_z,
             fullscreen_mode: if self.fullscreen { 1.0 } else { 0.0 },
+            streak_tier: sanitize_streak_tier(self.streak_tier),
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _pad2: 0.0,
         }
     }
 
@@ -1097,7 +1121,8 @@ mod tests {
 
     #[test]
     fn burn_uniform_layout_sanitization_and_zero_bounds_skip() {
-        assert_eq!(std::mem::size_of::<BurnUniform>(), 48);
+        assert_eq!(std::mem::size_of::<BurnUniform>(), 64);
+        assert_eq!(std::mem::size_of::<BurnUniform>() % 16, 0);
         let hostile = Flame::hearth(f32::INFINITY, f32::NAN, DesktopTheme::Paper, false)
             .with_wind(Wind3D::from_direction(f32::NAN, f32::INFINITY, f32::NAN));
         let u = hostile.uniform(
@@ -1117,13 +1142,18 @@ mod tests {
         assert_eq!(u.wind_y, 0.0);
         assert_eq!(u.wind_z, 0.0);
         assert_eq!(u.fullscreen_mode, 0.0);
+        assert_eq!(u.streak_tier, 0.0);
+        assert_eq!(u._pad0, 0.0);
+        assert_eq!(u._pad1, 0.0);
+        assert_eq!(u._pad2, 0.0);
         assert!(!hostile.should_draw(Rectangle::new(
             iced::Point::ORIGIN,
             iced::Size::new(100.0, 50.0),
         )));
 
         let active = Flame::fullscreen_hearth(6005.5, 1.5, DesktopTheme::Midnight, true)
-            .with_wind(Wind3D::from_direction(270.0, 0.0, 0.5));
+            .with_wind(Wind3D::from_direction(270.0, 0.0, 0.5))
+            .with_streak_tier(3);
         let u2 = active.uniform(
             Rectangle::new(iced::Point::ORIGIN, iced::Size::new(1920.0, 1080.0)),
             2.0,
@@ -1137,6 +1167,7 @@ mod tests {
         assert_eq!(u2.scale_factor, 2.0);
         assert_eq!(u2.full_stage, 1.0);
         assert_eq!(u2.fullscreen_mode, 1.0);
+        assert_eq!(u2.streak_tier, 3.0);
         assert!((u2.wind_x - 0.5).abs() < 1e-4);
         assert!(active.should_draw(Rectangle::new(
             iced::Point::ORIGIN,
@@ -1146,6 +1177,69 @@ mod tests {
             iced::Point::ORIGIN,
             iced::Size::new(0.0, 52.0),
         )));
+    }
+
+    #[test]
+    fn streak_tier_defaults_clamping_sanitization_and_frozen_determinism() {
+        let bounds = Rectangle::new(Point::ORIGIN, iced::Size::new(360.0, 122.0));
+        // All existing constructors default to streak_tier = 0.
+        assert_eq!(
+            Flame::hearth(1.0, 0.6, DesktopTheme::Graphite, false).streak_tier,
+            0
+        );
+        assert_eq!(
+            Flame::fullscreen_hearth(1.0, 0.6, DesktopTheme::Midnight, true).streak_tier,
+            0
+        );
+        assert_eq!(
+            Flame::settings_hearth(1.0, 0.6, DesktopTheme::Paper, false).streak_tier,
+            0
+        );
+
+        // Builder accepts 0..=3 and clamps hostile out-of-range values to 3.
+        for tier in 0u8..=3 {
+            let f = Flame::hearth(4.2, 0.75, DesktopTheme::DreSynth, true).with_streak_tier(tier);
+            assert_eq!(f.streak_tier, tier);
+            assert_eq!(f.uniform(bounds, 2.0, true).streak_tier, f32::from(tier));
+        }
+        let clamped = Flame::hearth(4.2, 0.75, DesktopTheme::Pedurple, true).with_streak_tier(255);
+        assert_eq!(clamped.streak_tier, 3);
+        assert_eq!(clamped.uniform(bounds, 2.0, true).streak_tier, 3.0);
+
+        // Direct mutation of public field above 3 still sanitizes safely at uniform boundary.
+        let mut mutated = Flame::hearth(4.2, 0.75, DesktopTheme::Graphite, true);
+        mutated.streak_tier = 99;
+        assert_eq!(mutated.uniform(bounds, 1.0, true).streak_tier, 3.0);
+
+        // Frozen capture frames produce bit-identical uniforms for identical (time, intensity, tier).
+        let u_a = clamped.uniform(bounds, 2.0, true);
+        let u_b = clamped.uniform(bounds, 2.0, true);
+        assert_eq!(bytemuck::bytes_of(&u_a), bytemuck::bytes_of(&u_b));
+    }
+
+    #[tokio::test]
+    async fn flame_wgsl_compiles_with_pipeline() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+        else {
+            return;
+        };
+        let Ok((device, queue)) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+        else {
+            return;
+        };
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _pipeline = <Pipeline as shader::Pipeline>::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        );
+        let err = device.pop_error_scope().await;
+        assert!(err.is_none(), "flame.wgsl validation failed: {err:?}");
     }
 
     #[test]

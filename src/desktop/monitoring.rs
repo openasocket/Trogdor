@@ -914,7 +914,8 @@ impl App {
                 !self.motion || self.args.capture.is_some(),
             )
             .with_wind(w)
-            .with_capture_stick(self.args.capture_stick),
+            .with_capture_stick(self.args.capture_stick)
+            .with_streak_tier(self.active_streak_tier()),
         )
         .width(Fill)
         .height(Fill);
@@ -1116,7 +1117,7 @@ impl App {
             root_col = root_col.push(container(footer).height(28).id("app-footer"));
         }
         let base = container(root_col).padding(16).width(Fill).height(Fill);
-        container(self.with_burnination_overlay(base.into(), c))
+        container(self.with_burnination_overlay(self.with_celebration_overlay(base.into(), c), c))
             .width(Fill)
             .height(Fill)
             .id("viewport")
@@ -1494,13 +1495,13 @@ impl App {
                 }
             };
 
-            let chart_content: Element<'_, Message> = if tf
-                == trogdor::analytics::Timeframe::Hours24
-                && series.iter().all(|&v| v == 0)
-                && m.tokens_24h > 0
-            {
-                container(
-                    column![
+            let chart_content: Element<'_, Message> =
+                if tf == trogdor::analytics::Timeframe::Hours24
+                    && series.iter().all(|&v| v == 0)
+                    && m.tokens_24h > 0
+                {
+                    container(
+                        column![
                         text(
                             "24h per-minute series is not included in this Crew telemetry snapshot."
                         )
@@ -1510,26 +1511,45 @@ impl App {
                             .size(11)
                             .color(c.muted),
                     ]
-                    .align_x(Alignment::Center)
-                    .spacing(4),
-                )
-                .width(Fill)
-                .height(Fill)
-                .center_x(Fill)
-                .center_y(Fill)
-                .into()
-            } else {
-                charts::time_series_chart(
-                    self.charts.usage_burn,
-                    &series,
-                    &bucket_labels,
-                    unobs_prefix,
-                    unit_short,
-                    Fill,
-                    self.theme,
-                    c,
-                )
-            };
+                        .align_x(Alignment::Center)
+                        .spacing(4),
+                    )
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill)
+                    .into()
+                } else {
+                    let convection_enabled = self.motion
+                        && self.celebration_level != trogdor::model::CelebrationLevel::Off;
+                    let convection = if self.args.capture.is_some()
+                        && self.celebrations.active().is_some_and(|a| {
+                            a.kind == celebrations::CelebrationKind::ThermalConvection
+                        }) {
+                        0.85
+                    } else {
+                        charts::convection_for_burn_rate(self.live_burn(), convection_enabled)
+                    };
+                    let convection_time = if self.args.capture.is_some() {
+                        self.celebrations.elapsed_secs(Instant::now()).max(0.95)
+                    } else if convection_enabled {
+                        self.elapsed
+                    } else {
+                        0.0
+                    };
+                    charts::time_series_chart_with_convection(
+                        self.charts.usage_burn,
+                        &series,
+                        &bucket_labels,
+                        unobs_prefix,
+                        unit_short,
+                        Fill,
+                        self.theme,
+                        c,
+                        convection,
+                        convection_time,
+                    )
+                };
             let area_well = container(chart_content)
                 .padding([8, 10])
                 .height(Fill)
@@ -2219,7 +2239,8 @@ impl App {
                             !self.motion || self.args.capture.is_some(),
                         )
                         .with_wind(self.flame_wind)
-                        .with_capture_stick(self.args.capture_stick),
+                        .with_capture_stick(self.args.capture_stick)
+                        .with_streak_tier(self.active_streak_tier()),
                     )
                     .width(Fill)
                     .height(122),

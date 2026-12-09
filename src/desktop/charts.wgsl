@@ -115,6 +115,10 @@ struct AreaUniform {
     height: f32,
     unobs_count: u32,
     viz_style: u32,
+    convection_intensity: f32,
+    time: f32,
+    _pad0: f32,
+    _pad1: f32,
     cool_color: vec4f,
     mid_color: vec4f,
     hot_color: vec4f,
@@ -209,6 +213,82 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
     return clamp(mix(col, flare_tip, peak_glow), vec3f(0.0), vec3f(1.0));
 }
 
+fn chart_hash21(q: vec2f) -> f32 {
+    var p3 = fract(vec3f(q.x, q.y, q.x) * 0.1031);
+    p3 = p3 + dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn chart_noise(q: vec2f) -> f32 {
+    let i = floor(q);
+    let f = fract(q);
+    let u_w = f * f * (3.0 - 2.0 * f);
+    let a = chart_hash21(i + vec2f(0.0, 0.0));
+    let b = chart_hash21(i + vec2f(1.0, 0.0));
+    let c = chart_hash21(i + vec2f(0.0, 1.0));
+    let d = chart_hash21(i + vec2f(1.0, 1.0));
+    return mix(mix(a, b, u_w.x), mix(c, d, u_w.x), u_w.y);
+}
+
+// Subtle rising thermal heat-shimmer (.x) and crisp rising spark motes (.y) strictly inside
+// the active upper fill region beneath curve_y, preserving gridlines, axes, and text legibility.
+fn chart_convection(
+    uv: vec2f,
+    y: f32,
+    curve_y: f32,
+    curve_val: f32,
+    w: f32,
+    h: f32,
+    t: f32,
+    intensity: f32,
+) -> vec2f {
+    if (!(intensity > 0.001) || curve_val <= 0.04 || y > curve_y || y < 0.082) {
+        return vec2f(0.0);
+    }
+    let depth_px = max((curve_y - y) * h, 0.0);
+    let col_h_px = max((curve_y - 0.08) * h, 1.0);
+    let band_span = min(col_h_px * 0.85, 34.0);
+    let base_fade = smoothstep(0.08, 0.105, y);
+    let top_band = exp(-depth_px / max(band_span * 0.52, 6.0)) * base_fade;
+    let heat_gate = smoothstep(0.05, 0.42, curve_val);
+
+    // Faint upward heat-shimmer inside the upper crest zone.
+    let n_uv = vec2f(uv.x * w * 0.055, y * h * 0.085 - t * 2.4);
+    let wave = chart_noise(n_uv) * 0.65 + chart_noise(n_uv * 2.07 + vec2f(5.7, 3.1)) * 0.35;
+    let shimmer = max(wave - 0.48, 0.0) * 1.92 * top_band * heat_gate * intensity;
+
+    // Crisp rising thermal spark motes in 2 bounded pixel-cell layers (O(1) per fragment).
+    let px_x = uv.x * w;
+    let cell_w = 22.0;
+    let base_cell = floor(px_x / cell_w);
+    let rise_span = min(col_h_px * 0.78, 30.0);
+    var motes = 0.0;
+    for (var layer = 0; layer < 2; layer = layer + 1) {
+        let fl = f32(layer);
+        let speed = select(0.42, 0.62, layer == 1);
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let cell_id = base_cell + f32(dx);
+            let seed0 = chart_hash21(vec2f(cell_id * 1.37 + fl * 19.3, 7.1 + fl * 3.7));
+            let cycle = t * (speed + 0.28 * seed0) + seed0 * 5.3 + cell_id * 0.29;
+            let phase = fract(cycle);
+            let gen = floor(cycle);
+
+            let lane_x = (cell_id + 0.22 + 0.56 * chart_hash21(vec2f(cell_id + 3.1, gen * 4.7 + fl * 11.0))) * cell_w;
+            let sway_x = sin(phase * 7.5 + cell_id * 2.3 + t * 1.9) * 3.2 * phase;
+            let mx = lane_x + sway_x;
+            let my_px = curve_y * h - (1.0 - phase) * rise_span - 1.5;
+
+            let d_px = length(vec2f(px_x - mx, y * h - my_px));
+            let radius = select(1.35, 1.05, layer == 1);
+            let life = smoothstep(0.06, 0.24, phase) * (1.0 - smoothstep(0.72, 0.98, phase));
+            let twinkle = 0.72 + 0.28 * sin(t * 10.5 + cell_id * 4.1 + gen * 2.9);
+            motes = motes + exp(-(d_px * d_px) / max(radius * radius, 0.5)) * life * twinkle;
+        }
+    }
+    let mote_e = clamp(motes, 0.0, 1.0) * heat_gate * intensity * base_fade;
+    return vec2f(clamp(shimmer, 0.0, 1.0), mote_e);
+}
+
 @fragment fn fragment_area(in: Vertex) -> @location(0) vec4f {
     let w = max(area.width, 1.0);
     let h = max(area.height, 1.0);
@@ -269,6 +349,27 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
         var alpha = max(grid_alpha, base_line * 0.50);
         col = mix(col, bar_col, smoothstep(0.0, 0.12, bar_alpha));
         alpha = max(alpha, bar_alpha);
+        if (area.convection_intensity > 0.001) {
+            let conv = chart_convection(
+                uv,
+                y,
+                curve_y,
+                curve_val,
+                w,
+                h,
+                area.time,
+                area.convection_intensity,
+            );
+            let shim_a = conv.x * in_bar * select(0.18, 0.11, is_paper);
+            let mote_a = conv.y * in_bar * select(0.52, 0.34, is_paper);
+            let hot_tint = mix(
+                thermal_color(clamp(curve_val + 0.22, 0.0, 1.0), is_paper),
+                select(vec3f(1.0, 0.96, 0.86), vec3f(0.96, 0.56, 0.14), is_paper),
+                select(0.45, 0.18, is_paper),
+            );
+            col = mix(col, hot_tint, clamp(shim_a + mote_a, 0.0, 0.65));
+            alpha = max(alpha, clamp(shim_a * 0.75 + mote_a * 0.85, 0.0, 1.0));
+        }
         col = mix(col, cap_col, cap);
         alpha = max(alpha, cap);
 
@@ -346,6 +447,28 @@ fn thermal_color(heat_in: f32, is_paper: bool) -> vec3f {
     let area_a = clamp(fill_alpha, 0.0, 1.0);
     col = mix(col, fill_col, smoothstep(0.0, 0.10, area_a));
     alpha = max(alpha, area_a);
+
+    if (area.convection_intensity > 0.001) {
+        let conv = chart_convection(
+            uv,
+            y,
+            curve_y,
+            curve_val,
+            w,
+            h,
+            area.time,
+            area.convection_intensity,
+        );
+        let shim_a = conv.x * under * select(0.18, 0.11, is_paper);
+        let mote_a = conv.y * under * select(0.54, 0.36, is_paper);
+        let hot_tint = mix(
+            thermal_color(clamp(curve_val + 0.22, 0.0, 1.0), is_paper),
+            select(vec3f(1.0, 0.96, 0.86), vec3f(0.96, 0.56, 0.14), is_paper),
+            select(0.48, 0.18, is_paper),
+        );
+        col = mix(col, hot_tint, clamp(shim_a + mote_a, 0.0, 0.68));
+        alpha = max(alpha, clamp(shim_a * 0.70 + mote_a * 0.82, 0.0, 1.0));
+    }
 
     let flare_a = clamp(halo, 0.0, 1.0);
     col = mix(col, line_col, flare_a * 0.85);
