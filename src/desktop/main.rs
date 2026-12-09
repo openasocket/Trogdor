@@ -8261,7 +8261,8 @@ impl App {
         if self.can_trigger_live_tray_pulse(ctx) {
             self.trigger_tray_pulse(now);
         }
-        let payload = celebrations::CelebrationPayload::new("IGNITION RELAY", detail, "Handoff");
+        let payload =
+            celebrations::CelebrationPayload::new("DRAGON TORCH RELAY", detail, "Rollover");
         if let Some(deadline) = self.celebrations.trigger(
             celebrations::CelebrationKind::IgnitionRelay,
             payload,
@@ -8404,11 +8405,11 @@ impl App {
             }
         }
 
-        // 2. Plasma Overdrive (5M+ sustained tok/min)
+        // 2. Dragon Inferno (5M+ sustained tok/min volcanic dragon firestorm)
         if live_burn.is_finite() && live_burn >= celebrations::PLASMA_OVERDRIVE_TPM {
             let payload = celebrations::CelebrationPayload::new(
-                "PLASMA OVERDRIVE",
-                "Planckian white-blue throughput across active sessions.",
+                "DRAGON INFERNO",
+                "Five million tokens a minute — ancient dragon firestorm unleashed.",
                 format!("{} tok/min", monitoring::rate(live_burn)),
             );
             if let Some(d) = self.celebrations.trigger(
@@ -8444,15 +8445,15 @@ impl App {
             }
         }
 
-        // 4. Phoenix Rebirth (exhausted >= 95% resets to < 15% confirmed)
+        // 4. Dragon Reborn (exhausted >= 95% resets to < 15% confirmed)
         if let Some(label) = phoenix_reborn {
             if self.can_trigger_live_tray_pulse(ctx) {
                 self.trigger_tray_pulse(now);
             }
             let payload = celebrations::CelebrationPayload::new(
-                "PHOENIX REBIRTH",
+                "DRAGON REBORN",
                 format!(
-                    "{} quota reset and snapped back to ready.",
+                    "{} quota cleared the ashes and snapped back to 100%.",
                     appearance::compact(&label, 36)
                 ),
                 "100% Ready",
@@ -8508,12 +8509,12 @@ impl App {
             }
         }
 
-        // 6. Runway Ignition Wave (all connected accounts green after >= 1 unhealthy/reauth)
+        // 6. Castle Signal Braziers (all connected accounts online after >= 1 unhealthy/reauth)
         if runway_recovered {
             let payload = celebrations::CelebrationPayload::new(
-                "ALL RUNWAYS GREEN",
-                "Every configured account verified online with fresh headroom.",
-                format!("{total_local} / {total_local} Online"),
+                "CASTLE BRAZIERS LIT",
+                "Every configured account verified online along the ramparts.",
+                format!("{total_local} / {total_local} Lit"),
             );
             if let Some(d) = self.celebrations.trigger(
                 celebrations::CelebrationKind::RunwayIgnition,
@@ -8525,15 +8526,15 @@ impl App {
             }
         }
 
-        // 7. Forge Glint (banked reset credit count increased)
+        // 7. Dragon's Token Hoard (banked reset credit count increased)
         if let Some((label, added)) = forge_glint {
             let payload = celebrations::CelebrationPayload::new(
-                "RESET CREDITS BANKED",
+                "DRAGON'S TOKEN HOARD",
                 format!(
-                    "{} banked fresh quota reset headroom.",
+                    "{} banked fresh quota reset credits in the hoard.",
                     appearance::compact(&label, 36)
                 ),
-                format!("+{added} {}", if added == 1 { "Credit" } else { "Credits" }),
+                format!("+{added} {}", if added == 1 { "Reset" } else { "Resets" }),
             );
             if let Some(d) = self.celebrations.trigger(
                 celebrations::CelebrationKind::ForgeGlint,
@@ -8545,15 +8546,15 @@ impl App {
             }
         }
 
-        // 8. Cooldown Steam (HTTP 429 cooldown cleared back to ready)
+        // 8. Forge Bellows Reignited (HTTP 429 cooldown cleared back to ready)
         if let Some(label) = cooldown_cleared {
             if self.can_trigger_live_tray_pulse(ctx) {
                 self.trigger_tray_pulse(now);
             }
             let payload = celebrations::CelebrationPayload::new(
-                "COOLDOWN COMPLETE",
+                "FORGE REIGNITED",
                 format!(
-                    "{} cooled down and returned to ready status.",
+                    "{} broke free of rate-limit cooldown and relit the forge.",
                     appearance::compact(&label, 36)
                 ),
                 "Ready",

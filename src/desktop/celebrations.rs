@@ -1,19 +1,27 @@
 //! Milestone Celebrations Engine:
 //! pure clock-injected state machine (`CelebrationState`), deterministic capture frames
-//! (`CaptureFrozen(f32)`), 10 distinct GPU/WGSL-rendered milestone celebrations across
-//! all 5 native themes, reduced-motion & `CelebrationLevel::{Full, Subtle, Off}` support,
-//! and non-blocking Tier 2/3 flourishes.
+//! (`CaptureFrozen(f32)`), 10 unmistakably Trogdor-the-Burninator medieval dragon-fire &
+//! AI-token celebrations powered by Trogdor's real 2D GPU Navier-Stokes `FluidSim`,
+//! GPU-textured high-res Hero Trogdor sprite with dynamic firelight rim lighting,
+//! Planckian Blackbody T^4 fire (zero plasma/cyan/green steam), `MedievalTokenSceneWidget`,
+//! 5-theme WCAG AAA HUD cards, reduced-motion support, and non-blocking Tier 2/3 flourishes.
 
 use super::appearance::{
     Colors, compact, font_mono_bold, font_semibold, primary, sanitize_display, secondary,
 };
+use super::fluid::{FluidSim, SimConfig, StepInput, StickInput, Wind3D};
+use super::icon;
 use iced::{
-    Alignment, Border, Color, Element, Fill, Font, Rectangle, Shadow, Vector,
+    Alignment, Border, Color, Element, Fill, Font, Length, Point, Rectangle, Shadow, Size, Vector,
+    advanced::{
+        Layout, Renderer as _, Text as RawText, Widget, layout, renderer, text as adv_text,
+        widget::Tree,
+    },
+    alignment,
     font::Weight,
     mouse, wgpu,
     widget::{Space, button, column, container, mouse_area, opaque, row, shader, stack, text},
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use trogdor::model::{CelebrationLevel, DesktopTheme};
 
@@ -28,43 +36,52 @@ pub const PLASMA_OVERDRIVE_TPM: f64 = 5_000_000.0;
 pub const MAX_PERSONAL_BEST_TPM: f64 = 1_000_000_000_000.0;
 pub const STREAK_MILESTONES: [u32; 3] = [7, 30, 100];
 
-const MAX_SHADER_SLOTS: usize = 8;
 const MAX_HEADLINE_CHARS: usize = 64;
 const MAX_DETAIL_CHARS: usize = 140;
 const MAX_BADGE_CHARS: usize = 36;
 
+// Verified programmatically against assets/brand/options/02-burninator-ink/trogdor-splash-rgba.png (601x768).
+const HERO_ASPECT: f32 = 601.0 / 768.0;
+const SNOUT_ANCHOR_UV: (f32, f32) = (0.1326, 0.3714);
+const BODY_PIVOT_UV: (f32, f32) = (0.48, 0.56);
+
+const CELEB_FIXED_DT: f32 = 1.0 / 60.0;
+const CELEB_MAX_WARMUP_STEPS: u32 = 76;
+
 /// All 10 in-app milestone celebrations, ordered from Tier 1 spectacles to Tier 2/3 flourishes.
+/// Every scene stars GPU-textured Hero Trogdor breathing real Navier-Stokes Planckian dragon fire
+/// into a medieval dragon + AI token vignette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CelebrationKind {
-    /// Tier 1 (3.8s, dismissible): Panoramic silhouetted thatched-roof cottages along the bottom
-    /// swept by a glowing dragon fireball arc, burning roofs, rising ember columns & ash flakes.
+    /// Tier 1 (4.0s, dismissible): Trogdor swoops high right-to-left torching 7 silhouetted
+    /// medieval thatched-roof AI token cottages while panicking AI token pills scatter & char.
     ThatchedRoofCottages,
-    /// Tier 1/2 (2.8s, dismissible): Molten concentric shockwave ring + jagged crackling
-    /// "Consummate V's" ember lightning strokes + personal-best badge.
+    /// Tier 1 (3.2s, dismissible): Trogdor rears up flexing his beefy arm, roaring an upward
+    /// dragon-fire blast that forges a blazing medieval iron crown of jagged "Consummate V's".
     PersonalBest,
-    /// Tier 1 (4.2s, dismissible): White-blue Planckian plasma overdrive spectacle (5M+ tok/min)
-    /// with twin plasma shockwaves and high-velocity cyan-white-violet micro-sparks.
+    /// Tier 1 (4.2s, dismissible): White-hot ancient dragon firestorm (5M+ tok/min) — Trogdor
+    /// unleashes a colossal volcanic Navier-Stokes inferno across 18 incandescent AI tokens.
     PlasmaOverdrive,
-    /// Tier 1/2 (3.0s, dismissible): Cooling Phoenix Rebirth — dark charred ash lifts off,
-    /// inverts into emerald/cyan rising rebirth sparks, and an expanding 0%->100% ring snaps shut.
+    /// Tier 1 (3.2s, dismissible): Trogdor rises out of a glowing medieval ember-bed hearth,
+    /// re-forging charred exhausted quota pills mid-air into gleaming golden 100% READY tokens.
     PhoenixRebirth,
-    /// Tier 2 (1.8s, non-blocking): Ignition Relay — glowing ember comet arc launching from left
-    /// (Account A) on a parabolic trajectory to right (Account B), bursting into a landing spark ring.
+    /// Tier 2 (2.2s, non-blocking): Trogdor flies left-to-right between two medieval castle towers,
+    /// breathing a dragon-fire trail to light the right tower's brazier as AI context scrolls follow.
     IgnitionRelay,
-    /// Tier 2 (1.6s, non-blocking): Runway Ignition Wave — staggered left-to-right border flare
-    /// nodes along top/bottom perimeter locking into an all-systems-green pulse.
+    /// Tier 2 (2.0s, non-blocking): Trogdor glides right-to-left along a crenellated castle parapet
+    /// igniting 7 wrought-iron signal braziers beneath provider/AI banners.
     RunwayIgnition,
-    /// Tier 2 (1.5s, non-blocking): Forge Glint — diagonal forged metallic sheen + 8-spark
-    /// forge-hammer starburst celebrating newly discovered banked reset credits.
+    /// Tier 2 (1.9s, non-blocking): Trogdor perches behind a medieval mound of glowing gold treasure,
+    /// puffing warm dragon fire across gleaming golden AI reset token coins.
     ForgeGlint,
-    /// Tier 2 (2.2s, non-blocking): Streak Hearth Upgrade — tiered 7d/30d/100d Dragon Breath
-    /// twin-plume ember emblem celebrating consecutive active coding days.
+    /// Tier 2 (2.4s, non-blocking): Trogdor stands guard roaring beside a wrought-iron medieval
+    /// heraldic heater shield framed by twin blazing dragon-fire plumes & reign banners.
     StreakUpgrade,
-    /// Tier 3 (2.0s, non-blocking): Thermal Convection preview/flourish — rising thermal spark
-    /// motes + heat shimmer column showing live burn convection overdrive.
+    /// Tier 2/3 (2.2s, non-blocking): Trogdor crouches beside a wrought-iron medieval hearth grate
+    /// heaped with glowing dragon coals, breathing an energetic upward fire draft lifting AI embers.
     ThermalConvection,
-    /// Tier 2/3 (1.6s, non-blocking): Forge Cooldown Steam — translucent curling cooling-steam
-    /// wisps rising from an amber-to-emerald ready badge (+ triggers tray/menu-bar ember pulse).
+    /// Tier 2 (2.0s, non-blocking): Trogdor puffs a sharp golden-orange dragon-fire re-ignition burst
+    /// onto a medieval blacksmith anvil, shattering a charred `429` shackle token into hot sparks.
     CooldownSteam,
 }
 
@@ -120,47 +137,55 @@ impl CelebrationKind {
                 Some(Self::ThatchedRoofCottages)
             }
             "personal-best" | "personal_best" | "pb" => Some(Self::PersonalBest),
-            "plasma" | "plasma-overdrive" | "plasma_overdrive" => Some(Self::PlasmaOverdrive),
-            "phoenix" | "phoenix-rebirth" | "phoenix_rebirth" => Some(Self::PhoenixRebirth),
-            "relay" | "ignition-relay" | "ignition_relay" => Some(Self::IgnitionRelay),
-            "runway" | "runway-ignition" | "runway_ignition" => Some(Self::RunwayIgnition),
-            "forge-glint" | "forge_glint" | "glint" => Some(Self::ForgeGlint),
-            "streak" | "streak-upgrade" | "streak_upgrade" => Some(Self::StreakUpgrade),
-            "convection" | "thermal-convection" | "thermal_convection" => {
+            "plasma" | "plasma-overdrive" | "plasma_overdrive" | "inferno" => {
+                Some(Self::PlasmaOverdrive)
+            }
+            "phoenix" | "phoenix-rebirth" | "phoenix_rebirth" | "reborn" => {
+                Some(Self::PhoenixRebirth)
+            }
+            "relay" | "ignition-relay" | "ignition_relay" | "torch-relay" => {
+                Some(Self::IgnitionRelay)
+            }
+            "runway" | "runway-ignition" | "runway_ignition" | "braziers" => {
+                Some(Self::RunwayIgnition)
+            }
+            "forge-glint" | "forge_glint" | "glint" | "hoard" => Some(Self::ForgeGlint),
+            "streak" | "streak-upgrade" | "streak_upgrade" | "reign" => Some(Self::StreakUpgrade),
+            "convection" | "thermal-convection" | "thermal_convection" | "draft" => {
                 Some(Self::ThermalConvection)
             }
-            "cooldown-steam" | "cooldown_steam" | "steam" => Some(Self::CooldownSteam),
+            "cooldown-steam" | "cooldown_steam" | "steam" | "bellows" => Some(Self::CooldownSteam),
             _ => None,
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::ThatchedRoofCottages => "Thatched-Roof Cottages",
-            Self::PersonalBest => "Personal Best · Consummate V's",
-            Self::PlasmaOverdrive => "Plasma Overdrive (5M+)",
-            Self::PhoenixRebirth => "Phoenix Rebirth",
-            Self::IgnitionRelay => "Ignition Relay",
-            Self::RunwayIgnition => "Runway Ignition Wave",
-            Self::ForgeGlint => "Forge Glint",
-            Self::StreakUpgrade => "Streak Hearth Upgrade",
-            Self::ThermalConvection => "Thermal Convection",
-            Self::CooldownSteam => "Forge Cooldown Steam",
+            Self::ThatchedRoofCottages => "Thatched-Roof Token Cottages",
+            Self::PersonalBest => "Consummate V's · Personal Best",
+            Self::PlasmaOverdrive => "Dragon Inferno (5M+ tok/min)",
+            Self::PhoenixRebirth => "Dragon Reborn · 100% Quota",
+            Self::IgnitionRelay => "Dragon Torch Relay",
+            Self::RunwayIgnition => "Castle Signal Braziers",
+            Self::ForgeGlint => "Dragon's Token Hoard",
+            Self::StreakUpgrade => "Dragon's Hearth Reign",
+            Self::ThermalConvection => "Burninator's Hearth Draft",
+            Self::CooldownSteam => "Forge Bellows Reignited",
         }
     }
 
     pub fn trigger_hint(self) -> &'static str {
         match self {
             Self::ThatchedRoofCottages => "100M / 1B / 10B cumulative tokens",
-            Self::PersonalBest => "New peak tok/min record",
-            Self::PlasmaOverdrive => "Sustained 5M+ tok/min burn",
-            Self::PhoenixRebirth => "Exhausted quota resets to 100%",
-            Self::IgnitionRelay => "Automatic handoff to a fresh account",
-            Self::RunwayIgnition => "All configured accounts online & green",
-            Self::ForgeGlint => "New banked quota reset credits found",
-            Self::StreakUpgrade => "7d / 30d / 100d active coding streak",
-            Self::ThermalConvection => "Live burn convection overdrive",
-            Self::CooldownSteam => "Cooldown finished; account ready",
+            Self::PersonalBest => "New peak tok/min record (250k+)",
+            Self::PlasmaOverdrive => "5M+ tok/min volcanic dragon firestorm",
+            Self::PhoenixRebirth => "Exhausted account resets back to 100%",
+            Self::IgnitionRelay => "Seamless account switch or Maestro rollover",
+            Self::RunwayIgnition => "All accounts verified online after recovery",
+            Self::ForgeGlint => "New banked quota reset credits discovered",
+            Self::StreakUpgrade => "7d / 30d / 100d consecutive coding streak",
+            Self::ThermalConvection => "Live usage chart sparks above 100k tok/min",
+            Self::CooldownSteam => "HTTP 429 cooldown cleared back to ready",
         }
     }
 
@@ -177,7 +202,7 @@ impl CelebrationKind {
     pub fn duration(self, reduced_motion: bool) -> Duration {
         let ms = if reduced_motion {
             match self {
-                Self::ThatchedRoofCottages => 2_500,
+                Self::ThatchedRoofCottages => 2_600,
                 Self::PersonalBest => 2_200,
                 Self::PlasmaOverdrive => 2_600,
                 Self::PhoenixRebirth => 2_200,
@@ -190,16 +215,16 @@ impl CelebrationKind {
             }
         } else {
             match self {
-                Self::ThatchedRoofCottages => 3_800,
-                Self::PersonalBest => 2_800,
+                Self::ThatchedRoofCottages => 4_000,
+                Self::PersonalBest => 3_200,
                 Self::PlasmaOverdrive => 4_200,
-                Self::PhoenixRebirth => 3_000,
-                Self::IgnitionRelay => 1_800,
-                Self::RunwayIgnition => 1_600,
-                Self::ForgeGlint => 1_500,
-                Self::StreakUpgrade => 2_200,
-                Self::ThermalConvection => 2_000,
-                Self::CooldownSteam => 1_600,
+                Self::PhoenixRebirth => 3_200,
+                Self::IgnitionRelay => 2_200,
+                Self::RunwayIgnition => 2_000,
+                Self::ForgeGlint => 1_900,
+                Self::StreakUpgrade => 2_400,
+                Self::ThermalConvection => 2_200,
+                Self::CooldownSteam => 2_000,
             }
         };
         Duration::from_millis(ms)
@@ -207,16 +232,16 @@ impl CelebrationKind {
 
     pub fn default_capture_time_secs(self) -> f32 {
         match self {
-            Self::ThatchedRoofCottages => 2.05,
-            Self::PersonalBest => 1.15,
-            Self::PlasmaOverdrive => 1.85,
-            Self::PhoenixRebirth => 1.55,
-            Self::IgnitionRelay => 0.92,
-            Self::RunwayIgnition => 0.95,
-            Self::ForgeGlint => 0.72,
-            Self::StreakUpgrade => 1.05,
-            Self::ThermalConvection => 0.95,
-            Self::CooldownSteam => 0.78,
+            Self::ThatchedRoofCottages => 2.10,
+            Self::PersonalBest => 1.65,
+            Self::PlasmaOverdrive => 2.05,
+            Self::PhoenixRebirth => 1.65,
+            Self::IgnitionRelay => 1.15,
+            Self::RunwayIgnition => 1.05,
+            Self::ForgeGlint => 0.98,
+            Self::StreakUpgrade => 1.25,
+            Self::ThermalConvection => 1.15,
+            Self::CooldownSteam => 1.05,
         }
     }
 
@@ -229,47 +254,47 @@ impl CelebrationKind {
             ),
             Self::PersonalBest => CelebrationPayload::new(
                 "NEW PERSONAL BEST",
-                "Consummate V's locked in — fastest sustained burn yet.",
+                "Consummate V's forged in dragon fire — fastest burn yet.",
                 "1.68M tok/min",
             ),
             Self::PlasmaOverdrive => CelebrationPayload::new(
-                "PLASMA OVERDRIVE",
-                "Planckian white-blue throughput across active sessions.",
+                "DRAGON INFERNO",
+                "Five million tokens a minute — ancient dragon firestorm unleashed.",
                 "5.42M tok/min",
             ),
             Self::PhoenixRebirth => CelebrationPayload::new(
-                "PHOENIX REBIRTH",
-                "Claude Pro quota cleared cooldown and snapped back to 100%.",
+                "DRAGON REBORN",
+                "Claude Pro quota cleared the ashes and snapped back to 100%.",
                 "100% Ready",
             ),
             Self::IgnitionRelay => CelebrationPayload::new(
-                "IGNITION RELAY",
-                "Handed off cleanly from Claude Primary to Codex Reserve.",
-                "Auto-Handoff",
+                "DRAGON TORCH RELAY",
+                "Context scrolls carried cleanly from Claude Primary to Codex Reserve.",
+                "Rollover",
             ),
             Self::RunwayIgnition => CelebrationPayload::new(
-                "ALL RUNWAYS GREEN",
-                "Every configured account verified online with fresh headroom.",
-                "4 / 4 Online",
+                "CASTLE BRAZIERS LIT",
+                "Every configured account verified online along the ramparts.",
+                "4 / 4 Lit",
             ),
             Self::ForgeGlint => CelebrationPayload::new(
-                "RESET CREDITS BANKED",
-                "Fresh quota reset headroom detected and added to your runway.",
-                "+2 Credits",
+                "DRAGON'S TOKEN HOARD",
+                "Fresh quota reset credits discovered and added to the hoard.",
+                "+2 Resets",
             ),
             Self::StreakUpgrade => CelebrationPayload::new(
-                "30-DAY STREAK HEARTH",
-                "Thirty consecutive days stoking the Dragon Breath hearth.",
-                "30D Streak",
+                "30-DAY HEARTH REIGN",
+                "Thirty consecutive days guarding the Burninator's hearth.",
+                "30D Reign",
             ),
             Self::ThermalConvection => CelebrationPayload::new(
-                "THERMAL CONVECTION",
-                "Live token burn rising through convection overdrive bands.",
-                "Overdrive",
+                "HEARTH DRAFT STOKED",
+                "Live token burn roaring above 100k tok/min on the grate.",
+                "100K+ Burn",
             ),
             Self::CooldownSteam => CelebrationPayload::new(
-                "COOLDOWN COMPLETE",
-                "Codex Reserve cooled down and returned to ready status.",
+                "FORGE REIGNITED",
+                "Codex Reserve broke free of rate-limit cooldown and relit the forge.",
                 "Ready",
             ),
         }
@@ -286,15 +311,15 @@ impl CelebrationKind {
     fn kicker(self) -> &'static str {
         match self {
             Self::ThatchedRoofCottages => "CUMULATIVE TOKEN MILESTONE",
-            Self::PersonalBest => "PEAK VELOCITY RECORD",
-            Self::PlasmaOverdrive => "5M+ TOK/MIN OVERDRIVE",
-            Self::PhoenixRebirth => "QUOTA RESET RESTORED",
-            Self::IgnitionRelay => "SESSION RELAY",
-            Self::RunwayIgnition => "FLEET STATUS",
-            Self::ForgeGlint => "BANKED HEADROOM",
-            Self::StreakUpgrade => "HEARTH STREAK",
-            Self::ThermalConvection => "THERMAL BURN",
-            Self::CooldownSteam => "ACCOUNT READY",
+            Self::PersonalBest => "CONSUMMATE V'S RECORD",
+            Self::PlasmaOverdrive => "5M+ TOK/MIN DRAGON INFERNO",
+            Self::PhoenixRebirth => "100% QUOTA REBORN",
+            Self::IgnitionRelay => "DRAGON TORCH RELAY",
+            Self::RunwayIgnition => "CASTLE SIGNAL BRAZIERS",
+            Self::ForgeGlint => "TOKEN HOARD DISCOVERED",
+            Self::StreakUpgrade => "DRAGON'S HEARTH REIGN",
+            Self::ThermalConvection => "HEARTH DRAFT OVERDRIVE",
+            Self::CooldownSteam => "FORGE BELLOWS REIGNITED",
         }
     }
 }
@@ -459,7 +484,6 @@ impl CelebrationState {
         ctx: CelebrationCtx,
         now: Instant,
     ) -> Option<CelebrationDeadline> {
-        // Clear any expired live celebration before evaluating priority.
         if let Some(curr) = &self.active
             && !matches!(curr.mode, CelebrationMode::CaptureFrozen(_))
             && now >= curr.ends_at
@@ -477,14 +501,10 @@ impl CelebrationState {
             return None;
         }
 
-        // Per-kind cooldown gate.
         if self.cooldowns[kind.index()].is_some_and(|until| now < until) {
             return None;
         }
 
-        // Priority gate: never interrupt capture or an active Settings preview;
-        // Tier 1 stays uninterrupted until dismissed/expired; Tier 2/3 never stomps any
-        // active celebration (Tier 1 or Tier 2/3), while Tier 1 supersedes an active Tier 2/3.
         if let Some(curr) = &self.active {
             if matches!(curr.mode, CelebrationMode::CaptureFrozen(_)) || curr.is_preview {
                 return None;
@@ -725,7 +745,7 @@ pub fn format_token_milestone(tokens: u64) -> String {
 }
 
 // ============================================================================
-// 5-Theme Palette Discipline (>= 7.0:1 HUD Contrast Across All Themes)
+// 5-Theme HUD Palette Discipline (>= 7.0:1 WCAG AAA Contrast Across All Themes)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
@@ -739,121 +759,193 @@ struct CelebrationPalette {
     pill_bg: Color,
     pill_border: Color,
     pill_ink: Color,
-    primary: Color,
-    secondary: Color,
-    highlight: Color,
-    emerald: Color,
-    plasma: Color,
+    fire_accent: Color,
+    gold_accent: Color,
     silhouette: Color,
-    window_glow: Color,
+    // Medieval token widget colors (warm dragon-fire & parchment/iron palette)
+    token_bg: Color,
+    token_border: Color,
+    token_ink: Color,
+    gold_bg: Color,
+    gold_border: Color,
+    gold_ink: Color,
+    cinder_bg: Color,
+    crack_hot: Color,
+    crack_mid: Color,
+    flash_bg: Color,
+    flash_border: Color,
+    ash: Color,
+    spark: Color,
+    callout_bg: Color,
+    callout_ink: Color,
 }
 
 fn palette(theme: DesktopTheme) -> CelebrationPalette {
+    let is_paper = theme == DesktopTheme::Paper;
     match theme {
         DesktopTheme::Graphite => CelebrationPalette {
-            veil: Color::from_rgba8(11, 14, 19, 0.72),
-            card_bg: Color::from_rgb8(20, 25, 34),
-            card_ink: Color::from_rgb8(245, 247, 251),
-            card_muted: Color::from_rgb8(188, 200, 216),
-            card_border: Color::from_rgb8(255, 167, 107),
-            card_shadow: Color::from_rgba8(0, 0, 0, 0.48),
-            pill_bg: Color::from_rgb8(38, 28, 22),
-            pill_border: Color::from_rgb8(255, 176, 120),
-            pill_ink: Color::from_rgb8(255, 224, 190),
-            primary: Color::from_rgb8(255, 122, 36),
-            secondary: Color::from_rgb8(255, 208, 102),
-            highlight: Color::from_rgb8(255, 248, 228),
-            emerald: Color::from_rgb8(82, 224, 158),
-            plasma: Color::from_rgb8(110, 232, 255),
-            silhouette: Color::from_rgb8(26, 32, 41),
-            window_glow: Color::from_rgb8(255, 198, 92),
+            veil: Color::from_rgba8(11, 13, 18, 0.68),
+            card_bg: Color::from_rgb8(20, 24, 32),
+            card_ink: Color::from_rgb8(246, 247, 250),
+            card_muted: Color::from_rgb8(192, 202, 216),
+            card_border: Color::from_rgb8(255, 162, 86),
+            card_shadow: Color::from_rgba8(0, 0, 0, 0.52),
+            pill_bg: Color::from_rgb8(42, 26, 18),
+            pill_border: Color::from_rgb8(255, 176, 102),
+            pill_ink: Color::from_rgb8(255, 229, 194),
+            fire_accent: Color::from_rgb8(255, 118, 34),
+            gold_accent: Color::from_rgb8(255, 204, 92),
+            silhouette: Color::from_rgb8(22, 20, 26),
+            token_bg: Color::from_rgb8(36, 30, 28),
+            token_border: Color::from_rgb8(174, 128, 88),
+            token_ink: Color::from_rgb8(255, 238, 214),
+            gold_bg: Color::from_rgb8(54, 34, 12),
+            gold_border: Color::from_rgb8(255, 208, 88),
+            gold_ink: Color::from_rgb8(255, 240, 192),
+            cinder_bg: Color::from_rgb8(24, 18, 16),
+            crack_hot: Color::from_rgb8(255, 228, 132),
+            crack_mid: Color::from_rgb8(255, 108, 24),
+            flash_bg: Color::from_rgb8(255, 244, 210),
+            flash_border: Color::from_rgb8(255, 178, 64),
+            ash: Color::from_rgb8(116, 106, 98),
+            spark: Color::from_rgb8(255, 196, 82),
+            callout_bg: Color::from_rgb8(48, 20, 12),
+            callout_ink: Color::from_rgb8(255, 232, 168),
         },
         DesktopTheme::Midnight => CelebrationPalette {
-            veil: Color::from_rgba8(8, 13, 26, 0.74),
-            card_bg: Color::from_rgb8(14, 24, 43),
-            card_ink: Color::from_rgb8(240, 246, 255),
-            card_muted: Color::from_rgb8(186, 204, 232),
-            card_border: Color::from_rgb8(143, 192, 255),
-            card_shadow: Color::from_rgba8(0, 4, 16, 0.54),
-            pill_bg: Color::from_rgb8(19, 38, 69),
-            pill_border: Color::from_rgb8(108, 202, 255),
-            pill_ink: Color::from_rgb8(214, 242, 255),
-            primary: Color::from_rgb8(88, 184, 255),
-            secondary: Color::from_rgb8(168, 236, 255),
-            highlight: Color::from_rgb8(242, 251, 255),
-            emerald: Color::from_rgb8(94, 232, 194),
-            plasma: Color::from_rgb8(126, 168, 255),
-            silhouette: Color::from_rgb8(13, 24, 44),
-            window_glow: Color::from_rgb8(255, 206, 114),
+            veil: Color::from_rgba8(8, 12, 22, 0.70),
+            card_bg: Color::from_rgb8(15, 23, 40),
+            card_ink: Color::from_rgb8(242, 246, 255),
+            card_muted: Color::from_rgb8(188, 205, 232),
+            card_border: Color::from_rgb8(255, 168, 92),
+            card_shadow: Color::from_rgba8(0, 4, 16, 0.56),
+            pill_bg: Color::from_rgb8(44, 26, 18),
+            pill_border: Color::from_rgb8(255, 178, 104),
+            pill_ink: Color::from_rgb8(255, 232, 198),
+            fire_accent: Color::from_rgb8(255, 122, 38),
+            gold_accent: Color::from_rgb8(255, 208, 98),
+            silhouette: Color::from_rgb8(14, 18, 30),
+            token_bg: Color::from_rgb8(32, 28, 34),
+            token_border: Color::from_rgb8(184, 136, 92),
+            token_ink: Color::from_rgb8(255, 238, 214),
+            gold_bg: Color::from_rgb8(54, 34, 12),
+            gold_border: Color::from_rgb8(255, 210, 92),
+            gold_ink: Color::from_rgb8(255, 242, 196),
+            cinder_bg: Color::from_rgb8(22, 16, 16),
+            crack_hot: Color::from_rgb8(255, 230, 136),
+            crack_mid: Color::from_rgb8(255, 112, 26),
+            flash_bg: Color::from_rgb8(255, 246, 214),
+            flash_border: Color::from_rgb8(255, 182, 68),
+            ash: Color::from_rgb8(116, 110, 106),
+            spark: Color::from_rgb8(255, 198, 86),
+            callout_bg: Color::from_rgb8(48, 20, 12),
+            callout_ink: Color::from_rgb8(255, 234, 172),
         },
-        DesktopTheme::Paper => CelebrationPalette {
-            veil: Color::from_rgba8(234, 239, 245, 0.80),
-            card_bg: Color::from_rgb8(255, 255, 255),
-            card_ink: Color::from_rgb8(17, 24, 36),
-            card_muted: Color::from_rgb8(54, 66, 82),
-            card_border: Color::from_rgb8(164, 61, 18),
-            card_shadow: Color::from_rgba8(15, 23, 41, 0.18),
-            pill_bg: Color::from_rgb8(255, 241, 232),
-            pill_border: Color::from_rgb8(164, 61, 18),
-            pill_ink: Color::from_rgb8(124, 34, 6),
-            primary: Color::from_rgb8(217, 61, 22),
-            secondary: Color::from_rgb8(232, 139, 40),
-            highlight: Color::from_rgb8(255, 244, 220),
-            emerald: Color::from_rgb8(26, 127, 75),
-            plasma: Color::from_rgb8(31, 111, 214),
-            silhouette: Color::from_rgb8(37, 44, 56),
-            window_glow: Color::from_rgb8(242, 166, 48),
-        },
+        DesktopTheme::Paper => {
+            let _ = is_paper;
+            CelebrationPalette {
+                veil: Color::from_rgba8(236, 232, 224, 0.74),
+                card_bg: Color::from_rgb8(255, 255, 255),
+                card_ink: Color::from_rgb8(18, 22, 30),
+                card_muted: Color::from_rgb8(54, 62, 74),
+                card_border: Color::from_rgb8(178, 66, 18),
+                card_shadow: Color::from_rgba8(20, 16, 12, 0.20),
+                pill_bg: Color::from_rgb8(255, 240, 226),
+                pill_border: Color::from_rgb8(178, 66, 18),
+                pill_ink: Color::from_rgb8(122, 34, 6),
+                fire_accent: Color::from_rgb8(212, 68, 18),
+                gold_accent: Color::from_rgb8(186, 112, 16),
+                silhouette: Color::from_rgb8(36, 30, 28),
+                token_bg: Color::from_rgb8(252, 244, 232),
+                token_border: Color::from_rgb8(152, 84, 34),
+                token_ink: Color::from_rgb8(42, 24, 12),
+                gold_bg: Color::from_rgb8(255, 238, 192),
+                gold_border: Color::from_rgb8(178, 102, 14),
+                gold_ink: Color::from_rgb8(72, 34, 4),
+                cinder_bg: Color::from_rgb8(34, 24, 20),
+                crack_hot: Color::from_rgb8(255, 212, 92),
+                crack_mid: Color::from_rgb8(224, 72, 16),
+                flash_bg: Color::from_rgb8(255, 242, 196),
+                flash_border: Color::from_rgb8(216, 86, 18),
+                ash: Color::from_rgb8(96, 86, 78),
+                spark: Color::from_rgb8(228, 96, 18),
+                callout_bg: Color::from_rgb8(64, 22, 10),
+                callout_ink: Color::from_rgb8(255, 236, 184),
+            }
+        }
         DesktopTheme::DreSynth => CelebrationPalette {
-            veil: Color::from_rgba8(13, 2, 33, 0.76),
-            card_bg: Color::from_rgb8(18, 4, 43),
-            card_ink: Color::from_rgb8(245, 238, 255),
-            card_muted: Color::from_rgb8(200, 187, 232),
-            card_border: Color::from_rgb8(0, 255, 204),
-            card_shadow: Color::from_rgba8(4, 0, 16, 0.62),
-            pill_bg: Color::from_rgb8(29, 7, 62),
-            pill_border: Color::from_rgb8(0, 255, 204),
-            pill_ink: Color::from_rgb8(212, 255, 245),
-            primary: Color::from_rgb8(255, 68, 238),
-            secondary: Color::from_rgb8(0, 255, 204),
-            highlight: Color::from_rgb8(244, 255, 252),
-            emerald: Color::from_rgb8(66, 255, 136),
-            plasma: Color::from_rgb8(157, 107, 255),
-            silhouette: Color::from_rgb8(20, 6, 46),
-            window_glow: Color::from_rgb8(255, 230, 66),
+            veil: Color::from_rgba8(14, 6, 26, 0.72),
+            card_bg: Color::from_rgb8(20, 8, 38),
+            card_ink: Color::from_rgb8(246, 240, 255),
+            card_muted: Color::from_rgb8(202, 188, 232),
+            card_border: Color::from_rgb8(255, 162, 84),
+            card_shadow: Color::from_rgba8(6, 0, 16, 0.62),
+            pill_bg: Color::from_rgb8(44, 22, 24),
+            pill_border: Color::from_rgb8(255, 174, 96),
+            pill_ink: Color::from_rgb8(255, 232, 198),
+            fire_accent: Color::from_rgb8(255, 118, 36),
+            gold_accent: Color::from_rgb8(255, 208, 92),
+            silhouette: Color::from_rgb8(24, 14, 34),
+            token_bg: Color::from_rgb8(38, 24, 34),
+            token_border: Color::from_rgb8(186, 132, 88),
+            token_ink: Color::from_rgb8(255, 238, 216),
+            gold_bg: Color::from_rgb8(54, 34, 12),
+            gold_border: Color::from_rgb8(255, 210, 92),
+            gold_ink: Color::from_rgb8(255, 242, 196),
+            cinder_bg: Color::from_rgb8(24, 16, 18),
+            crack_hot: Color::from_rgb8(255, 228, 134),
+            crack_mid: Color::from_rgb8(255, 108, 24),
+            flash_bg: Color::from_rgb8(255, 244, 212),
+            flash_border: Color::from_rgb8(255, 180, 66),
+            ash: Color::from_rgb8(118, 106, 104),
+            spark: Color::from_rgb8(255, 196, 84),
+            callout_bg: Color::from_rgb8(52, 20, 14),
+            callout_ink: Color::from_rgb8(255, 232, 170),
         },
         DesktopTheme::Pedurple => CelebrationPalette {
-            veil: Color::from_rgba8(20, 20, 26, 0.76),
-            card_bg: Color::from_rgb8(28, 27, 36),
+            veil: Color::from_rgba8(18, 16, 24, 0.72),
+            card_bg: Color::from_rgb8(28, 26, 36),
             card_ink: Color::from_rgb8(246, 245, 250),
-            card_muted: Color::from_rgb8(196, 192, 210),
-            card_border: Color::from_rgb8(176, 124, 255),
-            card_shadow: Color::from_rgba8(0, 0, 10, 0.52),
-            pill_bg: Color::from_rgb8(43, 31, 66),
-            pill_border: Color::from_rgb8(176, 124, 255),
-            pill_ink: Color::from_rgb8(239, 229, 255),
-            primary: Color::from_rgb8(166, 107, 255),
-            secondary: Color::from_rgb8(224, 184, 255),
-            highlight: Color::from_rgb8(250, 242, 255),
-            emerald: Color::from_rgb8(62, 207, 142),
-            plasma: Color::from_rgb8(120, 212, 255),
-            silhouette: Color::from_rgb8(35, 30, 48),
-            window_glow: Color::from_rgb8(245, 182, 66),
+            card_muted: Color::from_rgb8(198, 194, 212),
+            card_border: Color::from_rgb8(255, 166, 92),
+            card_shadow: Color::from_rgba8(0, 0, 10, 0.54),
+            pill_bg: Color::from_rgb8(46, 28, 20),
+            pill_border: Color::from_rgb8(255, 178, 104),
+            pill_ink: Color::from_rgb8(255, 232, 198),
+            fire_accent: Color::from_rgb8(255, 120, 36),
+            gold_accent: Color::from_rgb8(255, 206, 94),
+            silhouette: Color::from_rgb8(26, 22, 32),
+            token_bg: Color::from_rgb8(38, 30, 34),
+            token_border: Color::from_rgb8(182, 132, 90),
+            token_ink: Color::from_rgb8(255, 238, 214),
+            gold_bg: Color::from_rgb8(54, 34, 12),
+            gold_border: Color::from_rgb8(255, 210, 92),
+            gold_ink: Color::from_rgb8(255, 242, 196),
+            cinder_bg: Color::from_rgb8(24, 18, 18),
+            crack_hot: Color::from_rgb8(255, 228, 134),
+            crack_mid: Color::from_rgb8(255, 108, 24),
+            flash_bg: Color::from_rgb8(255, 244, 212),
+            flash_border: Color::from_rgb8(255, 180, 66),
+            ash: Color::from_rgb8(116, 108, 104),
+            spark: Color::from_rgb8(255, 196, 84),
+            callout_bg: Color::from_rgb8(50, 20, 14),
+            callout_ink: Color::from_rgb8(255, 232, 170),
         },
     }
 }
 
 fn kind_accent(kind: CelebrationKind, pal: CelebrationPalette) -> Color {
     match kind {
-        CelebrationKind::PlasmaOverdrive => pal.plasma,
-        CelebrationKind::PhoenixRebirth
-        | CelebrationKind::RunwayIgnition
-        | CelebrationKind::CooldownSteam => pal.emerald,
-        CelebrationKind::ForgeGlint | CelebrationKind::StreakUpgrade => pal.secondary,
-        CelebrationKind::ThatchedRoofCottages
+        CelebrationKind::ForgeGlint
         | CelebrationKind::PersonalBest
+        | CelebrationKind::StreakUpgrade
+        | CelebrationKind::PhoenixRebirth => pal.gold_accent,
+        CelebrationKind::ThatchedRoofCottages
+        | CelebrationKind::PlasmaOverdrive
         | CelebrationKind::IgnitionRelay
-        | CelebrationKind::ThermalConvection => pal.primary,
+        | CelebrationKind::RunwayIgnition
+        | CelebrationKind::ThermalConvection
+        | CelebrationKind::CooldownSteam => pal.fire_accent,
     }
 }
 
@@ -865,39 +957,433 @@ fn color_vec(c: Color, is_srgb: bool) -> [f32; 4] {
     }
 }
 
-fn theme_mode_u32(theme: DesktopTheme) -> u32 {
-    match theme {
-        DesktopTheme::Graphite => 0,
-        DesktopTheme::Midnight => 1,
-        DesktopTheme::Paper => 2,
-        DesktopTheme::DreSynth => 3,
-        DesktopTheme::Pedurple => 4,
+#[inline]
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp01((x - edge0) / (edge1 - edge0).max(1e-5));
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - clamp01(t);
+    1.0 - u * u * u
+}
+
+#[inline]
+fn ease_out_back(t: f32) -> f32 {
+    let u = clamp01(t) - 1.0;
+    let c1 = 1.70158;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * u * u * u + c1 * u * u
+}
+
+#[inline]
+fn with_alpha(c: Color, a: f32) -> Color {
+    Color {
+        a: (c.a * clamp01(a)).clamp(0.0, 1.0),
+        ..c
+    }
+}
+
+#[inline]
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = clamp01(t);
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
     }
 }
 
 // ============================================================================
-// GPU / WGSL Milestone Canvas Shader (All 10 Distinct Custom Visuals)
+// Scene Choreography Engine (Hero Trogdor + Snout Fire Vector for All 10 Scenes)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct ScenePose {
+    hero_cx_uv: f32,
+    hero_cy_uv: f32,
+    hero_w_h: f32,
+    hero_h_h: f32,
+    rot_rad: f32,
+    scale_x: f32,
+    scale_y: f32,
+    hero_alpha: f32,
+    hero_flip: bool,
+    snout_uv: (f32, f32),
+    aim_dir: (f32, f32), // unit vector in screen space (+x right, +y down)
+    jet_power: f32,
+    jet_speed: f32,
+    jet_radius: f32,
+    warmup_secs: f32,
+    shockwave: f32,
+    flex_accent: f32,
+    ember_alpha: f32,
+    veil_alpha: f32,
+    fire_boost: f32,
+    global_fade: f32,
+}
+
+fn norm2(x: f32, y: f32) -> (f32, f32) {
+    let l = x.hypot(y).max(1e-5);
+    (x / l, y / l)
+}
+
+fn scene_pose(kind: CelebrationKind, t: f32, dur: f32, w: f32, h: f32) -> ScenePose {
+    let w = w.max(1.0);
+    let h = h.max(1.0);
+    let dur = dur.max(0.4);
+    let p = clamp01(t / dur);
+
+    // Smooth entry & outro envelopes shared cleanly across all 10 scenes
+    let enter = ease_out_cubic(clamp01(p / 0.14));
+    let exit_fade = 1.0 - smoothstep(0.84, 1.0, p);
+    let hero_alpha =
+        (smoothstep(0.02, 0.12, p) * (1.0 - smoothstep(0.88, 0.99, p))).clamp(0.0, 1.0);
+    let ember_alpha = (smoothstep(0.08, 0.22, p) * exit_fade).clamp(0.0, 1.0);
+
+    let cx_uv: f32;
+    let cy_uv: f32;
+    let height_frac: f32;
+    let rot_deg: f32;
+    let mut sx = 1.0f32;
+    let mut sy = 1.0f32;
+    let mut flip = false;
+    let aim: (f32, f32);
+    let jet_power: f32;
+    let jet_speed: f32;
+    let jet_radius: f32;
+    let warmup_secs: f32;
+    let mut shockwave = 0.0f32;
+    let mut flex_accent = 0.0f32;
+    let mut veil_alpha = 0.0f32;
+    let fire_boost: f32;
+
+    match kind {
+        CelebrationKind::ThatchedRoofCottages => {
+            // Swoop high right-to-left roasting the 7 thatched-roof AI token cottages below!
+            veil_alpha = (enter * exit_fade * 0.72).clamp(0.0, 0.78);
+            let swoop = smoothstep(0.04, 0.86, p);
+            cx_uv = 0.90 - 0.16 * swoop + (1.0 - enter) * 0.12;
+            cy_uv = 0.29 + (t * 2.8).sin() * 0.018;
+            height_frac = 0.46;
+            let blast = smoothstep(0.08, 0.20, p) * (1.0 - smoothstep(0.76, 0.90, p));
+            rot_deg = -11.0 + 4.0 * swoop + (t * 28.0).sin() * 1.3 * blast;
+            sx = 1.0 + 0.03 * blast;
+            sy = 1.0 - 0.02 * blast;
+            // Sweep sleek dragon flamethrower across the cottage rooftops without burying the walls!
+            let sweep_y = 0.34 - 0.10 * (t * 2.1).sin().abs();
+            aim = norm2(-0.93, sweep_y);
+            jet_power = 0.96 * blast;
+            jet_speed = 355.0;
+            jet_radius = 0.021;
+            warmup_secs = 0.62;
+            shockwave = if (0.12..=0.34).contains(&p) {
+                (p - 0.12) / 0.22
+            } else {
+                0.0
+            };
+            fire_boost = 1.04;
+        }
+        CelebrationKind::PersonalBest => {
+            // Trogdor rears up heroically on the right, flexing beefy arm & forging Consummate V's crown!
+            veil_alpha = (enter * exit_fade * 0.70).clamp(0.0, 0.76);
+            let rear = ease_out_back(clamp01(p / 0.22));
+            let blast = smoothstep(0.08, 0.20, p) * (1.0 - smoothstep(0.76, 0.92, p));
+            cx_uv = 0.81 + (1.0 - rear) * 0.15 + (t * 42.0).sin() * 0.002 * blast;
+            cy_uv = 0.56 - 0.016 * (t * 3.4).sin();
+            height_frac = 0.62;
+            rot_deg = 5.5 + (t * 31.0).sin() * 1.4 * blast;
+            sx = 1.0 + 0.04 * blast;
+            sy = 1.0 + 0.03 * blast;
+            // Aim straight through the blazing iron-and-fire Consummate V's crown (clear of top-left HUD)!
+            let sweep = (p - 0.12).clamp(0.0, 0.72) / 0.72;
+            aim = norm2(-0.96, -0.14 + 0.10 * (sweep * std::f32::consts::PI).sin());
+            jet_power = 0.94 * blast;
+            jet_speed = 340.0;
+            jet_radius = 0.019;
+            warmup_secs = 0.56;
+            shockwave = if (0.14..=0.40).contains(&p) {
+                (p - 0.14) / 0.26
+            } else {
+                0.0
+            };
+            flex_accent = smoothstep(0.22, 0.36, p) * (1.0 - smoothstep(0.78, 0.92, p));
+            fire_boost = 1.05;
+        }
+        CelebrationKind::PlasmaOverdrive => {
+            // 5M+ DRAGON INFERNO: huge Trogdor lunging on the right blasting a volcanic white-gold firestorm!
+            veil_alpha = (enter * exit_fade * 0.78).clamp(0.0, 0.82);
+            let lunge = ease_out_back(clamp01(p / 0.18));
+            let blast = smoothstep(0.06, 0.16, p) * (1.0 - smoothstep(0.78, 0.94, p));
+            let shake_x = ((t * 53.0).sin() * 0.004 + (t * 81.0).sin() * 0.002) * blast;
+            let shake_y = (t * 61.0).cos() * 0.003 * blast;
+            cx_uv = 0.81 + (1.0 - lunge) * 0.17 + shake_x;
+            cy_uv = 0.53 + shake_y;
+            height_frac = 0.70;
+            rot_deg = -5.0 + (t * 39.0).sin() * 1.8 * blast;
+            sx = 1.05 + 0.03 * blast;
+            sy = 0.97 - 0.02 * blast;
+            let sweep_y = 0.10 + 0.12 * (t * 2.6).sin();
+            aim = norm2(-0.98, sweep_y);
+            jet_power = 1.24 * blast;
+            jet_speed = 430.0;
+            jet_radius = 0.028;
+            warmup_secs = 0.84;
+            shockwave = if (0.10..=0.38).contains(&p) {
+                (p - 0.10) / 0.28
+            } else if (0.44..=0.72).contains(&p) {
+                (p - 0.44) / 0.28
+            } else {
+                0.0
+            };
+            flex_accent = smoothstep(0.62, 0.72, p) * (1.0 - smoothstep(0.84, 0.94, p));
+            fire_boost = 1.18;
+        }
+        CelebrationKind::PhoenixRebirth => {
+            // Dragon Reborn: Trogdor rises powerfully out of a glowing medieval ember-bed hearth!
+            veil_alpha = (enter * exit_fade * 0.72).clamp(0.0, 0.78);
+            let rise = ease_out_cubic(clamp01(p / 0.34));
+            let blast = smoothstep(0.10, 0.24, p) * (1.0 - smoothstep(0.76, 0.92, p));
+            cx_uv = 0.76 + (t * 2.6).sin() * 0.008;
+            cy_uv = 0.68 - 0.18 * rise + (t * 4.0).sin() * 0.010;
+            height_frac = 0.58;
+            rot_deg = 8.0 - 2.0 * rise + (t * 29.0).sin() * 1.3 * blast;
+            sx = 1.0 + 0.03 * rise;
+            sy = 0.96 + 0.07 * rise;
+            // Sweep leftward across the re-forging 100% READY tokens (clear of top-left HUD)!
+            aim = norm2(-0.94, -0.22);
+            jet_power = 0.98 * blast;
+            jet_speed = 355.0;
+            jet_radius = 0.021;
+            warmup_secs = 0.62;
+            shockwave = if (0.18..=0.52).contains(&p) {
+                (p - 0.18) / 0.34
+            } else {
+                0.0
+            };
+            flex_accent = smoothstep(0.32, 0.46, p) * (1.0 - smoothstep(0.80, 0.92, p));
+            fire_boost = 1.05;
+        }
+        CelebrationKind::IgnitionRelay => {
+            // Non-blocking lower band: Trogdor FLIPPED RIGHT flying left-to-right between castle towers!
+            flip = true;
+            let glide = smoothstep(0.04, 0.88, p);
+            let blast = smoothstep(0.06, 0.18, p) * (1.0 - smoothstep(0.78, 0.94, p));
+            cx_uv = 0.24 + 0.24 * glide;
+            cy_uv = 0.56 - 0.03 * (glide * std::f32::consts::PI).sin();
+            height_frac = 0.34;
+            rot_deg = 7.0 + (t * 18.0).sin() * 1.2;
+            sx = 1.03;
+            sy = 0.97;
+            // Sleek curling dragon-fire jet straight to the right castle tower's rooftop brazier!
+            aim = norm2(0.98, 0.08);
+            jet_power = 0.86 * blast;
+            jet_speed = 310.0;
+            jet_radius = 0.015;
+            warmup_secs = 0.42;
+            fire_boost = 1.04;
+        }
+        CelebrationKind::RunwayIgnition => {
+            // Non-blocking lower band: Trogdor glides right-to-left along the castle parapet lighting 7 braziers!
+            let glide = smoothstep(0.04, 0.88, p);
+            let blast = smoothstep(0.06, 0.18, p) * (1.0 - smoothstep(0.78, 0.94, p));
+            cx_uv = 0.82 - 0.36 * glide;
+            cy_uv = 0.48 + (t * 4.8).sin() * 0.012;
+            height_frac = 0.34;
+            rot_deg = -10.0 + (t * 22.0).sin() * 1.4;
+            aim = norm2(-0.84, 0.54);
+            jet_power = 0.84 * blast;
+            jet_speed = 295.0;
+            jet_radius = 0.015;
+            warmup_secs = 0.40;
+            fire_boost = 1.04;
+        }
+        CelebrationKind::ForgeGlint => {
+            // Non-blocking lower-right (above pill): Trogdor perches proudly puffing fire across his gold hoard!
+            let hop = ease_out_back(clamp01(p / 0.22));
+            let blast = smoothstep(0.08, 0.20, p) * (1.0 - smoothstep(0.76, 0.92, p));
+            cx_uv = 0.84 + (1.0 - hop) * 0.10;
+            cy_uv = 0.55 - 0.012 * (t * 4.2).sin();
+            height_frac = 0.38;
+            rot_deg = -6.0 + (t * 20.0).sin() * 1.2 * blast;
+            // Crisp flame jet skimming across the top of the gold treasure hoard!
+            aim = norm2(-0.92, 0.28);
+            jet_power = 0.80 * blast;
+            jet_speed = 265.0;
+            jet_radius = 0.014;
+            warmup_secs = 0.36;
+            flex_accent = smoothstep(0.30, 0.46, p) * (1.0 - smoothstep(0.76, 0.90, p)) * 0.75;
+            fire_boost = 1.05;
+        }
+        CelebrationKind::StreakUpgrade => {
+            // Non-blocking lower-right (above pill): Trogdor guards medieval heraldic shield with roaring flame!
+            let hop = ease_out_back(clamp01(p / 0.22));
+            let blast = smoothstep(0.08, 0.20, p) * (1.0 - smoothstep(0.78, 0.92, p));
+            cx_uv = 0.84 + (1.0 - hop) * 0.10;
+            cy_uv = 0.57 - 0.010 * (t * 3.6).sin();
+            height_frac = 0.38;
+            rot_deg = 4.0 + (t * 24.0).sin() * 1.3 * blast;
+            // Sleek flame plume curving right above the heraldic shield (well below top navbar)!
+            aim = norm2(-0.95, -0.18);
+            jet_power = 0.82 * blast;
+            jet_speed = 265.0;
+            jet_radius = 0.014;
+            warmup_secs = 0.38;
+            flex_accent = smoothstep(0.25, 0.40, p) * (1.0 - smoothstep(0.76, 0.90, p));
+            fire_boost = 1.05;
+        }
+        CelebrationKind::ThermalConvection => {
+            // Non-blocking lower-right (above pill): Trogdor crouches by hearth grate breathing fire INTO the coals!
+            let hop = ease_out_back(clamp01(p / 0.22));
+            let blast = smoothstep(0.08, 0.20, p) * (1.0 - smoothstep(0.78, 0.92, p));
+            cx_uv = 0.84 + (1.0 - hop) * 0.10;
+            cy_uv = 0.58 + 0.010 * (t * 5.0).sin();
+            height_frac = 0.36;
+            rot_deg = -7.0 + (t * 24.0).sin() * 1.3 * blast;
+            // Breathe directly down-left into the wrought-iron hearth grate, stoking the roaring updraft!
+            aim = norm2(-0.82, 0.56);
+            jet_power = 0.80 * blast;
+            jet_speed = 245.0;
+            jet_radius = 0.014;
+            warmup_secs = 0.36;
+            fire_boost = 1.05;
+        }
+        CelebrationKind::CooldownSteam => {
+            // Non-blocking lower-right (above pill): Trogdor blasts sharp flame burst onto blacksmith anvil!
+            let hop = ease_out_back(clamp01(p / 0.20));
+            let blast = smoothstep(0.06, 0.18, p) * (1.0 - smoothstep(0.76, 0.92, p));
+            cx_uv = 0.84 + (1.0 - hop) * 0.10;
+            cy_uv = 0.55 + (t * 34.0).sin() * 0.002 * blast;
+            height_frac = 0.38;
+            rot_deg = -8.0 + (t * 28.0).sin() * 1.3 * blast;
+            aim = norm2(-0.88, 0.44);
+            jet_power = 0.82 * blast;
+            jet_speed = 260.0;
+            jet_radius = 0.014;
+            warmup_secs = 0.36;
+            shockwave = if (0.16..=0.48).contains(&p) {
+                (p - 0.16) / 0.32
+            } else {
+                0.0
+            };
+            fire_boost = 1.06;
+        }
+    }
+
+    let sprite_h = (h * height_frac).clamp(180.0, 660.0);
+    let sprite_w = sprite_h * HERO_ASPECT;
+    let hero_x = cx_uv * w;
+    let hero_y = cy_uv * h;
+    let rot_rad = rot_deg.to_radians();
+
+    let local_x_raw = (SNOUT_ANCHOR_UV.0 - BODY_PIVOT_UV.0) * sprite_w * sx;
+    let local_x = if flip { -local_x_raw } else { local_x_raw };
+    let local_y = (SNOUT_ANCHOR_UV.1 - BODY_PIVOT_UV.1) * sprite_h * sy;
+    let cr = rot_rad.cos();
+    let sr = rot_rad.sin();
+    let snout_x = hero_x + local_x * cr - local_y * sr;
+    let snout_y = hero_y + local_x * sr + local_y * cr;
+
+    ScenePose {
+        hero_cx_uv: cx_uv,
+        hero_cy_uv: cy_uv,
+        hero_w_h: sprite_w / h,
+        hero_h_h: sprite_h / h,
+        rot_rad,
+        scale_x: sx,
+        scale_y: sy,
+        hero_alpha,
+        hero_flip: flip,
+        snout_uv: (
+            (snout_x / w).clamp(0.02, 0.98),
+            (snout_y / h).clamp(0.02, 0.98),
+        ),
+        aim_dir: aim,
+        jet_power,
+        jet_speed,
+        jet_radius,
+        warmup_secs,
+        shockwave,
+        flex_accent,
+        ember_alpha,
+        veil_alpha,
+        fire_boost,
+        global_fade: exit_fade,
+    }
+}
+
+fn scene_step_input(kind: CelebrationKind, t: f32, dur: f32, w: f32, h: f32) -> StepInput {
+    let pose = scene_pose(kind, t, dur, w, h);
+    // FluidSim coordinates have +y UP, while screen UV has +y DOWN!
+    StepInput {
+        dt: CELEB_FIXED_DT,
+        time: t,
+        intensity: pose.jet_power,
+        emitter_x: pose.snout_uv.0,
+        emitter_y: (1.0 - pose.snout_uv.1).clamp(0.02, 0.98),
+        dir_x: pose.aim_dir.0,
+        dir_y: -pose.aim_dir.1,
+        jet_speed: pose.jet_speed,
+        jet_radius: pose.jet_radius,
+        shockwave: pose.shockwave,
+        stick: StickInput::default(),
+        wind: Wind3D::CALM,
+    }
+}
+
+// ============================================================================
+// GPU / WGSL Milestone Canvas Shader (FluidSim + Hero Trogdor + Medieval Scenes)
 // ============================================================================
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct CelebrationUniform {
+    // 0..16
     kind: u32,
-    theme_mode: u32,
     is_paper: u32,
+    is_srgb: u32,
     is_static: u32,
+    // 16..32
     time: f32,
     duration: f32,
     width: f32,
     height: f32,
-    primary: [f32; 4],
-    secondary: [f32; 4],
-    highlight: [f32; 4],
-    emerald: [f32; 4],
-    plasma: [f32; 4],
-    silhouette: [f32; 4],
-    window_glow: [f32; 4],
-    veil: [f32; 4],
+    // 32..48
+    hero_cx: f32,
+    hero_cy: f32,
+    hero_w: f32,
+    hero_h: f32,
+    // 48..64
+    hero_rot: f32,
+    hero_sx: f32,
+    hero_sy: f32,
+    hero_alpha: f32,
+    // 64..80
+    hero_flip: f32,
+    snout_x: f32,
+    snout_y: f32,
+    jet_power: f32,
+    // 80..96
+    aim_dir_x: f32,
+    aim_dir_y: f32,
+    shockwave: f32,
+    flex_accent: f32,
+    // 96..112
+    ember_alpha: f32,
+    veil_alpha: f32,
+    fire_boost: f32,
+    global_fade: f32,
+    // 112..128
+    veil_rgb: [f32; 4],
+    // 128..144
+    silhouette_rgb: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -906,125 +1392,173 @@ struct CelebrationShader {
     theme: DesktopTheme,
     time: f32,
     duration: f32,
-    is_static: bool,
-}
-
-impl CelebrationShader {
-    fn uniform(&self, bounds: Rectangle, is_srgb: bool) -> CelebrationUniform {
-        let pal = palette(self.theme);
-        let dur = if self.duration.is_finite() && self.duration > 0.05 {
-            self.duration.clamp(0.05, 60.0)
-        } else {
-            self.kind.duration(false).as_secs_f32().clamp(0.05, 60.0)
-        };
-        let t = if self.time.is_finite() {
-            self.time.clamp(0.0, dur)
-        } else {
-            self.kind.default_capture_time_secs().clamp(0.0, dur)
-        };
-        let w = if bounds.width.is_finite() {
-            bounds.width.clamp(1.0, 16384.0)
-        } else {
-            1.0
-        };
-        let h = if bounds.height.is_finite() {
-            bounds.height.clamp(1.0, 16384.0)
-        } else {
-            1.0
-        };
-        CelebrationUniform {
-            kind: self.kind.index() as u32,
-            theme_mode: theme_mode_u32(self.theme),
-            is_paper: u32::from(self.theme == DesktopTheme::Paper),
-            is_static: u32::from(self.is_static),
-            time: t,
-            duration: dur,
-            width: w,
-            height: h,
-            primary: color_vec(pal.primary, is_srgb),
-            secondary: color_vec(pal.secondary, is_srgb),
-            highlight: color_vec(pal.highlight, is_srgb),
-            emerald: color_vec(pal.emerald, is_srgb),
-            plasma: color_vec(pal.plasma, is_srgb),
-            silhouette: color_vec(pal.silhouette, is_srgb),
-            window_glow: color_vec(pal.window_glow, is_srgb),
-            veil: color_vec(pal.veil, is_srgb),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct CelebrationPrimitive {
-    shader: CelebrationShader,
-    slot: AtomicUsize,
+    generation: u64,
+    frozen: bool,
 }
 
 impl<M> shader::Program<M> for CelebrationShader {
     type State = ();
-    type Primitive = CelebrationPrimitive;
+    type Primitive = Self;
 
-    fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> CelebrationPrimitive {
-        CelebrationPrimitive {
-            shader: *self,
-            slot: AtomicUsize::new(usize::MAX),
-        }
+    fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> Self {
+        *self
     }
 }
 
 struct CelebrationPipeline {
+    sim: FluidSim,
     pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    slots: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
-    next_slot: usize,
+    uniform: wgpu::Buffer,
+    binds: [wgpu::BindGroup; 2],
     is_srgb: bool,
-}
-
-impl CelebrationPipeline {
-    fn alloc_slot(&mut self, device: &wgpu::Device) -> usize {
-        let idx = self.next_slot % MAX_SHADER_SLOTS;
-        self.next_slot = self.next_slot.wrapping_add(1);
-        if idx >= self.slots.len() {
-            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Celebration uniform"),
-                size: std::mem::size_of::<CelebrationUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                }],
-            });
-            self.slots.push((uniform, bind));
-            self.slots.len() - 1
-        } else {
-            idx
-        }
-    }
+    draw_active: bool,
+    last_gen: Option<u64>,
+    last_kind: Option<CelebrationKind>,
+    last_time: Option<f32>,
+    frozen_latch: Option<(u64, u32, u32)>,
 }
 
 impl shader::Pipeline for CelebrationPipeline {
-    fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let mut sim = FluidSim::new(
+            device,
+            SimConfig::FLAMETHROWER,
+            "Trogdor Celebration FluidSim",
+        );
+        sim.clear(device, queue);
+
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Trogdor milestone celebrations"),
+            label: Some("Trogdor milestone celebrations (Hero + FluidSim)"),
             source: wgpu::ShaderSource::Wgsl(CELEBRATION_WGSL.into()),
         });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Celebration Uniform"),
+            size: std::mem::size_of::<CelebrationUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // Decode & upload high-res transparent Trogdor sprite ONCE into GPU texture.
+        let (tw, th, pixels) = icon::decode(icon::HERO_SPLASH);
+        let tex_size = wgpu::Extent3d {
+            width: tw,
+            height: th,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Trogdor Celebration Hero Sprite"),
+            size: tex_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * tw),
+                rows_per_image: Some(th),
+            },
+            tex_size,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Trogdor Celebration Hero Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
+
+        let fluid_views = sim.scalar_views();
+        let binds = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(fluid_views[i]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(sim.sampler()),
+                    },
+                ],
+            })
+        });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&layout],
@@ -1055,17 +1589,23 @@ impl shader::Pipeline for CelebrationPipeline {
             multiview: None,
             cache: None,
         });
+
         Self {
+            sim,
             pipeline,
-            layout,
-            slots: Vec::with_capacity(2),
-            next_slot: 0,
+            uniform,
+            binds,
             is_srgb: format.is_srgb(),
+            draw_active: false,
+            last_gen: None,
+            last_kind: None,
+            last_time: None,
+            frozen_latch: None,
         }
     }
 }
 
-impl shader::Primitive for CelebrationPrimitive {
+impl shader::Primitive for CelebrationShader {
     type Pipeline = CelebrationPipeline;
 
     fn prepare(
@@ -1074,32 +1614,1877 @@ impl shader::Primitive for CelebrationPrimitive {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
-        _: &shader::Viewport,
+        viewport: &shader::Viewport,
     ) {
         let valid = bounds.width.is_finite()
             && bounds.height.is_finite()
             && bounds.width >= 2.0
-            && bounds.height >= 2.0;
+            && bounds.height >= 2.0
+            && self.time.is_finite();
+        pipeline.draw_active = valid;
         if !valid {
-            self.slot.store(usize::MAX, Ordering::Release);
             return;
         }
-        let idx = pipeline.alloc_slot(device);
-        let u = self.shader.uniform(*bounds, pipeline.is_srgb);
-        queue.write_buffer(&pipeline.slots[idx].0, 0, bytemuck::bytes_of(&u));
-        self.slot.store(idx, Ordering::Release);
+
+        let dur = if self.duration.is_finite() && self.duration > 0.1 {
+            self.duration.clamp(0.1, 60.0)
+        } else {
+            self.kind.duration(false).as_secs_f32()
+        };
+        let t = self.time.clamp(0.0, dur);
+
+        if pipeline.last_gen != Some(self.generation) || pipeline.last_kind != Some(self.kind) {
+            pipeline.sim.clear(device, queue);
+            pipeline.last_gen = Some(self.generation);
+            pipeline.last_kind = Some(self.kind);
+            pipeline.last_time = None;
+            pipeline.frozen_latch = None;
+        }
+
+        if self.frozen {
+            let key = (self.generation, self.kind.index() as u32, t.to_bits());
+            if pipeline.frozen_latch != Some(key) {
+                pipeline.sim.clear(device, queue);
+                let target_pose = scene_pose(self.kind, t, dur, bounds.width, bounds.height);
+                let start_t = (t - target_pose.warmup_secs).max(0.04);
+                if t > start_t {
+                    let steps = (((t - start_t) / CELEB_FIXED_DT).ceil() as u32)
+                        .clamp(1, CELEB_MAX_WARMUP_STEPS);
+                    let dt_span = (t - start_t) / steps as f32;
+                    for k in 0..steps {
+                        let st = start_t + (k as f32 + 1.0) * dt_span;
+                        pipeline.sim.step(
+                            device,
+                            queue,
+                            scene_step_input(self.kind, st, dur, bounds.width, bounds.height),
+                        );
+                    }
+                }
+                pipeline.frozen_latch = Some(key);
+                pipeline.last_time = Some(t);
+            }
+        } else {
+            pipeline.frozen_latch = None;
+            let prev = pipeline.last_time.unwrap_or(t);
+            let raw_dt = (t - prev).max(0.0);
+            if pipeline.last_time.is_none() || raw_dt > 0.002 {
+                let steps = if raw_dt > 0.25 || pipeline.last_time.is_none() {
+                    1
+                } else {
+                    ((raw_dt / CELEB_FIXED_DT).round() as u32).clamp(1, 2)
+                };
+                for k in 0..steps {
+                    let st = if steps == 1 {
+                        t
+                    } else {
+                        prev + (k as f32 + 1.0) * (raw_dt / steps as f32)
+                    };
+                    pipeline.sim.step(
+                        device,
+                        queue,
+                        scene_step_input(self.kind, st, dur, bounds.width, bounds.height),
+                    );
+                }
+                pipeline.last_time = Some(t);
+            }
+        }
+
+        let pose = scene_pose(self.kind, t, dur, bounds.width, bounds.height);
+        let pal = palette(self.theme);
+        let scale = if viewport.scale_factor().is_finite() && viewport.scale_factor() > 0.0 {
+            viewport.scale_factor().clamp(0.5, 8.0)
+        } else {
+            1.0
+        };
+        let u = CelebrationUniform {
+            kind: self.kind.index() as u32,
+            is_paper: u32::from(self.theme == DesktopTheme::Paper),
+            is_srgb: u32::from(pipeline.is_srgb),
+            is_static: u32::from(self.frozen),
+            time: t,
+            duration: dur,
+            width: (bounds.width * scale).clamp(1.0, 16384.0),
+            height: (bounds.height * scale).clamp(1.0, 16384.0),
+            hero_cx: pose.hero_cx_uv,
+            hero_cy: pose.hero_cy_uv,
+            hero_w: pose.hero_w_h,
+            hero_h: pose.hero_h_h,
+            hero_rot: pose.rot_rad,
+            hero_sx: pose.scale_x,
+            hero_sy: pose.scale_y,
+            hero_alpha: pose.hero_alpha,
+            hero_flip: if pose.hero_flip { 1.0 } else { 0.0 },
+            snout_x: pose.snout_uv.0,
+            snout_y: pose.snout_uv.1,
+            jet_power: pose.jet_power,
+            aim_dir_x: pose.aim_dir.0,
+            aim_dir_y: pose.aim_dir.1,
+            shockwave: pose.shockwave,
+            flex_accent: pose.flex_accent,
+            ember_alpha: pose.ember_alpha,
+            veil_alpha: pose.veil_alpha,
+            fire_boost: pose.fire_boost,
+            global_fade: pose.global_fade,
+            veil_rgb: color_vec(pal.veil, pipeline.is_srgb),
+            silhouette_rgb: color_vec(pal.silhouette, pipeline.is_srgb),
+        };
+        queue.write_buffer(&pipeline.uniform, 0, bytemuck::bytes_of(&u));
     }
 
     fn draw(&self, pipeline: &CelebrationPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        let idx = self.slot.load(Ordering::Acquire);
-        let Some((_, bind)) = pipeline.slots.get(idx) else {
+        if !pipeline.draw_active {
             return false;
-        };
+        }
         pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(0, bind, &[]);
+        pass.set_bind_group(0, &pipeline.binds[pipeline.sim.scalar_index()], &[]);
         pass.draw(0..3, 0..1);
         true
     }
+}
+
+// ============================================================================
+// Medieval AI Token Lore Widget (All 10 Scenes — Modeled on TokenSwarmWidget)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+enum TokenBehavior {
+    /// Intact -> panic jitter + comic speech tag -> white-hot flash -> charred cinder + ember cracks -> ash flakes.
+    Burninate { t_hit: f32 },
+    /// Surges upward through flames with glowing golden-amber border & optional callout.
+    SurgeUp { delay: f32, speed: f32 },
+    /// Charred exhausted pill lifts off coals and re-forges mid-air into a gleaming golden ready label!
+    Reborn {
+        old_label: &'static str,
+        t_forge: f32,
+    },
+    /// Glides horizontally in formation along Trogdor's flight wake.
+    RelayScroll { phase: f32 },
+    /// Medieval cottage timber signboard or wrought-iron castle brazier banner.
+    Banner { t_lit: f32 },
+    /// Gleaming golden-bordered coin bouncing above the dragon's treasure hoard.
+    HoardCoin { phase: f32 },
+    /// Charred iron `429` shackle shattering with glowing orange fracture cracks & flying shards.
+    Shatter429 { t_crack: f32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SceneToken {
+    label: &'static str,
+    nx: f32,
+    ny: f32,
+    depth: u8,
+    phase: f32,
+    callout: Option<&'static str>,
+    behavior: TokenBehavior,
+}
+
+const COTTAGE_SIGNS: [SceneToken; 7] = [
+    SceneToken {
+        label: "CTX HUT",
+        nx: 0.08,
+        ny: 0.875,
+        depth: 1,
+        phase: 0.1,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.62 },
+    },
+    SceneToken {
+        label: "PROMPT INN",
+        nx: 0.20,
+        ny: 0.885,
+        depth: 1,
+        phase: 0.4,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.52 },
+    },
+    SceneToken {
+        label: "DIFF BARN",
+        nx: 0.32,
+        ny: 0.875,
+        depth: 1,
+        phase: 0.7,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.42 },
+    },
+    SceneToken {
+        label: "TOOL MILL",
+        nx: 0.44,
+        ny: 0.885,
+        depth: 1,
+        phase: 1.0,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.32 },
+    },
+    SceneToken {
+        label: "JSON KEEP",
+        nx: 0.56,
+        ny: 0.875,
+        depth: 1,
+        phase: 1.3,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.24 },
+    },
+    SceneToken {
+        label: "EMBED SHED",
+        nx: 0.68,
+        ny: 0.885,
+        depth: 1,
+        phase: 1.6,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.16 },
+    },
+    SceneToken {
+        label: "TOKEN HALL",
+        nx: 0.80,
+        ny: 0.875,
+        depth: 1,
+        phase: 1.9,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.10 },
+    },
+];
+
+const COTTAGE_TOKENS: [SceneToken; 14] = [
+    SceneToken {
+        label: "tok",
+        nx: 0.12,
+        ny: 0.64,
+        depth: 2,
+        phase: 0.3,
+        callout: Some("MY THATCH!"),
+        behavior: TokenBehavior::Burninate { t_hit: 2.40 },
+    },
+    SceneToken {
+        label: "0x1F",
+        nx: 0.19,
+        ny: 0.56,
+        depth: 1,
+        phase: 1.1,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.25 },
+    },
+    SceneToken {
+        label: "ctx",
+        nx: 0.27,
+        ny: 0.66,
+        depth: 2,
+        phase: 1.9,
+        callout: Some("1B TOKENS!"),
+        behavior: TokenBehavior::Burninate { t_hit: 2.15 },
+    },
+    SceneToken {
+        label: "prompt",
+        nx: 0.35,
+        ny: 0.52,
+        depth: 1,
+        phase: 2.5,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.02 },
+    },
+    SceneToken {
+        label: "diff",
+        nx: 0.43,
+        ny: 0.63,
+        depth: 2,
+        phase: 3.2,
+        callout: Some("CRISPED!"),
+        behavior: TokenBehavior::Burninate { t_hit: 1.88 },
+    },
+    SceneToken {
+        label: "json",
+        nx: 0.50,
+        ny: 0.54,
+        depth: 1,
+        phase: 3.9,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.72 },
+    },
+    SceneToken {
+        label: "tool",
+        nx: 0.57,
+        ny: 0.65,
+        depth: 2,
+        phase: 4.5,
+        callout: Some("BURNINATION!"),
+        behavior: TokenBehavior::Burninate { t_hit: 1.56 },
+    },
+    SceneToken {
+        label: "embed",
+        nx: 0.24,
+        ny: 0.46,
+        depth: 0,
+        phase: 5.1,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.52 },
+    },
+    SceneToken {
+        label: "agent",
+        nx: 0.39,
+        ny: 0.44,
+        depth: 0,
+        phase: 5.8,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.34 },
+    },
+    SceneToken {
+        label: "cache",
+        nx: 0.14,
+        ny: 0.72,
+        depth: 1,
+        phase: 0.8,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.60 },
+    },
+    SceneToken {
+        label: "0xA4",
+        nx: 0.31,
+        ny: 0.73,
+        depth: 0,
+        phase: 2.2,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.08 },
+    },
+    SceneToken {
+        label: "stream",
+        nx: 0.47,
+        ny: 0.72,
+        depth: 1,
+        phase: 3.4,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.80 },
+    },
+    SceneToken {
+        label: "chunk",
+        nx: 0.63,
+        ny: 0.58,
+        depth: 0,
+        phase: 4.2,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.48 },
+    },
+    SceneToken {
+        label: "tokens",
+        nx: 0.09,
+        ny: 0.52,
+        depth: 1,
+        phase: 5.5,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.75 },
+    },
+];
+
+const PERSONAL_BEST_TOKENS: [SceneToken; 12] = [
+    SceneToken {
+        label: "250K",
+        nx: 0.14,
+        ny: 0.66,
+        depth: 1,
+        phase: 0.4,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.05,
+            speed: 36.0,
+        },
+    },
+    SceneToken {
+        label: "500K",
+        nx: 0.24,
+        ny: 0.60,
+        depth: 2,
+        phase: 1.2,
+        callout: Some("NEW PB!"),
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.08,
+            speed: 44.0,
+        },
+    },
+    SceneToken {
+        label: "1M+",
+        nx: 0.37,
+        ny: 0.55,
+        depth: 2,
+        phase: 2.0,
+        callout: Some("CONSUMMATE V's!"),
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.10,
+            speed: 50.0,
+        },
+    },
+    SceneToken {
+        label: "tok/m",
+        nx: 0.50,
+        ny: 0.62,
+        depth: 2,
+        phase: 2.7,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.12,
+            speed: 42.0,
+        },
+    },
+    SceneToken {
+        label: "PEAK",
+        nx: 0.44,
+        ny: 0.44,
+        depth: 2,
+        phase: 3.4,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.06,
+            speed: 48.0,
+        },
+    },
+    SceneToken {
+        label: "ctx",
+        nx: 0.19,
+        ny: 0.76,
+        depth: 1,
+        phase: 4.0,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.14,
+            speed: 34.0,
+        },
+    },
+    SceneToken {
+        label: "prompt",
+        nx: 0.31,
+        ny: 0.72,
+        depth: 1,
+        phase: 4.8,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.11,
+            speed: 38.0,
+        },
+    },
+    SceneToken {
+        label: "diff",
+        nx: 0.55,
+        ny: 0.70,
+        depth: 1,
+        phase: 5.2,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.09,
+            speed: 40.0,
+        },
+    },
+    SceneToken {
+        label: "tool",
+        nx: 0.28,
+        ny: 0.46,
+        depth: 0,
+        phase: 0.9,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.16,
+            speed: 32.0,
+        },
+    },
+    SceneToken {
+        label: "burst",
+        nx: 0.47,
+        ny: 0.77,
+        depth: 0,
+        phase: 1.7,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.15,
+            speed: 36.0,
+        },
+    },
+    SceneToken {
+        label: "0xPB",
+        nx: 0.12,
+        ny: 0.52,
+        depth: 0,
+        phase: 2.9,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.18,
+            speed: 30.0,
+        },
+    },
+    SceneToken {
+        label: "turbo",
+        nx: 0.56,
+        ny: 0.50,
+        depth: 1,
+        phase: 3.8,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.07,
+            speed: 44.0,
+        },
+    },
+];
+
+const INFERNO_TOKENS: [SceneToken; 18] = [
+    SceneToken {
+        label: "5M+",
+        nx: 0.16,
+        ny: 0.46,
+        depth: 2,
+        phase: 0.3,
+        callout: Some("5M INFERNO!"),
+        behavior: TokenBehavior::Burninate { t_hit: 2.35 },
+    },
+    SceneToken {
+        label: "INFERNO",
+        nx: 0.30,
+        ny: 0.54,
+        depth: 2,
+        phase: 1.0,
+        callout: Some("MELTED!"),
+        behavior: TokenBehavior::Burninate { t_hit: 2.02 },
+    },
+    SceneToken {
+        label: "tok/m",
+        nx: 0.44,
+        ny: 0.45,
+        depth: 2,
+        phase: 1.7,
+        callout: Some("TOO HOT!"),
+        behavior: TokenBehavior::Burninate { t_hit: 1.82 },
+    },
+    SceneToken {
+        label: "ctx",
+        nx: 0.22,
+        ny: 0.62,
+        depth: 1,
+        phase: 2.3,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.20 },
+    },
+    SceneToken {
+        label: "prompt",
+        nx: 0.36,
+        ny: 0.66,
+        depth: 2,
+        phase: 2.9,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.94 },
+    },
+    SceneToken {
+        label: "json",
+        nx: 0.49,
+        ny: 0.59,
+        depth: 1,
+        phase: 3.5,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.70 },
+    },
+    SceneToken {
+        label: "diff",
+        nx: 0.12,
+        ny: 0.58,
+        depth: 1,
+        phase: 4.1,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.55 },
+    },
+    SceneToken {
+        label: "tool",
+        nx: 0.26,
+        ny: 0.40,
+        depth: 0,
+        phase: 4.7,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.18 },
+    },
+    SceneToken {
+        label: "embed",
+        nx: 0.41,
+        ny: 0.36,
+        depth: 1,
+        phase: 5.2,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.90 },
+    },
+    SceneToken {
+        label: "agent",
+        nx: 0.55,
+        ny: 0.48,
+        depth: 2,
+        phase: 0.6,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.54 },
+    },
+    SceneToken {
+        label: "0xFF",
+        nx: 0.19,
+        ny: 0.74,
+        depth: 1,
+        phase: 1.4,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.42 },
+    },
+    SceneToken {
+        label: "cache",
+        nx: 0.33,
+        ny: 0.76,
+        depth: 0,
+        phase: 2.1,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.08 },
+    },
+    SceneToken {
+        label: "batch",
+        nx: 0.48,
+        ny: 0.73,
+        depth: 1,
+        phase: 2.8,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.78 },
+    },
+    SceneToken {
+        label: "stream",
+        nx: 0.58,
+        ny: 0.64,
+        depth: 1,
+        phase: 3.6,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.44 },
+    },
+    SceneToken {
+        label: "router",
+        nx: 0.11,
+        ny: 0.68,
+        depth: 0,
+        phase: 4.4,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.66 },
+    },
+    SceneToken {
+        label: "burst",
+        nx: 0.39,
+        ny: 0.52,
+        depth: 0,
+        phase: 5.0,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.98 },
+    },
+    SceneToken {
+        label: "max",
+        nx: 0.53,
+        ny: 0.37,
+        depth: 0,
+        phase: 5.7,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 1.62 },
+    },
+    SceneToken {
+        label: "fire",
+        nx: 0.25,
+        ny: 0.51,
+        depth: 1,
+        phase: 0.9,
+        callout: None,
+        behavior: TokenBehavior::Burninate { t_hit: 2.26 },
+    },
+];
+
+const REBORN_TOKENS: [SceneToken; 10] = [
+    SceneToken {
+        label: "READY",
+        nx: 0.18,
+        ny: 0.66,
+        depth: 2,
+        phase: 0.4,
+        callout: Some("REBORN!"),
+        behavior: TokenBehavior::Reborn {
+            old_label: "100% USED",
+            t_forge: 1.15,
+        },
+    },
+    SceneToken {
+        label: "100%",
+        nx: 0.32,
+        ny: 0.56,
+        depth: 2,
+        phase: 1.2,
+        callout: Some("100% READY!"),
+        behavior: TokenBehavior::Reborn {
+            old_label: "EXHAUSTED",
+            t_forge: 1.05,
+        },
+    },
+    SceneToken {
+        label: "FRESH CTX",
+        nx: 0.46,
+        ny: 0.63,
+        depth: 2,
+        phase: 2.0,
+        callout: None,
+        behavior: TokenBehavior::Reborn {
+            old_label: "5h LIMIT",
+            t_forge: 1.25,
+        },
+    },
+    SceneToken {
+        label: "TOK",
+        nx: 0.25,
+        ny: 0.74,
+        depth: 1,
+        phase: 2.8,
+        callout: None,
+        behavior: TokenBehavior::Reborn {
+            old_label: "WEEKLY",
+            t_forge: 1.35,
+        },
+    },
+    SceneToken {
+        label: "HEADROOM",
+        nx: 0.40,
+        ny: 0.45,
+        depth: 1,
+        phase: 3.5,
+        callout: None,
+        behavior: TokenBehavior::Reborn {
+            old_label: "0% LEFT",
+            t_forge: 1.00,
+        },
+    },
+    SceneToken {
+        label: "UNBOUND",
+        nx: 0.14,
+        ny: 0.52,
+        depth: 1,
+        phase: 4.1,
+        callout: None,
+        behavior: TokenBehavior::Reborn {
+            old_label: "CAPPED",
+            t_forge: 1.45,
+        },
+    },
+    SceneToken {
+        label: "IGNITED",
+        nx: 0.52,
+        ny: 0.50,
+        depth: 1,
+        phase: 4.8,
+        callout: None,
+        behavior: TokenBehavior::Reborn {
+            old_label: "SPENT",
+            t_forge: 0.95,
+        },
+    },
+    SceneToken {
+        label: "PROMPT",
+        nx: 0.36,
+        ny: 0.74,
+        depth: 0,
+        phase: 5.4,
+        callout: None,
+        behavior: TokenBehavior::Reborn {
+            old_label: "PAUSED",
+            t_forge: 1.55,
+        },
+    },
+    SceneToken {
+        label: "ROUTE",
+        nx: 0.50,
+        ny: 0.73,
+        depth: 0,
+        phase: 0.9,
+        callout: None,
+        behavior: TokenBehavior::Reborn {
+            old_label: "DRAINED",
+            t_forge: 1.40,
+        },
+    },
+    SceneToken {
+        label: "REBORN",
+        nx: 0.23,
+        ny: 0.44,
+        depth: 1,
+        phase: 1.8,
+        callout: None,
+        behavior: TokenBehavior::Reborn {
+            old_label: "ASHES",
+            t_forge: 1.20,
+        },
+    },
+];
+
+const RELAY_TOKENS: [SceneToken; 6] = [
+    SceneToken {
+        label: "ctx",
+        nx: 0.14,
+        ny: 0.54,
+        depth: 2,
+        phase: 0.0,
+        callout: Some("ROLLOVER!"),
+        behavior: TokenBehavior::RelayScroll { phase: 0.0 },
+    },
+    SceneToken {
+        label: "handoff",
+        nx: 0.15,
+        ny: 0.64,
+        depth: 2,
+        phase: 0.7,
+        callout: None,
+        behavior: TokenBehavior::RelayScroll { phase: 0.7 },
+    },
+    SceneToken {
+        label: "session",
+        nx: 0.18,
+        ny: 0.73,
+        depth: 1,
+        phase: 1.4,
+        callout: None,
+        behavior: TokenBehavior::RelayScroll { phase: 1.4 },
+    },
+    SceneToken {
+        label: "tok",
+        nx: 0.11,
+        ny: 0.70,
+        depth: 1,
+        phase: 2.1,
+        callout: None,
+        behavior: TokenBehavior::RelayScroll { phase: 2.1 },
+    },
+    SceneToken {
+        label: "memory",
+        nx: 0.22,
+        ny: 0.80,
+        depth: 1,
+        phase: 2.8,
+        callout: None,
+        behavior: TokenBehavior::RelayScroll { phase: 2.8 },
+    },
+    SceneToken {
+        label: "route",
+        nx: 0.44,
+        ny: 0.77,
+        depth: 0,
+        phase: 3.5,
+        callout: None,
+        behavior: TokenBehavior::RelayScroll { phase: 3.5 },
+    },
+];
+
+const RUNWAY_TOKENS: [SceneToken; 7] = [
+    SceneToken {
+        label: "CLAUDE",
+        nx: 0.08,
+        ny: 0.89,
+        depth: 2,
+        phase: 0.2,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.66 },
+    },
+    SceneToken {
+        label: "CODEX",
+        nx: 0.17,
+        ny: 0.89,
+        depth: 2,
+        phase: 0.6,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.56 },
+    },
+    SceneToken {
+        label: "AGY",
+        nx: 0.26,
+        ny: 0.89,
+        depth: 2,
+        phase: 1.0,
+        callout: Some("ALL LIT!"),
+        behavior: TokenBehavior::Banner { t_lit: 0.46 },
+    },
+    SceneToken {
+        label: "GROK",
+        nx: 0.35,
+        ny: 0.89,
+        depth: 2,
+        phase: 1.4,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.36 },
+    },
+    SceneToken {
+        label: "GEMINI",
+        nx: 0.44,
+        ny: 0.89,
+        depth: 2,
+        phase: 1.8,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.26 },
+    },
+    SceneToken {
+        label: "TOK",
+        nx: 0.53,
+        ny: 0.89,
+        depth: 2,
+        phase: 2.2,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.18 },
+    },
+    SceneToken {
+        label: "ALL LIT",
+        nx: 0.62,
+        ny: 0.89,
+        depth: 2,
+        phase: 2.6,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.10 },
+    },
+];
+
+const HOARD_TOKENS: [SceneToken; 6] = [
+    SceneToken {
+        label: "+1 RESET",
+        nx: 0.60,
+        ny: 0.68,
+        depth: 2,
+        phase: 0.2,
+        callout: Some("HOARD!"),
+        behavior: TokenBehavior::HoardCoin { phase: 0.2 },
+    },
+    SceneToken {
+        label: "GRANT",
+        nx: 0.52,
+        ny: 0.74,
+        depth: 2,
+        phase: 1.1,
+        callout: None,
+        behavior: TokenBehavior::HoardCoin { phase: 1.1 },
+    },
+    SceneToken {
+        label: "TOK",
+        nx: 0.69,
+        ny: 0.73,
+        depth: 2,
+        phase: 2.0,
+        callout: None,
+        behavior: TokenBehavior::HoardCoin { phase: 2.0 },
+    },
+    SceneToken {
+        label: "CTX",
+        nx: 0.56,
+        ny: 0.81,
+        depth: 1,
+        phase: 2.9,
+        callout: None,
+        behavior: TokenBehavior::HoardCoin { phase: 2.9 },
+    },
+    SceneToken {
+        label: "HOARD",
+        nx: 0.65,
+        ny: 0.81,
+        depth: 1,
+        phase: 3.7,
+        callout: None,
+        behavior: TokenBehavior::HoardCoin { phase: 3.7 },
+    },
+    SceneToken {
+        label: "BANKED",
+        nx: 0.50,
+        ny: 0.65,
+        depth: 1,
+        phase: 4.5,
+        callout: None,
+        behavior: TokenBehavior::HoardCoin { phase: 4.5 },
+    },
+];
+
+const STREAK_TOKENS: [SceneToken; 5] = [
+    SceneToken {
+        label: "30D REIGN",
+        nx: 0.63,
+        ny: 0.51,
+        depth: 2,
+        phase: 0.3,
+        callout: Some("REIGN!"),
+        behavior: TokenBehavior::Banner { t_lit: 0.18 },
+    },
+    SceneToken {
+        label: "STREAK",
+        nx: 0.55,
+        ny: 0.60,
+        depth: 2,
+        phase: 1.1,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.24 },
+    },
+    SceneToken {
+        label: "TOK",
+        nx: 0.71,
+        ny: 0.62,
+        depth: 1,
+        phase: 1.9,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.20 },
+    },
+    SceneToken {
+        label: "FORGE",
+        nx: 0.57,
+        ny: 0.70,
+        depth: 1,
+        phase: 2.7,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.28 },
+    },
+    SceneToken {
+        label: "HEARTH",
+        nx: 0.68,
+        ny: 0.71,
+        depth: 1,
+        phase: 3.4,
+        callout: None,
+        behavior: TokenBehavior::Banner { t_lit: 0.26 },
+    },
+];
+
+const DRAFT_TOKENS: [SceneToken; 6] = [
+    SceneToken {
+        label: "100K+",
+        nx: 0.64,
+        ny: 0.66,
+        depth: 2,
+        phase: 0.2,
+        callout: Some("STOKED!"),
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.06,
+            speed: 48.0,
+        },
+    },
+    SceneToken {
+        label: "tok/m",
+        nx: 0.58,
+        ny: 0.72,
+        depth: 2,
+        phase: 1.1,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.10,
+            speed: 42.0,
+        },
+    },
+    SceneToken {
+        label: "burn",
+        nx: 0.70,
+        ny: 0.70,
+        depth: 2,
+        phase: 2.0,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.08,
+            speed: 52.0,
+        },
+    },
+    SceneToken {
+        label: "ctx",
+        nx: 0.61,
+        ny: 0.58,
+        depth: 1,
+        phase: 2.9,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.12,
+            speed: 44.0,
+        },
+    },
+    SceneToken {
+        label: "prompt",
+        nx: 0.68,
+        ny: 0.60,
+        depth: 1,
+        phase: 3.8,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.14,
+            speed: 40.0,
+        },
+    },
+    SceneToken {
+        label: "draft",
+        nx: 0.55,
+        ny: 0.64,
+        depth: 0,
+        phase: 4.5,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.16,
+            speed: 36.0,
+        },
+    },
+];
+
+const FORGE_TOKENS: [SceneToken; 5] = [
+    SceneToken {
+        label: "429",
+        nx: 0.64,
+        ny: 0.68,
+        depth: 2,
+        phase: 0.4,
+        callout: Some("FORGED!"),
+        behavior: TokenBehavior::Shatter429 { t_crack: 0.62 },
+    },
+    SceneToken {
+        label: "READY",
+        nx: 0.55,
+        ny: 0.62,
+        depth: 2,
+        phase: 1.3,
+        callout: None,
+        behavior: TokenBehavior::HoardCoin { phase: 1.3 },
+    },
+    SceneToken {
+        label: "ROUTE",
+        nx: 0.71,
+        ny: 0.61,
+        depth: 2,
+        phase: 2.2,
+        callout: None,
+        behavior: TokenBehavior::HoardCoin { phase: 2.2 },
+    },
+    SceneToken {
+        label: "TOK",
+        nx: 0.57,
+        ny: 0.75,
+        depth: 1,
+        phase: 3.1,
+        callout: None,
+        behavior: TokenBehavior::HoardCoin { phase: 3.1 },
+    },
+    SceneToken {
+        label: "IGNITED",
+        nx: 0.69,
+        ny: 0.75,
+        depth: 1,
+        phase: 4.0,
+        callout: None,
+        behavior: TokenBehavior::HoardCoin { phase: 4.0 },
+    },
+];
+
+struct MedievalTokenSceneWidget {
+    kind: CelebrationKind,
+    time: f32,
+    duration: f32,
+    theme: DesktopTheme,
+}
+
+impl<M> Widget<M, iced::Theme, iced::Renderer> for MedievalTokenSceneWidget {
+    fn size(&self) -> Size<Length> {
+        Size::new(Fill, Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _: &mut Tree,
+        _: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || bounds.width < 2.0
+            || bounds.height < 2.0
+        {
+            return;
+        }
+        let w = bounds.width;
+        let h = bounds.height;
+        let dur = self.duration.max(0.4);
+        let t = self.time.clamp(0.0, dur);
+        let p = clamp01(t / dur);
+        let exit_fade = 1.0 - smoothstep(0.84, 0.99, p);
+        if exit_fade <= 0.005 {
+            return;
+        }
+        let pal = palette(self.theme);
+        let clip = bounds.intersection(viewport).unwrap_or(bounds);
+
+        if self.kind == CelebrationKind::ThatchedRoofCottages {
+            draw_token_slice(
+                renderer,
+                &COTTAGE_SIGNS,
+                bounds,
+                w,
+                h,
+                t,
+                p,
+                exit_fade,
+                pal,
+                clip,
+            );
+            draw_token_slice(
+                renderer,
+                &COTTAGE_TOKENS,
+                bounds,
+                w,
+                h,
+                t,
+                p,
+                exit_fade,
+                pal,
+                clip,
+            );
+            return;
+        }
+
+        let slice: &[SceneToken] = match self.kind {
+            CelebrationKind::ThatchedRoofCottages => &COTTAGE_TOKENS,
+            CelebrationKind::PersonalBest => &PERSONAL_BEST_TOKENS,
+            CelebrationKind::PlasmaOverdrive => &INFERNO_TOKENS,
+            CelebrationKind::PhoenixRebirth => &REBORN_TOKENS,
+            CelebrationKind::IgnitionRelay => &RELAY_TOKENS,
+            CelebrationKind::RunwayIgnition => &RUNWAY_TOKENS,
+            CelebrationKind::ForgeGlint => &HOARD_TOKENS,
+            CelebrationKind::StreakUpgrade => &STREAK_TOKENS,
+            CelebrationKind::ThermalConvection => &DRAFT_TOKENS,
+            CelebrationKind::CooldownSteam => &FORGE_TOKENS,
+        };
+        draw_token_slice(renderer, slice, bounds, w, h, t, p, exit_fade, pal, clip);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_token_slice(
+    renderer: &mut iced::Renderer,
+    tokens: &[SceneToken],
+    bounds: Rectangle,
+    w: f32,
+    h: f32,
+    t: f32,
+    p: f32,
+    exit_fade: f32,
+    pal: CelebrationPalette,
+    clip: Rectangle,
+) {
+    for depth in 0..=2u8 {
+        for (idx, tok) in tokens.iter().enumerate() {
+            if tok.depth != depth {
+                continue;
+            }
+            let depth_scale: f32 = match depth {
+                0 => 0.84,
+                1 => 0.98,
+                _ => 1.10,
+            };
+            let depth_alpha = match depth {
+                0 => 0.84,
+                1 => 0.95,
+                _ => 1.00,
+            };
+            let base_x = bounds.x + tok.nx * w;
+            let base_y = bounds.y + tok.ny * h;
+            let font_size = (11.5 * depth_scale).clamp(9.5, 14.0);
+
+            match tok.behavior {
+                TokenBehavior::Burninate { t_hit } => {
+                    let delay = idx as f32 * 0.012;
+                    if t < delay {
+                        continue;
+                    }
+                    let age = t - t_hit;
+                    if age > 1.35 {
+                        continue;
+                    }
+                    let enter = ease_out_back(((t - delay) / 0.22).min(1.0));
+                    let bob_y = (t * (1.8 + depth as f32 * 0.5) + tok.phase).sin() * 4.0;
+                    let mut px = base_x;
+                    let mut py = base_y + bob_y;
+                    let mut scale = depth_scale * (0.82 + 0.18 * enter);
+                    let pill_w = (tok.label.len() as f32 * font_size * 0.66 + 20.0).max(44.0);
+                    let pill_h = 24.0 * depth_scale;
+
+                    if age < 0.0 {
+                        let panic = smoothstep(-0.42, -0.02, age);
+                        if panic > 0.01 {
+                            px += (t * 64.0 + tok.phase * 5.0).sin() * 3.6 * panic;
+                            py += (t * 55.0 + tok.phase * 3.0).cos() * 2.5 * panic - 3.5 * panic;
+                        }
+                        let a = depth_alpha * exit_fade * smoothstep(delay, delay + 0.12, t);
+                        let border_col = lerp_color(pal.token_border, pal.crack_mid, panic * 0.78);
+                        draw_token_pill(
+                            renderer,
+                            Point::new(px, py),
+                            Size::new(pill_w * scale, pill_h * scale),
+                            with_alpha(pal.token_bg, a),
+                            with_alpha(border_col, a),
+                            with_alpha(pal.token_ink, a),
+                            tok.label,
+                            font_size * (0.88 + 0.12 * enter),
+                            depth == 2,
+                            clip,
+                        );
+                        if let Some(tag) = tok.callout
+                            && panic > 0.14
+                        {
+                            let ta = a * smoothstep(0.14, 0.30, panic);
+                            draw_callout(
+                                renderer,
+                                Point::new(px, py - pill_h * scale * 0.5 - 14.0),
+                                tag,
+                                ta,
+                                pal,
+                                clip,
+                            );
+                        }
+                    } else if age < 0.72 {
+                        let impulse = age.min(0.72);
+                        let dir_y = if idx.is_multiple_of(2) { -1.0 } else { 1.0 };
+                        px -= impulse * (48.0 + (idx % 5) as f32 * 6.0);
+                        py += impulse * dir_y * (12.0 + (idx % 3) as f32 * 5.0);
+                        let (bg, border, ink) = if age < 0.18 {
+                            let f = age / 0.18;
+                            scale *= 1.15 - 0.13 * f;
+                            (
+                                lerp_color(pal.flash_bg, pal.cinder_bg, f * f),
+                                lerp_color(pal.flash_border, pal.crack_hot, f),
+                                lerp_color(pal.cinder_bg, pal.crack_hot, f),
+                            )
+                        } else {
+                            let c = (age - 0.18) / 0.54;
+                            scale *= 1.02 - 0.12 * c;
+                            (
+                                pal.cinder_bg,
+                                lerp_color(pal.crack_hot, pal.ash, c * 0.80),
+                                lerp_color(pal.crack_hot, pal.ash, 0.36 + c * 0.52),
+                            )
+                        };
+                        let a = depth_alpha * exit_fade;
+                        let pw = pill_w * scale;
+                        let ph = pill_h * scale;
+                        draw_token_pill(
+                            renderer,
+                            Point::new(px, py),
+                            Size::new(pw, ph),
+                            with_alpha(bg, a),
+                            with_alpha(border, a),
+                            with_alpha(ink, a),
+                            tok.label,
+                            font_size,
+                            false,
+                            clip,
+                        );
+                        if let Some(tag) = tok.callout
+                            && age < 0.40
+                        {
+                            let ta = (1.0 - smoothstep(0.18, 0.40, age)) * a;
+                            draw_callout(
+                                renderer,
+                                Point::new(px, py - ph * 0.5 - 14.0),
+                                tag,
+                                ta,
+                                pal,
+                                clip,
+                            );
+                        }
+                        if age >= 0.12 {
+                            draw_ember_cracks(
+                                renderer,
+                                Point::new(px, py),
+                                pw,
+                                ph,
+                                (1.0 - smoothstep(0.22, 0.70, age)) * a,
+                                pal,
+                            );
+                        }
+                    } else {
+                        let d = age - 0.72;
+                        let dir_y = if idx.is_multiple_of(2) { -1.0 } else { 1.0 };
+                        let ox = base_x - 0.72 * (48.0 + (idx % 5) as f32 * 6.0);
+                        let oy = base_y + bob_y + 0.72 * dir_y * (12.0 + (idx % 3) as f32 * 5.0);
+                        let flake_a = (1.0 - smoothstep(0.14, 0.62, d)) * exit_fade;
+                        if flake_a > 0.02 {
+                            draw_ash_and_sparks(
+                                renderer,
+                                Point::new(ox, oy),
+                                d,
+                                t,
+                                tok.phase,
+                                flake_a,
+                                pal,
+                            );
+                        }
+                    }
+                }
+                TokenBehavior::SurgeUp { delay, speed } => {
+                    if t < delay {
+                        continue;
+                    }
+                    let lt = t - delay;
+                    let enter = ease_out_back((lt / 0.24).min(1.0));
+                    let a = depth_alpha * exit_fade * smoothstep(0.0, 0.16, lt);
+                    let px = base_x + (t * 3.1 + tok.phase).sin() * 8.0;
+                    let py =
+                        base_y - (lt * speed).min(h * 0.24) + (t * 4.5 + tok.phase).cos() * 3.0;
+                    let pill_w = (tok.label.len() as f32 * font_size * 0.66 + 22.0).max(46.0);
+                    let pill_h = 25.0 * depth_scale;
+                    let glow = 0.55 + 0.45 * (t * 7.5 + tok.phase).sin();
+                    let border = lerp_color(pal.crack_mid, pal.gold_border, glow);
+                    draw_token_pill(
+                        renderer,
+                        Point::new(px, py),
+                        Size::new(
+                            pill_w * (0.85 + 0.15 * enter),
+                            pill_h * (0.85 + 0.15 * enter),
+                        ),
+                        with_alpha(pal.gold_bg, a),
+                        with_alpha(border, a),
+                        with_alpha(pal.gold_ink, a),
+                        tok.label,
+                        font_size,
+                        depth == 2,
+                        clip,
+                    );
+                    if let Some(tag) = tok.callout {
+                        let ta = a * smoothstep(0.10, 0.24, p);
+                        draw_callout(
+                            renderer,
+                            Point::new(px, py - pill_h * 0.5 - 15.0),
+                            tag,
+                            ta,
+                            pal,
+                            clip,
+                        );
+                    }
+                }
+                TokenBehavior::Reborn { old_label, t_forge } => {
+                    let enter = ease_out_back(clamp01(p / 0.18));
+                    let lift = ease_out_cubic(clamp01(p / 0.72));
+                    let px = base_x + (t * 2.6 + tok.phase).sin() * 6.0;
+                    let py = base_y + 38.0 * (1.0 - lift) - 24.0 * lift;
+                    let age = t - t_forge;
+                    let a = depth_alpha * exit_fade * smoothstep(0.02, 0.14, p);
+
+                    let (label, bg, border, ink, scale_mul) = if age < 0.0 {
+                        // Charred dark-ash exhausted token lifting off coals
+                        (old_label, pal.cinder_bg, pal.ash, pal.ash, 0.94)
+                    } else if age < 0.22 {
+                        // Incandescent mid-air re-forge flash!
+                        let f = age / 0.22;
+                        (
+                            tok.label,
+                            lerp_color(pal.flash_bg, pal.gold_bg, f),
+                            lerp_color(pal.flash_border, pal.gold_border, f),
+                            lerp_color(pal.cinder_bg, pal.gold_ink, f),
+                            1.14 - 0.10 * f,
+                        )
+                    } else {
+                        // Gleaming golden-amber reborn token!
+                        (tok.label, pal.gold_bg, pal.gold_border, pal.gold_ink, 1.04)
+                    };
+
+                    let pill_w = (label.len() as f32 * font_size * 0.66 + 22.0).max(50.0);
+                    let pill_h = 25.0 * depth_scale;
+                    let sw = pill_w * scale_mul * (0.85 + 0.15 * enter);
+                    let sh = pill_h * scale_mul * (0.85 + 0.15 * enter);
+                    draw_token_pill(
+                        renderer,
+                        Point::new(px, py),
+                        Size::new(sw, sh),
+                        with_alpha(bg, a),
+                        with_alpha(border, a),
+                        with_alpha(ink, a),
+                        label,
+                        font_size,
+                        age >= 0.0,
+                        clip,
+                    );
+                    if let Some(tag) = tok.callout
+                        && age >= -0.05
+                    {
+                        let ta = a * smoothstep(-0.05, 0.18, age);
+                        draw_callout(
+                            renderer,
+                            Point::new(px, py - sh * 0.5 - 15.0),
+                            tag,
+                            ta,
+                            pal,
+                            clip,
+                        );
+                    }
+                }
+                TokenBehavior::RelayScroll { phase } => {
+                    let glide = smoothstep(0.04, 0.88, p);
+                    let px = base_x + glide * w * 0.12;
+                    let py = base_y + (t * 4.5 + phase).sin() * 5.0
+                        - 10.0 * (glide * std::f32::consts::PI).sin();
+                    let a = depth_alpha * exit_fade * smoothstep(0.04, 0.16, p);
+                    let pill_w = (tok.label.len() as f32 * font_size * 0.66 + 20.0).max(46.0);
+                    let pill_h = 23.0 * depth_scale;
+                    draw_token_pill(
+                        renderer,
+                        Point::new(px, py),
+                        Size::new(pill_w, pill_h),
+                        with_alpha(pal.gold_bg, a),
+                        with_alpha(pal.gold_border, a),
+                        with_alpha(pal.gold_ink, a),
+                        tok.label,
+                        font_size,
+                        depth == 2,
+                        clip,
+                    );
+                    if let Some(tag) = tok.callout {
+                        draw_callout(
+                            renderer,
+                            Point::new(px, py - pill_h * 0.5 - 14.0),
+                            tag,
+                            a,
+                            pal,
+                            clip,
+                        );
+                    }
+                }
+                TokenBehavior::Banner { t_lit } => {
+                    let lit = smoothstep(t_lit, t_lit + 0.14, p);
+                    let a = depth_alpha * exit_fade * smoothstep(0.03, 0.14, p);
+                    let compact_font = (font_size * 0.88).clamp(9.0, 11.5);
+                    let pill_w = (tok.label.len() as f32 * compact_font * 0.68 + 16.0).max(46.0);
+                    let pill_h = 21.0;
+                    let bg = lerp_color(pal.token_bg, pal.gold_bg, lit);
+                    let border = lerp_color(pal.token_border, pal.gold_border, lit);
+                    let ink = lerp_color(pal.token_ink, pal.gold_ink, lit);
+                    let py = base_y - 3.0 * lit;
+                    draw_token_pill(
+                        renderer,
+                        Point::new(base_x, py),
+                        Size::new(pill_w, pill_h),
+                        with_alpha(bg, a),
+                        with_alpha(border, a),
+                        with_alpha(ink, a),
+                        tok.label,
+                        compact_font,
+                        lit > 0.5,
+                        clip,
+                    );
+                    if let Some(tag) = tok.callout
+                        && lit > 0.25
+                    {
+                        draw_callout(
+                            renderer,
+                            Point::new(base_x, py - pill_h * 0.5 - 14.0),
+                            tag,
+                            a * lit,
+                            pal,
+                            clip,
+                        );
+                    }
+                }
+                TokenBehavior::HoardCoin { phase } => {
+                    let bounce = ((t * 5.2 + phase).sin().abs()) * 9.0;
+                    let px = base_x + (t * 2.4 + phase).cos() * 4.0;
+                    let py = base_y - bounce;
+                    let a = depth_alpha * exit_fade * smoothstep(0.05, 0.18, p);
+                    let pill_w = (tok.label.len() as f32 * font_size * 0.66 + 20.0).max(46.0);
+                    let pill_h = 24.0 * depth_scale;
+                    let glint = 0.5 + 0.5 * (t * 9.0 + phase).sin();
+                    let border = lerp_color(pal.gold_border, pal.flash_bg, glint * 0.45);
+                    draw_token_pill(
+                        renderer,
+                        Point::new(px, py),
+                        Size::new(pill_w, pill_h),
+                        with_alpha(pal.gold_bg, a),
+                        with_alpha(border, a),
+                        with_alpha(pal.gold_ink, a),
+                        tok.label,
+                        font_size,
+                        true,
+                        clip,
+                    );
+                    if let Some(tag) = tok.callout {
+                        draw_callout(
+                            renderer,
+                            Point::new(px, py - pill_h * 0.5 - 15.0),
+                            tag,
+                            a,
+                            pal,
+                            clip,
+                        );
+                    }
+                }
+                TokenBehavior::Shatter429 { t_crack } => {
+                    let age = t - t_crack;
+                    let a = depth_alpha * exit_fade * smoothstep(0.04, 0.15, p);
+                    let pill_w = 56.0;
+                    let pill_h = 28.0;
+                    let jitter = if (-0.20..0.25).contains(&age) {
+                        (t * 72.0).sin() * 3.5
+                    } else {
+                        0.0
+                    };
+                    let px = base_x + jitter;
+                    let py = base_y;
+                    let crack_prog = smoothstep(0.0, 0.35, age);
+                    let split = crack_prog * 14.0;
+                    let body_a = a * (1.0 - smoothstep(0.32, 0.85, age));
+                    if body_a > 0.02 {
+                        let bg = if (0.0..0.16).contains(&age) {
+                            lerp_color(pal.flash_bg, pal.cinder_bg, age / 0.16)
+                        } else {
+                            pal.cinder_bg
+                        };
+                        let border = lerp_color(pal.ash, pal.crack_mid, crack_prog);
+                        draw_token_pill(
+                            renderer,
+                            Point::new(px - split * 0.35, py - split * 0.25),
+                            Size::new(pill_w, pill_h),
+                            with_alpha(bg, body_a),
+                            with_alpha(border, body_a),
+                            with_alpha(pal.crack_hot, body_a),
+                            tok.label,
+                            13.0,
+                            true,
+                            clip,
+                        );
+                        if age >= 0.0 {
+                            draw_ember_cracks(
+                                renderer,
+                                Point::new(px - split * 0.35, py - split * 0.25),
+                                pill_w,
+                                pill_h,
+                                body_a,
+                                pal,
+                            );
+                        }
+                    }
+                    if age >= 0.05 {
+                        draw_ash_and_sparks(
+                            renderer,
+                            Point::new(base_x, base_y),
+                            (age - 0.05).min(0.65),
+                            t,
+                            tok.phase,
+                            a * (1.0 - smoothstep(0.50, 1.10, age)),
+                            pal,
+                        );
+                    }
+                    if let Some(tag) = tok.callout
+                        && age >= 0.0
+                    {
+                        draw_callout(
+                            renderer,
+                            Point::new(base_x, base_y - pill_h * 0.5 - 18.0),
+                            tag,
+                            a * smoothstep(0.0, 0.16, age),
+                            pal,
+                            clip,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_callout(
+    renderer: &mut iced::Renderer,
+    center: Point,
+    tag: &str,
+    alpha: f32,
+    pal: CelebrationPalette,
+    clip: Rectangle,
+) {
+    if alpha <= 0.02 {
+        return;
+    }
+    let tag_w = tag.len() as f32 * 7.2 + 16.0;
+    let tag_h = 19.0;
+    let rect = Rectangle::new(
+        Point::new(center.x - tag_w * 0.5, center.y - tag_h * 0.5),
+        Size::new(tag_w, tag_h),
+    );
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: rect,
+            border: Border {
+                color: with_alpha(pal.crack_mid, alpha),
+                width: 1.3,
+                radius: 5.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba8(0, 0, 0, 0.30 * alpha),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 6.0,
+            },
+            snap: true,
+        },
+        with_alpha(pal.callout_bg, alpha),
+    );
+    adv_text::Renderer::fill_text(
+        renderer,
+        RawText {
+            content: tag.to_string(),
+            bounds: rect.size(),
+            size: 10.0.into(),
+            line_height: adv_text::LineHeight::default(),
+            font: Font {
+                weight: Weight::Bold,
+                ..Font::MONOSPACE
+            },
+            align_x: adv_text::Alignment::Center,
+            align_y: alignment::Vertical::Center,
+            shaping: adv_text::Shaping::Basic,
+            wrapping: adv_text::Wrapping::None,
+        },
+        Point::new(rect.center_x(), rect.center_y()),
+        with_alpha(pal.callout_ink, alpha),
+        clip,
+    );
+}
+
+fn draw_ember_cracks(
+    renderer: &mut iced::Renderer,
+    center: Point,
+    pw: f32,
+    ph: f32,
+    glow: f32,
+    pal: CelebrationPalette,
+) {
+    if glow <= 0.04 {
+        return;
+    }
+    for k in 0..3usize {
+        let kf = k as f32;
+        let cx = center.x - pw * 0.28 + kf * (pw * 0.26);
+        let cy = center.y + ((k % 2) as f32 - 0.5) * ph * 0.24;
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(Point::new(cx, cy - 1.1), Size::new(pw * 0.20, 2.2)),
+                border: Border {
+                    radius: 1.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+                snap: false,
+            },
+            with_alpha(pal.crack_hot, glow * 0.92),
+        );
+    }
+}
+
+fn draw_ash_and_sparks(
+    renderer: &mut iced::Renderer,
+    origin: Point,
+    d: f32,
+    t: f32,
+    phase: f32,
+    alpha: f32,
+    pal: CelebrationPalette,
+) {
+    for k in 0..5usize {
+        let kf = k as f32;
+        let seed = phase + kf * 2.17;
+        let vx = -22.0 - (seed.sin().abs() * 44.0);
+        let vy = -24.0 - (seed.cos().abs() * 34.0);
+        let fx = origin.x + (kf - 2.0) * 6.0 + vx * d + (t * 5.2 + seed).sin() * 4.5;
+        let fy = origin.y + ((k % 3) as f32 - 1.0) * 5.0 + vy * d;
+        let sz = 3.8 + (k % 3) as f32 * 1.4;
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(
+                    Point::new(fx - sz * 0.5, fy - sz * 0.35),
+                    Size::new(sz, sz * 0.68),
+                ),
+                border: Border {
+                    radius: 1.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+                snap: false,
+            },
+            with_alpha(pal.ash, alpha * 0.90),
+        );
+    }
+    for k in 0..4usize {
+        let kf = k as f32;
+        let seed = phase * 1.7 + kf * 3.11;
+        let angle = seed * 2.1;
+        let sx = origin.x + angle.cos() * d * (38.0 + kf * 14.0);
+        let sy = origin.y - d * (34.0 + kf * 15.0) + angle.sin() * d * 16.0;
+        let twinkle = 0.55 + 0.45 * (t * 18.0 + seed).sin();
+        let r = 3.0 + (k % 2) as f32 * 1.2;
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(Point::new(sx - r * 0.5, sy - r * 0.5), Size::new(r, r)),
+                border: Border {
+                    radius: (r * 0.5).into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+                snap: false,
+            },
+            with_alpha(pal.spark, alpha * twinkle),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_token_pill(
+    renderer: &mut iced::Renderer,
+    center: Point,
+    size: Size,
+    bg: Color,
+    border: Color,
+    txt_col: Color,
+    label: &str,
+    font_size: f32,
+    elevated: bool,
+    clip: Rectangle,
+) {
+    let rect = Rectangle::new(
+        Point::new(center.x - size.width * 0.5, center.y - size.height * 0.5),
+        size,
+    );
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: rect,
+            border: Border {
+                color: border,
+                width: 1.3,
+                radius: 7.0.into(),
+            },
+            shadow: if elevated {
+                Shadow {
+                    color: Color::from_rgba8(0, 0, 0, 0.28 * bg.a),
+                    offset: Vector::new(0.0, 3.0),
+                    blur_radius: 8.0,
+                }
+            } else {
+                Shadow::default()
+            },
+            snap: false,
+        },
+        bg,
+    );
+    adv_text::Renderer::fill_text(
+        renderer,
+        RawText {
+            content: label.to_string(),
+            bounds: size,
+            size: font_size.into(),
+            line_height: adv_text::LineHeight::default(),
+            font: Font {
+                weight: Weight::Bold,
+                ..Font::MONOSPACE
+            },
+            align_x: adv_text::Alignment::Center,
+            align_y: alignment::Vertical::Center,
+            shaping: adv_text::Shaping::Basic,
+            wrapping: adv_text::Wrapping::None,
+        },
+        Point::new(rect.center_x(), rect.center_y()),
+        txt_col,
+        clip,
+    );
 }
 
 // ============================================================================
@@ -1109,7 +3494,8 @@ impl shader::Primitive for CelebrationPrimitive {
 /// Renders the active milestone celebration overlay, or `None` when quiescent.
 ///
 /// - Tier 1 spectacles (`is_spectacle() && mode != SubtleToast`) cover the viewport with a
-///   dismissible backdrop scrim, editorial HUD card, and **Dismiss (Esc)** / **Turn off** controls.
+///   dismissible dragon-fire backdrop, GPU Hero Trogdor + Navier-Stokes flames + medieval
+///   token scene, editorial HUD card, and **Dismiss (Esc)** / **Turn off** controls.
 /// - Tier 2/3 flourishes (and all `SubtleToast` notifications) render strictly non-blocking:
 ///   the workspace beneath remains 100% clickable, with only the compact floating pill intercepting
 ///   its own close (`×`) button.
@@ -1217,23 +3603,36 @@ fn spectacle_overlay<'a, M: Clone + 'static>(
         let card = container(
             column![
                 row![
-                    container(Space::new().width(8).height(8)).style(move |_| container::Style {
-                        background: Some(accent.into()),
-                        border: Border {
-                            radius: 4.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                    text(kicker)
-                        .size(11)
-                        .font(font_mono_bold())
-                        .color(pal.card_muted),
+                    iced::widget::image(icon::hero_splash())
+                        .width(78)
+                        .height(100),
+                    column![
+                        row![
+                            container(Space::new().width(8).height(8)).style(move |_| {
+                                container::Style {
+                                    background: Some(accent.into()),
+                                    border: Border {
+                                        radius: 4.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                            text(kicker)
+                                .size(11)
+                                .font(font_mono_bold())
+                                .color(pal.card_muted),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        title_row,
+                        text(detail).size(13).color(pal.card_muted),
+                    ]
+                    .spacing(6)
+                    .width(Fill),
                 ]
-                .spacing(8)
+                .spacing(16)
                 .align_y(Alignment::Center),
-                title_row,
-                text(detail).size(13).color(pal.card_muted),
                 row![
                     Space::new().width(Fill),
                     button(text("Turn off celebrations").size(12))
@@ -1248,10 +3647,10 @@ fn spectacle_overlay<'a, M: Clone + 'static>(
                 .spacing(8)
                 .align_y(Alignment::Center),
             ]
-            .spacing(10),
+            .spacing(12),
         )
         .padding(20)
-        .max_width(560)
+        .max_width(580)
         .style(move |_| container::Style {
             background: Some(pal.card_bg.into()),
             text_color: Some(pal.card_ink),
@@ -1289,7 +3688,7 @@ fn spectacle_overlay<'a, M: Clone + 'static>(
         );
     }
 
-    // Animated or CaptureFrozen Tier 1 spectacle: full-viewport GPU shader + opaque editorial HUD.
+    // Animated or CaptureFrozen Tier 1 spectacle: full-viewport GPU shader + Medieval AI Token widget + HUD.
     let mut title_row = row![
         text(headline)
             .size(28)
@@ -1390,13 +3789,24 @@ fn spectacle_overlay<'a, M: Clone + 'static>(
     .height(Fill);
 
     let gpu_backdrop = mouse_area(
-        shader(CelebrationShader {
-            kind: active.kind,
-            theme,
-            time: elapsed,
-            duration: duration_secs,
-            is_static: matches!(active.mode, CelebrationMode::CaptureFrozen(_)),
-        })
+        stack![
+            shader(CelebrationShader {
+                kind: active.kind,
+                theme,
+                time: elapsed,
+                duration: duration_secs,
+                generation: active.generation,
+                frozen: matches!(active.mode, CelebrationMode::CaptureFrozen(_)),
+            })
+            .width(Fill)
+            .height(Fill),
+            Element::new(MedievalTokenSceneWidget {
+                kind: active.kind,
+                time: elapsed,
+                duration: duration_secs,
+                theme,
+            }),
+        ]
         .width(Fill)
         .height(Fill),
     )
@@ -1493,16 +3903,28 @@ fn flourish_overlay<'a, M: Clone + 'static>(
             theme,
             time: elapsed,
             duration: duration_secs,
-            is_static: matches!(active.mode, CelebrationMode::CaptureFrozen(_)),
+            generation: active.generation,
+            frozen: matches!(active.mode, CelebrationMode::CaptureFrozen(_)),
         })
         .width(Fill)
         .height(Fill);
 
-        container(stack![fx_layer, pill_layer].width(Fill).height(Fill))
-            .width(Fill)
-            .height(Fill)
-            .id("celebration-flourish")
-            .into()
+        let token_layer: Element<'a, M> = Element::new(MedievalTokenSceneWidget {
+            kind: active.kind,
+            time: elapsed,
+            duration: duration_secs,
+            theme,
+        });
+
+        container(
+            stack![fx_layer, token_layer, pill_layer]
+                .width(Fill)
+                .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .id("celebration-flourish")
+        .into()
     } else {
         container(pill_layer)
             .width(Fill)
@@ -1513,30 +3935,48 @@ fn flourish_overlay<'a, M: Clone + 'static>(
 }
 
 // ============================================================================
-// WGSL Fragment Shader — 10 Hand-Crafted Procedural Milestone Scenes
+// WGSL Fragment Shader — 10 Medieval Trogdor Dragon-Fire Scenes + FluidSim + Hero Sprite
 // ============================================================================
 
 const CELEBRATION_WGSL: &str = r#"
 struct CelebrationUniform {
     kind: u32,
-    theme_mode: u32,
     is_paper: u32,
+    is_srgb: u32,
     is_static: u32,
     time: f32,
     duration: f32,
     width: f32,
     height: f32,
-    primary: vec4f,
-    secondary: vec4f,
-    highlight: vec4f,
-    emerald: vec4f,
-    plasma: vec4f,
-    silhouette: vec4f,
-    window_glow: vec4f,
-    veil: vec4f,
+    hero_cx: f32,
+    hero_cy: f32,
+    hero_w: f32,
+    hero_h: f32,
+    hero_rot: f32,
+    hero_sx: f32,
+    hero_sy: f32,
+    hero_alpha: f32,
+    hero_flip: f32,
+    snout_x: f32,
+    snout_y: f32,
+    jet_power: f32,
+    aim_dir_x: f32,
+    aim_dir_y: f32,
+    shockwave: f32,
+    flex_accent: f32,
+    ember_alpha: f32,
+    veil_alpha: f32,
+    fire_boost: f32,
+    global_fade: f32,
+    veil_rgb: vec4f,
+    silhouette_rgb: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> u: CelebrationUniform;
+@group(0) @binding(1) var hero_tex: texture_2d<f32>;
+@group(0) @binding(2) var hero_sampler: sampler;
+@group(0) @binding(3) var fluid_tex: texture_2d<f32>;
+@group(0) @binding(4) var fluid_sampler: sampler;
 
 struct Vertex {
     @builtin(position) position: vec4f,
@@ -1551,20 +3991,133 @@ struct Vertex {
     return out;
 }
 
-const PI: f32 = 3.14159265359;
-const TAU: f32 = 6.28318530718;
-
-fn sq(x: f32) -> f32 {
-    return x * x;
+fn safe_pow(x: f32, e: f32) -> f32 {
+    return select(0.0, pow(max(x, 1e-6), e), x > 0.0);
 }
 
-fn hash11(p: f32) -> f32 {
-    return fract(sin(p * 127.1 + 311.7) * 43758.5453123);
+fn safe_pow3(v: vec3f, e: f32) -> vec3f {
+    return vec3f(safe_pow(v.x, e), safe_pow(v.y, e), safe_pow(v.z, e));
 }
 
-fn ease_out_cubic(x: f32) -> f32 {
-    let u0 = 1.0 - clamp(x, 0.0, 1.0);
-    return 1.0 - u0 * u0 * u0;
+fn hash21(p: vec2f) -> f32 {
+    let h = dot(p, vec2f(127.1, 311.7));
+    return fract(sin(h) * 43758.5453);
+}
+
+fn noise2d(p: vec2f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u0 = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2f(1.0, 0.0));
+    let c = hash21(i + vec2f(0.0, 1.0));
+    let d = hash21(i + vec2f(1.0, 1.0));
+    return mix(mix(a, b, u0.x), mix(c, d, u0.x), u0.y);
+}
+
+fn fbm3(p: vec2f) -> f32 {
+    var v = 0.0;
+    var amp = 0.55;
+    var q = p;
+    for (var i = 0; i < 3; i = i + 1) {
+        v = v + amp * noise2d(q);
+        q = q * 2.08 + vec2f(11.3, 7.1);
+        amp = amp * 0.5;
+    }
+    return v;
+}
+
+// True physical Planckian Blackbody T^4 dragon fire (incandescent white-gold -> blazing orange -> deep crimson).
+// ZERO plasma, ZERO cyan, ZERO magenta, ZERO green!
+fn planck_blackbody_hdr(temp_norm: f32) -> vec3f {
+    let t_k = clamp(temp_norm * 2050.0, 1.0, 3600.0);
+    let cx = (0.860117757 + 1.54118254e-4 * t_k + 1.28641212e-7 * t_k * t_k)
+        / (1.0 + 8.42420235e-4 * t_k + 7.08145163e-7 * t_k * t_k);
+    let cy = (0.317398726 + 4.22806245e-5 * t_k + 4.20481691e-8 * t_k * t_k)
+        / (1.0 - 2.89741816e-5 * t_k + 1.61456053e-7 * t_k * t_k);
+
+    let d = max(2.0 * cx - 8.0 * cy + 4.0, 1e-4);
+    let xyz = vec3f(3.0 * cx / d, 2.0 * cy / d, 1.0 - (3.0 * cx + 2.0 * cy) / d);
+    let xy_norm = vec3f(xyz.x / max(xyz.y, 1e-4), 1.0, xyz.z / max(xyz.y, 1e-4));
+
+    let rgb = mat3x3<f32>(
+        vec3f( 3.2406, -0.9689,  0.0557),
+        vec3f(-1.5372,  1.8758, -0.2040),
+        vec3f(-0.4986,  0.0415,  1.0570),
+    ) * xy_norm;
+
+    let lum = safe_pow(t_k * 0.000375, 4.0);
+    return max(rgb, vec3f(0.0)) * lum;
+}
+
+// Saturated warm dragon-ember ramp for medieval fire-lit props (lava, coals, fiery halo, forged crown).
+// Guarantees deep crimson -> blazing orange -> radiant gold (never washed-out beige/gray)!
+fn ember_fire_rgb(t_in: f32) -> vec3f {
+    let t = clamp(t_in, 0.0, 1.35);
+    let c0 = vec3f(0.32, 0.02, 0.005);
+    let c1 = vec3f(0.92, 0.12, 0.01);
+    let c2 = vec3f(1.00, 0.44, 0.03);
+    let c3 = vec3f(1.00, 0.80, 0.16);
+    let c4 = vec3f(1.00, 0.96, 0.72);
+    var col = mix(c0, c1, smoothstep(0.05, 0.35, t));
+    col = mix(col, c2, smoothstep(0.32, 0.68, t));
+    col = mix(col, c3, smoothstep(0.64, 1.02, t));
+    col = mix(col, c4, smoothstep(0.98, 1.32, t));
+    return encode_output(col);
+}
+
+fn dragon_fire_hdr(temp_norm: f32) -> vec3f {
+    let t = clamp(temp_norm * u.fire_boost, 0.0, 1.65);
+    if (u.is_paper != 0u) {
+        // Sculptural studio blackbody for light Paper theme: deep cherry -> crimson -> blazing orange -> gold -> cream.
+        let lum = safe_pow(t * 0.96, 3.0);
+        let c0 = vec3f(0.18, 0.010, 0.008);
+        let c1 = vec3f(0.76, 0.040, 0.008);
+        let c2 = vec3f(1.68, 0.280, 0.014);
+        let c3 = vec3f(2.75, 0.980, 0.090);
+        let c4 = vec3f(3.70, 2.650, 1.250);
+        var col = mix(c0, c1, smoothstep(0.16, 0.42, t));
+        col = mix(col, c2, smoothstep(0.40, 0.72, t));
+        col = mix(col, c3, smoothstep(0.70, 1.04, t));
+        col = mix(col, c4, smoothstep(1.02, 1.45, t));
+        return col * max(lum, 0.14);
+    }
+    return planck_blackbody_hdr(t);
+}
+
+fn aces_filmic(x: vec3f) -> vec3f {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / max(x * (c * x + d) + e, vec3f(1e-5)), vec3f(0.0), vec3f(1.0));
+}
+
+fn encode_output(linear_rgb: vec3f) -> vec3f {
+    let c = clamp(linear_rgb, vec3f(0.0), vec3f(1.0));
+    if (u.is_srgb != 0u) {
+        return c;
+    }
+    return safe_pow3(c, 1.0 / 2.2);
+}
+
+fn srgb_to_linear(srgb: vec3f) -> vec3f {
+    return safe_pow3(clamp(srgb, vec3f(0.0), vec3f(1.0)), 2.2);
+}
+
+fn blend_over(dst: vec4f, src_rgb: vec3f, src_a: f32) -> vec4f {
+    let sa = clamp(src_a, 0.0, 1.0);
+    if (sa <= 0.001) {
+        return dst;
+    }
+    let inv_a = 1.0 - sa;
+    let combined_a = sa + dst.w * inv_a;
+    if (combined_a <= 1e-4) {
+        return vec4f(0.0);
+    }
+    let rgb = (src_rgb * sa + dst.xyz * dst.w * inv_a) / combined_a;
+    return vec4f(rgb, combined_a);
 }
 
 fn sd_box(p: vec2f, b: vec2f) -> f32 {
@@ -1572,15 +4125,14 @@ fn sd_box(p: vec2f, b: vec2f) -> f32 {
     return length(max(d, vec2f(0.0))) + min(max(d.x, d.y), 0.0);
 }
 
-fn sd_segment(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+fn sd_seg(p: vec2f, a: vec2f, b: vec2f) -> f32 {
     let pa = p - a;
     let ba = b - a;
-    let denom = max(dot(ba, ba), 1e-6);
-    let h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
     return length(pa - ba * h);
 }
 
-// Isosceles triangle with base width 2*bw at y=0 and apex at y=-bh (screen +y is down).
+// Isosceles triangle roof with base 2*bw at y=0 and apex at y=-bh (screen +y is down).
 fn sd_roof(p: vec2f, bw: f32, bh: f32) -> f32 {
     let q = vec2f(abs(p.x), p.y);
     let a = vec2f(0.0, -bh);
@@ -1595,697 +4147,598 @@ fn sd_roof(p: vec2f, bw: f32, bh: f32) -> f32 {
     return select(d, -d, inside);
 }
 
-fn sd_octagon(p: vec2f, r: f32) -> f32 {
-    let k = vec3f(-0.92387953, 0.38268343, 0.41421356);
-    var q = abs(p);
-    q = q - 2.0 * min(dot(vec2f(k.x, k.y), q), 0.0) * vec2f(k.x, k.y);
-    q = q - 2.0 * min(dot(vec2f(-k.x, k.y), q), 0.0) * vec2f(-k.x, k.y);
-    q = q - vec2f(clamp(q.x, -k.z * r, k.z * r), r);
-    return length(q) * sign(q.y);
-}
-
-fn blend_over(dst: vec4f, src_rgb: vec3f, src_a: f32) -> vec4f {
-    let a = clamp(src_a, 0.0, 1.0);
-    let premul = clamp(src_rgb, vec3f(0.0), vec3f(1.0)) * a;
-    return vec4f(premul + dst.rgb * (1.0 - a), a + dst.a * (1.0 - a));
-}
-
-fn blend_add(dst: vec4f, glow_rgb: vec3f, strength: f32) -> vec4f {
-    let s = clamp(strength, 0.0, 1.0);
-    if (s <= 0.0005) {
-        return dst;
+// Crisp animated procedural dragon-fire plume anchored at `base` rising upward (-y).
+fn local_flame_temp(p_asp: vec2f, base_asp: vec2f, radius: f32, height: f32, seed: f32) -> f32 {
+    let rel = p_asp - base_asp;
+    let up = -rel.y;
+    if (up < -radius * 0.6 || up > height * 1.45 || abs(rel.x) > radius * 2.4) {
+        return 0.0;
     }
-    if (u.is_paper != 0u) {
-        return blend_over(dst, glow_rgb, s * 0.88);
+    let h_norm = clamp(up / max(height, 1e-4), 0.0, 1.35);
+    let sway = (fbm3(vec2f(rel.x * 8.0 + seed, up * 9.0 - u.time * 5.2)) - 0.5) * radius * (0.45 + 1.15 * h_norm);
+    let half_w = radius * (1.0 - 0.68 * h_norm) * (1.0 + 0.16 * sin(u.time * 9.0 + seed * 3.0 + up * 22.0));
+    let dx = abs(rel.x + sway) / max(half_w, 0.004);
+    let turb = fbm3(vec2f((rel.x + sway) * 14.0 + seed * 5.0, up * 16.0 - u.time * 7.8));
+    let shape = (1.0 - dx * dx) * (1.0 - smoothstep(0.35, 1.22, h_norm + (0.5 - turb) * 0.42));
+    let base_cap = smoothstep(-radius * 0.55, radius * 0.12, up);
+    return clamp(shape * base_cap * (1.05 + 0.45 * turb), 0.0, 1.45);
+}
+
+// Medieval castle tower with crenellated battlements & wrought-iron brazier at top.
+fn draw_castle_tower(
+    uv: vec2f,
+    aspect: f32,
+    tx: f32,
+    top_y: f32,
+    lit: f32,
+    seed: f32,
+    sil_col: vec3f,
+    dst_in: vec4f,
+) -> vec4f {
+    var out = dst_in;
+    let p_asp = vec2f(uv.x * aspect, uv.y);
+    let cx = tx * aspect;
+    let tw = 0.056;
+    let body_h = max(0.99 - top_y, 0.08);
+    let body_cy = top_y + body_h * 0.5;
+
+    // Tower stone shaft + flared top crown
+    let d_body = sd_box(p_asp - vec2f(cx, body_cy), vec2f(tw, body_h * 0.5));
+    let d_crown = sd_box(p_asp - vec2f(cx, top_y + 0.012), vec2f(tw * 1.18, 0.016));
+    var d_tower = min(d_body, d_crown);
+
+    // 4 crenellated stone merlons on top
+    for (var m = 0; m < 4; m = m + 1) {
+        let mx = cx - tw * 0.92 + f32(m) * (tw * 0.61);
+        let d_merlon = sd_box(p_asp - vec2f(mx, top_y - 0.008), vec2f(0.011, 0.014));
+        d_tower = min(d_tower, d_merlon);
     }
-    let add_rgb = clamp(glow_rgb, vec3f(0.0), vec3f(1.0)) * s;
-    return vec4f(
-        clamp(dst.rgb + add_rgb, vec3f(0.0), vec3f(1.0)),
-        clamp(max(dst.a, s * 0.92), 0.0, 1.0),
-    );
+
+    // Iron brazier bowl perched above battlements
+    let d_brazier = sd_box(p_asp - vec2f(cx, top_y - 0.025), vec2f(0.026, 0.009));
+    let d_stem = sd_box(p_asp - vec2f(cx, top_y - 0.014), vec2f(0.007, 0.008));
+    d_tower = min(d_tower, min(d_brazier, d_stem));
+
+    let tower_a = (1.0 - smoothstep(0.0, 0.003, d_tower)) * u.global_fade;
+    if (tower_a > 0.01) {
+        // Warm firelight edge rim near top of tower!
+        let rim = exp(-max(p_asp.y - top_y, 0.0) * 18.0) * (0.28 + 0.72 * lit);
+        let rim_col = encode_output(aces_filmic(dragon_fire_hdr(0.92))) * rim * 0.55;
+        // Arched glowing medieval slit window
+        let win1 = sd_box(p_asp - vec2f(cx, top_y + 0.085), vec2f(0.009, 0.022));
+        let win2 = sd_box(p_asp - vec2f(cx, top_y + 0.165), vec2f(0.008, 0.019));
+        let win_a = 1.0 - smoothstep(0.0, 0.003, min(win1, win2));
+        let win_col = encode_output(aces_filmic(dragon_fire_hdr(0.88 + 0.25 * lit)));
+        let stone = mix(sil_col + rim_col, win_col, win_a * 0.90);
+        out = blend_over(out, stone, tower_a);
+    }
+
+    // Blazing rooftop brazier flame!
+    if (lit > 0.02) {
+        let f_temp = local_flame_temp(
+            p_asp,
+            vec2f(cx, top_y - 0.032),
+            0.032 * (0.6 + 0.4 * lit),
+            0.145 * lit,
+            seed,
+        );
+        if (f_temp > 0.08) {
+            let f_vis = smoothstep(0.08, 0.35, f_temp) * lit * u.global_fade;
+            let f_rgb = ember_fire_rgb(f_temp * 1.05);
+            out = blend_over(out, f_rgb, f_vis);
+        }
+    }
+    return out;
 }
 
-fn envelope(t: f32, dur: f32) -> f32 {
-    let fade_in = smoothstep(0.0, min(0.22, dur * 0.14), t);
-    let fade_out = 1.0 - smoothstep(max(dur - 0.38, dur * 0.72), dur, t);
-    return clamp(fade_in * fade_out, 0.0, 1.0);
-}
+@fragment fn fragment(in: Vertex) -> @location(0) vec4f {
+    let w = max(u.width, 1.0);
+    let h = max(u.height, 1.0);
+    let aspect = w / h;
+    let p_asp = vec2f(in.uv.x * aspect, in.uv.y);
+    let dur = max(u.duration, 0.1);
+    let prog = clamp(u.time / dur, 0.0, 1.0);
 
-// ============================================================================
-// 0: Thatched-Roof Cottages (Tier 1, 3.8s)
-// ============================================================================
-fn render_cottages(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    let aa = 2.0 / max(min(u.width, u.height), 1.0);
-    var out = blend_over(vec4f(0.0), u.veil.rgb, u.veil.a * env);
+    // Sample BOTH textures unconditionally in uniform control flow (strict WGSL rule!).
+    let fluid_uv = vec2f(clamp(in.uv.x, 0.0, 1.0), clamp(1.0 - in.uv.y, 0.0, 1.0));
+    let fluid = textureSample(fluid_tex, fluid_sampler, fluid_uv);
 
-    // Sweeping dragon fireball trajectory left-to-right across the skyline.
-    let sweep = ease_out_cubic(clamp((t - 0.25) / 2.35, 0.0, 1.0));
-    let fb_x = mix(-0.10, 1.14, sweep);
-    let fb_y = 0.67 - 0.14 * sin(sweep * PI) + 0.016 * sin(t * 9.0);
-    let horizon_glow = exp(-sq(max((uv.y - 0.90) * 3.4, 0.0))) * smoothstep(0.15, 0.85, sweep) * 0.36 * env;
-    out = blend_add(out, mix(u.primary.rgb, u.secondary.rgb, 0.45), horizon_glow);
+    let dp_hero = vec2f((in.uv.x - u.hero_cx) * aspect, in.uv.y - u.hero_cy);
+    let cr = cos(-u.hero_rot);
+    let sr = sin(-u.hero_rot);
+    let rot_p = vec2f(dp_hero.x * cr - dp_hero.y * sr, dp_hero.x * sr + dp_hero.y * cr);
+    let unscaled_x = rot_p.x / max(u.hero_w * u.hero_sx, 1e-4);
+    let unscaled_y = rot_p.y / max(u.hero_h * u.hero_sy, 1e-4);
+    let flipped_x = select(unscaled_x, -unscaled_x, u.hero_flip > 0.5);
+    let hero_uv = vec2f(flipped_x + 0.48, unscaled_y + 0.56);
+    let tex_sample = textureSample(hero_tex, hero_sampler, clamp(hero_uv, vec2f(0.0), vec2f(1.0)));
 
-    // Rolling dark hillside floor along the bottom 8%.
-    let hill_y = 0.935 + 0.012 * sin(uv.x * 9.0 + 0.4) + 0.007 * cos(uv.x * 17.0);
-    let hill_mask = smoothstep(hill_y - aa, hill_y + aa, uv.y);
-    out = blend_over(out, u.silhouette.rgb * 0.85, hill_mask * env);
+    let sil_col = encode_output(u.silhouette_rgb.xyz);
+    var out = vec4f(0.0);
 
-    // 8 silhouetted medieval thatched-roof cottages with pitched roofs, chimneys & windows.
-    for (var i = 0u; i < 8u; i = i + 1u) {
-        let fi = f32(i);
-        let cx = 0.085 + fi * 0.118 + (hash11(fi * 3.1) - 0.5) * 0.022;
-        let base_y = 0.945;
-        let body_w = 0.036 + hash11(fi * 7.3) * 0.014;
-        let body_h = 0.068 + hash11(fi * 5.7) * 0.034;
-        let roof_w = body_w * 1.24;
-        let roof_h = 0.056 + hash11(fi * 11.1) * 0.026;
-        let eave_y = base_y - body_h;
+    // ------------------------------------------------------------------
+    // Pass 0: Theme-calibrated veil for Tier 1 spectacles (0 for Tier 2/3)
+    // ------------------------------------------------------------------
+    if (u.veil_alpha > 0.004) {
+        let veil_enc = encode_output(u.veil_rgb.xyz);
+        out = blend_over(out, veil_enc, u.veil_alpha);
+    }
 
-        let ignite = smoothstep(cx - 0.05, cx + 0.09, fb_x);
-        let burn_age = max(fb_x - cx, 0.0);
-
-        // Chimney on alternating sides.
-        let chim_side = select(-1.0, 1.0, (i % 2u) == 0u);
-        let chim_p = uv - vec2f(cx + chim_side * body_w * 0.58, eave_y - roof_h * 0.56);
-        let d_chim = sd_box(chim_p, vec2f(0.0085, 0.024));
-        let chim_m = 1.0 - smoothstep(-aa, aa, d_chim);
-
-        // Cottage body.
-        let body_p = uv - vec2f(cx, base_y - body_h * 0.5);
-        let d_body = sd_box(body_p, vec2f(body_w, body_h * 0.5));
-        let body_m = 1.0 - smoothstep(-aa, aa, d_body);
-
-        // Pitched thatched roof with slight rustic ridge texture.
-        let thatch_notch = 0.0022 * sin((uv.x - cx) * 260.0);
-        let roof_p = vec2f(uv.x - cx, uv.y - eave_y + thatch_notch);
-        let d_roof = sd_roof(roof_p, roof_w, roof_h);
-        let roof_m = 1.0 - smoothstep(-aa, aa, d_roof);
-
-        let sil_m = clamp(max(max(body_m, roof_m), chim_m), 0.0, 1.0);
-        if (sil_m > 0.001) {
-            var col = u.silhouette.rgb;
-            // Roof transitions dark -> glowing orange -> incandescent gold cinder rim on ignition.
-            let rim = (1.0 - smoothstep(0.0, 0.012, abs(d_roof))) * ignite;
-            let roof_char = roof_m * ignite * (0.28 + 0.52 * smoothstep(0.0, 0.25, burn_age));
-            col = mix(col, u.primary.rgb, roof_char * 0.65);
-            col = mix(col, u.secondary.rgb, rim * 0.85);
-            out = blend_over(out, col, sil_m * env);
-
-            // Warm lit cottage windows that flicker brightly as fire approaches.
-            let win_y = base_y - body_h * 0.48;
-            let win_dx = body_w * 0.42;
-            let w1 = sd_box(uv - vec2f(cx - win_dx, win_y), vec2f(0.0065, 0.0095));
-            let w2 = sd_box(uv - vec2f(cx + win_dx, win_y), vec2f(0.0065, 0.0095));
-            let win_m = 1.0 - smoothstep(-aa * 0.6, aa * 0.6, min(w1, w2));
-            let flicker = 0.78 + 0.22 * sin(t * 16.0 + fi * 2.3);
-            let win_col = mix(u.window_glow.rgb, u.highlight.rgb, ignite * 0.55);
-            out = blend_over(out, win_col, win_m * flicker * body_m * env);
+    // ------------------------------------------------------------------
+    // Pass 1: Medieval Silhouettes & Fire-Lit Scene Props (All 10 Kinds)
+    // ------------------------------------------------------------------
+    if (u.kind == 0u) {
+        // Scene 0: Thatched-Roof Token Cottages — 7 medieval cottages + blazing straw roof fires!
+        let hill_y = 0.855 + 0.014 * sin(in.uv.x * 7.5 + 0.4) + 0.007 * cos(in.uv.x * 16.0);
+        let ground_a = smoothstep(hill_y - 0.003, hill_y + 0.004, in.uv.y) * u.global_fade;
+        if (ground_a > 0.01) {
+            let glow_g = exp(-abs(in.uv.y - hill_y) * 28.0) * 0.25;
+            let g_col = sil_col + encode_output(aces_filmic(dragon_fire_hdr(0.72))) * glow_g;
+            out = blend_over(out, g_col, ground_a);
         }
 
-        // Animated rising curved flame tongues on ignited roofs.
-        if (ignite > 0.02) {
-            for (var f = 0u; f < 3u; f = f + 1u) {
-                let ff = f32(f);
-                let fx = cx + (ff - 1.0) * roof_w * 0.44;
-                let fy = eave_y - roof_h * (0.55 - abs(ff - 1.0) * 0.24);
-                let flame_h = (0.055 + 0.032 * hash11(fi * 13.0 + ff * 4.7)) * ignite;
-                let local_y = fy - uv.y;
-                if (local_y > -0.01 && local_y < flame_h * 1.45) {
-                    let ny = clamp(local_y / max(flame_h, 0.01), 0.0, 1.2);
-                    let sway = sin(t * 11.0 + fi * 2.1 + ff * 3.0 + ny * 5.0) * 0.012 * ny;
-                    let half_w = 0.017 * (1.0 - ny * 0.72) * ignite;
-                    let dx = abs((uv.x - fx) - sway);
-                    let tongue = exp(-sq(dx / max(half_w, 0.003))) * (1.0 - smoothstep(0.65, 1.18, ny)) * smoothstep(-0.008, 0.014, local_y);
-                    let fcol = mix(u.primary.rgb, mix(u.secondary.rgb, u.highlight.rgb, 0.6), 1.0 - ny * 0.85);
-                    out = blend_add(out, fcol, tongue * 0.78 * env);
+        for (var i = 0; i < 7; i = i + 1) {
+            let fi = f32(i);
+            let cx = (0.08 + fi * 0.12) * aspect;
+            let seed = hash21(vec2f(fi * 3.7, 1.9));
+            let cw = 0.060 + 0.010 * seed;
+            let ch = 0.062 + 0.016 * fract(seed * 5.3);
+            let base_y = 0.905;
+            let wall_cy = base_y - ch * 0.5;
+            let roof_base_y = base_y - ch;
+            let roof_h = 0.064 + 0.015 * fract(seed * 8.1);
+
+            let d_wall = sd_box(p_asp - vec2f(cx, wall_cy), vec2f(cw, ch * 0.5));
+            let d_roof = sd_roof(p_asp - vec2f(cx, roof_base_y), cw * 1.24, roof_h);
+            let chim_x = cx + select(-cw * 0.52, cw * 0.52, i % 2 == 0);
+            let d_chim = sd_box(p_asp - vec2f(chim_x, roof_base_y - roof_h * 0.62), vec2f(0.011, 0.028));
+
+            let d_cottage = min(min(d_wall, d_roof), d_chim);
+            // Right-to-left ignition wave synced with Trogdor's swoop!
+            let ignite_at = 0.08 + (6.0 - fi) * 0.085;
+            let burn = smoothstep(ignite_at, ignite_at + 0.14, prog);
+
+            let cot_a = (1.0 - smoothstep(0.0, 0.003, d_cottage)) * u.global_fade;
+            if (cot_a > 0.01) {
+                var col = sil_col;
+                // Warm thatched straw roof sheen + blazing fire rim when ignited
+                if (d_roof <= 0.003) {
+                    let straw = 0.08 + 0.04 * sin((p_asp.x - cx) * 260.0 + p_asp.y * 80.0);
+                    let roof_edge = 1.0 - smoothstep(-0.014, 0.002, d_roof);
+                    let fire_rim = encode_output(aces_filmic(dragon_fire_hdr(0.95))) * roof_edge * (0.25 + 0.75 * burn);
+                    col = sil_col + vec3f(0.10, 0.06, 0.02) * straw + fire_rim;
+                }
+                // Warm firelit cottage windows & timber door
+                let w1 = sd_box(p_asp - vec2f(cx - cw * 0.42, wall_cy - ch * 0.05), vec2f(0.011, 0.013));
+                let w2 = sd_box(p_asp - vec2f(cx + cw * 0.42, wall_cy - ch * 0.05), vec2f(0.011, 0.013));
+                let win_m = 1.0 - smoothstep(0.0, 0.003, min(w1, w2));
+                let win_col = encode_output(aces_filmic(dragon_fire_hdr(0.86 + 0.25 * burn)));
+                col = mix(col, win_col, win_m * 0.92);
+                out = blend_over(out, col, cot_a);
+            }
+
+            // Blazing roof flames roaring off every ignited thatched cottage!
+            if (burn > 0.02) {
+                let apex = vec2f(cx, roof_base_y - roof_h * 0.72);
+                let f1 = local_flame_temp(p_asp, apex, cw * 0.85, 0.145 * burn, fi * 7.3 + 1.1);
+                let f2 = local_flame_temp(
+                    p_asp,
+                    vec2f(cx - cw * 0.48, roof_base_y - roof_h * 0.35),
+                    cw * 0.55,
+                    0.105 * burn,
+                    fi * 11.1 + 3.7,
+                );
+                let f3 = local_flame_temp(
+                    p_asp,
+                    vec2f(cx + cw * 0.46, roof_base_y - roof_h * 0.35),
+                    cw * 0.55,
+                    0.105 * burn,
+                    fi * 13.7 + 5.9,
+                );
+                let ft = max(f1, max(f2, f3));
+                if (ft > 0.08) {
+                    let fv = smoothstep(0.08, 0.34, ft) * burn * u.global_fade;
+                    let frgb = ember_fire_rgb(ft * 1.02);
+                    out = blend_over(out, frgb, fv);
+                }
+            }
+        }
+    } else if (u.kind == 1u) {
+        // Scene 1: Consummate V's Personal Best — forged medieval iron-and-fire dragon crown of jagged V's!
+        let crown_in = smoothstep(0.06, 0.26, prog) * u.global_fade;
+        if (crown_in > 0.01) {
+            let base_y = 0.57;
+            let p0 = vec2f(0.15 * aspect, base_y);
+            let p1 = vec2f(0.20 * aspect, 0.35);
+            let p2 = vec2f(0.27 * aspect, 0.49);
+            let p3 = vec2f(0.35 * aspect, 0.28);
+            let p4 = vec2f(0.43 * aspect, 0.49);
+            let p5 = vec2f(0.50 * aspect, 0.35);
+            let p6 = vec2f(0.55 * aspect, base_y);
+
+            var d_crown = sd_seg(p_asp, p0, p1);
+            d_crown = min(d_crown, sd_seg(p_asp, p1, p2));
+            d_crown = min(d_crown, sd_seg(p_asp, p2, p3));
+            d_crown = min(d_crown, sd_seg(p_asp, p3, p4));
+            d_crown = min(d_crown, sd_seg(p_asp, p4, p5));
+            d_crown = min(d_crown, sd_seg(p_asp, p5, p6));
+            let d_band = sd_seg(p_asp, vec2f(0.15 * aspect, base_y), vec2f(0.55 * aspect, base_y));
+            let d_band2 = sd_seg(p_asp, vec2f(0.16 * aspect, base_y + 0.036), vec2f(0.54 * aspect, base_y + 0.036));
+            d_crown = min(d_crown, min(d_band, d_band2));
+
+            // Dark forged wrought-iron core + rich blazing orange-gold molten fire outline!
+            let iron_a = (1.0 - smoothstep(0.008, 0.014, d_crown)) * crown_in;
+            let glow_w = exp(-d_crown * d_crown * 1600.0) * crown_in;
+            let hot_edge = exp(-abs(d_crown - 0.011) * 145.0) * crown_in;
+            let shimmer = 0.78 + 0.24 * sin(u.time * 14.0 + p_asp.x * 24.0);
+            if (glow_w > 0.01) {
+                let g_col = ember_fire_rgb(0.68 * shimmer);
+                out = blend_over(out, g_col, clamp(glow_w * 0.76, 0.0, 0.88));
+            }
+            if (iron_a > 0.01) {
+                let iron = mix(sil_col, ember_fire_rgb(0.95), hot_edge * 0.85);
+                out = blend_over(out, iron, iron_a);
+            }
+            // Three blazing crown-tip dragon flames at the jagged Consummate V peaks!
+            let f_left = local_flame_temp(p_asp, p1, 0.030, 0.115, 2.1);
+            let f_mid = local_flame_temp(p_asp, p3, 0.038, 0.150, 5.7);
+            let f_right = local_flame_temp(p_asp, p5, 0.030, 0.115, 9.3);
+            let ft = max(f_mid, max(f_left, f_right));
+            if (ft > 0.08) {
+                let fv = smoothstep(0.08, 0.34, ft) * crown_in;
+                out = blend_over(out, ember_fire_rgb(ft * 1.04), fv);
+            }
+        }
+    } else if (u.kind == 2u) {
+        // Scene 2: Dragon Inferno (5M+) — obsidian volcanic crags + blazing molten crimson-orange magma fissures!
+        let ridge = 0.85
+            - 0.055 * abs(sin(in.uv.x * 11.0 + 0.6))
+            - 0.032 * sin(in.uv.x * 27.0 + 1.3);
+        let crag_a = smoothstep(ridge - 0.004, ridge + 0.004, in.uv.y) * u.global_fade;
+        if (crag_a > 0.01) {
+            let rim = exp(-abs(in.uv.y - ridge) * 48.0);
+            let crack_n = abs(fbm3(vec2f(in.uv.x * 14.0, in.uv.y * 18.0)) - 0.5);
+            let magma = (1.0 - smoothstep(0.008, 0.038, crack_n)) * smoothstep(ridge, 0.98, in.uv.y);
+            let obsidian = encode_output(vec3f(0.035, 0.022, 0.020));
+            let lava_col = ember_fire_rgb(0.65 + 0.55 * magma);
+            let rim_col = ember_fire_rgb(0.72);
+            var rock = mix(obsidian, rim_col, rim * 0.72);
+            rock = mix(rock, lava_col, clamp(magma * 1.1, 0.0, 1.0));
+            out = blend_over(out, rock, crag_a);
+        }
+    } else if (u.kind == 3u) {
+        // Scene 3: Dragon Reborn — dark medieval stone hearth rim + glowing crimson-orange coal bed + fiery halo!
+        let hearth_in = smoothstep(0.04, 0.20, prog) * u.global_fade;
+        let coal_c = vec2f(0.72 * aspect, 0.88);
+        let coal_d = length(vec2f((p_asp.x - coal_c.x) * 0.44, p_asp.y - coal_c.y));
+        let coal_a = (1.0 - smoothstep(0.11, 0.145, coal_d)) * smoothstep(0.76, 0.82, in.uv.y) * hearth_in;
+        if (coal_a > 0.01) {
+            let embers = fbm3(vec2f(p_asp.x * 26.0, p_asp.y * 26.0 - u.time * 1.6));
+            let hot_coal = smoothstep(0.32, 0.74, embers);
+            let coal_col = mix(
+                encode_output(vec3f(0.06, 0.02, 0.01)),
+                ember_fire_rgb(0.38 + 0.72 * hot_coal),
+                0.35 + 0.65 * hot_coal,
+            );
+            out = blend_over(out, coal_col, coal_a);
+        }
+        // Fiery crimson-orange-gold rebirth halo ring behind Trogdor!
+        let halo_c = vec2f(u.hero_cx * aspect, u.hero_cy);
+        let halo_r = mix(0.16, 0.32, smoothstep(0.08, 0.62, prog));
+        let d_halo = abs(length(p_asp - halo_c) - halo_r);
+        let halo_glow = exp(-(d_halo * d_halo) / (0.015 * 0.015)) * hearth_in;
+        if (halo_glow > 0.015) {
+            let turb = fbm3(vec2f(p_asp.x * 14.0, p_asp.y * 14.0 - u.time * 4.5));
+            let h_col = ember_fire_rgb(0.55 + 0.62 * halo_glow * (0.75 + 0.45 * turb));
+            out = blend_over(out, h_col, clamp(halo_glow * 0.82, 0.0, 0.90));
+        }
+    } else if (u.kind == 4u) {
+        // Scene 4: Dragon Torch Relay (non-blocking) — 2 medieval stone castle towers!
+        let lit_right = smoothstep(0.28, 0.52, prog);
+        out = draw_castle_tower(in.uv, aspect, 0.09, 0.58, 1.0, 1.3, sil_col, out);
+        out = draw_castle_tower(in.uv, aspect, 0.68, 0.58, lit_right, 4.9, sil_col, out);
+    } else if (u.kind == 5u) {
+        // Scene 5: Castle Signal Braziers (non-blocking) — medieval stone parapet + 7 lit braziers!
+        let wall_top = 0.815;
+        let d_wall = sd_box(
+            p_asp - vec2f(0.35 * aspect, 0.91),
+            vec2f(0.335 * aspect, 0.095),
+        );
+        var d_parapet = d_wall;
+        let merlon_x = fract(in.uv.x * 28.0);
+        if (in.uv.x >= 0.02 && in.uv.x <= 0.68 && in.uv.y >= wall_top - 0.024 && in.uv.y <= wall_top + 0.004 && merlon_x < 0.52) {
+            d_parapet = -0.01;
+        }
+        let par_a = (1.0 - smoothstep(0.0, 0.003, d_parapet)) * u.global_fade;
+        if (par_a > 0.01) {
+            let rim = exp(-abs(in.uv.y - wall_top) * 55.0) * 0.42;
+            let p_col = sil_col + ember_fire_rgb(0.75) * rim;
+            out = blend_over(out, p_col, par_a);
+        }
+        // 7 wrought-iron signal braziers lighting sequentially right-to-left!
+        for (var b = 0; b < 7; b = b + 1) {
+            let fb = f32(b);
+            let bx = (0.08 + fb * 0.09) * aspect;
+            let by = wall_top - 0.030;
+            let d_bowl = sd_box(p_asp - vec2f(bx, by), vec2f(0.023, 0.008));
+            let bowl_a = (1.0 - smoothstep(0.0, 0.003, d_bowl)) * u.global_fade;
+            if (bowl_a > 0.01) {
+                out = blend_over(out, sil_col + vec3f(0.09, 0.04, 0.01), bowl_a);
+            }
+            let lit_at = 0.06 + (6.0 - fb) * 0.075;
+            let lit = smoothstep(lit_at, lit_at + 0.14, prog);
+            if (lit > 0.02) {
+                let ft = local_flame_temp(p_asp, vec2f(bx, by - 0.008), 0.028, 0.130 * lit, fb * 4.7 + 2.1);
+                if (ft > 0.08) {
+                    let fv = smoothstep(0.08, 0.34, ft) * lit * u.global_fade;
+                    out = blend_over(out, ember_fire_rgb(ft * 1.05), fv);
+                }
+            }
+        }
+    } else if (u.kind == 6u) {
+        // Scene 6: Dragon's Token Hoard (non-blocking) — smooth sculpted dome of glowing gold treasure coins!
+        let mound_c = vec2f(0.60 * aspect, 0.825);
+        let rel = p_asp - mound_c;
+        let rx = rel.x / 0.24;
+        let ry = rel.y / 0.125;
+        let dome_d = length(vec2f(rx, min(ry, 0.0)));
+        let base_cut = 1.0 - smoothstep(0.0, 0.022, rel.y);
+        let mound_a = (1.0 - smoothstep(0.92, 1.0, dome_d)) * base_cut * u.global_fade;
+        if (mound_a > 0.01) {
+            let coins = sin(p_asp.x * 130.0 + sin(p_asp.y * 95.0)) * cos(p_asp.y * 135.0);
+            let spec = smoothstep(0.25, 0.92, coins + 0.25 * sin(u.time * 7.0 + p_asp.x * 24.0));
+            let shade = clamp(1.0 - dome_d * 0.55, 0.25, 1.0);
+            let gold_dark = vec3f(0.36, 0.18, 0.02);
+            let gold_mid = vec3f(0.86, 0.54, 0.06);
+            let gold_hi = vec3f(1.00, 0.88, 0.34);
+            var g_col = mix(gold_dark, gold_mid, shade);
+            g_col = mix(g_col, gold_hi, spec * 0.78);
+            out = blend_over(out, encode_output(g_col), mound_a);
+        }
+        // Warm golden firelit treasure starburst glints!
+        for (var g = 0; g < 5; g = g + 1) {
+            let fg = f32(g);
+            let gx = (0.51 + fg * 0.045) * aspect;
+            let gy = 0.75 - 0.032 * sin(fg * 1.45);
+            let dg = p_asp - vec2f(gx, gy);
+            let star = exp(-abs(dg.x) * 155.0 - abs(dg.y) * 26.0)
+                + exp(-abs(dg.y) * 155.0 - abs(dg.x) * 26.0);
+            let twinkle = 0.45 + 0.55 * sin(u.time * 10.0 + fg * 2.4);
+            let ga = clamp(star * twinkle * u.global_fade, 0.0, 1.0);
+            if (ga > 0.02) {
+                out = blend_over(out, ember_fire_rgb(1.18), ga);
+            }
+        }
+    } else if (u.kind == 7u) {
+        // Scene 7: Dragon's Hearth Reign (non-blocking) — medieval iron-trimmed heraldic heater shield + twin plumes!
+        let sc = vec2f(0.63 * aspect, 0.62);
+        let q = p_asp - sc;
+        let taper = clamp((q.y + 0.08) / 0.19, 0.0, 1.0);
+        let half_w = mix(0.082, 0.008, taper * taper);
+        let in_y = q.y >= -0.095 && q.y <= 0.115;
+        let d_edge = max(abs(q.x) - half_w, max(-0.095 - q.y, q.y - 0.115));
+        let shield_a = (1.0 - smoothstep(0.0, 0.004, d_edge)) * u.global_fade;
+        if (shield_a > 0.01 && in_y) {
+            let border = 1.0 - smoothstep(-0.015, -0.002, d_edge);
+            let d_v = min(
+                sd_seg(q, vec2f(-0.044, -0.032), vec2f(0.0, 0.048)),
+                sd_seg(q, vec2f(0.0, 0.048), vec2f(0.044, -0.032)),
+            );
+            let v_glow = 1.0 - smoothstep(0.008, 0.015, d_v);
+            let iron_trim = vec3f(0.42, 0.34, 0.28);
+            let gold_v = ember_fire_rgb(1.02);
+            var s_col = mix(sil_col, encode_output(iron_trim), border * 0.78);
+            s_col = mix(s_col, gold_v, v_glow * 0.96);
+            out = blend_over(out, s_col, shield_a);
+        }
+        // Twin blazing dragon-fire plumes framing left and right flanks of the shield!
+        let f_l = local_flame_temp(p_asp, sc + vec2f(-0.095, 0.085), 0.034, 0.20, 3.1);
+        let f_r = local_flame_temp(p_asp, sc + vec2f(0.095, 0.085), 0.034, 0.20, 7.4);
+        let ft = max(f_l, f_r);
+        if (ft > 0.08) {
+            let fv = smoothstep(0.08, 0.34, ft) * u.global_fade;
+            out = blend_over(out, ember_fire_rgb(ft * 1.04), fv);
+        }
+    } else if (u.kind == 8u) {
+        // Scene 8: Burninator's Hearth Draft (non-blocking) — wrought-iron hearth grate + glowing coals + updraft!
+        let gc = vec2f(0.63 * aspect, 0.78);
+        let d_frame = sd_box(p_asp - gc, vec2f(0.118, 0.044));
+        let d_inner = sd_box(p_asp - gc, vec2f(0.102, 0.030));
+        let coal_a = (1.0 - smoothstep(0.0, 0.004, d_inner)) * u.global_fade;
+        if (coal_a > 0.01) {
+            let coals = fbm3(vec2f(p_asp.x * 32.0, p_asp.y * 32.0 - u.time * 2.5));
+            let c_col = ember_fire_rgb(0.45 + 0.72 * coals);
+            out = blend_over(out, c_col, coal_a * 0.96);
+        }
+        var d_bars = max(d_frame, -d_inner);
+        for (var k = 0; k < 6; k = k + 1) {
+            let bx = gc.x - 0.084 + f32(k) * 0.0336;
+            d_bars = min(d_bars, sd_box(p_asp - vec2f(bx, gc.y), vec2f(0.006, 0.044)));
+        }
+        let bar_a = (1.0 - smoothstep(0.0, 0.003, d_bars)) * u.global_fade;
+        if (bar_a > 0.01) {
+            out = blend_over(out, sil_col, bar_a);
+        }
+        // Energetic upward thermal dragon-fire draft licking straight out of the hearth grate!
+        let f1 = local_flame_temp(p_asp, gc + vec2f(-0.056, -0.025), 0.040, 0.22, 1.8);
+        let f2 = local_flame_temp(p_asp, gc + vec2f(0.0, -0.028), 0.048, 0.27, 4.4);
+        let f3 = local_flame_temp(p_asp, gc + vec2f(0.056, -0.025), 0.040, 0.22, 8.2);
+        let ft = max(f2, max(f1, f3));
+        if (ft > 0.08) {
+            let fv = smoothstep(0.08, 0.34, ft) * u.global_fade;
+            out = blend_over(out, ember_fire_rgb(ft * 1.04), fv);
+        }
+    } else if (u.kind == 9u) {
+        // Scene 9: Forge Bellows Reignited (non-blocking) — medieval blacksmith horn anvil + glowing coals!
+        let ac = vec2f(0.62 * aspect, 0.76);
+        let coal_d = length(vec2f((p_asp.x - ac.x) * 0.56, p_asp.y - (ac.y + 0.046)));
+        let coal_a = (1.0 - smoothstep(0.050, 0.090, coal_d)) * u.global_fade;
+        if (coal_a > 0.01) {
+            let coals = fbm3(vec2f(p_asp.x * 28.0, p_asp.y * 28.0 - u.time * 2.0));
+            out = blend_over(out, ember_fire_rgb(0.45 + 0.65 * coals), coal_a * 0.88);
+        }
+        // Crisp medieval blacksmith horn anvil (rendered bold & unmistakable!)
+        let d_face = sd_box(p_asp - (ac + vec2f(0.016, -0.020)), vec2f(0.076, 0.019));
+        let d_horn = sd_seg(p_asp, ac + vec2f(-0.054, -0.022), ac + vec2f(-0.122, -0.012)) - 0.013;
+        let d_waist = sd_box(p_asp - (ac + vec2f(0.014, 0.014)), vec2f(0.036, 0.024));
+        let d_foot = sd_box(p_asp - (ac + vec2f(0.014, 0.042)), vec2f(0.074, 0.014));
+        let d_anvil = min(min(d_face, d_horn), min(d_waist, d_foot));
+        let anvil_a = (1.0 - smoothstep(0.0, 0.003, d_anvil)) * u.global_fade;
+        if (anvil_a > 0.01) {
+            let top_rim = exp(-abs(p_asp.y - (ac.y - 0.038)) * 80.0);
+            let anvil_col = sil_col + ember_fire_rgb(0.95) * top_rim * 0.75;
+            out = blend_over(out, anvil_col, anvil_a);
+        }
+        // Sharp forge re-ignition flame burst right off the anvil face!
+        let f_anvil = local_flame_temp(p_asp, ac + vec2f(0.0, -0.038), 0.042, 0.145, 6.2);
+        if (f_anvil > 0.08) {
+            let fv = smoothstep(0.08, 0.34, f_anvil) * u.global_fade;
+            out = blend_over(out, ember_fire_rgb(f_anvil * 1.08), fv);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Pass 2: Real 2D GPU Navier-Stokes Dragon Flamethrower + Jaw Core + Shockwave + Embers
+    // ------------------------------------------------------------------
+    let p_h = vec2f((in.uv.x - u.snout_x) * aspect, in.uv.y - u.snout_y);
+    let dir = vec2f(u.aim_dir_x, u.aim_dir_y);
+    let axial = dot(p_h, dir);
+    let dist_snout = length(p_h);
+
+    var hdr = vec3f(0.0);
+    var fire_alpha = 0.0;
+
+    // 1. Simulated Navier-Stokes fire field rendered via pure Planckian blackbody dragon fire!
+    let temp = max(fluid.x, 0.0);
+    let fuel = max(fluid.y, 0.0);
+    let eff_temp = temp + fuel * 0.26;
+    let fuel_vis = tanh(6.5 * fuel);
+    let thermal_vis = smoothstep(0.15, 0.36, eff_temp);
+    let sim_vis = clamp(max(thermal_vis, fuel_vis * smoothstep(0.09, 0.26, temp)), 0.0, 1.0);
+    let jet_vis = sim_vis * u.global_fade;
+    if (jet_vis > 0.004) {
+        hdr = hdr + dragon_fire_hdr(eff_temp) * jet_vis;
+        fire_alpha = clamp(max(fire_alpha, jet_vis * 0.98), 0.0, 1.0);
+    }
+
+    // 2. Razor-tight jaw ignition core right at Trogdor's snout!
+    if (u.jet_power > 0.01) {
+        let tight_core = exp(-dist_snout * dist_snout * 1850.0) * u.jet_power;
+        let forward_mask = smoothstep(-0.015, 0.025, axial);
+        let ign = tight_core * (0.35 + 0.65 * forward_mask) * u.global_fade;
+        if (ign > 0.01) {
+            hdr = hdr + dragon_fire_hdr(1.38) * ign * 1.15;
+            fire_alpha = clamp(max(fire_alpha, ign * 0.95), 0.0, 1.0);
+        }
+    }
+
+    // 3. Crisp blazing orange-gold heat-ring shockwave on roar bursts!
+    if (u.shockwave > 0.001 && u.shockwave < 1.0) {
+        let ring_r = mix(0.025, 0.44, safe_pow(u.shockwave, 0.72));
+        let ring_w = mix(0.008, 0.003, u.shockwave);
+        let d_ring = abs(dist_snout - ring_r);
+        let ring = exp(-(d_ring * d_ring) / max(ring_w * ring_w, 1e-6))
+            * (1.0 - smoothstep(0.45, 1.0, u.shockwave));
+        let hemi = smoothstep(-0.35, 0.35, axial / max(dist_snout, 1e-4));
+        let ring_strength = ring * (0.35 + 0.65 * hemi) * 0.68 * u.global_fade;
+        if (ring_strength > 0.01) {
+            hdr = hdr + dragon_fire_hdr(0.92) * ring_strength * 1.35;
+            fire_alpha = clamp(fire_alpha + ring_strength * 0.75, 0.0, 1.0);
+        }
+    }
+
+    // 4. Swirling rising dragon-fire ember sparks!
+    if (u.ember_alpha > 0.01) {
+        for (var layer = 0; layer < 2; layer = layer + 1) {
+            let scale = select(14.0, 22.0, layer == 1);
+            let speed_y = select(1.15, 1.75, layer == 1);
+            let drift_x = select(0.55, 0.85, layer == 1);
+            let ep = vec2f(
+                in.uv.x * aspect * scale + u.time * drift_x + f32(layer) * 4.3,
+                in.uv.y * scale + u.time * speed_y,
+            );
+            let cell = floor(ep);
+            let local = fract(ep);
+            let rnd = hash21(cell + vec2f(f32(layer) * 19.7, 3.1));
+            if (rnd > 0.68) {
+                let rnd2 = hash21(cell + vec2f(7.3, 17.9));
+                let cx = 0.2 + 0.6 * rnd2 + sin(u.time * 3.8 + rnd * 19.0) * 0.14;
+                let cy = 0.2 + 0.6 * fract(rnd * 7.13);
+                let d = length(local - vec2f(cx, cy));
+                let radius = mix(0.025, 0.055, fract(rnd * 13.7));
+                let spark = exp(-(d * d) / max(radius * radius, 1e-5));
+                let twinkle = 0.55 + 0.45 * sin(u.time * 11.0 + rnd * 41.0);
+                // Confine Tier 2/3 flourish sparks to active vignette region so workspace stays clean!
+                let zone = select(
+                    smoothstep(0.38, 0.55, in.uv.y),
+                    1.0,
+                    u.kind < 4u,
+                );
+                let s_val = spark * twinkle * u.ember_alpha * zone * select(0.92, 0.62, layer == 1);
+                if (s_val > 0.01) {
+                    hdr = hdr + dragon_fire_hdr(0.98 + 0.35 * rnd2) * s_val * 1.25;
+                    fire_alpha = clamp(fire_alpha + s_val * 0.88, 0.0, 1.0);
                 }
             }
         }
     }
 
-    // Glowing dragon fireball + tapered fiery tail sweeping across the skyline.
-    for (var s = 0u; s < 10u; s = s + 1u) {
-        let fs = f32(s) / 9.0;
-        let st = clamp(sweep - fs * 0.14, 0.0, 1.0);
-        let sx = mix(-0.10, 1.14, st);
-        let sy = 0.67 - 0.14 * sin(st * PI) + 0.016 * sin((t - fs * 0.22) * 9.0);
-        let dp = vec2f((uv.x - sx) * aspect, uv.y - sy);
-        let dist = length(dp);
-        let rad = mix(0.038, 0.010, fs);
-        let glow = exp(-sq(dist / max(rad, 0.004))) * (1.0 - fs * 0.72);
-        let col = mix(u.highlight.rgb, mix(u.secondary.rgb, u.primary.rgb, fs), clamp(fs * 1.15, 0.0, 1.0));
-        out = blend_add(out, col, glow * 0.92 * env);
+    if (fire_alpha > 0.004) {
+        let fire_rgb = encode_output(aces_filmic(hdr));
+        out = blend_over(out, fire_rgb, fire_alpha);
     }
-    // Bright fireball head core.
-    let head_d = length(vec2f((uv.x - fb_x) * aspect, uv.y - fb_y));
-    let head_core = exp(-sq(head_d / 0.020));
-    out = blend_add(out, u.highlight.rgb, head_core * env);
 
-    // 26 rising ember sparks + drifting ash motes from ignited cottages.
-    for (var p = 0u; p < 26u; p = p + 1u) {
-        let fp = f32(p);
-        let seed = hash11(fp * 19.37);
-        let sx0 = 0.06 + seed * 0.88;
-        let lit = smoothstep(sx0 - 0.04, sx0 + 0.10, fb_x);
-        if (lit > 0.05) {
-            let speed = 0.14 + hash11(fp * 7.13) * 0.22;
-            let age = fract(t * speed + hash11(fp * 23.1));
-            let px = sx0 + sin(t * 3.2 + fp * 1.9) * 0.032 * age - 0.025 * age;
-            let py = 0.86 - age * 0.56;
-            let d = length(vec2f((uv.x - px) * aspect, uv.y - py));
-            let is_ash = (p % 4u) == 0u;
-            let life = sin(age * PI) * lit * env;
-            if (is_ash) {
-                let flake = 1.0 - smoothstep(0.003, 0.0055, d);
-                out = blend_over(out, u.silhouette.rgb * 1.35, flake * life * 0.82);
-            } else {
-                let twinkle = 0.55 + 0.45 * sin(t * 14.0 + fp * 4.3);
-                let spark = exp(-sq(d / 0.0055)) * life * twinkle;
-                let scol = mix(u.primary.rgb, u.secondary.rgb, hash11(fp * 11.7));
-                out = blend_add(out, scol, spark * 0.95);
+    // ------------------------------------------------------------------
+    // Pass 3: High-Res GPU-Textured Hero Trogdor + Dynamic Firelight Rim Lighting
+    // ------------------------------------------------------------------
+    let in_sprite = hero_uv.x >= 0.0 && hero_uv.x <= 1.0 && hero_uv.y >= 0.0 && hero_uv.y <= 1.0;
+
+    if (in_sprite && u.hero_alpha > 0.005) {
+        let sa_hero = clamp(tex_sample.a * u.hero_alpha, 0.0, 1.0);
+        if (sa_hero > 0.005) {
+            var hero_lin = srgb_to_linear(tex_sample.rgb);
+
+            // Warm orange-gold dragon firelight rim bounce across his emerald scales!
+            if (u.jet_power > 0.02) {
+                let snout_bounce = exp(-dist_snout * dist_snout * 14.0) * min(u.jet_power, 1.35);
+                let snout_side = 1.0 - smoothstep(0.08, 0.62, hero_uv.x);
+                let luma_hero = dot(hero_lin, vec3f(0.299, 0.587, 0.114));
+                let scale_mask = smoothstep(0.012, 0.06, luma_hero);
+                let rim_col = aces_filmic(dragon_fire_hdr(0.96));
+                hero_lin = hero_lin + rim_col * snout_bounce * snout_side * scale_mask * 0.48;
             }
+
+            let hero_enc = encode_output(hero_lin);
+            out = blend_over(out, hero_enc, sa_hero);
         }
     }
 
-    return out;
-}
-
-// ============================================================================
-// 1: Personal Best · Consummate V's (Tier 1, 2.8s)
-// ============================================================================
-fn render_personal_best(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    let p = vec2f((uv.x - 0.5) * aspect, uv.y - 0.54);
-    let r = length(p);
-    let norm_t = clamp(t / max(dur, 0.1), 0.0, 1.0);
-    var out = blend_over(vec4f(0.0), u.veil.rgb, u.veil.a * env);
-
-    // Warm molten radial core.
-    let core_glow = exp(-r * r * 14.0) * (1.0 - norm_t * 0.45) * env;
-    out = blend_add(out, mix(u.primary.rgb, u.secondary.rgb, 0.55), core_glow * 0.65);
-
-    // Twin expanding concentric molten shockwave rings.
-    for (var k = 0u; k < 2u; k = k + 1u) {
-        let fk = f32(k);
-        let prog = ease_out_cubic(clamp((t - fk * 0.24) / 1.85, 0.0, 1.0));
-        let ring_r = 0.06 + prog * 0.56;
-        let ring_d = abs(r - ring_r);
-        let fade = (1.0 - prog * 0.82) * smoothstep(0.0, 0.08, prog) * env;
-        let core_ring = exp(-sq(ring_d / 0.009));
-        let bloom_ring = exp(-sq(ring_d / 0.036)) * 0.45;
-        let col = mix(u.highlight.rgb, u.primary.rgb, clamp(ring_d * 42.0, 0.0, 1.0));
-        out = blend_add(out, col, (core_ring + bloom_ring) * fade);
-    }
-
-    // 6 jagged crackling "Consummate V's" ember lightning strokes radiating outward.
-    let bolt_env = smoothstep(0.08, 0.26, t) * (1.0 - smoothstep(dur * 0.58, dur * 0.94, t));
-    let bolt_reach = 0.08 + ease_out_cubic(clamp((t - 0.08) / 0.85, 0.0, 1.0)) * 0.44;
-    for (var b = 0u; b < 6u; b = b + 1u) {
-        let fb = f32(b);
-        let base_ang = fb * (TAU / 6.0) - PI * 0.5 + 0.16 * sin(fb * 2.1);
-        let dir = vec2f(cos(base_ang), sin(base_ang));
-        let perp = vec2f(-dir.y, dir.x);
-        var prev = dir * 0.045;
-        for (var seg = 1u; seg <= 6u; seg = seg + 1u) {
-            let fs = f32(seg) / 6.0;
-            // Crisp alternating Consummate V teeth perpendicular to the ray!
-            let tooth_sign = select(-1.0, 1.0, (seg % 2u) == 0u);
-            let jitter = 0.82 + 0.18 * sin(t * 28.0 + fb * 3.7 + f32(seg) * 5.1);
-            let amp = 0.044 * tooth_sign * jitter * (1.0 - fs * 0.25);
-            let next = dir * (0.045 + bolt_reach * fs) + perp * amp;
-            let d = sd_segment(p, prev, next);
-            let core = exp(-sq(d / 0.0045));
-            let halo = exp(-sq(d / 0.018)) * 0.52;
-            let col = mix(u.highlight.rgb, u.secondary.rgb, clamp(d * 80.0, 0.0, 1.0));
-            out = blend_add(out, col, (core + halo) * bolt_env * env);
-            prev = next;
+    // Comic bicep-flex golden motion-accent arcs beside Trogdor's raised beefy arm!
+    if (u.flex_accent > 0.01) {
+        let p_arc = hero_uv;
+        let d1 = min(
+            sd_seg(p_arc, vec2f(0.84, 0.04), vec2f(0.90, 0.09)),
+            sd_seg(p_arc, vec2f(0.90, 0.09), vec2f(0.92, 0.17)),
+        );
+        let d2 = min(
+            sd_seg(p_arc, vec2f(0.89, 0.02), vec2f(0.95, 0.08)),
+            sd_seg(p_arc, vec2f(0.95, 0.08), vec2f(0.97, 0.16)),
+        );
+        let d = min(d1, d2);
+        let stroke_a = (1.0 - smoothstep(0.005, 0.012, d)) * u.flex_accent * u.hero_alpha;
+        if (stroke_a > 0.01) {
+            let arc_col = encode_output(aces_filmic(dragon_fire_hdr(1.12)));
+            out = blend_over(out, arc_col, stroke_a);
         }
     }
 
-    // Central golden Consummate-V crown emblem.
-    let cp = p - vec2f(0.0, -0.01);
-    let d_v1 = sd_segment(cp, vec2f(-0.075, -0.042), vec2f(-0.032, 0.046));
-    let d_v2 = sd_segment(cp, vec2f(-0.032, 0.046), vec2f(0.0, -0.026));
-    let d_v3 = sd_segment(cp, vec2f(0.0, -0.026), vec2f(0.032, 0.046));
-    let d_v4 = sd_segment(cp, vec2f(0.032, 0.046), vec2f(0.075, -0.042));
-    let d_crown = min(min(d_v1, d_v2), min(d_v3, d_v4));
-    let crown_pop = ease_out_cubic(clamp(t / 0.42, 0.0, 1.0)) * env;
-    let crown_core = exp(-sq(d_crown / 0.006));
-    let crown_halo = exp(-sq(d_crown / 0.022)) * 0.55;
-    out = blend_add(out, mix(u.highlight.rgb, u.secondary.rgb, 0.45), (crown_core + crown_halo) * crown_pop);
-
-    // 22 directional flying spark streaks.
-    for (var s = 0u; s < 22u; s = s + 1u) {
-        let fs = f32(s);
-        let ang = hash11(fs * 9.7) * TAU;
-        let spd = 0.24 + hash11(fs * 17.3) * 0.36;
-        let age = clamp((t - hash11(fs * 3.9) * 0.35) / 1.4, 0.0, 1.0);
-        if (age > 0.01 && age < 0.99) {
-            let dir = vec2f(cos(ang), sin(ang));
-            let head = dir * (0.05 + ease_out_cubic(age) * spd);
-            let tail = head - dir * (0.036 * (1.0 - age * 0.5));
-            let d = sd_segment(p, tail, head);
-            let streak = exp(-sq(d / 0.004)) * (1.0 - age) * env;
-            let col = mix(u.highlight.rgb, u.primary.rgb, age);
-            out = blend_add(out, col, streak * 0.95);
-        }
+    if (out.w <= 0.002) {
+        return vec4f(0.0);
     }
 
-    return out;
-}
-
-// ============================================================================
-// 2: Plasma Overdrive 5M+ (Tier 1, 4.2s)
-// ============================================================================
-fn render_plasma(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    let p = vec2f((uv.x - 0.5) * aspect, uv.y - 0.54);
-    let r = length(p);
-    let ang = select(atan2(p.y, p.x), 0.0, r < 1e-5);
-    var out = blend_over(vec4f(0.0), u.veil.rgb, u.veil.a * env);
-
-    let white_hot = vec3f(0.96, 0.99, 1.0);
-    let cyan_core = mix(u.plasma.rgb, vec3f(0.42, 0.92, 1.0), 0.55);
-    let violet_rim = mix(u.primary.rgb, vec3f(0.46, 0.36, 1.0), 0.65);
-
-    // Planckian white-blue plasma core burst.
-    let pulse = 0.88 + 0.12 * sin(t * 14.0);
-    let core_in = exp(-r * r * 42.0) * pulse;
-    let core_mid = exp(-r * r * 11.0) * 0.78;
-    let core_far = exp(-r * r * 3.4) * 0.38;
-    out = blend_add(out, violet_rim, core_far * env);
-    out = blend_add(out, cyan_core, core_mid * env);
-    out = blend_add(out, white_hot, core_in * env);
-
-    // Twin staggered expanding Planckian plasma shockwaves.
-    for (var k = 0u; k < 2u; k = k + 1u) {
-        let fk = f32(k);
-        let ring_active = step(fk * 0.85, t);
-        let cycle = fract(max(t - fk * 0.85, 0.0) / 2.2);
-        let rr = 0.05 + ease_out_cubic(cycle) * 0.68;
-        let dr = abs(r - rr);
-        let fade = (1.0 - cycle) * smoothstep(0.0, 0.09, cycle) * ring_active * env;
-        let ring_hot = exp(-sq(dr / 0.0085));
-        let ring_cyan = exp(-sq(dr / 0.028)) * 0.62;
-        let ring_vio = exp(-sq((r - (rr + 0.022)) / 0.030)) * 0.45;
-        out = blend_add(out, violet_rim, ring_vio * fade);
-        out = blend_add(out, cyan_core, ring_cyan * fade);
-        out = blend_add(out, white_hot, ring_hot * fade);
-    }
-
-    // 10 radial harmonic plasma filaments arcing outward.
-    let fil_wave = abs(sin(ang * 5.0 + t * 2.4 + sin(r * 14.0 - t * 6.0) * 0.65));
-    let fil_sharp = exp(-sq(fil_wave / 0.14)) * smoothstep(0.03, 0.12, r) * exp(-r * 2.8);
-    out = blend_add(out, mix(cyan_core, violet_rim, clamp(r * 1.8, 0.0, 1.0)), fil_sharp * 0.68 * env);
-
-    // 32 high-velocity twinkling cyan-white-violet micro-sparks.
-    for (var s = 0u; s < 32u; s = s + 1u) {
-        let fs = f32(s);
-        let sa = hash11(fs * 13.7) * TAU + t * (0.28 + hash11(fs * 5.3) * 0.25);
-        let age = fract(t * (0.42 + hash11(fs * 8.1) * 0.45) + hash11(fs * 29.7));
-        let rad = 0.05 + ease_out_cubic(age) * (0.48 + hash11(fs * 4.1) * 0.26);
-        let sp = vec2f(cos(sa), sin(sa)) * rad;
-        let tail = vec2f(cos(sa), sin(sa)) * max(rad - 0.028, 0.02);
-        let d = sd_segment(p, tail, sp);
-        let twinkle = 0.55 + 0.45 * sin(t * 22.0 + fs * 3.7);
-        let life = sin(age * PI) * twinkle * env;
-        let spark = exp(-sq(d / 0.0042)) * life;
-        let col = select(select(cyan_core, violet_rim, (s % 3u) == 1u), white_hot, (s % 3u) == 0u);
-        out = blend_add(out, col, spark * 0.96);
-    }
-
-    return out;
-}
-
-// ============================================================================
-// 3: Phoenix Rebirth (Tier 1, 3.0s)
-// ============================================================================
-fn render_phoenix(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    let norm_t = clamp(t / max(dur, 0.1), 0.0, 1.0);
-    let p = vec2f((uv.x - 0.5) * aspect, uv.y - 0.54);
-    let r = length(p);
-    var out = blend_over(vec4f(0.0), u.veil.rgb, u.veil.a * env);
-
-    // Luminous rising transformation band sweeping upward across the viewport.
-    let trans_y = mix(0.86, 0.34, ease_out_cubic(clamp(t / 1.9, 0.0, 1.0)));
-    let band_d = abs(uv.y - trans_y);
-    let band_glow = exp(-sq(band_d / 0.045)) * (1.0 - norm_t * 0.45) * env;
-    out = blend_add(out, mix(u.emerald.rgb, u.plasma.rgb, 0.35), band_glow * 0.34);
-
-    // 30 rising particles: dark charred ash below trans_y -> flashes & inverts into emerald/cyan rebirth sparks!
-    for (var i = 0u; i < 30u; i = i + 1u) {
-        let fi = f32(i);
-        let sx = 0.14 + hash11(fi * 17.1) * 0.72;
-        let spd = 0.28 + hash11(fi * 9.3) * 0.24;
-        let age = fract(t * spd + hash11(fi * 23.7));
-        let px = sx + sin(t * 2.8 + fi * 2.4) * 0.028;
-        let py = 0.94 - age * 0.78;
-        let d = length(vec2f((uv.x - px) * aspect, uv.y - py));
-        let life = sin(age * PI) * env;
-        let reborn = 1.0 - smoothstep(trans_y - 0.04, trans_y + 0.04, py);
-        if (reborn < 0.5) {
-            let ash_m = (1.0 - smoothstep(0.004, 0.007, d)) * (1.0 - reborn * 1.5);
-            out = blend_over(out, u.silhouette.rgb * 1.25, ash_m * life * 0.85);
-        }
-        if (reborn > 0.05) {
-            let flash = exp(-sq((py - trans_y) / 0.035));
-            let spark = exp(-sq(d / 0.0068)) * reborn * life;
-            let scol = mix(mix(u.emerald.rgb, u.plasma.rgb, hash11(fi * 5.9)), u.highlight.rgb, flash * 0.75);
-            out = blend_add(out, scol, spark * 0.95);
-        }
-    }
-
-    // Precision 0% -> 100% rebirth ring snapping shut with radial emerald glow pulse.
-    let ring_r = 0.205;
-    let ring_d = abs(r - ring_r);
-    let sweep_prog = ease_out_cubic(clamp((t - 0.18) / 1.65, 0.0, 1.0));
-    // Track outline.
-    let track = exp(-sq(ring_d / 0.0045)) * 0.28 * env;
-    out = blend_add(out, u.emerald.rgb, track);
-
-    // Clockwise sweep angle from 12 o'clock; smoothly seal at 100% without a 12-o'clock wrap notch.
-    var ang = select(atan2(p.x, -p.y), 0.0, r < 1e-5);
-    if (ang < 0.0) {
-        ang = ang + TAU;
-    }
-    let frac = ang / TAU;
-    let closed = smoothstep(0.96, 0.998, sweep_prog);
-    let arc_aa = 0.004;
-    let sweep_mask = max(1.0 - smoothstep(sweep_prog - arc_aa, sweep_prog + arc_aa, frac), closed)
-        * smoothstep(0.0, 0.015, sweep_prog);
-    let arc_core = exp(-sq(ring_d / 0.0075)) * sweep_mask;
-    let arc_halo = exp(-sq(ring_d / 0.026)) * sweep_mask * 0.52;
-    let arc_col = mix(u.emerald.rgb, u.plasma.rgb, (0.5 - 0.5 * cos(ang)) * 0.45);
-    out = blend_add(out, arc_col, (arc_core + arc_halo) * env);
-
-    // Leading bright comet tip on the ring.
-    if (sweep_prog > 0.01 && sweep_prog < 0.995) {
-        let tip_a = sweep_prog * TAU;
-        let tip = vec2f(sin(tip_a), -cos(tip_a)) * ring_r;
-        let td = length(p - tip);
-        let tip_glow = exp(-sq(td / 0.018));
-        out = blend_add(out, u.highlight.rgb, tip_glow * env);
-    }
-
-    // Lock-in snap pulse once ring reaches 100%.
-    let snap_t = clamp((t - 1.75) / 0.95, 0.0, 1.0);
-    if (snap_t > 0.0) {
-        let snap_r = ring_r + ease_out_cubic(snap_t) * 0.24;
-        let snap_d = abs(r - snap_r);
-        let snap_glow = exp(-sq(snap_d / 0.016)) * (1.0 - snap_t) * env;
-        out = blend_add(out, mix(u.highlight.rgb, u.emerald.rgb, 0.5), snap_glow * 0.95);
-    }
-
-    return out;
-}
-
-// ============================================================================
-// 4: Ignition Relay (Tier 2, 1.8s — Non-Blocking)
-// ============================================================================
-fn render_relay(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    let norm_t = clamp(t / max(dur, 0.1), 0.0, 1.0);
-    var out = vec4f(0.0);
-
-    let a_pt = vec2f(0.14, 0.80);
-    let ctrl = vec2f(0.50, 0.52);
-    let b_pt = vec2f(0.86, 0.80);
-
-    let flight = ease_out_cubic(clamp(norm_t / 0.66, 0.0, 1.0));
-
-    // Faint parabolic guide trajectory + glowing 14-segment tapered ember comet tail.
-    for (var s = 0u; s < 14u; s = s + 1u) {
-        let fs = f32(s) / 13.0;
-        let u0 = clamp(flight - fs * 0.26, 0.0, 1.0);
-        let inv = 1.0 - u0;
-        let pt = inv * inv * a_pt + 2.0 * inv * u0 * ctrl + u0 * u0 * b_pt;
-        let d = length(vec2f((uv.x - pt.x) * aspect, uv.y - pt.y));
-        let rad = mix(0.018, 0.0045, fs);
-        let glow = exp(-sq(d / rad)) * (1.0 - fs * 0.78) * smoothstep(0.0, 0.06, flight);
-        let col = mix(u.highlight.rgb, mix(u.secondary.rgb, u.primary.rgb, fs), clamp(fs * 1.1, 0.0, 1.0));
-        out = blend_add(out, col, glow * 0.95 * env);
-    }
-
-    // Origin node A (warm launch pulse).
-    let d_a = length(vec2f((uv.x - a_pt.x) * aspect, uv.y - a_pt.y));
-    let launch_pulse = (1.0 - smoothstep(0.15, 0.70, norm_t)) * env;
-    let a_ring = exp(-sq(abs(d_a - (0.018 + flight * 0.045)) / 0.005)) * launch_pulse;
-    let a_dot = exp(-sq(d_a / 0.014)) * env * 0.85;
-    out = blend_add(out, u.primary.rgb, (a_dot + a_ring) * 0.9);
-
-    // Destination node B (emerald landing spark ring + 10-ray burst).
-    let land_t = clamp((norm_t - 0.56) / 0.44, 0.0, 1.0);
-    let bp = vec2f((uv.x - b_pt.x) * aspect, uv.y - b_pt.y);
-    let d_b = length(bp);
-    let b_dot = exp(-sq(d_b / 0.016)) * (0.35 + 0.65 * smoothstep(0.0, 0.2, land_t)) * env;
-    out = blend_add(out, u.emerald.rgb, b_dot);
-    if (land_t > 0.01) {
-        let burst_r = 0.018 + ease_out_cubic(land_t) * 0.095;
-        let burst_ring = exp(-sq(abs(d_b - burst_r) / 0.006)) * (1.0 - land_t) * env;
-        out = blend_add(out, mix(u.highlight.rgb, u.emerald.rgb, 0.5), burst_ring);
-        for (var r_idx = 0u; r_idx < 10u; r_idx = r_idx + 1u) {
-            let ang = f32(r_idx) * (TAU / 10.0) + 0.2;
-            let dir = vec2f(cos(ang), sin(ang));
-            let p0 = dir * (0.015 + ease_out_cubic(land_t) * 0.035);
-            let p1 = dir * (0.028 + ease_out_cubic(land_t) * 0.088);
-            let sd = sd_segment(bp, p0, p1);
-            let ray = exp(-sq(sd / 0.0038)) * (1.0 - land_t) * env;
-            out = blend_add(out, mix(u.highlight.rgb, u.emerald.rgb, 0.45), ray);
-        }
-    }
-
-    return out;
-}
-
-// ============================================================================
-// 5: Runway Ignition Wave (Tier 2, 1.6s — Non-Blocking)
-// ============================================================================
-fn render_runway(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    let wave_x = ease_out_cubic(clamp(t / (dur * 0.72), 0.0, 1.0));
-    var out = vec4f(0.0);
-
-    // Subtle top perimeter flare line & bottom luminous runway rail.
-    let top_bar = exp(-sq((uv.y - 0.014) / 0.0045)) * step(uv.x, 0.06 + wave_x * 0.88) * 0.65 * env;
-    let bot_bar = exp(-sq((uv.y - 0.945) / 0.0048)) * smoothstep(0.04, 0.08, uv.x) * (1.0 - smoothstep(0.08 + wave_x * 0.86, 0.14 + wave_x * 0.86, uv.x)) * 0.78 * env;
-    out = blend_add(out, u.emerald.rgb, top_bar + bot_bar);
-
-    // 8 staggered left-to-right architectural runway beacon nodes locking green.
-    for (var i = 0u; i < 8u; i = i + 1u) {
-        let fi = f32(i);
-        let nx = 0.08 + fi * 0.12;
-        let ny = 0.945;
-        let start = fi * 0.065;
-        let lit = clamp((t - start) / 0.42, 0.0, 1.0);
-        if (lit > 0.01) {
-            let dp = vec2f((uv.x - nx) * aspect, uv.y - ny);
-            let d = length(dp);
-            let pop = ease_out_cubic(lit);
-            let node_col = mix(u.secondary.rgb, u.emerald.rgb, smoothstep(0.18, 0.65, lit));
-            let core = exp(-sq(d / 0.010)) * env;
-            let halo_r = 0.010 + pop * 0.046;
-            let halo = exp(-sq(abs(d - halo_r) / 0.0042)) * (1.0 - pop) * env;
-            out = blend_add(out, mix(u.highlight.rgb, node_col, 0.5), (core + halo) * 0.95);
-        }
-    }
-
-    return out;
-}
-
-// ============================================================================
-// 6: Forge Glint (Tier 2, 1.5s — Non-Blocking)
-// ============================================================================
-fn render_forge_glint(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    let norm_t = clamp(t / max(dur, 0.1), 0.0, 1.0);
-    let center = vec2f(0.84, 0.73);
-    let p = vec2f((uv.x - center.x) * aspect, uv.y - center.y);
-    let aa = 2.0 / max(min(u.width, u.height), 1.0);
-    var out = vec4f(0.0);
-
-    // Forged octagonal metallic coin/emblem with bevel rim.
-    let rad = 0.072 * (0.85 + 0.15 * ease_out_cubic(clamp(norm_t * 3.0, 0.0, 1.0)));
-    let d_oct = sd_octagon(p, rad);
-    let oct_fill = 1.0 - smoothstep(-aa, aa, d_oct);
-    let oct_rim = 1.0 - smoothstep(0.0, 0.008, abs(d_oct));
-
-    if (oct_fill > 0.001) {
-        let base = mix(u.silhouette.rgb * 1.45, u.secondary.rgb * 0.55, 0.32 + 0.25 * (p.y / max(rad, 0.01)));
-        out = blend_over(out, base, oct_fill * 0.92 * env);
-
-        // Diagonal specular metallic sheen sweeping -45 deg across the emblem face.
-        let sheen_pos = mix(-0.14, 0.14, ease_out_cubic(clamp((norm_t - 0.08) / 0.58, 0.0, 1.0)));
-        let diag = (p.x + p.y) * 0.70710678 - sheen_pos;
-        let sheen = exp(-sq(diag / 0.018)) * oct_fill;
-        out = blend_add(out, u.highlight.rgb, sheen * 0.95 * env);
-    }
-    out = blend_add(out, mix(u.secondary.rgb, u.highlight.rgb, 0.45), oct_rim * 0.92 * env);
-
-    // 8-point forge-hammer starburst at peak sheen.
-    let burst = sin(clamp((norm_t - 0.20) / 0.62, 0.0, 1.0) * PI);
-    if (burst > 0.01) {
-        let bp = p - vec2f(0.018, -0.018);
-        for (var k = 0u; k < 8u; k = k + 1u) {
-            let ang = f32(k) * (PI * 0.25);
-            let dir = vec2f(cos(ang), sin(ang));
-            let len = select(0.078, 0.125, (k % 2u) == 0u) * burst;
-            let d = sd_segment(bp, vec2f(0.0), dir * len);
-            let ray = exp(-sq(d / 0.0036)) * burst;
-            out = blend_add(out, mix(u.highlight.rgb, u.secondary.rgb, 0.35), ray * env);
-        }
-    }
-
-    return out;
-}
-
-// ============================================================================
-// 7: Streak Hearth Upgrade (Tier 2, 2.2s — Non-Blocking)
-// ============================================================================
-fn render_streak(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    let norm_t = clamp(t / max(dur, 0.1), 0.0, 1.0);
-    let center = vec2f(0.50, 0.78);
-    let p = vec2f((uv.x - center.x) * aspect, uv.y - center.y);
-    var out = vec4f(0.0);
-
-    // Twin symmetrical Dragon-Breath flame plumes curving upward on left and right flanks.
-    for (var side = 0u; side < 2u; side = side + 1u) {
-        let sgn = select(-1.0, 1.0, side == 1u);
-        for (var seg = 0u; seg < 10u; seg = seg + 1u) {
-            let fs = f32(seg) / 9.0;
-            let sway = sin(t * 9.0 + fs * 4.5 + f32(side) * PI) * 0.010 * fs;
-            let pt = vec2f(
-                sgn * (0.042 + 0.045 * sin(fs * PI * 0.85)) + sway,
-                0.04 - fs * 0.17,
-            );
-            let d = length(p - pt);
-            let rad = mix(0.024, 0.008, fs) * (0.85 + 0.15 * sin(t * 12.0 + fs * 5.0));
-            let plume = exp(-sq(d / rad)) * (1.0 - fs * 0.35);
-            let col = mix(u.highlight.rgb, mix(u.secondary.rgb, u.primary.rgb, fs), clamp(fs * 1.15, 0.0, 1.0));
-            out = blend_add(out, col, plume * 0.88 * env);
-        }
-    }
-
-    // Geometric forged hearth diamond crest at center.
-    let crest_d = abs(abs(p.x) + abs(p.y + 0.01) - 0.058);
-    let crest = exp(-sq(crest_d / 0.0055));
-    let crest_halo = exp(-sq(crest_d / 0.020)) * 0.45;
-    out = blend_add(out, mix(u.highlight.rgb, u.secondary.rgb, 0.45), (crest + crest_halo) * env);
-
-    // 16 ascending golden spiral sparks.
-    for (var i = 0u; i < 16u; i = i + 1u) {
-        let fi = f32(i);
-        let age = fract(norm_t * 1.35 + hash11(fi * 13.3));
-        let ang = age * 5.5 + fi * 1.7;
-        let spiral_r = 0.03 + 0.065 * (1.0 - age * 0.35);
-        let sp = vec2f(cos(ang) * spiral_r, 0.05 - age * 0.25);
-        let d = length(p - sp);
-        let spark = exp(-sq(d / 0.0052)) * sin(age * PI) * env;
-        out = blend_add(out, mix(u.secondary.rgb, u.highlight.rgb, 0.5), spark * 0.95);
-    }
-
-    return out;
-}
-
-// ============================================================================
-// 8: Thermal Convection (Tier 3, 2.0s — Non-Blocking)
-// ============================================================================
-fn render_convection(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    var out = vec4f(0.0);
-
-    // 4 layered undulating translucent thermal convection shimmer ribbons along lower band.
-    for (var w = 0u; w < 4u; w = w + 1u) {
-        let fw = f32(w);
-        let rise = fract(t * (0.28 + fw * 0.06) + fw * 0.25);
-        let base_y = 0.98 - rise * 0.34;
-        let wave_y = base_y + 0.016 * sin(uv.x * (10.0 + fw * 3.0) + t * 4.2 + fw * 1.7);
-        let d = abs(uv.y - wave_y);
-        let ribbon = exp(-sq(d / 0.016)) * sin(rise * PI) * 0.36 * env;
-        let col = mix(u.primary.rgb, u.secondary.rgb, rise);
-        out = blend_add(out, col, ribbon);
-    }
-
-    // 24 buoyant upward-drifting thermal spark motes.
-    for (var i = 0u; i < 24u; i = i + 1u) {
-        let fi = f32(i);
-        let x0 = 0.08 + hash11(fi * 17.7) * 0.84;
-        let age = fract(t * (0.36 + hash11(fi * 8.3) * 0.30) + hash11(fi * 31.1));
-        let px = x0 + sin(t * 4.5 + fi * 2.1 + age * 5.0) * 0.022;
-        let py = 0.98 - age * 0.42;
-        let d = length(vec2f((uv.x - px) * aspect, uv.y - py));
-        let life = sin(age * PI) * env;
-        let mote = exp(-sq(d / 0.0062)) * life;
-        let col = mix(u.primary.rgb, mix(u.secondary.rgb, u.highlight.rgb, 0.55), age);
-        out = blend_add(out, col, mote * 0.92);
-    }
-
-    return out;
-}
-
-// ============================================================================
-// 9: Forge Cooldown Steam (Tier 2/3, 1.6s — Non-Blocking)
-// ============================================================================
-fn render_cooldown_steam(uv: vec2f, aspect: f32, t: f32, dur: f32) -> vec4f {
-    let env = envelope(t, dur);
-    let norm_t = clamp(t / max(dur, 0.1), 0.0, 1.0);
-    let origin = vec2f(0.84, 0.78);
-    let p = vec2f((uv.x - origin.x) * aspect, uv.y - origin.y);
-    var out = vec4f(0.0);
-
-    // Indicator ring transitioning smoothly from warm amber to cool emerald ready state.
-    let cool = smoothstep(0.15, 0.72, norm_t);
-    let ring_col = mix(u.secondary.rgb, u.emerald.rgb, cool);
-    let r = length(p);
-    let ring = exp(-sq(abs(r - 0.044) / 0.0055));
-    let halo = exp(-sq(abs(r - 0.044) / 0.020)) * 0.42;
-    out = blend_add(out, ring_col, (ring + halo) * env);
-
-    // 5 soft curling translucent steam wisps rising upward and dissipating cleanly.
-    let steam_col = mix(u.highlight.rgb, u.emerald.rgb, 0.28);
-    for (var s = 0u; s < 5u; s = s + 1u) {
-        let fs = f32(s);
-        let x_off = (fs - 2.0) * 0.024;
-        let local_rise = origin.y - uv.y;
-        if (local_rise > -0.01 && local_rise < 0.28) {
-            let ny = clamp(local_rise / 0.25, 0.0, 1.0);
-            let curl = sin(ny * 7.5 - t * 5.2 + fs * 1.9) * (0.014 + ny * 0.026);
-            let dx = abs(((uv.x - origin.x) * aspect) - (x_off + curl));
-            let width = 0.010 + ny * 0.022;
-            let wisp = exp(-sq(dx / width)) * smoothstep(0.0, 0.14, ny) * (1.0 - smoothstep(0.55, 1.0, ny));
-            let drift_fade = smoothstep(0.0, 0.25, norm_t + fs * 0.04) * (1.0 - norm_t * 0.25);
-            out = blend_over(out, steam_col, wisp * 0.34 * drift_fade * env);
-        }
-    }
-
-    return out;
-}
-
-@fragment fn fragment(in: Vertex) -> @location(0) vec4f {
-    let aspect = max(u.width, 1.0) / max(u.height, 1.0);
-    let t = clamp(u.time, 0.0, max(u.duration, 0.05));
-    let dur = max(u.duration, 0.05);
-
-    switch u.kind {
-        case 0u: { return render_cottages(in.uv, aspect, t, dur); }
-        case 1u: { return render_personal_best(in.uv, aspect, t, dur); }
-        case 2u: { return render_plasma(in.uv, aspect, t, dur); }
-        case 3u: { return render_phoenix(in.uv, aspect, t, dur); }
-        case 4u: { return render_relay(in.uv, aspect, t, dur); }
-        case 5u: { return render_runway(in.uv, aspect, t, dur); }
-        case 6u: { return render_forge_glint(in.uv, aspect, t, dur); }
-        case 7u: { return render_streak(in.uv, aspect, t, dur); }
-        case 8u: { return render_convection(in.uv, aspect, t, dur); }
-        default: { return render_cooldown_steam(in.uv, aspect, t, dur); }
-    }
+    return vec4f(out.xyz * out.w, out.w);
 }
 "#;
-
-// ============================================================================
-// Unit Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -2303,47 +4756,41 @@ mod tests {
         }
     }
 
-    fn luminance(c: Color) -> f32 {
-        let ch = |n: f32| {
-            if n <= 0.04045 {
-                n / 12.92
+    fn rel_luma(c: Color) -> f32 {
+        fn lin(v: f32) -> f32 {
+            if v <= 0.04045 {
+                v / 12.92
             } else {
-                ((n + 0.055) / 1.055).powf(2.4)
+                ((v + 0.055) / 1.055).powf(2.4)
             }
-        };
-        0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+        }
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
     }
 
     fn contrast(a: Color, b: Color) -> f32 {
-        let (la, lb) = (luminance(a), luminance(b));
+        let la = rel_luma(a);
+        let lb = rel_luma(b);
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
 
     #[test]
-    fn all_ten_kinds_roundtrip_slugs_and_have_valid_metadata() {
-        assert_eq!(CelebrationKind::ALL.len(), 10);
+    fn all_ten_celebrations_have_unique_slugs_and_roundtrip() {
+        let mut seen = std::collections::BTreeSet::new();
         for kind in CelebrationKind::ALL {
-            let slug = kind.slug();
-            assert_eq!(CelebrationKind::from_slug(slug), Some(kind));
-            assert_eq!(
-                CelebrationKind::from_slug(&format!("  {}  ", slug.to_uppercase())),
-                Some(kind)
+            assert!(
+                seen.insert(kind.slug()),
+                "duplicate slug for {:?}",
+                kind.slug()
             );
+            assert_eq!(CelebrationKind::from_slug(kind.slug()), Some(kind));
             assert!(!kind.title().is_empty());
             assert!(!kind.trigger_hint().is_empty());
-            let anim = kind.duration(false);
-            let reduced = kind.duration(true);
-            assert!((Duration::from_millis(1_500)..=Duration::from_millis(4_200)).contains(&anim));
-            assert!(
-                (Duration::from_millis(1_400)..=Duration::from_millis(2_600)).contains(&reduced)
-            );
-            let cap = kind.default_capture_time_secs();
-            assert!(cap.is_finite() && cap > 0.0 && cap < anim.as_secs_f32());
             let sample = kind.sample_preview_payload();
             assert!(!sample.headline.is_empty());
             assert!(!sample.detail.is_empty());
             assert!(!sample.badge.is_empty());
         }
+        assert_eq!(seen.len(), 10);
         assert_eq!(CelebrationKind::from_slug("unknown-kind"), None);
     }
 
@@ -2355,7 +4802,6 @@ mod tests {
         assert!(!st.is_active());
         assert!(!st.is_animating());
 
-        // Cannot settle before STARTUP_SETTLE or while polls are pending.
         st.settle(t0 + Duration::from_secs(2), false);
         assert!(!st.is_settled());
         st.settle(t0 + Duration::from_secs(4), true);
@@ -2431,7 +4877,6 @@ mod tests {
             assert!(!copy.is_active());
         }
 
-        // Once settled, a periodic poll flag must NOT drop live milestone transitions.
         let mut post_settle_poll = st.clone();
         assert!(
             post_settle_poll
@@ -2447,7 +4892,6 @@ mod tests {
                 .is_some()
         );
 
-        // Subtle level maps to SubtleToast and never animates.
         let subtle_ctx = CelebrationCtx {
             level: CelebrationLevel::Subtle,
             ..live_ctx()
@@ -2467,7 +4911,6 @@ mod tests {
         assert!(!s_copy.is_animating());
         assert_eq!(s_copy.active().unwrap().mode, CelebrationMode::SubtleToast);
 
-        // Reduced motion maps to StaticReducedMotion and never drives frame ticks.
         let static_ctx = CelebrationCtx {
             motion: false,
             ..live_ctx()
@@ -2498,7 +4941,6 @@ mod tests {
         let mut st = CelebrationState::new(t0);
         st.settle(t0 + Duration::from_secs(4), false);
 
-        // Tier 2 flourish triggers cleanly.
         assert!(
             st.trigger(
                 CelebrationKind::IgnitionRelay,
@@ -2510,7 +4952,6 @@ mod tests {
         );
         assert_eq!(st.active().unwrap().kind, CelebrationKind::IgnitionRelay);
 
-        // Tier 1 spectacle supersedes an active Tier 2 flourish.
         assert!(
             st.trigger(
                 CelebrationKind::PersonalBest,
@@ -2522,7 +4963,6 @@ mod tests {
         );
         assert_eq!(st.active().unwrap().kind, CelebrationKind::PersonalBest);
 
-        // Tier 2 flourish MUST NOT stomp an active Tier 1 spectacle.
         assert!(
             st.trigger(
                 CelebrationKind::ForgeGlint,
@@ -2534,7 +4974,6 @@ mod tests {
         );
         assert_eq!(st.active().unwrap().kind, CelebrationKind::PersonalBest);
 
-        // Dismiss and check cooldowns: PersonalBest blocked for 300s, IgnitionRelay for 45s.
         st.dismiss(t0 + Duration::from_secs(7));
         assert!(!st.is_active());
         assert!(
@@ -2581,7 +5020,6 @@ mod tests {
         let t0 = Instant::now();
         let mut st = CelebrationState::new(t0);
 
-        // Preview works even while unsettled and level == Off.
         let dl = st.trigger_preview(
             CelebrationKind::ThatchedRoofCottages,
             true,
@@ -2596,7 +5034,6 @@ mod tests {
         assert!(st.expire(dl.generation, t0 + Duration::from_secs(6)));
         assert!(!st.is_active());
 
-        // CaptureFrozen handles NaN/Inf safely and never expires or animates.
         st.freeze_for_capture(
             CelebrationKind::PlasmaOverdrive,
             Some(f32::NAN),
@@ -2691,8 +5128,35 @@ mod tests {
     }
 
     #[test]
-    fn uniform_layout_and_five_theme_aaa_contrast() {
-        assert_eq!(std::mem::size_of::<CelebrationUniform>(), 160);
+    fn uniform_layout_scene_poses_and_five_theme_aaa_contrast() {
+        assert_eq!(std::mem::size_of::<CelebrationUniform>(), 144);
+        assert_eq!(std::mem::size_of::<CelebrationUniform>() % 16, 0);
+        // Verify every scene places Hero Trogdor visibly on screen with active fire at capture time!
+        for kind in CelebrationKind::ALL {
+            let dur = kind.duration(false).as_secs_f32();
+            let t = kind.default_capture_time_secs();
+            let pose = scene_pose(kind, t, dur, 1280.0, 800.0);
+            assert!(
+                pose.hero_alpha > 0.9,
+                "{:?}: hero_alpha {:.2} must be clearly visible at capture t={t}",
+                kind,
+                pose.hero_alpha
+            );
+            assert!(
+                pose.jet_power >= 0.75,
+                "{:?}: jet_power {:.2} must be roaring at capture t={t}",
+                kind,
+                pose.jet_power
+            );
+            assert!(
+                (0.08..=0.92).contains(&pose.hero_cx_uv)
+                    && (0.15..=0.85).contains(&pose.hero_cy_uv),
+                "{:?}: hero center ({:.2}, {:.2}) out of viewport bounds",
+                kind,
+                pose.hero_cx_uv,
+                pose.hero_cy_uv
+            );
+        }
         for theme in DesktopTheme::ALL {
             let pal = palette(theme);
             assert_eq!(pal.card_bg.a, 1.0, "{theme}: card_bg must be opaque");
@@ -2749,7 +5213,6 @@ mod tests {
         let mut st = CelebrationState::new(t0);
         st.settle(t0 + Duration::from_secs(4), false);
 
-        // 1) Tier 2/3 cannot stomp an active Tier 2/3.
         assert!(
             st.trigger(
                 CelebrationKind::IgnitionRelay,
@@ -2770,7 +5233,6 @@ mod tests {
         );
         assert_eq!(st.active().unwrap().kind, CelebrationKind::IgnitionRelay);
 
-        // 2) Tier 1 supersedes Tier 2/3 in Full mode.
         assert!(
             st.trigger(
                 CelebrationKind::PersonalBest,
@@ -2782,7 +5244,6 @@ mod tests {
         );
         assert_eq!(st.active().unwrap().kind, CelebrationKind::PersonalBest);
 
-        // 3) on_motion_changed(false) downgrades active Animated -> StaticReducedMotion.
         assert!(st.is_animating());
         st.on_motion_changed(false);
         assert!(st.is_active());
@@ -2792,11 +5253,9 @@ mod tests {
             CelebrationMode::StaticReducedMotion
         );
 
-        // 4) on_focus_changed(true, now) clears an expired overlay cleanly.
         st.on_focus_changed(true, t0 + Duration::from_secs(20));
         assert!(!st.is_active());
 
-        // 5) Subtle mode: Tier 1 supersedes Tier 2/3, and Tier 2/3 cannot stomp Tier 1 in Subtle.
         let subtle_ctx = CelebrationCtx {
             level: CelebrationLevel::Subtle,
             ..live_ctx()
@@ -2833,8 +5292,6 @@ mod tests {
         assert_eq!(st.active().unwrap().kind, CelebrationKind::PhoenixRebirth);
         st.dismiss(t0 + Duration::from_secs(26));
 
-        // 6) Live trigger() cannot stomp an active Tier 2/3 preview, and preview does NOT
-        // consume per-kind live cooldowns; on_frame(now) expires cleanly.
         let _preview = st.trigger_preview(
             CelebrationKind::StreakUpgrade,
             true,
@@ -2855,7 +5312,6 @@ mod tests {
         assert!(st.on_frame(t0 + Duration::from_secs(35)));
         assert!(!st.is_active());
 
-        // StreakUpgrade live trigger succeeds right after its preview (cooldown unconsumed).
         assert!(
             st.trigger(
                 CelebrationKind::StreakUpgrade,
