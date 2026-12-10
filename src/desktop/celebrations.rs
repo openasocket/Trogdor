@@ -2469,7 +2469,7 @@ const RUNWAY_TOKENS: [SceneToken; 7] = [
     SceneToken {
         label: "CLAUDE",
         nx: 0.08,
-        ny: 0.89,
+        ny: 0.93,
         depth: 2,
         phase: 0.2,
         callout: None,
@@ -2478,7 +2478,7 @@ const RUNWAY_TOKENS: [SceneToken; 7] = [
     SceneToken {
         label: "CODEX",
         nx: 0.17,
-        ny: 0.89,
+        ny: 0.93,
         depth: 2,
         phase: 0.6,
         callout: None,
@@ -2487,7 +2487,7 @@ const RUNWAY_TOKENS: [SceneToken; 7] = [
     SceneToken {
         label: "AGY",
         nx: 0.26,
-        ny: 0.89,
+        ny: 0.93,
         depth: 2,
         phase: 1.0,
         callout: Some("ALL LIT!"),
@@ -2496,7 +2496,7 @@ const RUNWAY_TOKENS: [SceneToken; 7] = [
     SceneToken {
         label: "GROK",
         nx: 0.35,
-        ny: 0.89,
+        ny: 0.93,
         depth: 2,
         phase: 1.4,
         callout: None,
@@ -2505,7 +2505,7 @@ const RUNWAY_TOKENS: [SceneToken; 7] = [
     SceneToken {
         label: "GEMINI",
         nx: 0.44,
-        ny: 0.89,
+        ny: 0.93,
         depth: 2,
         phase: 1.8,
         callout: None,
@@ -2514,7 +2514,7 @@ const RUNWAY_TOKENS: [SceneToken; 7] = [
     SceneToken {
         label: "TOK",
         nx: 0.53,
-        ny: 0.89,
+        ny: 0.93,
         depth: 2,
         phase: 2.2,
         callout: None,
@@ -2523,7 +2523,7 @@ const RUNWAY_TOKENS: [SceneToken; 7] = [
     SceneToken {
         label: "ALL LIT",
         nx: 0.62,
-        ny: 0.89,
+        ny: 0.93,
         depth: 2,
         phase: 2.6,
         callout: None,
@@ -4424,7 +4424,149 @@ fn draw_sparkle(
     return blend_over(dst_in, encode_output(mix(tint, vec3f(1.0, 1.0, 0.98), 0.70)), a);
 }
 
-// Medieval castle tower with crenellated battlements & wrought-iron brazier at top.
+// Weathered medieval ashlar stone block texture with running-bond mortar joints & firelight bounce.
+fn castle_stone_rgb(p_asp: vec2f, fire_glow: f32) -> vec3f {
+    let bw = 0.030;
+    let bh = 0.017;
+    let row = floor(p_asp.y / bh);
+    let stagger = (row - floor(row * 0.5) * 2.0) * 0.5;
+    let bx = p_asp.x / bw + stagger;
+    let by = p_asp.y / bh;
+    let cell = vec2f(floor(bx), row);
+    let f = vec2f(fract(bx), fract(by));
+
+    // Recessed mortar joints (horizontal + vertical seams)
+    let mx = smoothstep(0.0, 0.075, f.x) * (1.0 - smoothstep(0.925, 1.0, f.x));
+    let my = smoothstep(0.0, 0.12, f.y) * (1.0 - smoothstep(0.88, 1.0, f.y));
+    let block_mask = mx * my;
+
+    // Subtle per-block stone variation + top bevel catchlight
+    let h_blk = hash21(cell * 1.7 + vec2f(3.1, 7.9));
+    let top_bevel = (1.0 - smoothstep(0.10, 0.34, f.y)) * block_mask;
+    let bot_shade = smoothstep(0.68, 0.90, f.y) * block_mask;
+
+    let mortar = vec3f(0.09, 0.10, 0.13);
+    let stone_dark = vec3f(0.22, 0.24, 0.29);
+    let stone_mid = vec3f(0.34, 0.37, 0.43);
+    let stone_hi = vec3f(0.47, 0.50, 0.56);
+
+    var col = mix(stone_dark, stone_mid, 0.30 + 0.70 * h_blk);
+    col = mix(col, stone_hi, top_bevel * 0.38);
+    col = mix(col, stone_dark * 0.72, bot_shade * 0.42);
+    col = mix(mortar, col, block_mask);
+
+    // Warm dragon-fire light bouncing across upper stone faces & top bevels!
+    let warm = vec3f(1.00, 0.52, 0.10) * fire_glow * (0.38 + 0.62 * top_bevel) * (0.35 + 0.65 * block_mask);
+    return encode_output(clamp(col + warm, vec3f(0.0), vec3f(1.0)));
+}
+
+// Forged wrought-iron medieval signal brazier (flared ribbed cauldron + tripod stand + glowing coals).
+fn draw_iron_brazier(
+    p_asp: vec2f,
+    base: vec2f,
+    lit: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    let q = p_asp - base;
+    if (abs(q.x) > 0.048 || q.y < -0.045 || q.y > 0.025) {
+        return dst_in;
+    }
+    var out = dst_in;
+
+    // 1. Tripod wrought-iron legs & central pedestal anchored to stone battlement (q.y in -0.010..+0.012)
+    let d_leg_l = sd_seg(q, vec2f(-0.012, -0.010), vec2f(-0.022, 0.010)) - 0.0032;
+    let d_leg_r = sd_seg(q, vec2f(0.012, -0.010), vec2f(0.022, 0.010)) - 0.0032;
+    let d_stem = sd_box(q - vec2f(0.0, 0.000), vec2f(0.0045, 0.010));
+    let d_foot = sd_box(q - vec2f(0.0, 0.009), vec2f(0.025, 0.003));
+    let d_stand = min(min(d_leg_l, d_leg_r), min(d_stem, d_foot));
+
+    // 2. Flared trapezoidal wrought-iron fire cauldron (q.y in -0.030..-0.008)
+    let bowl_t = clamp((q.y + 0.030) / 0.022, 0.0, 1.0);
+    let bowl_hw = mix(0.028, 0.016, bowl_t);
+    let d_bowl = max(abs(q.x) - bowl_hw, max(-0.030 - q.y, q.y + 0.008));
+    // Thick forged iron top rim lip
+    let d_rim = sd_box(q - vec2f(0.0, -0.030), vec2f(0.031, 0.0036));
+    let d_iron = min(d_stand, min(d_bowl, d_rim));
+
+    let iron_a = (1.0 - smoothstep(-0.0018, 0.0022, d_iron)) * u.global_fade;
+    if (iron_a > 0.008) {
+        let rim_spec = (1.0 - smoothstep(-0.003, 0.002, d_rim)) * (0.35 + 0.65 * lit);
+        // Glowing ember slats peeking through the vertical iron cage ribs when lit!
+        let in_cage = (1.0 - smoothstep(-0.002, 0.001, d_bowl)) * smoothstep(-0.027, -0.023, q.y) * (1.0 - smoothstep(-0.013, -0.009, q.y));
+        let rib_wave = abs(sin(q.x * 240.0));
+        let slat_open = smoothstep(0.35, 0.72, rib_wave) * in_cage * lit;
+
+        let iron_dark = vec3f(0.08, 0.08, 0.10);
+        let iron_hi = vec3f(0.30, 0.27, 0.26);
+        var col = mix(iron_dark, iron_hi, rim_spec * 0.65);
+        // Warm firelight reflection on iron rim
+        col = col + vec3f(0.65, 0.24, 0.03) * rim_spec * lit * 0.55;
+        var final_rgb = encode_output(clamp(col, vec3f(0.0), vec3f(1.0)));
+        if (slat_open > 0.02) {
+            let coal_flicker = 0.72 + 0.28 * sin(u.time * 11.0 + base.x * 35.0 + q.x * 90.0);
+            final_rgb = mix(final_rgb, ember_fire_rgb(0.95 * coal_flicker), slat_open * 0.92);
+        }
+        out = blend_over(out, final_rgb, iron_a);
+    }
+
+    // 3. Glowing mound of burning embers sitting inside the cauldron lip!
+    if (lit > 0.02) {
+        let coal_d = length(vec2f(q.x / 0.024, (q.y + 0.032) / 0.009));
+        let coal_a = (1.0 - smoothstep(0.65, 1.0, coal_d)) * lit * u.global_fade;
+        if (coal_a > 0.01) {
+            let glow = 0.85 + 0.30 * sin(u.time * 9.5 + base.x * 22.0 + q.x * 80.0);
+            out = blend_over(out, ember_fire_rgb(glow), coal_a);
+        }
+    }
+    return out;
+}
+
+// Fluttering crimson-and-gold medieval swallowtail pennant banner on a wrought-iron flagstaff.
+fn draw_castle_pennant(
+    p_asp: vec2f,
+    pole_base: vec2f,
+    dir: f32,
+    lit: f32,
+    seed: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    let q = p_asp - pole_base;
+    if (abs(q.x) > 0.085 || q.y < -0.090 || q.y > 0.015) {
+        return dst_in;
+    }
+    var out = dst_in;
+    // Iron flagstaff + finial spearhead
+    let d_pole = sd_box(q - vec2f(0.0, -0.036), vec2f(0.0022, 0.040));
+    let d_finial = length(q - vec2f(0.0, -0.077)) - 0.0045;
+    let pole_a = (1.0 - smoothstep(-0.001, 0.002, min(d_pole, d_finial))) * u.global_fade;
+    if (pole_a > 0.01) {
+        let col = mix(vec3f(0.18, 0.16, 0.18), vec3f(0.95, 0.72, 0.18), 1.0 - smoothstep(-0.076, -0.070, q.y));
+        out = blend_over(out, encode_output(col), pole_a);
+    }
+
+    // Fluttering swallowtail cloth flag
+    let fx = q.x * dir;
+    let flag_len = 0.058;
+    if (fx >= 0.001 && fx <= flag_len + 0.006) {
+        let u_f = clamp(fx / flag_len, 0.0, 1.0);
+        let wave = sin(u.time * 6.5 + seed - u_f * 5.2) * 0.006 * u_f;
+        let cy = -0.060 + wave;
+        let half_h = mix(0.014, 0.004, u_f);
+        let notch = (u_f > 0.74) && (abs(q.y - cy) < half_h * (u_f - 0.74) * 3.4);
+        let d_flag = max(abs(q.y - cy) - half_h, max(-fx, fx - flag_len));
+        let flag_a = select((1.0 - smoothstep(-0.0015, 0.002, d_flag)) * u.global_fade, 0.0, notch);
+        if (flag_a > 0.01) {
+            let fold = 0.78 + 0.22 * cos(u.time * 6.5 + seed - u_f * 5.2);
+            let stripe = 1.0 - smoothstep(0.002, 0.004, abs(q.y - cy));
+            let crimson = vec3f(0.68, 0.07, 0.08) * fold * (0.75 + 0.30 * lit);
+            let gold = vec3f(0.98, 0.76, 0.16) * fold;
+            out = blend_over(out, encode_output(mix(crimson, gold, stripe * 0.85)), flag_a);
+        }
+    }
+    return out;
+}
+
+// Medieval castle tower with weathered cut-stone masonry, crenellated battlements & wrought-iron cauldron brazier.
 fn draw_castle_tower(
     uv: vec2f,
     aspect: f32,
@@ -4442,42 +4584,49 @@ fn draw_castle_tower(
     let body_h = max(0.99 - top_y, 0.08);
     let body_cy = top_y + body_h * 0.5;
 
-    // Tower stone shaft + flared top crown
+    // Tower stone shaft + stepped corbelled top crown
     let d_body = sd_box(p_asp - vec2f(cx, body_cy), vec2f(tw, body_h * 0.5));
-    let d_crown = sd_box(p_asp - vec2f(cx, top_y + 0.012), vec2f(tw * 1.18, 0.016));
-    var d_tower = min(d_body, d_crown);
+    let d_corbel = sd_box(p_asp - vec2f(cx, top_y + 0.022), vec2f(tw * 1.12, 0.008));
+    let d_crown = sd_box(p_asp - vec2f(cx, top_y + 0.008), vec2f(tw * 1.22, 0.012));
+    var d_tower = min(d_body, min(d_corbel, d_crown));
 
-    // 4 crenellated stone merlons on top
+    // 4 chunky stone merlons on top
     for (var m = 0; m < 4; m = m + 1) {
-        let mx = cx - tw * 0.92 + f32(m) * (tw * 0.61);
-        let d_merlon = sd_box(p_asp - vec2f(mx, top_y - 0.008), vec2f(0.011, 0.014));
+        let mx = cx - tw * 0.94 + f32(m) * (tw * 0.627);
+        let d_merlon = sd_box(p_asp - vec2f(mx, top_y - 0.011), vec2f(0.012, 0.013));
         d_tower = min(d_tower, d_merlon);
     }
 
-    // Iron brazier bowl perched above battlements
-    let d_brazier = sd_box(p_asp - vec2f(cx, top_y - 0.025), vec2f(0.026, 0.009));
-    let d_stem = sd_box(p_asp - vec2f(cx, top_y - 0.014), vec2f(0.007, 0.008));
-    d_tower = min(d_tower, min(d_brazier, d_stem));
-
-    let tower_a = (1.0 - smoothstep(0.0, 0.003, d_tower)) * u.global_fade;
+    let tower_a = (1.0 - smoothstep(-0.0015, 0.0025, d_tower)) * u.global_fade;
     if (tower_a > 0.01) {
-        // Warm firelight edge rim near top of tower!
-        let rim = exp(-max(p_asp.y - top_y, 0.0) * 18.0) * (0.28 + 0.72 * lit);
-        let rim_col = encode_output(aces_filmic(dragon_fire_hdr(0.92))) * rim * 0.55;
-        // Arched glowing medieval slit window
-        let win1 = sd_box(p_asp - vec2f(cx, top_y + 0.085), vec2f(0.009, 0.022));
-        let win2 = sd_box(p_asp - vec2f(cx, top_y + 0.165), vec2f(0.008, 0.019));
-        let win_a = 1.0 - smoothstep(0.0, 0.003, min(win1, win2));
-        let win_col = encode_output(aces_filmic(dragon_fire_hdr(0.88 + 0.25 * lit)));
-        let stone = mix(sil_col + rim_col, win_col, win_a * 0.90);
+        let outline = 1.0 - smoothstep(-0.0045, -0.001, d_tower);
+        let rim = exp(-max(p_asp.y - top_y, 0.0) * 14.0) * (0.28 + 0.78 * lit);
+        var stone = castle_stone_rgb(p_asp, rim);
+        // Subtle tower side cylindrical shading for 3D depth
+        let edge_shade = smoothstep(tw * 0.55, tw * 1.18, abs(p_asp.x - cx));
+        stone = mix(stone, sil_col, edge_shade * 0.36);
+
+        // Arched glowing medieval arrow-slit windows
+        let w1_box = sd_box(p_asp - vec2f(cx, top_y + 0.088), vec2f(0.0085, 0.020));
+        let w1_arch = length(p_asp - vec2f(cx, top_y + 0.068)) - 0.0085;
+        let w2_box = sd_box(p_asp - vec2f(cx, top_y + 0.168), vec2f(0.0075, 0.017));
+        let w2_arch = length(p_asp - vec2f(cx, top_y + 0.151)) - 0.0075;
+        let d_win = min(min(w1_box, w1_arch), min(w2_box, w2_arch));
+        let win_a = 1.0 - smoothstep(-0.001, 0.0025, d_win);
+        let win_col = ember_fire_rgb(0.88 + 0.25 * lit);
+        stone = mix(stone, win_col, win_a * 0.92);
+        stone = mix(stone, encode_output(vec3f(0.07, 0.07, 0.09)), outline * 0.85);
         out = blend_over(out, stone, tower_a);
     }
+
+    // Sculpted wrought-iron signal cauldron brazier perched above battlements
+    out = draw_iron_brazier(p_asp, vec2f(cx, top_y - 0.016), lit, out);
 
     // Blazing rooftop brazier flame!
     if (lit > 0.02) {
         let f_temp = local_flame_temp(
             p_asp,
-            vec2f(cx, top_y - 0.032),
+            vec2f(cx, top_y - 0.044),
             0.032 * (0.6 + 0.4 * lit),
             0.145 * lit,
             seed,
@@ -4698,37 +4847,184 @@ fn draw_castle_tower(
         out = draw_castle_tower(in.uv, aspect, 0.09, 0.58, 1.0, 1.3, sil_col, out);
         out = draw_castle_tower(in.uv, aspect, 0.68, 0.58, lit_right, 4.9, sil_col, out);
     } else if (u.kind == 5u) {
-        // Scene 5: Castle Signal Braziers (non-blocking) — medieval stone parapet + 7 lit braziers!
-        let wall_top = 0.815;
-        let d_wall = sd_box(
-            p_asp - vec2f(0.35 * aspect, 0.91),
-            vec2f(0.335 * aspect, 0.095),
-        );
-        var d_parapet = d_wall;
-        let merlon_x = fract(in.uv.x * 28.0);
-        if (in.uv.x >= 0.02 && in.uv.x <= 0.68 && in.uv.y >= wall_top - 0.024 && in.uv.y <= wall_top + 0.004 && merlon_x < 0.52) {
-            d_parapet = -0.01;
+        // Scene 5: Castle Signal Braziers (non-blocking) — medieval stone fortress castle with flanking watchtowers,
+        // central portcullis gatehouse keep, cut-stone masonry, fluttering pennants & 7 wrought-iron signal braziers!
+        let wall_top = 0.805;
+        let keep_cx = 0.35 * aspect;
+        let keep_top = 0.728;
+        let keep_hw = 0.078;
+        let left_tx = 0.08 * aspect;
+        let right_tx = 0.62 * aspect;
+        let tower_top = 0.745;
+        let tower_hw = 0.056;
+
+        // Fluttering crimson-and-gold castle pennants rising behind the flanking watchtowers
+        let lit_left = smoothstep(0.51, 0.65, prog);
+        let lit_right = smoothstep(0.06, 0.20, prog);
+        out = draw_castle_pennant(p_asp, vec2f(left_tx - tower_hw * 0.82, tower_top - 0.015), 1.0, lit_left, 1.2, out);
+        out = draw_castle_pennant(p_asp, vec2f(right_tx + tower_hw * 0.82, tower_top - 0.015), -1.0, lit_right, 3.8, out);
+
+        // Compute aggregate dynamic firelight from whichever of the 7 braziers are lit near this pixel
+        var fire_bounce = 0.0;
+        for (var lb = 0; lb < 7; lb = lb + 1) {
+            let flb = f32(lb);
+            let lbx = (0.08 + flb * 0.09) * aspect;
+            let lby = select(
+                select(wall_top - 0.042, keep_top - 0.042, lb == 3),
+                tower_top - 0.042,
+                lb == 0 || lb == 6,
+            );
+            let lit_at_l = 0.06 + (6.0 - flb) * 0.075;
+            let lit_l = smoothstep(lit_at_l, lit_at_l + 0.14, prog);
+            let d_l = length((p_asp - vec2f(lbx, lby)) * vec2f(1.0, 1.35));
+            fire_bounce = fire_bounce + exp(-d_l * 7.5) * lit_l * 0.72;
         }
-        let par_a = (1.0 - smoothstep(0.0, 0.003, d_parapet)) * u.global_fade;
-        if (par_a > 0.01) {
-            let rim = exp(-abs(in.uv.y - wall_top) * 55.0) * 0.42;
-            let p_col = sil_col + ember_fire_rgb(0.75) * rim;
-            out = blend_over(out, p_col, par_a);
+        fire_bounce = clamp(fire_bounce, 0.0, 1.25);
+
+        // 1. Curtain Wall Ramparts connecting the flanking towers (x = 0.08..0.62)
+        let wall_w = 0.275 * aspect;
+        let d_curtain = sd_box(p_asp - vec2f(keep_cx, 0.905), vec2f(wall_w, 0.100));
+        let d_cornice = sd_box(p_asp - vec2f(keep_cx, wall_top + 0.011), vec2f(wall_w + 0.008, 0.008));
+        var d_wall = min(d_curtain, d_cornice);
+        // Sculpted wide stone merlons along the curtain wall battlements (14 chunky merlons)
+        for (var m = 0; m < 14; m = m + 1) {
+            let fm = f32(m);
+            let mx = (0.112 + fm * 0.0365) * aspect;
+            let d_m = sd_box(p_asp - vec2f(mx, wall_top - 0.012), vec2f(0.0155, 0.014));
+            d_wall = min(d_wall, d_m);
         }
-        // 7 wrought-iron signal braziers lighting sequentially right-to-left!
+        let wall_a = (1.0 - smoothstep(-0.0015, 0.0025, d_wall)) * u.global_fade;
+        if (wall_a > 0.01) {
+            let outline = 1.0 - smoothstep(-0.0045, -0.001, d_wall);
+            var w_col = castle_stone_rgb(p_asp, fire_bounce);
+            // Dark recessed shadow directly under the corbel cornice ledge
+            let under_corbel = exp(-abs(p_asp.y - (wall_top + 0.023)) * 160.0);
+            w_col = mix(w_col, encode_output(vec3f(0.07, 0.07, 0.09)), under_corbel * 0.65);
+
+            // Warm torch-lit arched arrow-slit loopholes along the curtain wall
+            for (var s = 0; s < 4; s = s + 1) {
+                let sx = select(
+                    select(0.44, 0.53, s == 3),
+                    select(0.17, 0.26, s == 1),
+                    s < 2,
+                ) * aspect;
+                let s_box = sd_box(p_asp - vec2f(sx, wall_top + 0.060), vec2f(0.006, 0.016));
+                let s_arch = length(p_asp - vec2f(sx, wall_top + 0.044)) - 0.006;
+                let s_a = 1.0 - smoothstep(-0.001, 0.0022, min(s_box, s_arch));
+                w_col = mix(w_col, ember_fire_rgb(0.86), s_a * 0.88);
+            }
+            w_col = mix(w_col, encode_output(vec3f(0.06, 0.06, 0.08)), outline * 0.85);
+            out = blend_over(out, w_col, wall_a);
+        }
+
+        // 2. Central Royal Gatehouse Keep (rising higher at x = 0.35 with gothic portcullis archway!)
+        let d_keep_body = sd_box(p_asp - vec2f(keep_cx, 0.864), vec2f(keep_hw, 0.136));
+        let d_keep_corbel = sd_box(p_asp - vec2f(keep_cx, keep_top + 0.018), vec2f(keep_hw * 1.12, 0.008));
+        let d_keep_crown = sd_box(p_asp - vec2f(keep_cx, keep_top + 0.005), vec2f(keep_hw * 1.20, 0.011));
+        var d_keep = min(d_keep_body, min(d_keep_corbel, d_keep_crown));
+        for (var km = 0; km < 5; km = km + 1) {
+            let kmx = keep_cx - keep_hw * 0.94 + f32(km) * (keep_hw * 0.47);
+            let d_km = sd_box(p_asp - vec2f(kmx, keep_top - 0.013), vec2f(0.013, 0.013));
+            d_keep = min(d_keep, d_km);
+        }
+        let keep_a = (1.0 - smoothstep(-0.0015, 0.0025, d_keep)) * u.global_fade;
+        if (keep_a > 0.01) {
+            let outline = 1.0 - smoothstep(-0.0048, -0.001, d_keep);
+            var k_col = castle_stone_rgb(p_asp, fire_bounce * 1.08);
+            // Subtle stone buttress edge shading
+            let buttress = smoothstep(keep_hw * 0.65, keep_hw * 1.15, abs(p_asp.x - keep_cx));
+            k_col = mix(k_col, sil_col, buttress * 0.30);
+
+            // Twin glowing lancet windows above the gatehouse arch
+            let lw1 = min(
+                sd_box(p_asp - vec2f(keep_cx - 0.032, keep_top + 0.056), vec2f(0.007, 0.015)),
+                length(p_asp - vec2f(keep_cx - 0.032, keep_top + 0.041)) - 0.007,
+            );
+            let lw2 = min(
+                sd_box(p_asp - vec2f(keep_cx + 0.032, keep_top + 0.056), vec2f(0.007, 0.015)),
+                length(p_asp - vec2f(keep_cx + 0.032, keep_top + 0.041)) - 0.007,
+            );
+            let lw_a = 1.0 - smoothstep(-0.001, 0.0022, min(lw1, lw2));
+            k_col = mix(k_col, ember_fire_rgb(0.95), lw_a * 0.92);
+
+            // Grand Gothic arched castle gateway + wrought-iron portcullis grate over glowing hearth interior!
+            let gate_c = vec2f(keep_cx, 0.918);
+            let gq = p_asp - gate_c;
+            let d_gate_rect = sd_box(gq - vec2f(0.0, 0.040), vec2f(0.036, 0.044));
+            let d_gate_arch = length(vec2f(gq.x, gq.y + 0.002)) - 0.036;
+            let d_gate = min(d_gate_rect, d_gate_arch);
+            let gate_rim = (1.0 - smoothstep(-0.002, 0.008, d_gate)) * smoothstep(-0.003, 0.001, d_gate);
+            let gate_in = 1.0 - smoothstep(-0.002, 0.0015, d_gate);
+            // Carved stone arch voussoir ring around gateway
+            k_col = mix(k_col, encode_output(vec3f(0.54, 0.54, 0.58)), gate_rim * 0.55);
+            if (gate_in > 0.01) {
+                let inner_glow = 0.52 + 0.45 * (1.0 - clamp(length(gq * vec2f(14.0, 10.0)), 0.0, 1.0));
+                var g_rgb = ember_fire_rgb(inner_glow * (0.75 + 0.35 * fire_bounce));
+                // Wrought-iron portcullis vertical & horizontal grate bars
+                let vbar = abs(fract((gq.x + 0.006) * 84.0) - 0.5);
+                let hbar = abs(fract((gq.y + 0.008) * 64.0) - 0.5);
+                let bar_mask = max(
+                    1.0 - smoothstep(0.08, 0.16, vbar),
+                    1.0 - smoothstep(0.07, 0.15, hbar),
+                );
+                g_rgb = mix(g_rgb, encode_output(vec3f(0.06, 0.06, 0.08)), bar_mask * 0.90);
+                k_col = mix(k_col, g_rgb, gate_in);
+            }
+
+            k_col = mix(k_col, encode_output(vec3f(0.06, 0.06, 0.08)), outline * 0.86);
+            out = blend_over(out, k_col, keep_a);
+        }
+
+        // 3. Left & Right Flanking Corner Watchtowers (framing the fortress cleanly!)
+        for (var ti = 0; ti < 2; ti = ti + 1) {
+            let tcx = select(right_tx, left_tx, ti == 0);
+            let d_t_body = sd_box(p_asp - vec2f(tcx, 0.872), vec2f(tower_hw, 0.128));
+            let d_t_corbel = sd_box(p_asp - vec2f(tcx, tower_top + 0.018), vec2f(tower_hw * 1.14, 0.008));
+            let d_t_crown = sd_box(p_asp - vec2f(tcx, tower_top + 0.005), vec2f(tower_hw * 1.24, 0.011));
+            var d_t = min(d_t_body, min(d_t_corbel, d_t_crown));
+            for (var tm = 0; tm < 4; tm = tm + 1) {
+                let tmx = tcx - tower_hw * 0.94 + f32(tm) * (tower_hw * 0.627);
+                let d_tm = sd_box(p_asp - vec2f(tmx, tower_top - 0.013), vec2f(0.012, 0.013));
+                d_t = min(d_t, d_tm);
+            }
+            let t_a = (1.0 - smoothstep(-0.0015, 0.0025, d_t)) * u.global_fade;
+            if (t_a > 0.01) {
+                let outline = 1.0 - smoothstep(-0.0045, -0.001, d_t);
+                var t_col = castle_stone_rgb(p_asp, fire_bounce * 1.05);
+                let t_shade = smoothstep(tower_hw * 0.55, tower_hw * 1.20, abs(p_asp.x - tcx));
+                t_col = mix(t_col, sil_col, t_shade * 0.34);
+                // Glowing arched watchtower arrow-slit window
+                let tw_win = min(
+                    sd_box(p_asp - vec2f(tcx, tower_top + 0.068), vec2f(0.0075, 0.019)),
+                    length(p_asp - vec2f(tcx, tower_top + 0.049)) - 0.0075,
+                );
+                let tw_a = 1.0 - smoothstep(-0.001, 0.0022, tw_win);
+                t_col = mix(t_col, ember_fire_rgb(0.92), tw_a * 0.92);
+                t_col = mix(t_col, encode_output(vec3f(0.06, 0.06, 0.08)), outline * 0.86);
+                out = blend_over(out, t_col, t_a);
+            }
+        }
+
+        // 4. Seven sculpted wrought-iron signal cauldron braziers lighting sequentially right-to-left!
         for (var b = 0; b < 7; b = b + 1) {
             let fb = f32(b);
             let bx = (0.08 + fb * 0.09) * aspect;
-            let by = wall_top - 0.030;
-            let d_bowl = sd_box(p_asp - vec2f(bx, by), vec2f(0.023, 0.008));
-            let bowl_a = (1.0 - smoothstep(0.0, 0.003, d_bowl)) * u.global_fade;
-            if (bowl_a > 0.01) {
-                out = blend_over(out, sil_col + vec3f(0.09, 0.04, 0.01), bowl_a);
-            }
+            let by = select(
+                select(wall_top - 0.018, keep_top - 0.020, b == 3),
+                tower_top - 0.020,
+                b == 0 || b == 6,
+            );
             let lit_at = 0.06 + (6.0 - fb) * 0.075;
             let lit = smoothstep(lit_at, lit_at + 0.14, prog);
+            out = draw_iron_brazier(p_asp, vec2f(bx, by), lit, out);
             if (lit > 0.02) {
-                let ft = local_flame_temp(p_asp, vec2f(bx, by - 0.008), 0.028, 0.130 * lit, fb * 4.7 + 2.1);
+                let ft = local_flame_temp(
+                    p_asp,
+                    vec2f(bx, by - 0.032),
+                    0.028,
+                    0.132 * lit,
+                    fb * 4.7 + 2.1,
+                );
                 if (ft > 0.08) {
                     let fv = smoothstep(0.08, 0.34, ft) * lit * u.global_fade;
                     out = blend_over(out, ember_fire_rgb(ft * 1.05), fv);
