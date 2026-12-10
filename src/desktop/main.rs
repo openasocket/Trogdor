@@ -8432,7 +8432,7 @@ impl App {
             records_changed = true;
             let payload = celebrations::CelebrationPayload::new(
                 "NEW PERSONAL BEST",
-                "Consummate V's locked in — fastest sustained burn yet.",
+                "Overhead PR locked out — three white lights, good lift!",
                 format!("{} tok/min", monitoring::rate(new_best)),
             );
             if let Some(d) = self.celebrations.trigger(

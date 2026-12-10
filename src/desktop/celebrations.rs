@@ -56,8 +56,8 @@ pub enum CelebrationKind {
     /// Tier 1 (4.0s, dismissible): Trogdor swoops high right-to-left torching 7 silhouetted
     /// medieval thatched-roof AI token cottages while panicking AI token pills scatter & char.
     ThatchedRoofCottages,
-    /// Tier 1 (3.2s, dismissible): Trogdor rears up flexing his beefy arm, roaring an upward
-    /// dragon-fire blast that forges a blazing medieval iron crown of jagged "Consummate V's".
+    /// Tier 1 (3.8s, dismissible): Trogdor hits an Olympic overhead PR barbell lift on a hardwood
+    /// platform while spitting theme-colored flames everywhere, then lights up all 3 white judges' lights.
     PersonalBest,
     /// Tier 1 (4.2s, dismissible): White-hot ancient dragon firestorm (5M+ tok/min) — Trogdor
     /// unleashes a colossal volcanic Navier-Stokes inferno across 18 incandescent AI tokens.
@@ -162,7 +162,7 @@ impl CelebrationKind {
     pub fn title(self) -> &'static str {
         match self {
             Self::ThatchedRoofCottages => "Thatched-Roof Token Cottages",
-            Self::PersonalBest => "Consummate V's · Personal Best",
+            Self::PersonalBest => "Olympic PR Lift · Personal Best",
             Self::PlasmaOverdrive => "Dragon Inferno (5M+ tok/min)",
             Self::PhoenixRebirth => "Dragon Reborn · 100% Quota",
             Self::IgnitionRelay => "Dragon Torch Relay",
@@ -216,7 +216,7 @@ impl CelebrationKind {
         } else {
             match self {
                 Self::ThatchedRoofCottages => 4_000,
-                Self::PersonalBest => 3_200,
+                Self::PersonalBest => 3_800,
                 Self::PlasmaOverdrive => 4_200,
                 Self::PhoenixRebirth => 3_200,
                 Self::IgnitionRelay => 2_200,
@@ -233,7 +233,7 @@ impl CelebrationKind {
     pub fn default_capture_time_secs(self) -> f32 {
         match self {
             Self::ThatchedRoofCottages => 2.10,
-            Self::PersonalBest => 1.65,
+            Self::PersonalBest => 2.60,
             Self::PlasmaOverdrive => 2.05,
             Self::PhoenixRebirth => 1.65,
             Self::IgnitionRelay => 1.15,
@@ -254,7 +254,7 @@ impl CelebrationKind {
             ),
             Self::PersonalBest => CelebrationPayload::new(
                 "NEW PERSONAL BEST",
-                "Consummate V's forged in dragon fire — fastest burn yet.",
+                "Overhead PR locked out — three white lights, good lift!",
                 "1.68M tok/min",
             ),
             Self::PlasmaOverdrive => CelebrationPayload::new(
@@ -311,7 +311,7 @@ impl CelebrationKind {
     fn kicker(self) -> &'static str {
         match self {
             Self::ThatchedRoofCottages => "CUMULATIVE TOKEN MILESTONE",
-            Self::PersonalBest => "CONSUMMATE V'S RECORD",
+            Self::PersonalBest => "OLYMPIC PR LIFT · PERSONAL RECORD",
             Self::PlasmaOverdrive => "5M+ TOK/MIN DRAGON INFERNO",
             Self::PhoenixRebirth => "100% QUOTA REBORN",
             Self::IgnitionRelay => "DRAGON TORCH RELAY",
@@ -1092,30 +1092,35 @@ fn scene_pose(kind: CelebrationKind, t: f32, dur: f32, w: f32, h: f32) -> SceneP
             fire_boost = 1.04;
         }
         CelebrationKind::PersonalBest => {
-            // Trogdor rears up heroically on the right, flexing beefy arm & forging Consummate V's crown!
-            veil_alpha = (enter * exit_fade * 0.70).clamp(0.0, 0.76);
-            let rear = ease_out_back(clamp01(p / 0.22));
-            let blast = smoothstep(0.08, 0.20, p) * (1.0 - smoothstep(0.76, 0.92, p));
-            cx_uv = 0.81 + (1.0 - rear) * 0.15 + (t * 42.0).sin() * 0.002 * blast;
-            cy_uv = 0.56 - 0.016 * (t * 3.4).sin();
-            height_frac = 0.62;
-            rot_deg = 5.5 + (t * 31.0).sin() * 1.4 * blast;
-            sx = 1.0 + 0.04 * blast;
-            sy = 1.0 + 0.03 * blast;
-            // Aim straight through the blazing iron-and-fire Consummate V's crown (clear of top-left HUD)!
-            let sweep = (p - 0.12).clamp(0.0, 0.72) / 0.72;
-            aim = norm2(-0.96, -0.14 + 0.10 * (sweep * std::f32::consts::PI).sin());
-            jet_power = 0.94 * blast;
-            jet_speed = 340.0;
-            jet_radius = 0.019;
-            warmup_secs = 0.56;
-            shockwave = if (0.14..=0.40).contains(&p) {
-                (p - 0.14) / 0.26
+            // Olympic PR Lift: coiled dip on the lifting platform -> explosive overhead lockout ->
+            // wild celebratory dragon-fire spray everywhere -> 3 white judges' lights ("GOOD LIFT!").
+            veil_alpha = (enter * exit_fade * 0.72).clamp(0.0, 0.78);
+            let drive = ease_out_back(clamp01((p - 0.04) / 0.22));
+            let blast = smoothstep(0.14, 0.24, p) * (1.0 - smoothstep(0.80, 0.94, p));
+            let tremor = ((t * 48.0).sin() * 0.0022)
+                * smoothstep(0.12, 0.30, p)
+                * (1.0 - smoothstep(0.55, 0.85, p));
+            cx_uv = 0.67 + tremor;
+            // Drive up from coiled crouch (0.71) straight into locked-out overhead stand (0.59)
+            cy_uv = 0.71 - 0.12 * drive - 0.008 * (t * 4.2).sin() * blast;
+            height_frac = 0.54;
+            rot_deg = -2.5 + 3.2 * (t * 6.5).sin() * blast;
+            sx = 1.07 - 0.07 * drive + 0.02 * blast;
+            sy = 0.90 + 0.12 * drive + 0.02 * blast;
+            // Spit massive theme-colored flames EVERYWHERE across the arena while holding lockout!
+            let sweep_y = -0.34 * (t * 4.8).sin() - 0.08;
+            aim = norm2(-0.92, sweep_y);
+            jet_power = 1.12 * blast;
+            jet_speed = 395.0;
+            jet_radius = 0.023;
+            warmup_secs = 0.72;
+            shockwave = if (0.18..=0.44).contains(&p) {
+                (p - 0.18) / 0.26
             } else {
                 0.0
             };
-            flex_accent = smoothstep(0.22, 0.36, p) * (1.0 - smoothstep(0.78, 0.92, p));
-            fire_boost = 1.05;
+            flex_accent = smoothstep(0.22, 0.36, p) * (1.0 - smoothstep(0.84, 0.94, p));
+            fire_boost = 1.12;
         }
         CelebrationKind::PlasmaOverdrive => {
             // 5M+ DRAGON INFERNO: huge Trogdor lunging on the right blasting a volcanic white-gold firestorm!
@@ -1983,149 +1988,123 @@ const COTTAGE_TOKENS: [SceneToken; 14] = [
     },
 ];
 
-const PERSONAL_BEST_TOKENS: [SceneToken; 12] = [
+const PERSONAL_BEST_TOKENS: [SceneToken; 10] = [
+    // Anchored directly above the lower-left 3-White-Lights Olympic Referee Board — snaps ON with Judge 3!
     SceneToken {
-        label: "250K",
-        nx: 0.14,
-        ny: 0.66,
-        depth: 1,
-        phase: 0.4,
-        callout: None,
-        behavior: TokenBehavior::SurgeUp {
-            delay: 0.05,
-            speed: 36.0,
-        },
+        label: "3 WHITE LIGHTS",
+        nx: 0.22,
+        ny: 0.725,
+        depth: 2,
+        phase: 0.2,
+        callout: Some("GOOD LIFT!"),
+        behavior: TokenBehavior::Banner { t_lit: 0.56 },
     },
     SceneToken {
-        label: "500K",
-        nx: 0.24,
+        label: "1M+ PR",
+        nx: 0.42,
         ny: 0.60,
         depth: 2,
-        phase: 1.2,
-        callout: Some("NEW PB!"),
+        phase: 1.0,
+        callout: Some("NEW PR!"),
         behavior: TokenBehavior::SurgeUp {
-            delay: 0.08,
+            delay: 0.18,
             speed: 44.0,
         },
     },
     SceneToken {
-        label: "1M+",
-        nx: 0.37,
-        ny: 0.55,
+        label: "LOCKOUT",
+        nx: 0.89,
+        ny: 0.56,
         depth: 2,
-        phase: 2.0,
-        callout: Some("CONSUMMATE V's!"),
-        behavior: TokenBehavior::SurgeUp {
-            delay: 0.10,
-            speed: 50.0,
-        },
-    },
-    SceneToken {
-        label: "tok/m",
-        nx: 0.50,
-        ny: 0.62,
-        depth: 2,
-        phase: 2.7,
+        phase: 1.8,
         callout: None,
         behavior: TokenBehavior::SurgeUp {
-            delay: 0.12,
-            speed: 42.0,
-        },
-    },
-    SceneToken {
-        label: "PEAK",
-        nx: 0.44,
-        ny: 0.44,
-        depth: 2,
-        phase: 3.4,
-        callout: None,
-        behavior: TokenBehavior::SurgeUp {
-            delay: 0.06,
-            speed: 48.0,
-        },
-    },
-    SceneToken {
-        label: "ctx",
-        nx: 0.19,
-        ny: 0.76,
-        depth: 1,
-        phase: 4.0,
-        callout: None,
-        behavior: TokenBehavior::SurgeUp {
-            delay: 0.14,
-            speed: 34.0,
-        },
-    },
-    SceneToken {
-        label: "prompt",
-        nx: 0.31,
-        ny: 0.72,
-        depth: 1,
-        phase: 4.8,
-        callout: None,
-        behavior: TokenBehavior::SurgeUp {
-            delay: 0.11,
-            speed: 38.0,
-        },
-    },
-    SceneToken {
-        label: "diff",
-        nx: 0.55,
-        ny: 0.70,
-        depth: 1,
-        phase: 5.2,
-        callout: None,
-        behavior: TokenBehavior::SurgeUp {
-            delay: 0.09,
+            delay: 0.22,
             speed: 40.0,
         },
     },
     SceneToken {
-        label: "tool",
-        nx: 0.28,
-        ny: 0.46,
-        depth: 0,
-        phase: 0.9,
+        label: "500K",
+        nx: 0.12,
+        ny: 0.58,
+        depth: 1,
+        phase: 2.5,
         callout: None,
         behavior: TokenBehavior::SurgeUp {
-            delay: 0.16,
+            delay: 0.24,
+            speed: 36.0,
+        },
+    },
+    SceneToken {
+        label: "PEAK",
+        nx: 0.47,
+        ny: 0.70,
+        depth: 2,
+        phase: 3.1,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.20,
+            speed: 42.0,
+        },
+    },
+    SceneToken {
+        label: "tok/m",
+        nx: 0.29,
+        ny: 0.62,
+        depth: 1,
+        phase: 3.8,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.26,
+            speed: 34.0,
+        },
+    },
+    SceneToken {
+        label: "ctx",
+        nx: 0.17,
+        ny: 0.48,
+        depth: 0,
+        phase: 4.4,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.30,
+            speed: 30.0,
+        },
+    },
+    SceneToken {
+        label: "prompt",
+        nx: 0.37,
+        ny: 0.48,
+        depth: 1,
+        phase: 5.0,
+        callout: None,
+        behavior: TokenBehavior::SurgeUp {
+            delay: 0.28,
             speed: 32.0,
         },
     },
     SceneToken {
         label: "burst",
-        nx: 0.47,
-        ny: 0.77,
-        depth: 0,
-        phase: 1.7,
+        nx: 0.86,
+        ny: 0.70,
+        depth: 1,
+        phase: 5.6,
         callout: None,
         behavior: TokenBehavior::SurgeUp {
-            delay: 0.15,
+            delay: 0.25,
             speed: 36.0,
         },
     },
     SceneToken {
-        label: "0xPB",
-        nx: 0.12,
-        ny: 0.52,
+        label: "0xPR",
+        nx: 0.09,
+        ny: 0.40,
         depth: 0,
-        phase: 2.9,
+        phase: 0.7,
         callout: None,
         behavior: TokenBehavior::SurgeUp {
-            delay: 0.18,
-            speed: 30.0,
-        },
-    },
-    SceneToken {
-        label: "turbo",
-        nx: 0.56,
-        ny: 0.50,
-        depth: 1,
-        phase: 3.8,
-        callout: None,
-        behavior: TokenBehavior::SurgeUp {
-            delay: 0.07,
-            speed: 44.0,
+            delay: 0.32,
+            speed: 28.0,
         },
     },
 ];
@@ -4532,6 +4511,259 @@ fn draw_sparkle(
     return blend_over(dst_in, encode_output(mix(tint, vec3f(1.0, 1.0, 0.98), 0.70)), a);
 }
 
+// Olympic competition barbell (knurled whipping steel shaft, chrome sleeves, IWF color-coded bumper plates & lock collars).
+fn draw_olympic_barbell(
+    p_asp: vec2f,
+    fist_pos: vec2f,
+    bar_rot: f32,
+    bend_amp: f32,
+    chalk_alpha: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    let q = rot2(p_asp - fist_pos, -bar_rot);
+    if (abs(q.x) > 0.34 || abs(q.y) > 0.15) {
+        return dst_in;
+    }
+    var out = dst_in;
+
+    // 1. Soft white magnesium lifting-chalk burst cloud puffing out around Trogdor's raised fist on lockout!
+    if (chalk_alpha > 0.01) {
+        let cn = fbm3(vec2f(q.x * 16.0 + 3.1, q.y * 16.0 - u.time * 1.4));
+        let cd = length(q * vec2f(6.5, 9.5));
+        let puff = exp(-cd * cd * 1.15) * (0.45 + 0.65 * cn) * chalk_alpha * u.global_fade;
+        if (puff > 0.01) {
+            out = blend_over(out, encode_output(vec3f(0.96, 0.97, 0.99)), clamp(puff * 0.65, 0.0, 0.72));
+        }
+    }
+
+    // Parabolic Olympic bar whip bending downward under the heavy loaded sleeves!
+    let bar_hw = 0.278;
+    let u_b = clamp(abs(q.x) / bar_hw, 0.0, 1.0);
+    let qb = vec2f(q.x, q.y - bend_amp * u_b * u_b);
+    let ax = abs(qb.x);
+
+    // 2. Knurled chrome steel shaft + wider rotating sleeves + inner collar stops
+    let d_shaft = sd_box(qb, vec2f(bar_hw, 0.0080));
+    let d_sleeve = max(abs(ax - 0.218) - 0.060, abs(qb.y) - 0.0145);
+    let d_stop = max(abs(ax - 0.160) - 0.0055, abs(qb.y) - 0.025);
+    let d_metal = min(d_shaft, min(d_sleeve, d_stop));
+    let metal_a = (1.0 - smoothstep(-0.0014, 0.0020, d_metal)) * u.global_fade;
+    if (metal_a > 0.008) {
+        let outline = 1.0 - smoothstep(-0.0036, -0.0008, d_metal);
+        let cyl = clamp(0.5 - qb.y / 0.018, 0.0, 1.0);
+        let cyl_s = (cyl - 0.74) * 5.0;
+        let spec = exp(-(cyl_s * cyl_s));
+        // Subtle diamond knurling texture on the grip zones
+        let in_knurl = smoothstep(0.055, 0.062, ax) * (1.0 - smoothstep(0.148, 0.155, ax));
+        let knurl = (0.86 + 0.14 * sin(qb.x * 520.0) * sin(qb.y * 520.0)) * in_knurl + (1.0 - in_knurl);
+        let steel_dark = vec3f(0.24, 0.27, 0.32);
+        let steel_hi = vec3f(0.92, 0.95, 0.99);
+        var m_col = mix(steel_dark, vec3f(0.64, 0.68, 0.74), cyl) * knurl;
+        m_col = mix(m_col, steel_hi, spec * 0.78);
+        m_col = mix(m_col, vec3f(0.06, 0.07, 0.09), outline * 0.88);
+        out = blend_over(out, encode_output(m_col), metal_a);
+    }
+
+    // 3. Four pairs of IWF color-coded Olympic competition bumper plates (25kg Red, 20kg Blue, 15kg Yellow, 10kg Green)
+    for (var pi = 0; pi < 4; pi = pi + 1) {
+        let pcx = select(
+            select(0.220, 0.239, pi == 3),
+            select(0.178, 0.200, pi == 1),
+            pi < 2,
+        );
+        let phw = select(
+            select(0.0090, 0.0082, pi == 3),
+            select(0.0102, 0.0096, pi == 1),
+            pi < 2,
+        );
+        let phh = select(
+            select(0.080, 0.072, pi == 3),
+            select(0.090, 0.086, pi == 1),
+            pi < 2,
+        );
+        let qp = vec2f(ax - pcx, qb.y);
+        let d_plate = sd_box(qp, vec2f(phw - 0.0025, phh - 0.003)) - 0.0025;
+        let plate_a = (1.0 - smoothstep(-0.0014, 0.0020, d_plate)) * u.global_fade;
+        if (plate_a > 0.008) {
+            let outline = 1.0 - smoothstep(-0.0038, -0.0008, d_plate);
+            let p_dark = select(
+                select(vec3f(0.56, 0.36, 0.01), vec3f(0.02, 0.32, 0.11), pi == 3),
+                select(vec3f(0.46, 0.03, 0.05), vec3f(0.03, 0.14, 0.50), pi == 1),
+                pi < 2,
+            );
+            let p_mid = select(
+                select(vec3f(0.96, 0.74, 0.06), vec3f(0.08, 0.72, 0.28), pi == 3),
+                select(vec3f(0.90, 0.10, 0.14), vec3f(0.09, 0.38, 0.94), pi == 1),
+                pi < 2,
+            );
+            let p_hi = select(
+                select(vec3f(1.00, 0.94, 0.52), vec3f(0.56, 0.98, 0.68), pi == 3),
+                select(vec3f(1.00, 0.54, 0.52), vec3f(0.54, 0.80, 1.00), pi == 1),
+                pi < 2,
+            );
+            // Cylindrical rubber bumper plate shading + bright upper reflection + silver center hub flange
+            let yn = clamp(qp.y / max(phh, 1e-4), -1.0, 1.0);
+            let lit_y = clamp(0.56 - 0.44 * yn, 0.0, 1.0);
+            let spec_y = (yn + 0.58) * 3.8;
+            let top_spec = exp(-(spec_y * spec_y));
+            let hub = 1.0 - smoothstep(0.015, 0.020, abs(qp.y));
+            var col = mix(p_dark, p_mid, lit_y);
+            col = mix(col, p_hi, top_spec * 0.45);
+            // Silver steel inner hub flange ring on each competition bumper plate
+            col = mix(col, vec3f(0.76, 0.80, 0.86), hub * 0.72);
+            // Crisp dark comic ink outline matching Trogdor's art style
+            col = mix(col, vec3f(0.05, 0.05, 0.07), outline * 0.92);
+            out = blend_over(out, encode_output(col), plate_a);
+        }
+    }
+
+    // 4. Outer Olympic competition chrome locking collar + clamp lever!
+    let d_collar = sd_box(vec2f(ax - 0.257, qb.y), vec2f(0.0075, 0.024));
+    let d_lever = sd_box(vec2f(ax - 0.258, qb.y + 0.030), vec2f(0.0038, 0.010));
+    let d_lock = min(d_collar, d_lever);
+    let lock_a = (1.0 - smoothstep(-0.0014, 0.0020, d_lock)) * u.global_fade;
+    if (lock_a > 0.008) {
+        let outline = 1.0 - smoothstep(-0.0035, -0.0008, d_lock);
+        let c_lit = clamp(0.60 - qb.y * 8.0, 0.15, 1.0);
+        var l_col = mix(vec3f(0.32, 0.35, 0.40), vec3f(0.95, 0.97, 1.00), c_lit);
+        l_col = mix(l_col, vec3f(0.06, 0.07, 0.09), outline * 0.88);
+        out = blend_over(out, encode_output(l_col), lock_a);
+    }
+    return out;
+}
+
+// Classic IWF Olympic hardwood & black-rubber lifting platform with twin theme-colored stage pyro jets!
+fn draw_olympic_platform(
+    p_asp: vec2f,
+    aspect: f32,
+    prog: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    var out = dst_in;
+    let pc = vec2f(0.67 * aspect, 0.888);
+    let q = p_asp - pc;
+
+    // Platform base deck (top surface at y = 0.805 squarely beneath Trogdor's stance!)
+    let d_frame = sd_box(q, vec2f(0.345, 0.083));
+    let frame_a = (1.0 - smoothstep(-0.0016, 0.0024, d_frame)) * u.global_fade;
+    if (frame_a > 0.008) {
+        let outline = 1.0 - smoothstep(-0.0045, -0.001, d_frame);
+        let d_deck = sd_box(q, vec2f(0.332, 0.072));
+        let in_deck = 1.0 - smoothstep(-0.002, 0.001, d_deck);
+        let in_wood = (1.0 - smoothstep(0.160, 0.166, abs(q.x))) * in_deck;
+
+        // Heavy black rubber drop zones flanking the oak lifting deck
+        let speck = hash21(floor(p_asp * 260.0));
+        let rubber = vec3f(0.10, 0.11, 0.13) + vec3f(0.07, 0.07, 0.08) * step(0.86, speck);
+
+        // Warm golden oak hardwood planks with subtle seams & top catchlight
+        let plank_y = fract((q.y + 0.08) * 58.0);
+        let seam = smoothstep(0.0, 0.08, plank_y) * (1.0 - smoothstep(0.92, 1.0, plank_y));
+        let plank_id = floor((q.y + 0.08) * 58.0);
+        let grain = 0.86 + 0.14 * hash21(vec2f(plank_id * 3.7, floor(q.x * 22.0)));
+        let oak = mix(vec3f(0.34, 0.19, 0.07), vec3f(0.68, 0.44, 0.18), grain) * (0.76 + 0.24 * seam);
+
+        let steel_trim = vec3f(0.28, 0.30, 0.35);
+        var col = mix(steel_trim, mix(rubber, oak, in_wood), in_deck);
+        // Subtle top-edge highlight + theme firelight bounce on platform edge!
+        let top_edge = exp(-abs(q.y + 0.078) * 140.0);
+        col = col + (vec3f(0.35, 0.35, 0.38) + theme_fire_tint() * 0.42) * top_edge;
+        col = mix(col, vec3f(0.04, 0.04, 0.06), outline * 0.88);
+        out = blend_over(out, encode_output(clamp(col, vec3f(0.0), vec3f(1.0))), frame_a);
+    }
+
+    // Twin celebratory theme-colored stage pyro flame jets shooting up from both platform corners on lockout!
+    let pyro = smoothstep(0.16, 0.32, prog) * (1.0 - smoothstep(0.84, 0.97, prog));
+    if (pyro > 0.02) {
+        let f_l = local_flame_temp(p_asp, pc + vec2f(-0.305, -0.078), 0.036, 0.24 * pyro, 2.7);
+        let f_r = local_flame_temp(p_asp, pc + vec2f(0.305, -0.078), 0.036, 0.24 * pyro, 7.3);
+        let ft = max(f_l, f_r);
+        if (ft > 0.08) {
+            let fv = smoothstep(0.08, 0.34, ft) * pyro * u.global_fade;
+            out = blend_over(out, ember_fire_rgb(ft * 1.06), fv);
+        }
+    }
+    return out;
+}
+
+// Olympic Weightlifting 3-White-Lights Referee Decision Board (Judge 1 -> Judge 2 -> Judge 3 = GOOD LIFT!).
+fn draw_olympic_lights(
+    p_asp: vec2f,
+    aspect: f32,
+    prog: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    let lc = vec2f(0.22 * aspect, 0.835);
+    let q = p_asp - lc;
+    if (abs(q.x) > 0.26 || abs(q.y) > 0.15) {
+        return dst_in;
+    }
+    var out = dst_in;
+    let board_in = smoothstep(0.10, 0.24, prog) * u.global_fade;
+    if (board_in <= 0.01) {
+        return out;
+    }
+
+    let lit0 = smoothstep(0.36, 0.41, prog);
+    let lit1 = smoothstep(0.45, 0.50, prog);
+    let lit2 = smoothstep(0.54, 0.59, prog);
+    let all_three = lit2;
+
+    // 1. Sleek brushed-steel Olympic referee decision housing (high-contrast on both dark & Paper themes!)
+    let hw = 0.156;
+    let hh = 0.060;
+    let d_box = sd_box(q, vec2f(hw - 0.012, hh - 0.012)) - 0.012;
+    let box_a = (1.0 - smoothstep(-0.0016, 0.0024, d_box)) * board_in;
+    if (box_a > 0.008) {
+        let bezel = 1.0 - smoothstep(-0.0085, -0.0015, d_box);
+        let outline = 1.0 - smoothstep(-0.0032, -0.0005, d_box);
+        let face_grad = clamp(0.55 - q.y * 4.5, 0.15, 1.0);
+        let housing = mix(vec3f(0.05, 0.06, 0.08), vec3f(0.13, 0.15, 0.19), face_grad);
+        let trim = mix(vec3f(0.42, 0.46, 0.54), vec3f(0.95, 0.98, 1.00), all_three * 0.78);
+        var col = mix(housing, trim, bezel * 0.84);
+        col = mix(col, vec3f(0.02, 0.02, 0.03), outline * 0.92);
+        out = blend_over(out, encode_output(col), box_a);
+    }
+
+    // 2. Three large circular referee lamps snapping on pure Olympic WHITE (left -> center -> right)!
+    for (var j = 0; j < 3; j = j + 1) {
+        let lx = (f32(j) - 1.0) * 0.092;
+        let lit_j = select(select(lit1, lit2, j == 2), lit0, j == 0);
+        let dl = q - vec2f(lx, 0.0);
+        let r = length(dl);
+        let lamp_r = 0.034;
+
+        // Luminous pure-white outer bloom halo radiating off each lit judge's lamp!
+        if (lit_j > 0.01) {
+            let bloom = exp(-(r * r) * 440.0) * lit_j * 0.82 * board_in;
+            if (bloom > 0.008) {
+                out = blend_over(out, encode_output(vec3f(0.96, 0.98, 1.00)), clamp(bloom, 0.0, 0.92));
+            }
+        }
+
+        // Recessed chrome lamp bezel + circular glass lens
+        let d_ring = abs(r - (lamp_r + 0.0038)) - 0.0030;
+        let ring_a = (1.0 - smoothstep(-0.0012, 0.0018, d_ring)) * board_in;
+        if (ring_a > 0.008) {
+            let ring_col = mix(vec3f(0.32, 0.35, 0.40), vec3f(0.96, 0.98, 1.00), lit_j * 0.88);
+            out = blend_over(out, encode_output(ring_col), ring_a);
+        }
+
+        let lens_a = (1.0 - smoothstep(lamp_r - 0.002, lamp_r + 0.0018, r)) * board_in;
+        if (lens_a > 0.008) {
+            // Unlit smoked dark lens with tiny top-left curved glass highlight
+            let spec_unlit = exp(-length(dl - vec2f(-0.010, -0.011)) * 90.0);
+            let dark_lens = vec3f(0.10, 0.11, 0.14) + vec3f(0.24, 0.26, 0.30) * spec_unlit;
+            // Lit pure Olympic WHITE lamp (incandescent center -> crisp luminous silver-white edge)
+            let edge_fall = clamp(1.0 - (r / lamp_r) * (r / lamp_r) * 0.16, 0.82, 1.0);
+            let white_lens = vec3f(0.98, 0.99, 1.00) * edge_fall;
+            let lens_col = mix(dark_lens, white_lens, lit_j);
+            out = blend_over(out, encode_output(lens_col), lens_a);
+        }
+    }
+    return out;
+}
+
 // Weathered medieval ashlar stone block texture with running-bond mortar joints & firelight bounce.
 fn castle_stone_rgb(p_asp: vec2f, fire_glow: f32) -> vec3f {
     let bw = 0.030;
@@ -4861,51 +5093,23 @@ fn draw_castle_tower(
             }
         }
     } else if (u.kind == 1u) {
-        // Scene 1: Consummate V's Personal Best — forged medieval iron-and-fire dragon crown of jagged V's!
-        let crown_in = smoothstep(0.06, 0.26, prog) * u.global_fade;
-        if (crown_in > 0.01) {
-            let base_y = 0.57;
-            let p0 = vec2f(0.15 * aspect, base_y);
-            let p1 = vec2f(0.20 * aspect, 0.35);
-            let p2 = vec2f(0.27 * aspect, 0.49);
-            let p3 = vec2f(0.35 * aspect, 0.28);
-            let p4 = vec2f(0.43 * aspect, 0.49);
-            let p5 = vec2f(0.50 * aspect, 0.35);
-            let p6 = vec2f(0.55 * aspect, base_y);
+        // Scene 1: Olympic PR Lift — hardwood lifting platform + whipping loaded Olympic barbell in Trogdor's
+        // raised beefy fist + 3 White Judges' Lights ("GOOD LIFT!") while Trogdor spits flames everywhere!
+        out = draw_olympic_platform(p_asp, aspect, prog, out);
 
-            var d_crown = sd_seg(p_asp, p0, p1);
-            d_crown = min(d_crown, sd_seg(p_asp, p1, p2));
-            d_crown = min(d_crown, sd_seg(p_asp, p2, p3));
-            d_crown = min(d_crown, sd_seg(p_asp, p3, p4));
-            d_crown = min(d_crown, sd_seg(p_asp, p4, p5));
-            d_crown = min(d_crown, sd_seg(p_asp, p5, p6));
-            let d_band = sd_seg(p_asp, vec2f(0.15 * aspect, base_y), vec2f(0.55 * aspect, base_y));
-            let d_band2 = sd_seg(p_asp, vec2f(0.16 * aspect, base_y + 0.036), vec2f(0.54 * aspect, base_y + 0.036));
-            d_crown = min(d_crown, min(d_band, d_band2));
-
-            // Dark forged wrought-iron core + rich blazing orange-gold molten fire outline!
-            let iron_a = (1.0 - smoothstep(0.008, 0.014, d_crown)) * crown_in;
-            let glow_w = exp(-d_crown * d_crown * 1600.0) * crown_in;
-            let hot_edge = exp(-abs(d_crown - 0.011) * 145.0) * crown_in;
-            let shimmer = 0.78 + 0.24 * sin(u.time * 14.0 + p_asp.x * 24.0);
-            if (glow_w > 0.01) {
-                let g_col = ember_fire_rgb(0.68 * shimmer);
-                out = blend_over(out, g_col, clamp(glow_w * 0.76, 0.0, 0.88));
-            }
-            if (iron_a > 0.01) {
-                let iron = mix(sil_col, ember_fire_rgb(0.95), hot_edge * 0.85);
-                out = blend_over(out, iron, iron_a);
-            }
-            // Three blazing crown-tip dragon flames at the jagged Consummate V peaks!
-            let f_left = local_flame_temp(p_asp, p1, 0.030, 0.115, 2.1);
-            let f_mid = local_flame_temp(p_asp, p3, 0.038, 0.150, 5.7);
-            let f_right = local_flame_temp(p_asp, p5, 0.030, 0.115, 9.3);
-            let ft = max(f_mid, max(f_left, f_right));
-            if (ft > 0.08) {
-                let fv = smoothstep(0.08, 0.34, ft) * crown_in;
-                out = blend_over(out, ember_fire_rgb(ft * 1.04), fv);
-            }
-        }
+        // Compute exact screen-space position of Trogdor's raised fist (hero_uv = (0.728, 0.068))!
+        let fist_local = vec2f(
+            (0.728 - 0.48) * u.hero_w * u.hero_sx,
+            (0.068 - 0.56) * u.hero_h * u.hero_sy,
+        );
+        let fist_rot = rot2(fist_local, u.hero_rot);
+        let fist_pos = vec2f(u.hero_cx * aspect, u.hero_cy) + fist_rot;
+        // Elastic Olympic bar whip on lockout + steady heavy-load bend!
+        let whip_t = clamp((prog - 0.20) * 6.0, 0.0, 1.0);
+        let whip_osc = sin(whip_t * 15.7) * exp(-whip_t * 3.8) * 0.014;
+        let bend_amp = 0.017 + whip_osc;
+        let chalk_a = smoothstep(0.14, 0.24, prog) * (1.0 - smoothstep(0.46, 0.72, prog));
+        out = draw_olympic_barbell(p_asp, fist_pos, u.hero_rot * 0.45, bend_amp, chalk_a, out);
     } else if (u.kind == 2u) {
         // Scene 2: Dragon Inferno (5M+) — obsidian volcanic crags + blazing molten crimson-orange magma fissures!
         let ridge = 0.85
@@ -5465,6 +5669,11 @@ fn draw_castle_tower(
             let arc_col = encode_output(aces_filmic(dragon_fire_hdr(1.12)));
             out = blend_over(out, arc_col, stroke_a);
         }
+    }
+
+    // Foreground Pass: Olympic 3-White-Lights Referee Decision Board rendered crisp ABOVE flames!
+    if (u.kind == 1u) {
+        out = draw_olympic_lights(p_asp, aspect, prog, out);
     }
 
     if (out.w <= 0.002) {
