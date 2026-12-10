@@ -813,33 +813,33 @@ fn palette(theme: DesktopTheme) -> CelebrationPalette {
             callout_ink: Color::from_rgb8(255, 232, 168),
         },
         DesktopTheme::Midnight => CelebrationPalette {
-            veil: Color::from_rgba8(8, 12, 22, 0.70),
+            veil: Color::from_rgba8(8, 12, 24, 0.72),
             card_bg: Color::from_rgb8(15, 23, 40),
             card_ink: Color::from_rgb8(242, 246, 255),
             card_muted: Color::from_rgb8(188, 205, 232),
-            card_border: Color::from_rgb8(255, 168, 92),
+            card_border: Color::from_rgb8(99, 197, 255),
             card_shadow: Color::from_rgba8(0, 4, 16, 0.56),
-            pill_bg: Color::from_rgb8(44, 26, 18),
-            pill_border: Color::from_rgb8(255, 178, 104),
-            pill_ink: Color::from_rgb8(255, 232, 198),
-            fire_accent: Color::from_rgb8(255, 122, 38),
-            gold_accent: Color::from_rgb8(255, 208, 98),
+            pill_bg: Color::from_rgb8(16, 36, 66),
+            pill_border: Color::from_rgb8(99, 197, 255),
+            pill_ink: Color::from_rgb8(224, 246, 255),
+            fire_accent: Color::from_rgb8(66, 184, 255),
+            gold_accent: Color::from_rgb8(136, 224, 255),
             silhouette: Color::from_rgb8(14, 18, 30),
-            token_bg: Color::from_rgb8(32, 28, 34),
-            token_border: Color::from_rgb8(184, 136, 92),
-            token_ink: Color::from_rgb8(255, 238, 214),
-            gold_bg: Color::from_rgb8(54, 34, 12),
-            gold_border: Color::from_rgb8(255, 210, 92),
-            gold_ink: Color::from_rgb8(255, 242, 196),
-            cinder_bg: Color::from_rgb8(22, 16, 16),
-            crack_hot: Color::from_rgb8(255, 230, 136),
-            crack_mid: Color::from_rgb8(255, 112, 26),
-            flash_bg: Color::from_rgb8(255, 246, 214),
-            flash_border: Color::from_rgb8(255, 182, 68),
-            ash: Color::from_rgb8(116, 110, 106),
-            spark: Color::from_rgb8(255, 198, 86),
-            callout_bg: Color::from_rgb8(48, 20, 12),
-            callout_ink: Color::from_rgb8(255, 234, 172),
+            token_bg: Color::from_rgb8(21, 34, 57),
+            token_border: Color::from_rgb8(82, 134, 186),
+            token_ink: Color::from_rgb8(239, 244, 255),
+            gold_bg: Color::from_rgb8(18, 40, 74),
+            gold_border: Color::from_rgb8(116, 212, 255),
+            gold_ink: Color::from_rgb8(232, 248, 255),
+            cinder_bg: Color::from_rgb8(12, 20, 38),
+            crack_hot: Color::from_rgb8(181, 240, 255),
+            crack_mid: Color::from_rgb8(56, 198, 255),
+            flash_bg: Color::from_rgb8(228, 248, 255),
+            flash_border: Color::from_rgb8(99, 197, 255),
+            ash: Color::from_rgb8(86, 108, 138),
+            spark: Color::from_rgb8(120, 222, 255),
+            callout_bg: Color::from_rgb8(14, 34, 68),
+            callout_ink: Color::from_rgb8(224, 246, 255),
         },
         DesktopTheme::Paper => {
             let _ = is_paper;
@@ -874,62 +874,62 @@ fn palette(theme: DesktopTheme) -> CelebrationPalette {
             }
         }
         DesktopTheme::DreSynth => CelebrationPalette {
-            veil: Color::from_rgba8(14, 6, 26, 0.72),
+            veil: Color::from_rgba8(13, 2, 33, 0.74),
             card_bg: Color::from_rgb8(20, 8, 38),
             card_ink: Color::from_rgb8(246, 240, 255),
             card_muted: Color::from_rgb8(202, 188, 232),
-            card_border: Color::from_rgb8(255, 162, 84),
+            card_border: Color::from_rgb8(0, 224, 184),
             card_shadow: Color::from_rgba8(6, 0, 16, 0.62),
-            pill_bg: Color::from_rgb8(44, 22, 24),
-            pill_border: Color::from_rgb8(255, 174, 96),
-            pill_ink: Color::from_rgb8(255, 232, 198),
-            fire_accent: Color::from_rgb8(255, 118, 36),
-            gold_accent: Color::from_rgb8(255, 208, 92),
-            silhouette: Color::from_rgb8(24, 14, 34),
-            token_bg: Color::from_rgb8(38, 24, 34),
-            token_border: Color::from_rgb8(186, 132, 88),
-            token_ink: Color::from_rgb8(255, 238, 216),
-            gold_bg: Color::from_rgb8(54, 34, 12),
-            gold_border: Color::from_rgb8(255, 210, 92),
-            gold_ink: Color::from_rgb8(255, 242, 196),
-            cinder_bg: Color::from_rgb8(24, 16, 18),
-            crack_hot: Color::from_rgb8(255, 228, 134),
-            crack_mid: Color::from_rgb8(255, 108, 24),
-            flash_bg: Color::from_rgb8(255, 244, 212),
-            flash_border: Color::from_rgb8(255, 180, 66),
-            ash: Color::from_rgb8(118, 106, 104),
-            spark: Color::from_rgb8(255, 196, 84),
-            callout_bg: Color::from_rgb8(52, 20, 14),
-            callout_ink: Color::from_rgb8(255, 232, 170),
+            pill_bg: Color::from_rgb8(34, 8, 60),
+            pill_border: Color::from_rgb8(0, 245, 196),
+            pill_ink: Color::from_rgb8(224, 255, 248),
+            fire_accent: Color::from_rgb8(0, 245, 196),
+            gold_accent: Color::from_rgb8(255, 84, 232),
+            silhouette: Color::from_rgb8(24, 10, 42),
+            token_bg: Color::from_rgb8(24, 8, 52),
+            token_border: Color::from_rgb8(0, 212, 170),
+            token_ink: Color::from_rgb8(240, 234, 255),
+            gold_bg: Color::from_rgb8(38, 10, 66),
+            gold_border: Color::from_rgb8(0, 245, 196),
+            gold_ink: Color::from_rgb8(224, 255, 248),
+            cinder_bg: Color::from_rgb8(24, 4, 46),
+            crack_hot: Color::from_rgb8(0, 255, 204),
+            crack_mid: Color::from_rgb8(255, 68, 238),
+            flash_bg: Color::from_rgb8(224, 255, 248),
+            flash_border: Color::from_rgb8(0, 255, 204),
+            ash: Color::from_rgb8(118, 92, 148),
+            spark: Color::from_rgb8(255, 68, 238),
+            callout_bg: Color::from_rgb8(54, 8, 72),
+            callout_ink: Color::from_rgb8(224, 255, 248),
         },
         DesktopTheme::Pedurple => CelebrationPalette {
-            veil: Color::from_rgba8(18, 16, 24, 0.72),
-            card_bg: Color::from_rgb8(28, 26, 36),
+            veil: Color::from_rgba8(18, 16, 26, 0.74),
+            card_bg: Color::from_rgb8(28, 24, 40),
             card_ink: Color::from_rgb8(246, 245, 250),
-            card_muted: Color::from_rgb8(198, 194, 212),
-            card_border: Color::from_rgb8(255, 166, 92),
+            card_muted: Color::from_rgb8(198, 194, 218),
+            card_border: Color::from_rgb8(176, 124, 255),
             card_shadow: Color::from_rgba8(0, 0, 10, 0.54),
-            pill_bg: Color::from_rgb8(46, 28, 20),
-            pill_border: Color::from_rgb8(255, 178, 104),
-            pill_ink: Color::from_rgb8(255, 232, 198),
-            fire_accent: Color::from_rgb8(255, 120, 36),
-            gold_accent: Color::from_rgb8(255, 206, 94),
-            silhouette: Color::from_rgb8(26, 22, 32),
-            token_bg: Color::from_rgb8(38, 30, 34),
-            token_border: Color::from_rgb8(182, 132, 90),
-            token_ink: Color::from_rgb8(255, 238, 214),
-            gold_bg: Color::from_rgb8(54, 34, 12),
-            gold_border: Color::from_rgb8(255, 210, 92),
-            gold_ink: Color::from_rgb8(255, 242, 196),
-            cinder_bg: Color::from_rgb8(24, 18, 18),
-            crack_hot: Color::from_rgb8(255, 228, 134),
-            crack_mid: Color::from_rgb8(255, 108, 24),
-            flash_bg: Color::from_rgb8(255, 244, 212),
-            flash_border: Color::from_rgb8(255, 180, 66),
-            ash: Color::from_rgb8(116, 108, 104),
-            spark: Color::from_rgb8(255, 196, 84),
-            callout_bg: Color::from_rgb8(50, 20, 14),
-            callout_ink: Color::from_rgb8(255, 232, 170),
+            pill_bg: Color::from_rgb8(39, 25, 64),
+            pill_border: Color::from_rgb8(176, 124, 255),
+            pill_ink: Color::from_rgb8(242, 234, 255),
+            fire_accent: Color::from_rgb8(166, 107, 255),
+            gold_accent: Color::from_rgb8(208, 166, 255),
+            silhouette: Color::from_rgb8(26, 20, 38),
+            token_bg: Color::from_rgb8(43, 35, 60),
+            token_border: Color::from_rgb8(146, 110, 212),
+            token_ink: Color::from_rgb8(244, 243, 250),
+            gold_bg: Color::from_rgb8(46, 28, 78),
+            gold_border: Color::from_rgb8(192, 146, 255),
+            gold_ink: Color::from_rgb8(244, 238, 255),
+            cinder_bg: Color::from_rgb8(30, 22, 46),
+            crack_hot: Color::from_rgb8(208, 166, 255),
+            crack_mid: Color::from_rgb8(145, 70, 255),
+            flash_bg: Color::from_rgb8(242, 234, 255),
+            flash_border: Color::from_rgb8(176, 124, 255),
+            ash: Color::from_rgb8(116, 104, 140),
+            spark: Color::from_rgb8(198, 148, 255),
+            callout_bg: Color::from_rgb8(48, 26, 82),
+            callout_ink: Color::from_rgb8(242, 234, 255),
         },
     }
 }
@@ -1342,12 +1342,22 @@ fn scene_step_input(kind: CelebrationKind, t: f32, dur: f32, w: f32, h: f32) -> 
 // GPU / WGSL Milestone Canvas Shader (FluidSim + Hero Trogdor + Medieval Scenes)
 // ============================================================================
 
+fn theme_mode(theme: DesktopTheme) -> u32 {
+    match theme {
+        DesktopTheme::Graphite => 0,
+        DesktopTheme::Midnight => 1,
+        DesktopTheme::Paper => 2,
+        DesktopTheme::DreSynth => 3,
+        DesktopTheme::Pedurple => 4,
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct CelebrationUniform {
     // 0..16
     kind: u32,
-    is_paper: u32,
+    theme_mode: u32,
     is_srgb: u32,
     is_static: u32,
     // 16..32
@@ -1698,7 +1708,7 @@ impl shader::Primitive for CelebrationShader {
         };
         let u = CelebrationUniform {
             kind: self.kind.index() as u32,
-            is_paper: u32::from(self.theme == DesktopTheme::Paper),
+            theme_mode: theme_mode(self.theme),
             is_srgb: u32::from(pipeline.is_srgb),
             is_static: u32::from(self.frozen),
             time: t,
@@ -3941,7 +3951,7 @@ fn flourish_overlay<'a, M: Clone + 'static>(
 const CELEBRATION_WGSL: &str = r#"
 struct CelebrationUniform {
     kind: u32,
-    is_paper: u32,
+    theme_mode: u32,
     is_srgb: u32,
     is_static: u32,
     time: f32,
@@ -4050,10 +4060,50 @@ fn planck_blackbody_hdr(temp_norm: f32) -> vec3f {
     return max(rgb, vec3f(0.0)) * lum;
 }
 
-// Saturated warm dragon-ember ramp for medieval fire-lit props (lava, coals, fiery halo, forged crown).
-// Guarantees deep crimson -> blazing orange -> radiant gold (never washed-out beige/gray)!
+// Theme-matched fire ramp for medieval fire-lit props (braziers, roofs, lava, coals, halo, forged crown).
+// Matches burnination.wgsl & flame.wgsl across all 5 desktop themes (0=Graphite, 1=Midnight, 2=Paper, 3=DreSynth, 4=Pedurple).
 fn ember_fire_rgb(t_in: f32) -> vec3f {
     let t = clamp(t_in, 0.0, 1.35);
+    if (u.theme_mode == 1u) {
+        // Midnight — indigo -> cobalt -> blazing sapphire -> sky cyan -> ice-white core.
+        let c0 = vec3f(0.02, 0.06, 0.34);
+        let c1 = vec3f(0.04, 0.22, 0.86);
+        let c2 = vec3f(0.08, 0.58, 1.00);
+        let c3 = vec3f(0.42, 0.86, 1.00);
+        let c4 = vec3f(0.86, 0.97, 1.00);
+        var col = mix(c0, c1, smoothstep(0.05, 0.35, t));
+        col = mix(col, c2, smoothstep(0.32, 0.68, t));
+        col = mix(col, c3, smoothstep(0.64, 1.02, t));
+        col = mix(col, c4, smoothstep(0.98, 1.32, t));
+        return encode_output(col);
+    }
+    if (u.theme_mode == 3u) {
+        // Dre-Synth — deep violet -> hot magenta -> electric cyan -> neon mint -> white-cyan core.
+        let c0 = vec3f(0.24, 0.01, 0.34);
+        let c1 = vec3f(0.88, 0.06, 0.74);
+        let c2 = vec3f(0.14, 0.76, 1.00);
+        let c3 = vec3f(0.10, 0.98, 0.78);
+        let c4 = vec3f(0.84, 1.00, 0.96);
+        var col = mix(c0, c1, smoothstep(0.05, 0.35, t));
+        col = mix(col, c2, smoothstep(0.32, 0.68, t));
+        col = mix(col, c3, smoothstep(0.64, 1.02, t));
+        col = mix(col, c4, smoothstep(0.98, 1.32, t));
+        return encode_output(col);
+    }
+    if (u.theme_mode == 4u) {
+        // Pedurple — indigo-plum -> royal Twitch purple -> bright violet -> orchid -> lavender-white core.
+        let c0 = vec3f(0.14, 0.02, 0.36);
+        let c1 = vec3f(0.48, 0.12, 0.94);
+        let c2 = vec3f(0.68, 0.34, 1.00);
+        let c3 = vec3f(0.86, 0.62, 1.00);
+        let c4 = vec3f(0.96, 0.88, 1.00);
+        var col = mix(c0, c1, smoothstep(0.05, 0.35, t));
+        col = mix(col, c2, smoothstep(0.32, 0.68, t));
+        col = mix(col, c3, smoothstep(0.64, 1.02, t));
+        col = mix(col, c4, smoothstep(0.98, 1.32, t));
+        return encode_output(col);
+    }
+    // Graphite (0) & Paper (2) — deep crimson -> blazing orange -> radiant gold -> cream.
     let c0 = vec3f(0.32, 0.02, 0.005);
     let c1 = vec3f(0.92, 0.12, 0.01);
     let c2 = vec3f(1.00, 0.44, 0.03);
@@ -4066,22 +4116,80 @@ fn ember_fire_rgb(t_in: f32) -> vec3f {
     return encode_output(col);
 }
 
+// Theme-matched firelight bounce tint for stone masonry & forged iron rim highlights (linear RGB).
+fn theme_fire_tint() -> vec3f {
+    if (u.theme_mode == 1u) {
+        return vec3f(0.16, 0.64, 1.00);
+    }
+    if (u.theme_mode == 3u) {
+        return vec3f(0.24, 0.92, 0.86);
+    }
+    if (u.theme_mode == 4u) {
+        return vec3f(0.68, 0.34, 1.00);
+    }
+    return vec3f(1.00, 0.52, 0.10);
+}
+
+// 5-theme dragon fire blackbody HDR matching burnination.wgsl & flame.wgsl exactly.
 fn dragon_fire_hdr(temp_norm: f32) -> vec3f {
-    let t = clamp(temp_norm * u.fire_boost, 0.0, 1.65);
-    if (u.is_paper != 0u) {
-        // Sculptural studio blackbody for light Paper theme: deep cherry -> crimson -> blazing orange -> gold -> cream.
-        let lum = safe_pow(t * 0.96, 3.0);
-        let c0 = vec3f(0.18, 0.010, 0.008);
-        let c1 = vec3f(0.76, 0.040, 0.008);
-        let c2 = vec3f(1.68, 0.280, 0.014);
-        let c3 = vec3f(2.75, 0.980, 0.090);
-        let c4 = vec3f(3.70, 2.650, 1.250);
-        var col = mix(c0, c1, smoothstep(0.16, 0.42, t));
-        col = mix(col, c2, smoothstep(0.40, 0.72, t));
-        col = mix(col, c3, smoothstep(0.70, 1.04, t));
-        col = mix(col, c4, smoothstep(1.02, 1.45, t));
+    let t = clamp(temp_norm * u.fire_boost, 0.0, 1.45);
+    if (u.theme_mode == 1u) {
+        // Midnight — blue-shifted dragon fire (indigo -> cobalt -> sapphire -> cyan -> ice-white core).
+        let lum = safe_pow(t * 0.86, 3.6);
+        let c0 = vec3f(0.03, 0.09, 0.65);
+        let c1 = vec3f(0.05, 0.28, 1.38);
+        let c2 = vec3f(0.10, 0.68, 2.05);
+        let c3 = vec3f(0.42, 1.28, 2.55);
+        let c4 = vec3f(1.85, 2.55, 3.10);
+        var col = mix(c0, c1, smoothstep(0.20, 0.48, t));
+        col = mix(col, c2, smoothstep(0.46, 0.78, t));
+        col = mix(col, c3, smoothstep(0.76, 1.08, t));
+        col = mix(col, c4, smoothstep(1.06, 1.40, t));
+        return col * max(lum, 0.05);
+    }
+    if (u.theme_mode == 2u) {
+        // Paper — sculptural studio blackbody (dark cherry curls -> crimson -> fiery orange -> gold -> cream).
+        let lum = safe_pow(t * 0.96, 3.1);
+        let c0 = vec3f(0.16, 0.008, 0.010);
+        let c1 = vec3f(0.68, 0.032, 0.008);
+        let c2 = vec3f(1.55, 0.240, 0.012);
+        let c3 = vec3f(2.65, 0.920, 0.085);
+        let c4 = vec3f(3.60, 2.550, 1.150);
+        var col = mix(c0, c1, smoothstep(0.18, 0.44, t));
+        col = mix(col, c2, smoothstep(0.42, 0.72, t));
+        col = mix(col, c3, smoothstep(0.70, 1.02, t));
+        col = mix(col, c4, smoothstep(1.00, 1.38, t));
         return col * max(lum, 0.14);
     }
+    if (u.theme_mode == 3u) {
+        // Dre-Synth — synthwave dragon fire (deep violet -> hot magenta -> electric cyan -> neon mint -> white-cyan core).
+        let lum = safe_pow(t * 0.88, 3.4);
+        let c0 = vec3f(0.42, 0.02, 0.55);
+        let c1 = vec3f(1.48, 0.06, 1.18);
+        let c2 = vec3f(0.22, 1.15, 1.85);
+        let c3 = vec3f(0.06, 2.35, 1.72);
+        let c4 = vec3f(1.75, 3.15, 2.80);
+        var col = mix(c0, c1, smoothstep(0.18, 0.46, t));
+        col = mix(col, c2, smoothstep(0.44, 0.76, t));
+        col = mix(col, c3, smoothstep(0.74, 1.08, t));
+        col = mix(col, c4, smoothstep(1.06, 1.40, t));
+        return col * max(lum, 0.05);
+    }
+    if (u.theme_mode == 4u) {
+        // Pedurple — royal ultraviolet dragon fire (indigo-plum -> #9146FF -> bright violet -> orchid -> lavender-white core).
+        let lum = safe_pow(t * 0.88, 3.4);
+        let c0 = vec3f(0.18, 0.02, 0.62);
+        let c1 = vec3f(0.62, 0.12, 1.65);
+        let c2 = vec3f(1.08, 0.42, 2.30);
+        let c3 = vec3f(1.78, 1.02, 2.75);
+        let c4 = vec3f(2.65, 2.15, 3.25);
+        var col = mix(c0, c1, smoothstep(0.18, 0.46, t));
+        col = mix(col, c2, smoothstep(0.44, 0.76, t));
+        col = mix(col, c3, smoothstep(0.74, 1.08, t));
+        col = mix(col, c4, smoothstep(1.06, 1.40, t));
+        return col * max(lum, 0.05);
+    }
+    // Graphite — pure physical Planckian blackbody dragon fire!
     return planck_blackbody_hdr(t);
 }
 
@@ -4455,8 +4563,8 @@ fn castle_stone_rgb(p_asp: vec2f, fire_glow: f32) -> vec3f {
     col = mix(col, stone_dark * 0.72, bot_shade * 0.42);
     col = mix(mortar, col, block_mask);
 
-    // Warm dragon-fire light bouncing across upper stone faces & top bevels!
-    let warm = vec3f(1.00, 0.52, 0.10) * fire_glow * (0.38 + 0.62 * top_bevel) * (0.35 + 0.65 * block_mask);
+    // Theme-matched dragon-fire light bouncing across upper stone faces & top bevels!
+    let warm = theme_fire_tint() * fire_glow * (0.38 + 0.62 * top_bevel) * (0.35 + 0.65 * block_mask);
     return encode_output(clamp(col + warm, vec3f(0.0), vec3f(1.0)));
 }
 
@@ -4499,8 +4607,8 @@ fn draw_iron_brazier(
         let iron_dark = vec3f(0.08, 0.08, 0.10);
         let iron_hi = vec3f(0.30, 0.27, 0.26);
         var col = mix(iron_dark, iron_hi, rim_spec * 0.65);
-        // Warm firelight reflection on iron rim
-        col = col + vec3f(0.65, 0.24, 0.03) * rim_spec * lit * 0.55;
+        // Theme-matched firelight reflection on iron rim
+        col = col + theme_fire_tint() * rim_spec * lit * 0.52;
         var final_rgb = encode_output(clamp(col, vec3f(0.0), vec3f(1.0)));
         if (slat_open > 0.02) {
             let coal_flicker = 0.72 + 0.28 * sin(u.time * 11.0 + base.x * 35.0 + q.x * 90.0);
