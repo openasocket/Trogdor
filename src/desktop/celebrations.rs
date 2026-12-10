@@ -2534,8 +2534,8 @@ const RUNWAY_TOKENS: [SceneToken; 7] = [
 const HOARD_TOKENS: [SceneToken; 6] = [
     SceneToken {
         label: "+1 RESET",
-        nx: 0.60,
-        ny: 0.68,
+        nx: 0.58,
+        ny: 0.59,
         depth: 2,
         phase: 0.2,
         callout: Some("HOARD!"),
@@ -2543,8 +2543,8 @@ const HOARD_TOKENS: [SceneToken; 6] = [
     },
     SceneToken {
         label: "GRANT",
-        nx: 0.52,
-        ny: 0.74,
+        nx: 0.45,
+        ny: 0.66,
         depth: 2,
         phase: 1.1,
         callout: None,
@@ -2552,8 +2552,8 @@ const HOARD_TOKENS: [SceneToken; 6] = [
     },
     SceneToken {
         label: "TOK",
-        nx: 0.69,
-        ny: 0.73,
+        nx: 0.70,
+        ny: 0.65,
         depth: 2,
         phase: 2.0,
         callout: None,
@@ -2561,8 +2561,8 @@ const HOARD_TOKENS: [SceneToken; 6] = [
     },
     SceneToken {
         label: "CTX",
-        nx: 0.56,
-        ny: 0.81,
+        nx: 0.41,
+        ny: 0.77,
         depth: 1,
         phase: 2.9,
         callout: None,
@@ -2571,7 +2571,7 @@ const HOARD_TOKENS: [SceneToken; 6] = [
     SceneToken {
         label: "HOARD",
         nx: 0.65,
-        ny: 0.81,
+        ny: 0.55,
         depth: 1,
         phase: 3.7,
         callout: None,
@@ -2580,7 +2580,7 @@ const HOARD_TOKENS: [SceneToken; 6] = [
     SceneToken {
         label: "BANKED",
         nx: 0.50,
-        ny: 0.65,
+        ny: 0.56,
         depth: 1,
         phase: 4.5,
         callout: None,
@@ -4164,6 +4164,266 @@ fn local_flame_temp(p_asp: vec2f, base_asp: vec2f, radius: f32, height: f32, see
     return clamp(shape * base_cap * (1.05 + 0.45 * turb), 0.0, 1.45);
 }
 
+fn rot2(p: vec2f, angle: f32) -> vec2f {
+    let c = cos(angle);
+    let s = sin(angle);
+    return vec2f(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+// 3D beveled 24k gold bullion ingot with top sheen, recessed mint stamp, side chamfer, and dark bronze rim.
+fn draw_gold_bar(
+    p_asp: vec2f,
+    center: vec2f,
+    hw: f32,
+    hh: f32,
+    angle: f32,
+    seed: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    let q = rot2(p_asp - center, angle);
+    if (abs(q.x) > hw + 0.012 || abs(q.y) > hh + 0.012) {
+        return dst_in;
+    }
+    // Trapezoidal bullion silhouette: narrower top crown (0.76*hw), full width base (1.0*hw).
+    let y_t = clamp((q.y + hh) / max(2.0 * hh, 1e-4), 0.0, 1.0);
+    let half_w_at_y = mix(hw * 0.74, hw, y_t);
+    let d_bar = max(abs(q.x) - half_w_at_y, abs(q.y) - hh);
+    let aa = 0.0024;
+    let alpha = (1.0 - smoothstep(-aa, aa, d_bar)) * u.global_fade;
+    if (alpha <= 0.005) {
+        return dst_in;
+    }
+
+    // Crisp dark antique-bronze outline so stacked ingots separate cleanly.
+    let outline = 1.0 - smoothstep(-0.0046, -0.0014, d_bar);
+    let rim_col = vec3f(0.18, 0.08, 0.01);
+
+    // 3 metallic faces: luminous top bevel, burnished front face with stamp, deep bronze bottom/right chamfer.
+    let top_face = 1.0 - smoothstep(-hh * 0.24, -hh * 0.06, q.y);
+    let bot_shadow = smoothstep(hh * 0.56, hh * 0.92, q.y);
+    let right_side = smoothstep(half_w_at_y * 0.58, half_w_at_y * 0.96, q.x);
+
+    let sweep = 0.5 + 0.5 * sin(u.time * 4.2 + seed * 2.7 + (q.x * 18.0 - q.y * 12.0));
+    let spec_band = smoothstep(0.68, 0.98, sweep);
+
+    let gold_deep = vec3f(0.44, 0.21, 0.01);
+    let gold_mid = vec3f(0.95, 0.62, 0.04);
+    let gold_bright = vec3f(1.00, 0.84, 0.18);
+    let gold_crown = vec3f(1.00, 0.94, 0.46);
+
+    var col = mix(gold_mid, gold_bright, 0.35 + 0.45 * (1.0 - y_t));
+    // Engraved inner bullion stamp rectangle on the front face
+    let d_stamp = sd_box(q - vec2f(0.0, hh * 0.24), vec2f(hw * 0.54, hh * 0.26));
+    let stamp_groove = (1.0 - smoothstep(0.0, 0.0022, abs(d_stamp))) * (1.0 - top_face);
+    let stamp_inner = (1.0 - smoothstep(-0.002, 0.001, d_stamp)) * (1.0 - top_face);
+    col = mix(col, gold_deep * 1.15, stamp_groove * 0.62);
+    col = mix(col, gold_bright, stamp_inner * 0.18);
+
+    // Apply bright top crown bevel, shaded right bevel, and bottom base shadow
+    col = mix(col, gold_crown, top_face * 0.82);
+    col = mix(col, gold_deep, right_side * 0.52 + bot_shadow * 0.55);
+    // Crisp specular ridge separating top face from front face
+    let ridge = exp(-abs(q.y + hh * 0.14) * 340.0) * (1.0 - right_side * 0.4);
+    col = mix(col, vec3f(1.00, 0.98, 0.80), clamp(ridge * 0.85 + spec_band * (0.28 + 0.32 * top_face), 0.0, 0.92));
+    col = mix(col, rim_col, outline * 0.90);
+
+    return blend_over(dst_in, encode_output(col), alpha);
+}
+
+// Minted medieval gold coin with milled thickness rim, raised bezel, stamped inner ring, and moving metallic sheen.
+fn draw_gold_coin(
+    p_asp: vec2f,
+    center: vec2f,
+    rx: f32,
+    ry: f32,
+    angle: f32,
+    seed: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    let q = rot2(p_asp - center, angle);
+    let thick = ry * 0.36;
+    if (abs(q.x) > rx + 0.008 || abs(q.y) > ry + thick + 0.008) {
+        return dst_in;
+    }
+    var out = dst_in;
+    let inv_r = vec2f(1.0 / max(rx, 1e-4), 1.0 / max(ry, 1e-4));
+    let aa = 0.09;
+
+    // 1. Milled coin edge thickness shifted downward
+    let q_edge = q - vec2f(0.0, thick);
+    let d_edge = length(q_edge * inv_r) - 1.0;
+    let edge_a = (1.0 - smoothstep(-aa, aa, d_edge)) * u.global_fade;
+    if (edge_a > 0.005) {
+        let edge_rim = 1.0 - smoothstep(-0.22, -0.02, d_edge);
+        let mill = 0.85 + 0.15 * sin(q.x * 420.0 + seed * 5.0);
+        let edge_col = mix(vec3f(0.56, 0.31, 0.03) * mill, vec3f(0.18, 0.08, 0.01), edge_rim * 0.85);
+        out = blend_over(out, encode_output(edge_col), edge_a);
+    }
+
+    // 2. Top stamped gold face
+    let r_norm = length(q * inv_r);
+    let d_face = r_norm - 1.0;
+    let face_a = (1.0 - smoothstep(-aa, aa, d_face)) * u.global_fade;
+    if (face_a > 0.005) {
+        let outline = 1.0 - smoothstep(-0.18, -0.02, d_face);
+        let outer_bevel = smoothstep(0.66, 0.88, r_norm) * (1.0 - outline);
+        let inner_ring = exp(-abs(r_norm - 0.64) * 28.0);
+        let sheen_dir = dot(normalize(q * inv_r + vec2f(1e-4, -1e-4)), vec2f(-0.62, -0.78));
+        let glint = smoothstep(0.58, 0.96, 0.5 + 0.5 * sin(u.time * 5.2 + seed * 3.7 + q.x * 36.0));
+
+        // Central stamped dragon V emblem
+        let qn = q * inv_r;
+        let d_v = min(
+            sd_seg(qn, vec2f(-0.26, -0.22), vec2f(0.0, 0.28)),
+            sd_seg(qn, vec2f(0.0, 0.28), vec2f(0.26, -0.22)),
+        );
+        let v_emboss = 1.0 - smoothstep(0.08, 0.16, d_v);
+
+        let gold_dark = vec3f(0.50, 0.26, 0.01);
+        let gold_mid = vec3f(0.96, 0.65, 0.04);
+        let gold_hi = vec3f(1.00, 0.92, 0.42);
+
+        var col = mix(gold_dark, gold_mid, clamp(0.55 + 0.45 * sheen_dir, 0.0, 1.0));
+        col = mix(col, gold_hi, outer_bevel * (0.45 + 0.45 * max(sheen_dir, 0.0)));
+        col = mix(col, gold_dark * 0.9, inner_ring * 0.55);
+        col = mix(col, gold_hi, v_emboss * 0.52 + glint * 0.34);
+        col = mix(col, vec3f(0.19, 0.09, 0.01), outline * 0.88);
+        out = blend_over(out, encode_output(col), face_a);
+    }
+    return out;
+}
+
+// Brilliant-cut faceted diamond (flat table, angled crown facets, pointed V-pavilion, prismatic sparkle).
+fn draw_diamond(
+    p_asp: vec2f,
+    center: vec2f,
+    size: f32,
+    angle: f32,
+    seed: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    let q = rot2(p_asp - center, angle) / max(size, 1e-4);
+    if (abs(q.x) > 1.35 || abs(q.y) > 1.35) {
+        return dst_in;
+    }
+    // Crown + pavilion silhouette: top table y = -0.78, girdle y = -0.22 (|x| = 1.0), pavilion tip y = +1.0.
+    let d_top = -0.78 - q.y;
+    let d_crown_side = (abs(q.x) - 0.58) * 0.79 - (q.y + 0.78) * 0.61;
+    let d_pavilion = abs(q.x) * 0.77 + (q.y - 1.0) * 0.63;
+    let d_gem = max(d_top, max(d_crown_side, d_pavilion));
+    let aa = 0.07;
+    let alpha = (1.0 - smoothstep(-aa, aa, d_gem)) * u.global_fade;
+    if (alpha <= 0.005) {
+        return dst_in;
+    }
+
+    let outline = 1.0 - smoothstep(-0.14, -0.02, d_gem);
+    let in_crown = 1.0 - smoothstep(-0.24, -0.18, q.y);
+
+    // Distinct internal diamond facets
+    let table_cut = (1.0 - smoothstep(0.40, 0.46, abs(q.x))) * in_crown;
+    let pav_center_w = max(0.42 * (1.0 - clamp((q.y + 0.22) / 1.22, 0.0, 1.0)), 0.01);
+    let pav_center = (1.0 - smoothstep(pav_center_w - 0.05, pav_center_w + 0.05, abs(q.x))) * (1.0 - in_crown);
+    let is_left = 1.0 - smoothstep(-0.04, 0.04, q.x);
+
+    let flash = smoothstep(0.50, 0.96, 0.5 + 0.5 * sin(u.time * 7.8 + seed * 4.3 + q.x * 3.0 - q.y * 2.5));
+    let fire_prism = vec3f(1.00, 0.96, 0.88) * 0.55 + vec3f(0.70, 0.94, 1.00) * 0.45;
+
+    let ice_dark = vec3f(0.32, 0.52, 0.72);
+    let ice_mid = vec3f(0.68, 0.88, 0.99);
+    let ice_bright = vec3f(0.95, 0.99, 1.00);
+
+    // Pavilion facets (left brighter, center icy bright, right cooler steel-blue shadow)
+    var col = mix(ice_dark, ice_mid, is_left * 0.82);
+    col = mix(col, ice_bright, pav_center * 0.78);
+    // Crown facets (bright beveled crown + brilliant top table)
+    let crown_col = mix(ice_mid * 0.95, ice_bright, is_left * 0.65 + table_cut * 0.75);
+    col = mix(col, crown_col, in_crown);
+
+    // Crisp internal facet ridge lines (girdle line + V pavilion ribs)
+    let girdle_line = exp(-abs(q.y + 0.22) * 32.0);
+    let rib_line = exp(-abs(abs(q.x) - pav_center_w) * 28.0) * (1.0 - in_crown);
+    col = mix(col, vec3f(1.00, 1.00, 1.00), clamp((girdle_line + rib_line) * 0.65 + flash * 0.45, 0.0, 0.95));
+    col = mix(col, fire_prism, flash * in_crown * 0.55);
+    col = mix(col, vec3f(0.14, 0.22, 0.34), outline * 0.88);
+
+    return blend_over(dst_in, encode_output(col), alpha);
+}
+
+// Faceted emerald-cut octagon gemstone (Rubies, Emeralds, Sapphires, Amethysts) with stepped bevels & inner fire.
+fn draw_gem(
+    p_asp: vec2f,
+    center: vec2f,
+    rx: f32,
+    ry: f32,
+    angle: f32,
+    col_dark: vec3f,
+    col_mid: vec3f,
+    col_hi: vec3f,
+    seed: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    let q = rot2(p_asp - center, angle);
+    if (abs(q.x) > rx * 1.25 || abs(q.y) > ry * 1.25) {
+        return dst_in;
+    }
+    let qn = vec2f(q.x / max(rx, 1e-4), q.y / max(ry, 1e-4));
+    let d_oct = max(
+        abs(qn.x) - 0.88,
+        max(abs(qn.y) - 0.96, (abs(qn.x) + abs(qn.y)) * 0.72 - 1.04),
+    );
+    let aa = 0.07;
+    let alpha = (1.0 - smoothstep(-aa, aa, d_oct)) * u.global_fade;
+    if (alpha <= 0.005) {
+        return dst_in;
+    }
+
+    let outline = 1.0 - smoothstep(-0.14, -0.02, d_oct);
+    // Stepped inner emerald-cut table facet
+    let in_table = 1.0 - smoothstep(-0.38, -0.30, d_oct);
+    let table_rim = exp(-abs(d_oct + 0.34) * 28.0);
+    // Quadrant bevel lighting: upper-left catches bright firelight, lower-right deep jewel shadow
+    let upper_left = clamp(0.5 - 0.45 * qn.x - 0.45 * qn.y, 0.0, 1.0);
+    let glint = smoothstep(0.55, 0.96, 0.5 + 0.5 * sin(u.time * 6.4 + seed * 3.9 + qn.x * 2.2 - qn.y * 2.0));
+
+    var col = mix(col_dark, col_mid, 0.25 + 0.75 * upper_left);
+    // Stepped table interior: rich deep jewel core with bright specular top-left corner
+    let table_col = mix(col_mid, col_hi, clamp(0.32 + 0.55 * upper_left, 0.0, 1.0));
+    col = mix(col, table_col, in_table * 0.88);
+    // Crisp specular edge highlights & animated jewel twinkle
+    col = mix(col, mix(col_hi, vec3f(1.0, 0.99, 0.96), 0.72), clamp(table_rim * 0.62 + glint * 0.48, 0.0, 0.92));
+    col = mix(col, col_dark * 0.28, outline * 0.90);
+
+    return blend_over(dst_in, encode_output(col), alpha);
+}
+
+// Sharp 4-point + diagonal cross jewel sparkle glint.
+fn draw_sparkle(
+    p_asp: vec2f,
+    pos: vec2f,
+    scale: f32,
+    tint: vec3f,
+    phase: f32,
+    dst_in: vec4f,
+) -> vec4f {
+    let dg = (p_asp - pos) / max(scale, 1e-4);
+    if (abs(dg.x) > 0.08 || abs(dg.y) > 0.08) {
+        return dst_in;
+    }
+    let star_axis = exp(-abs(dg.x) * 280.0 - abs(dg.y) * 62.0)
+        + exp(-abs(dg.y) * 280.0 - abs(dg.x) * 62.0);
+    let d_diag = rot2(dg, 0.785398);
+    let star_diag = (exp(-abs(d_diag.x) * 320.0 - abs(d_diag.y) * 95.0)
+        + exp(-abs(d_diag.y) * 320.0 - abs(d_diag.x) * 95.0)) * 0.55;
+    let core = exp(-dot(dg, dg) * 14000.0) * 0.90;
+    let twinkle = 0.45 + 0.55 * sin(u.time * 8.8 + phase);
+    let a = clamp((star_axis + star_diag + core) * twinkle * u.global_fade, 0.0, 1.0);
+    if (a <= 0.02) {
+        return dst_in;
+    }
+    return blend_over(dst_in, encode_output(mix(tint, vec3f(1.0, 1.0, 0.98), 0.70)), a);
+}
+
 // Medieval castle tower with crenellated battlements & wrought-iron brazier at top.
 fn draw_castle_tower(
     uv: vec2f,
@@ -4476,39 +4736,110 @@ fn draw_castle_tower(
             }
         }
     } else if (u.kind == 6u) {
-        // Scene 6: Dragon's Token Hoard (non-blocking) — smooth sculpted dome of glowing gold treasure coins!
-        let mound_c = vec2f(0.60 * aspect, 0.825);
-        let rel = p_asp - mound_c;
-        let rx = rel.x / 0.24;
-        let ry = rel.y / 0.125;
-        let dome_d = length(vec2f(rx, min(ry, 0.0)));
-        let base_cut = 1.0 - smoothstep(0.0, 0.022, rel.y);
-        let mound_a = (1.0 - smoothstep(0.92, 1.0, dome_d)) * base_cut * u.global_fade;
-        if (mound_a > 0.01) {
-            let coins = sin(p_asp.x * 130.0 + sin(p_asp.y * 95.0)) * cos(p_asp.y * 135.0);
-            let spec = smoothstep(0.25, 0.92, coins + 0.25 * sin(u.time * 7.0 + p_asp.x * 24.0));
-            let shade = clamp(1.0 - dome_d * 0.55, 0.25, 1.0);
-            let gold_dark = vec3f(0.36, 0.18, 0.02);
-            let gold_mid = vec3f(0.86, 0.54, 0.06);
-            let gold_hi = vec3f(1.00, 0.88, 0.34);
-            var g_col = mix(gold_dark, gold_mid, shade);
-            g_col = mix(g_col, gold_hi, spec * 0.78);
-            out = blend_over(out, encode_output(g_col), mound_a);
+        // Scene 6: Dragon's Token Hoard (non-blocking) — stacked 24k gold bullion bars, stamped coins & faceted gems!
+        let hc = vec2f(0.57 * aspect, 0.855);
+
+        // Layer 0: Grounded dark-gold coin core bed & subtle warm firelight aura
+        let bed_rel = p_asp - (hc + vec2f(0.0, 0.008));
+        let bed_d = length(vec2f(bed_rel.x / 0.21, min(bed_rel.y, 0.0) / 0.108));
+        let bed_cut = 1.0 - smoothstep(0.0, 0.018, bed_rel.y);
+        let aura_a = exp(-bed_d * bed_d * 3.0) * (1.0 - smoothstep(0.0, 0.05, bed_rel.y)) * 0.18 * u.global_fade;
+        if (aura_a > 0.005) {
+            out = blend_over(out, ember_fire_rgb(0.92), aura_a);
         }
-        // Warm golden firelit treasure starburst glints!
-        for (var g = 0; g < 5; g = g + 1) {
-            let fg = f32(g);
-            let gx = (0.51 + fg * 0.045) * aspect;
-            let gy = 0.75 - 0.032 * sin(fg * 1.45);
-            let dg = p_asp - vec2f(gx, gy);
-            let star = exp(-abs(dg.x) * 155.0 - abs(dg.y) * 26.0)
-                + exp(-abs(dg.y) * 155.0 - abs(dg.x) * 26.0);
-            let twinkle = 0.45 + 0.55 * sin(u.time * 10.0 + fg * 2.4);
-            let ga = clamp(star * twinkle * u.global_fade, 0.0, 1.0);
-            if (ga > 0.02) {
-                out = blend_over(out, ember_fire_rgb(1.18), ga);
-            }
+        let bed_a = (1.0 - smoothstep(0.84, 0.98, bed_d)) * bed_cut * u.global_fade;
+        if (bed_a > 0.01) {
+            let bed_tex = 0.5 + 0.5 * sin(p_asp.x * 165.0 + sin(p_asp.y * 120.0)) * cos(p_asp.y * 165.0);
+            let bed_col = mix(vec3f(0.28, 0.14, 0.01), vec3f(0.68, 0.40, 0.02), bed_tex * 0.65);
+            out = blend_over(out, encode_output(bed_col), bed_a * 0.90);
         }
+
+        // Layer 1: Back-tier gold coin clusters forming the rear slope of the hoard
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.175, -0.026), 0.022, 0.013, -0.18, 1.1, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.145, -0.056), 0.023, 0.014, 0.12, 2.3, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.105, -0.088), 0.024, 0.014, -0.10, 3.5, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.055, -0.114), 0.024, 0.015, 0.16, 4.7, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.005, -0.126), 0.025, 0.015, -0.08, 5.9, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.062, -0.112), 0.024, 0.014, 0.14, 7.1, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.115, -0.084), 0.023, 0.014, -0.15, 8.3, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.158, -0.048), 0.022, 0.013, 0.20, 9.5, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.188, -0.018), 0.021, 0.012, -0.12, 10.7, out);
+
+        // Layer 2: Rear-tier stacked 24k gold bullion ingots
+        out = draw_gold_bar(p_asp, hc + vec2f(-0.092, -0.064), 0.058, 0.021, -0.16, 1.4, out);
+        out = draw_gold_bar(p_asp, hc + vec2f(0.088, -0.062), 0.058, 0.021, 0.18, 2.8, out);
+        out = draw_gold_bar(p_asp, hc + vec2f(-0.004, -0.098), 0.062, 0.022, -0.04, 4.2, out);
+
+        // Layer 3: Mid-tier stamped gold coins cascading across the bullion slopes
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.195, -0.004), 0.023, 0.013, 0.14, 11.2, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.152, -0.024), 0.024, 0.014, -0.14, 12.4, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.112, -0.036), 0.024, 0.014, 0.08, 13.6, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.058, -0.072), 0.025, 0.015, -0.11, 14.8, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.052, -0.074), 0.025, 0.015, 0.15, 16.0, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.128, -0.042), 0.024, 0.014, -0.09, 17.2, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.168, -0.014), 0.023, 0.013, 0.18, 18.4, out);
+
+        // Layer 4: Hero foreground pyramid of stacked 24k gold bullion bars
+        out = draw_gold_bar(p_asp, hc + vec2f(-0.118, -0.016), 0.064, 0.023, 0.06, 5.6, out);
+        out = draw_gold_bar(p_asp, hc + vec2f(0.006, -0.018), 0.066, 0.024, -0.03, 7.0, out);
+        out = draw_gold_bar(p_asp, hc + vec2f(0.126, -0.014), 0.062, 0.022, -0.08, 8.4, out);
+        out = draw_gold_bar(p_asp, hc + vec2f(-0.056, -0.052), 0.064, 0.023, -0.07, 9.8, out);
+        out = draw_gold_bar(p_asp, hc + vec2f(0.068, -0.050), 0.064, 0.023, 0.09, 11.2, out);
+
+        // Layer 5: Faceted glistening gems nestled into the gold bars & coins!
+        // Gem palettes (linear RGB: deep shadow, vivid jewel midtone, luminous specular highlight)
+        let ruby_d = vec3f(0.32, 0.01, 0.04);
+        let ruby_m = vec3f(0.92, 0.06, 0.16);
+        let ruby_h = vec3f(1.00, 0.56, 0.62);
+
+        let em_d = vec3f(0.01, 0.22, 0.08);
+        let em_m = vec3f(0.04, 0.78, 0.30);
+        let em_h = vec3f(0.56, 1.00, 0.72);
+
+        let sap_d = vec3f(0.02, 0.08, 0.38);
+        let sap_m = vec3f(0.08, 0.38, 0.96);
+        let sap_h = vec3f(0.58, 0.84, 1.00);
+
+        let ame_d = vec3f(0.22, 0.04, 0.38);
+        let ame_m = vec3f(0.62, 0.18, 0.94);
+        let ame_h = vec3f(0.88, 0.66, 1.00);
+
+        // Centerpiece brilliant-cut Diamond crowning the top of the gold bar pyramid!
+        out = draw_diamond(p_asp, hc + vec2f(0.004, -0.118), 0.036, -0.10, 1.3, out);
+        // Second glistening brilliant-cut Diamond resting on the left slope
+        out = draw_diamond(p_asp, hc + vec2f(-0.148, -0.046), 0.027, 0.24, 3.9, out);
+        // Blazing Rubies (emerald-cut)
+        out = draw_gem(p_asp, hc + vec2f(0.118, -0.084), 0.024, 0.028, 0.26, ruby_d, ruby_m, ruby_h, 2.1, out);
+        out = draw_gem(p_asp, hc + vec2f(-0.072, -0.016), 0.021, 0.024, -0.32, ruby_d, ruby_m, ruby_h, 5.4, out);
+        // Vivid Emeralds (emerald-cut)
+        out = draw_gem(p_asp, hc + vec2f(-0.098, -0.094), 0.025, 0.029, -0.22, em_d, em_m, em_h, 3.2, out);
+        out = draw_gem(p_asp, hc + vec2f(0.078, -0.012), 0.022, 0.025, 0.22, em_d, em_m, em_h, 6.7, out);
+        // Royal Sapphires
+        out = draw_gem(p_asp, hc + vec2f(0.056, -0.094), 0.021, 0.025, -0.18, sap_d, sap_m, sap_h, 4.5, out);
+        out = draw_gem(p_asp, hc + vec2f(-0.010, -0.048), 0.022, 0.026, 0.14, sap_d, sap_m, sap_h, 7.8, out);
+        // Regal Amethyst
+        out = draw_gem(p_asp, hc + vec2f(0.168, -0.040), 0.020, 0.023, -0.26, ame_d, ame_m, ame_h, 8.9, out);
+
+        // Layer 6: Foreground spilled & stacked stamped gold coins resting cleanly in front
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.224, 0.010), 0.023, 0.013, -0.08, 20.1, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.180, 0.012), 0.025, 0.014, 0.10, 21.3, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.132, 0.014), 0.026, 0.015, -0.06, 22.5, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.088, 0.008), 0.025, 0.014, 0.14, 23.7, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(-0.036, 0.015), 0.026, 0.015, -0.10, 24.9, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.022, 0.012), 0.026, 0.015, 0.08, 26.1, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.056, 0.016), 0.024, 0.014, -0.12, 27.3, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.118, 0.012), 0.025, 0.014, 0.09, 28.5, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.172, 0.014), 0.024, 0.014, -0.15, 29.7, out);
+        out = draw_gold_coin(p_asp, hc + vec2f(0.214, 0.008), 0.022, 0.013, 0.12, 30.9, out);
+
+        // Layer 7: Glistening diamond, gem & gold bullion sparkle starbursts!
+        out = draw_sparkle(p_asp, hc + vec2f(-0.008, -0.138), 1.15, vec3f(0.84, 0.96, 1.00), 0.4, out);
+        out = draw_sparkle(p_asp, hc + vec2f(-0.156, -0.062), 0.88, vec3f(0.88, 0.98, 1.00), 2.1, out);
+        out = draw_sparkle(p_asp, hc + vec2f(0.110, -0.100), 0.92, vec3f(1.00, 0.62, 0.68), 3.7, out);
+        out = draw_sparkle(p_asp, hc + vec2f(-0.106, -0.110), 0.92, vec3f(0.62, 1.00, 0.78), 5.2, out);
+        out = draw_sparkle(p_asp, hc + vec2f(0.048, -0.108), 0.80, vec3f(0.66, 0.88, 1.00), 1.5, out);
+        out = draw_sparkle(p_asp, hc + vec2f(0.032, -0.028), 0.84, vec3f(1.00, 0.92, 0.46), 4.4, out);
+        out = draw_sparkle(p_asp, hc + vec2f(-0.072, -0.064), 0.82, vec3f(1.00, 0.92, 0.46), 6.1, out);
     } else if (u.kind == 7u) {
         // Scene 7: Dragon's Hearth Reign (non-blocking) — medieval iron-trimmed heraldic heater shield + twin plumes!
         let sc = vec2f(0.63 * aspect, 0.62);
