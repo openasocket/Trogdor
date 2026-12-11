@@ -1,6 +1,6 @@
 # Installing, Setting Up, and Uninstalling Trogdor
 
-Trogdor ships a native desktop app (`trogdor-desktop`) and CLI (`trogdor`) for macOS, Linux, and Windows. Release artifacts and `SHA256SUMS` are published on [GitHub Releases](https://github.com/openasocket/Trogdor/releases). Until a public release is published for your target, you can build and package locally from source using the commands in [README.md](../README.md#installation).
+Trogdor ships a native desktop app (`trogdor-desktop`) and CLI (`trogdor`) for macOS, Linux, and Windows. Release artifacts and `SHA256SUMS` are published on [GitHub Releases](https://github.com/openasocket/Trogdor/releases). When a prebuilt release archive is not published for your target version or platform, build and package locally from source using the commands in [README.md](../README.md#installation).
 
 > **Installer archive vs. in-app updater archive:** On every platform, Trogdor's in-app updater downloads `trogdor-<version>-<os>-<arch>.tar.gz` and verifies it against `SHA256SUMS`. For manual first-time installation, use the platform package below (`.dmg` on macOS, `.tar.gz` on Linux, `.zip` on Windows).
 
@@ -231,3 +231,26 @@ trogdor uninstall
 
 - **Native provider profiles and credentials are never modified or deleted:** `~/.claude`, `~/.codex`, `~/.gemini`, `~/.grok`, `~/.antigravity` (and Crew directories) are explicitly protected and never touched, even with `--purge-data --yes`.
 - **Running AI CLI sessions continue untouched:** stopping Trogdor's monitor and removing shims never kills or re-homes active processes.
+
+---
+
+## Reset System (Fresh Single-Account Baseline)
+
+When you want to return the machine to a clean single-account baseline — removing Trogdor's shims, Maestro wiring, shell `PATH` blocks, extra isolated multi-account profiles, and hashed macOS Claude Keychain entries — use `trogdor reset-system` or **Settings → System shims → Reset system (fresh single-account baseline)**:
+
+```sh
+trogdor reset-system --dry-run
+trogdor reset-system --yes
+```
+
+Supported flags for `trogdor reset-system`:
+
+| Flag | Effect |
+| --- | --- |
+| `--dry-run` | Print the full reset plan without modifying files or stopping processes |
+| `--keep-extra-profiles` | Keep isolated multi-account profile directories on disk |
+| `--keep-keychain` | Keep hashed macOS Claude Keychain entries |
+| `--yes` | Required to execute destructive reset steps |
+| `--json` | Emit the reset plan or execution report as JSON |
+
+`trogdor reset-system` does not require `--standalone` on systems where Crew is detected. Native single-account provider profiles (`~/.claude`, `~/.codex`, `~/.grok`, `~/.gemini`, `~/.antigravity`) and default Keychain logins are **never** modified or deleted.

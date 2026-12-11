@@ -44,9 +44,9 @@ hosts, refuse redirects, proxies, and transport retries, and bound the response
 size. The reader does not refresh OAuth tokens, change keychain ACLs, start a
 browser, start an MCP server, or send an inference request.
 
-Codex reset credits are displayed and never redeemed. OpenRouter calls are
-metadata GETs (current key, credits, models, and optional activity). They do
-not create keys or spend credits on a completion.
+Per-account reset credits — Codex (`rate-limit-reset-credits`), Claude (`?cedar_ember=1&skip_spend=1`), Antigravity (`bankedResets`), and Grok embedded reset credits — are displayed read-only and never redeemed. Grok 2.0+ queries Cursor's read-only `DashboardService/GetCurrentPeriodUsage` endpoint when an unexpired `cursor::session` is present, falling back to `cli-chat-proxy.grok.com/v1/billing?format=credits`. OpenRouter calls are metadata GETs (current key, credits, models, and optional activity). They do not create keys or spend credits on a completion.
+
+The **Resets** tab also polls advisory public reset feeds (`claude-resets.com/data/{resets,summary}.json` and `codex-reset.com/api/{forecast,timeline}`, capped at 512 KiB per response, refreshed every 30 minutes). Those public feeds are display-only and never renew `Limit::fresh` or authorize routing.
 
 Desktop Claude checks enable a native fallback after a locked keychain or HTTP
 401/403. The native client runs in the selected canonical profile, with a private
@@ -103,11 +103,22 @@ for anything you typed into a provider CLI.
 
 On Unix, new secret-bearing files are created mode `0600` and private
 directories mode `0700`. That covers profile storage, `active-defaults.json`
-and its lock, Maestro config backups, and updater download staging. Shim
-scripts under `~/.trogdor/shims` are mode `0755` so the shell can execute them.
-They live inside the mode `0700` `~/.trogdor` directory, which others cannot
-traverse. Shell rc edits keep the file's existing mode, or `0644` when the
-file is new, because those are your shell profiles rather than a secret store.
+and its lock, Maestro config backups, `maestro-agent-routes.json`/`.lock`,
+`maestro-turns/<agent-id>.json`, `maestro-switch-history.json`/`.lock`,
+`maestro-session-aliases.json`/`.lock`, and updater download staging. On macOS,
+overridden `HOME` profiles bootstrap an isolated per-profile Keychain, and
+isolated profile launches inherit host `DOCKER_CONFIG`, `DOCKER_HOST`
+(capped at `<= 103` bytes), `RUSTUP_HOME`, `CARGO_HOME`, and
+`GIT_CONFIG_GLOBAL` while rejecting symlinks. Shim scripts under
+`~/.trogdor/shims` are mode `0755` so the shell can execute them. They live
+inside the mode `0700` `~/.trogdor` directory, which others cannot traverse.
+Shell rc edits keep the file's existing mode, or `0644` when the file is new,
+because those are your shell profiles rather than a secret store.
+
+`trogdor reset-system` requires explicit `--yes` confirmation (and supports
+`--dry-run`, `--keep-extra-profiles`, and `--keep-keychain`). It never modifies
+or deletes native single-account provider profiles (`~/.claude`, `~/.codex`,
+`~/.grok`, `~/.gemini`, `~/.antigravity`) or default Keychain entries.
 
 Windows has no Unix mode bits. Private storage relies on the per-user
 directory ACL. A shared or world-writable data directory is outside the model.
@@ -138,9 +149,9 @@ state. Out-of-order observations cannot overwrite a newer one. Dry-run
 decisions roll back.
 
 Antigravity's quota summary must include both Gemini windows. A disabled
-`gemini-5h` bucket is kept only when `gemini-weekly` has at most 1% remaining.
-Any other missing, duplicate, or disabled Gemini pair rejects the whole
-summary. A rejected summary does not become "quota available".
+`gemini-5h` bucket is kept only when `gemini-weekly` has at most 5% remaining
+(`0.0..=0.05`). Any other missing, duplicate, or disabled Gemini pair rejects
+the whole summary. A rejected summary does not become "quota available".
 
 Limit alerts use the same freshness rule. A depleted account does not alert
 when `active-defaults.json` already points that provider at a different
@@ -156,12 +167,15 @@ pending for review and is not replayed.
 
 ## Verified updates
 
-`trogdor update check` only reads the latest public stable GitHub Release over
-HTTPS. A 404 from this fixed feed means no public stable release is available;
-draft releases and CI artifacts cannot be installed through it. Connection,
-rate-limit, and other HTTP failures remain errors. Checks on launch never install.
-Asset
-URLs must be `https` on `github.com`, `objects.githubusercontent.com`, or
+`trogdor update check` reads GitHub Releases over HTTPS: the latest published
+stable release on the default `stable` channel, or up to 100 recent published
+releases (`X.Y.Z` and `X.Y.Z-rc.N`, excluding drafts, alpha/beta tags, and
+inconsistent prerelease flags) when opted into `--channel rc` (or **Settings →
+About → Include release candidates (RC)**). A 404 or empty matching feed means
+no published release is available; draft releases and CI artifacts cannot be
+installed through it. Connection, rate-limit, and other HTTP failures remain
+errors. Checks on launch never install. Asset URLs must be `https` on
+`github.com`, `objects.githubusercontent.com`, or
 `release-assets.githubusercontent.com`, with no userinfo and no unexpected
 path.
 

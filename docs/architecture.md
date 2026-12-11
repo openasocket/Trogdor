@@ -75,12 +75,12 @@ permission behavior across harnesses.
 The Accounts grid measures its actual Iced content bounds, fits 300-pixel minimum
 width / 158-pixel height tiles with 12-pixel gaps, and only reserves pager space
 when all accounts cannot fit. Resizing recomputes columns and rows. Discovery and
-activity retain bounded pagination; there is no whole-window scroll. `setup.rs` owns its three-step state and fixed
+activity retain bounded pagination; there is no whole-window scroll. `setup.rs` owns its four-step state (`1 Harnesses`, `2 Discover`, `3 Accounts`, `4 Routing`) and fixed
 footer. A busy setup cannot be replaced by navigation, re-opening setup or Escape.
 The conversation composer retains its draft when views change; its history uses
 one turn per page with a bounded reading area.
 
-`appearance.rs` supplies semantic colors for Graphite, Paper, Midnight, Dre-Synth, and Pedurple. Each theme carries its own flame palette.
+`appearance.rs` supplies semantic colors for Graphite, Paper, Midnight, Dre-Synth, and Pedurple. Each theme carries its own flame palette, shared across `flame.rs` / `flame.wgsl` (hearth fluid + fullscreen 3D wind compass + streak tiers `7d`/`30d`/`100d` Dragon Breath), `burnination.rs` / `burnination.wgsl`, `celebrations.rs` (10 GPU Trogdor milestone celebrations with `Full`/`Subtle`/`Off` levels and Settings previews), `charts.rs` / `charts.wgsl` (high-res 6-timeframe GPU charts + thermal convection shimmer), and `icon.rs` (Dock/tray heat + 1.5s ember pulse). Every desktop tooltip routes through `appearance::tip` / `appearance::tip_styled` / `appearance::hint` (100% opaque surface, border, shadow, viewport snapping, `>= 7.0:1` WCAG AAA contrast across all 5 themes).
 `DesktopPreferences` is separate from routing policy and persists atomically in
 the existing metadata table. Unknown/oversized serialized preferences fail
 validation; the desktop reports the failure and uses Graphite until the user
@@ -172,7 +172,10 @@ managed context flow. This is an integration contract, not automatic interceptio
 of external Maestro/native sessions.
 
 The macOS status surface uses a retained AppKit status item, transient `NSPopover`,
-view controller and action target, all on the main thread. It decodes the existing
+view controller and action target, all on the main thread, while Linux (`tray_linux.rs`)
+and Windows (`tray_windows.rs`, `status_window.rs`) share the same 4-screen projection
+(`TokenBurn`, `Resets`, `Maestro`, `Accounts`, with a persisted `StatusBarView` default in
+**Settings → Appearance & fire**). It decodes the existing
 transparent Burninator Ink mark for a full-color menu-bar icon. A bounded projection
 reuses account identity, quota-window selection, cloud spend and provider/theme
 colors. Native text controls and Quartz paths render eight account cards per page;
@@ -197,7 +200,16 @@ preferences receive the previous 25,000-token/minute full-fire default.
 
 `refresh::Settings` is validated inside persisted desktop preferences. Missing
 entries keep defaults: local scans 5 seconds, native quota 45 seconds, OpenRouter
-API 60 seconds. The usage scanner tracks last attempts and cached file inventories
+API 60 seconds, and standby account check-ins 30 minutes (`1_800` seconds, configurable
+from 5 minutes to 24 hours via `5m`/`15m`/`30m`/`1h`/`6h`/`24h` presets). Regular-file
+mtime watching on provider auth files (`quota::auth_file_modified_after`, rejecting
+symlinks) triggers immediate re-probes after CLI sign-in, paired with a compact
+**Re-auth (Launch CLI)** banner in `src/desktop/handoff.rs`. `src/resets.rs` and
+`src/desktop/resets.rs` provide the **Resets** tab, tracking personal countdowns,
+banked reset credits, advisory public feeds (`claude-resets.com`, `codex-reset.com`,
+bounded to 512 KiB, 30-minute cadence), and opt-in expiring-quota harvest. The usage
+scanner (`src/usage.rs`) bounds scans to `12,288` total files (`4,096` per provider,
+`50,000` directory entries per source), tracks last attempts and cached file inventories
 per harness, reading only due providers while retaining other parsed samples.
 New/removed sources force inventory reconciliation. Cached metrics keep the last
 actual provider-scan timestamp; one stale provider cannot suppress another
@@ -254,16 +266,16 @@ CLI-probe cache entries are still discarded on load.
 
 | Provider | Request |
 | --- | --- |
-| Codex | `GET https://chatgpt.com/backend-api/wham/usage`, plus a read-only `GET` of rate-limit reset credits. Banked credits are displayed and never redeemed. |
-| Claude | `GET https://api.anthropic.com/api/oauth/usage`, including extra usage on that response. |
-| Antigravity | `POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` with body `{}` and user agent `antigravity/cli/1.5.20 Trogdor/<version> (quota monitor)`. The versioned identity is what includes the Gemini buckets. The older unversioned Cloud Code client and the AICode `fetchQuotaStatus` pool do not match `agy /usage`. |
-| Grok | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`. |
+| Codex | `GET https://chatgpt.com/backend-api/wham/usage`, plus a read-only `GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits`. Banked credits are displayed and never redeemed. |
+| Claude | `GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1`, parsing extra usage and read-only `cedar_ember` reset credits (plus cached `.claude.json` fallback). |
+| Antigravity | `POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` with body `{}` and user agent `antigravity/cli/1.5.25 Trogdor/<version> (quota monitor)`, including read-only `bankedResets`. The versioned identity is what includes the Gemini buckets. The older unversioned Cloud Code client and the AICode `fetchQuotaStatus` pool do not match `agy /usage`. |
+| Grok | Grok 2.0+ Cursor-backed `POST https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage` (when an unexpired `cursor::session` exists) or legacy `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, including embedded reset credits. |
 | OpenRouter | Current-key metadata, credits, and the model catalog. No completion call. |
 | Gemini, Copilot | Observation-only. They are not managed routing providers. |
 
 `parse_antigravity` requires exactly one enabled `gemini-weekly` bucket and
 exactly one `gemini-5h` bucket. A disabled five-hour bucket is kept only when
-weekly remaining is in `0.0..=0.01` (or the weekly reset is present and the
+weekly remaining is in `0.0..=0.05` (or the weekly reset is present and the
 remaining fraction was omitted as zero). Any other missing, duplicate, or
 disabled Gemini pair rejects the summary. A rejected summary does not become
 available capacity. Routing still refuses unknown or stale quota.
@@ -293,22 +305,35 @@ the process PATH, executes profiles, or claims that another terminal has reloade
 Per-tool `path_state` remains the observed process result. Missing scripts or
 damaged/shadowed profile blocks remain `NeedsPath`; actual resolution is `Active`.
 
-## Maestro shim integration (`src/maestro.rs`)
+## Maestro integration & dual-mode seamless rollover (`src/maestro.rs`, `src/shim.rs`)
 
-This module is the only writer of Maestro provider `customPath` values, in
+`src/maestro.rs` is the only writer of Maestro provider `customPath` values, in
 `maestro-agent-configs.json`. Gemini's tool type is `gemini-cli`. There is no
-`gemini` key. `trogdor shims maestro status|enable|disable` and Settings →
-System shims call `enable_maestro_shims` / `disable_maestro_shims`. Enable
-points each provider at `~/.trogdor/shims/<tool>`. Disable removes those
-overrides.
+`gemini` key. `trogdor shims maestro status|enable|disable|agents|clear-route`,
+the **Maestro** top-level tab (`src/desktop/maestro_view.rs`), **Policies → Maestro**,
+and **Settings → System shims** share these helpers. Enable points each provider at
+`~/.trogdor/shims/<tool>`. Disable removes those overrides.
 
 Each mutation stores a mode `0600` pre-edit backup under the Trogdor data
 directory's `maestro-backups/`, then replaces the config through a temp file,
 `fsync`, and `rename` while holding an exclusive lock. Unknown top-level keys
-and every other key inside the provider object are copied verbatim. The module
-does not restart Maestro, signal a PID, or open `maestro-sessions.json` or
-`maestro-settings.json`. Session `customPath` values and transcripts stay
-where Maestro wrote them. Symlinked or corrupt config fails closed.
+and every other key inside the provider object are copied verbatim. Fleet discovery
+reads `maestro-cli list agents --json` / `session list --json` (falling back
+read-only to bounded streaming of `maestro-sessions.json` and a private copy of
+`stats.db` via `crew::connect` when Maestro is offline) without ever mutating
+`maestro-sessions.json` or `maestro-settings.json`. Between-turns switching uses
+`maestro-agent-routes.json`, pre-exec turn telemetry (`maestro-turns/<agent-id>.json`),
+and `maestro-switch-history.json`.
+
+For seamless cross-account session rollover inside open Maestro tabs, `src/shim.rs`
+supports two modes: **Option 1 (`NativeHandshake`)** when `MAESTRO_SESSION_ROLLOVER=1`
+is present (emitting a pre-exec `maestro_session_rollover` v1 JSON control frame with
+compacted handoff context) and **Option 2 (`ShimAliasingFallback`)** on stock Maestro
+(locked, mode-`0600`, LRU-capped `maestro-session-aliases.json` + unbuffered streaming
+JSON proxy rewriting session/conversation IDs in-place). `src/maestro.rs` detects
+installed Maestro capability via a bounded 64 KiB overlapping stream scan (32 MiB cap,
+zero subprocesses, `app.asar` untouched) and reports it in `trogdor shims maestro status`.
+Symlinked or corrupt config fails closed. See [`docs/maestro-seamless-switching.md`](maestro-seamless-switching.md).
 
 ## Verified updates (`src/updater.rs`)
 

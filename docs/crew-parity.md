@@ -17,7 +17,7 @@ Without it, Trogdor retains its direct quota and metadata/log paths.
 | Attribution | Each physical log counted once; shared Claude uses private history/session assignments; ambiguous ownership remains provider-level | Shared-source rotation and ambiguous-owner regression |
 | Analysis | 1m/1h/5h/24h previous-period comparisons; 7d totals/buckets; 5m tok/s and 15m tok/min active-span averages | Rolling-window, future-clock, cache and duplicate-stream tests |
 | Economics | Input/output/cache/reasoning, cache-hit and savings, observed models (up to 100 per exported account, paged; dashboard shows four), session/turn counts, API-equivalent estimates | Crew pricing-rule snapshot dated 2026-11-28; unpriced models reported, not billed at a fabricated rate |
-| Visualizations | Per-provider/account charts, ranked velocity bars, minute burn, daily burn, expandable tiles, limits, models, source coverage. v0.1.0 themes are Graphite, Paper, Midnight, Dre-Synth, and Pedurple, each with its own flame palette | 20-account/eight-provider native captures in Graphite, Paper and Midnight at 980×640. Later hidden captures cover updater and shim screens in Graphite and Dre-Synth |
+| Visualizations | High-res 6-timeframe GPU charts (`1h`/`24h`/`7d`/`30d`/`90d`/`1y`), Actual vs Rolling avg, fullscreen hearth flame with 3D wind compass, 10 GPU milestone celebrations, expandable tiles, limits, models, source coverage, and 4-view status-bar/tray switcher (`Token burn`, `Resets`, `Maestro`, `Accounts`). Five themes ship with per-theme flame palettes: Graphite, Paper, Midnight, Dre-Synth, and Pedurple | 20-account/eight-provider native captures across themes at 980×640 and 1100×720, plus 24-check E2E desktop smoke suite and hidden 2560×1600 celebration captures |
 | Provider quota | Trogdor reads Claude, Codex, Antigravity, Grok, Gemini and Copilot quota APIs in-process. Gemini and Copilot support monitoring only, not managed routing. Antigravity posts to `daily-cloudcode-pa.googleapis.com` `retrieveUserQuotaSummary` | Crew is optional metadata. Desktop Claude checks use an isolated native quota-only fallback after keychain lock or HTTP 401/403. Claude may refresh its own credentials; no inference or MCP work is requested. Native readings remain last known, with original cache age when validated |
 | OpenRouter | Read existing Crew/environment credentials in process; key spend, credits, limits, catalog, minute spend differences, optional model history | Real key/credit/catalog GETs succeeded; this key received HTTP 403 for management analytics. No inference, key writes or shell subprocesses |
 | Other providers | All registered account summaries remain visible; Crew’s supported collectors publish their actual capability/status | Unsupported, pending, unavailable and sign-in-required states remain distinct |
@@ -37,8 +37,9 @@ credentials, native aliases and shell configuration remain in place. Explicit st
 A pre-existing Trogdor daemon for the same store is asked to stop before the desktop
 starts its embedded monitor; Crew processes are never stopped or restarted.
 
-The scanner bounds file count (512 total, 128 per provider), bytes per scan (128 MiB),
-records (100,000 total, 12,000 per file), line size (1 MiB) and directory traversal.
+The scanner bounds file count (`12,288` total, `4,096` per provider, `50,000`
+directory entries per source), bytes per scan (`128 MiB`), records (`100,000`
+total, `12,000` per file), line size (`1 MiB`), and directory traversal.
 It skips oversized lines, waits for complete appended lines, reads newest files
 first, and marks capped/unreadable coverage partial. Cold indexing progresses across
 refreshes. Warm reads skip unchanged bytes; every refresh recomputes time windows.
@@ -91,8 +92,8 @@ read 10 accounts, five providers and 428 files, with changing totals across eigh
 polls and no child processes. Release warm reads were 62–97 ms between inventory
 rescans; a measured inventory rescan took 1,022 ms. Work runs off the UI thread.
 No live sign-in, credential import or paid model inference was performed.
-Linux/Windows runtime and notarized distribution remain unverified. The
-v0.1.0 status below is the current boundary. It does not replace the measured
+Linux/Windows desktop runtime and notarized distribution remain unverified. The
+`v0.1.11` status below is the current boundary. It does not replace the measured
 macOS timings in this section.
 
 ## Unified accounts and OpenRouter
@@ -112,8 +113,9 @@ normal, tinted and hovered surfaces. Provider names remain visible identifiers.
 
 Accounts is the initial desktop page in both modes. Crew/private accounts have
 separate stable identity prefixes; both remain visible when the routing toggle
-changes. Tiles show provider, owner, recorded use, pace and seven-day burn. Expansion
-stays on the same page with Usage, Limits, Models and Details tabs. OpenRouter opens
+changes. Tiles show provider, owner, dual 5h + weekly remaining quota, reset credits,
+recorded use, pace and seven-day burn, plus inline `+ Add account`. Expansion
+stays on the same page with Usage, Limits, Models and Routing tabs. OpenRouter opens
 on Balance & models with account credit, key budget and the catalog visible together.
 An explicitly null key cap is distinct from an unknown limit or unavailable credits.
 The searchable model dropdown contains the complete returned catalog, with a bounded
@@ -171,18 +173,23 @@ in-process, and HTTP 429 retains its cooldown. Unavailable readings preserve
 previous age; native readings without an age remain last known. Interactive
 Claude recovery is an explicit **Open Claude** action.
 
-Claude uses its account-scoped OAuth usage endpoint; Codex uses account-scoped Wham
-usage plus a read-only reset-credits companion that is never redeemed. Antigravity
-posts `{}` to `https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
-with user agent `antigravity/cli/1.5.20 Trogdor/<version> (quota monitor)`.
-That versioned identity is what includes the Gemini buckets. The older
-unversioned Cloud Code client omits them, and the AICode `fetchQuotaStatus`
-pool does not match `agy /usage`, so neither can substitute. A disabled
-`gemini-5h` bucket is kept only when `gemini-weekly` has at most 1% remaining.
-Any other missing, duplicate, or disabled Gemini pair rejects the summary.
-Grok uses its billing allowance API; Gemini and Copilot use their read-only
-quota endpoints. These provider interfaces can change and missing/invalid
-responses never imply available capacity.
+Claude uses its account-scoped OAuth usage endpoint (`?cedar_ember=1&skip_spend=1`,
+including read-only `cedar_ember` reset credits and extra usage); Codex uses
+account-scoped Wham usage plus a read-only reset-credits companion (`rate-limit-reset-credits`)
+that is never redeemed. Antigravity posts `{}` to
+`https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
+with user agent `antigravity/cli/1.5.25 Trogdor/<version> (quota monitor)`,
+including read-only `bankedResets`. That versioned identity is what includes the
+Gemini buckets. The older unversioned Cloud Code client omits them, and the AICode
+`fetchQuotaStatus` pool does not match `agy /usage`, so neither can substitute. A
+disabled `gemini-5h` bucket is kept only when `gemini-weekly` has at most 5%
+remaining (`0.0..=0.05`). Any other missing, duplicate, or disabled Gemini pair
+rejects the summary. Grok 2.0+ queries Cursor's read-only
+`DashboardService/GetCurrentPeriodUsage` endpoint when an unexpired `cursor::session`
+is present, falling back to `cli-chat-proxy.grok.com/v1/billing?format=credits`
+(including embedded reset credits); Gemini and Copilot use their read-only quota
+endpoints. These provider interfaces can change and missing/invalid responses
+never imply available capacity.
 
 Credential files are bounded, symlink-safe reads; OS credential access is quiet and
 in process. Locked or inaccessible credentials are reported without automatically
@@ -212,7 +219,7 @@ review. Maestro can use the same contract through `--client maestro`. The macOS 
 shows all monitored types while labeling Trogdor/Crew ownership and provisional
 per-client next routes. Crew's running sessions and configuration are not changed.
 
-## v0.1.0 shims, updates, and platform status
+## v0.1.11 shims, Maestro rollover, updates, and platform status
 
 `src/shim.rs` is the system-wide default switch on macOS and Linux. Windows
 rejects POSIX shim installation before file mutation and uses native provider
@@ -228,9 +235,15 @@ not rewritten.
 `configs[<toolType>].customPath` in `maestro-agent-configs.json`. Gemini's
 tool type is `gemini-cli`. Each edit saves a mode `0600` backup, then replaces
 the file with `fsync` and `rename` under an exclusive lock. Unrelated keys are
-copied. Maestro is not restarted, and `maestro-sessions.json` is not opened,
-so running agents and their transcripts stay put. `trogdor shims maestro`
-and Settings → System shims call the same functions.
+copied. Maestro is not restarted and `maestro-sessions.json` is never mutated
+(only streamed read-only as an offline fallback when `maestro-cli` is unavailable,
+alongside a private read-only copy of `stats.db`). Between-turns switching uses
+per-agent routes (`maestro-agent-routes.json`), pre-exec turn telemetry
+(`maestro-turns/`), switch history (`maestro-switch-history.json`), and dual-mode
+seamless session rollover (`NativeHandshake` via `MAESTRO_SESSION_ROLLOVER=1` or
+`ShimAliasingFallback` via `maestro-session-aliases.json` + streaming JSON proxy).
+`trogdor shims maestro status|enable|disable|agents|clear-route`, the **Maestro**
+tab, **Policies → Maestro**, and **Settings → System shims** call the same functions.
 
 `src/updater.rs` checks GitHub Releases and installs only after `SHA256SUMS`
 matches the platform `trogdor-<version>-<os>-<arch>.tar.gz`. macOS in-place
@@ -244,9 +257,10 @@ Automatic updates mean one check on launch, not unattended installation. An empt
 selected release channel shows **No published release**; drafts and CI artifacts
 do not count. Stable is the default; Settings → About can opt into `rc.N` prereleases, and CLI
 `--channel rc` overrides the saved preference for one command. RC also offers
-newer stable releases. Both channels require the same checksums and signature.
-No release was public as of December 1, 2026. Desktop relaunch waits
-for the old process's store lock before creating the replacement window.
+newer stable releases. Both channels require the same checksums and signature. Automated public
+releases require Apple Developer ID and notarization repository secrets
+(`.github/workflows/release.yml`). Desktop relaunch waits for the old process's
+store lock before creating the replacement window.
 
 Local macOS verification includes hidden Iced/wgpu captures and the locked Rust
 format, all-target desktop test, and Clippy checks documented in the README.

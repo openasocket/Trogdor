@@ -5,177 +5,277 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-The release workflow attaches this whole file as the GitHub Release
-body (`body_path: CHANGELOG.md` in `.github/workflows/release.yml`). The
-`[0.1.0]` section below contains the planned notes for tag `v0.1.0`.
-No public release had been published as of December 1, 2026.
+The release workflow attaches this file as the GitHub Release body
+(`body_path: CHANGELOG.md` in `.github/workflows/release.yml`).
 
-## Unreleased
+## [Unreleased]
+
+## [0.1.11] - 2026-12-10
 
 ### Added
 
-- **Platform installers & uninstallers:**
-  - macOS `.dmg` now stages an `Applications` shortcut beside `Trogdor.app` for
-    drag-and-drop installation (leaving the updater `.tar.gz` unchanged).
-  - Linux release archives (`trogdor-<version>-linux-x86_64.tar.gz`) now bundle
-    `install.sh` and `uninstall.sh` (`packaging/install-linux.sh`,
-    `packaging/uninstall-linux.sh`), installing binaries, `.desktop` entry,
-    hicolor icons, and `~/.local/share/trogdor/uninstall.sh` into `~/.local`
-    with a marked shell RC `PATH` block and `--prefix` / `--no-path` /
-    `--purge-data` support.
-  - Windows release zips (`trogdor-<version>-windows-x86_64.zip`) now bundle
-    `install.ps1` and `uninstall.ps1` (`packaging/install-windows.ps1`,
-    `packaging/uninstall-windows.ps1`), installing to `%LOCALAPPDATA%\Trogdor`,
-    adding User `PATH`, creating a Start Menu shortcut (`Trogdor.lnk`), and
-    registering Windows **Settings → Apps → Installed Apps** (with `-PurgeData`
-    opt-in; the updater `.tar.gz` stays binaries-and-icon only).
-- **First-run 4-step Setup Wizard & CLI inspection:** automatic live-store
-  onboarding in Trogdor standalone mode persisted in `setup-state.json`
-  (**`1 Harnesses`** — Harnesses & CLI PATH, **`2 Discover`** — Find your
-  accounts / Choose accounts to import, **`3 Accounts`** — Connect accounts,
-  **`4 Routing`** — Choose your routing → **Save & start monitoring**). When
-  Crew is auto-detected on first launch, **Crew mode** starts **ON**; switch
-  **Crew mode OFF** to run or re-run via **Setup / import** or
-  **Settings → About → Re-run setup wizard**. Inspect anytime via
-  `trogdor setup-status [--json]`.
-- **Clean-Revert Uninstall:** `trogdor uninstall [--dry-run] [--purge-defaults] [--purge-data --yes] [--json]`
-  and in-app **Settings → System shims** → **Clean uninstall (revert system changes)**
-  (**Preview clean uninstall**, optional **Also clear saved default accounts**,
-  **Confirm clean revert**; in-app always preserves the data store while
-  `--purge-data --yes` is CLI-only) stop the background monitor and revert
-  Maestro overrides, PATH shims, and shell RC blocks without touching native
-  provider profiles (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.grok`,
-  `~/.antigravity`) or running AI CLI processes.
-- **Installation & onboarding guide:** added
-  [`docs/installation.md`](docs/installation.md) covering macOS, Linux, and
-  Windows installation, the 4-step Setup Wizard, and clean-revert uninstall.
-- **Unified Policies & Hybrid Smart Summary:** consolidated per-provider
-  rotation policies, multi-provider handoff failover chains, expanded workspace
-  harvest options (Git branch & diff, project rules, saved plans & artifacts,
-  checkpoints & touched files, turn limits, delivery mode, and Ollama/OpenRouter
-  fallbacks), **Hybrid Smart Summary**, and handoff history into the **Policies**
-  tab within a streamlined 6-tab navigation (**Usage**, **Accounts**,
-  **Providers**, **Continue**, **Policies**, **Settings**).
-- **Interactive hearth fire physics:** slowed the 2D GPU Navier-Stokes hearth
-  fire simulation for realistic rolling flames and added real-time click-hold
-  and drag blowing interaction over the fire.
-- **Isolated account launchers:** launch a selected CLI account directly in a
-  terminal without changing the system default (including observed Crew
-  profiles), and launch separate macOS desktop profiles for installed Claude,
-  Codex, and Antigravity with first-use sign-in guidance.
-- Opt-in RC update channel in Settings → About and CLI `update --channel rc`,
-  with persisted preference, semantic version selection, and stable graduation.
-- Tag-driven RC and stable release publishing after platform checks, signing,
-  notarization and complete artifact/checksum uploads. Stable tags must be on
-  main; manual dry runs validate packaging without publishing.
+- **10 Trogdor GPU milestone celebrations & Settings preview gallery:** Every
+  milestone celebration features the real GPU-textured Trogdor hero dragon
+  (`icon::HERO_SPLASH`), live 2D GPU Navier-Stokes dragon fire, medieval dragon
+  props, and animated AI token pills (`MedievalTokenSceneWidget`), with
+  **Milestone animations** (`Full` / `Subtle` / `Off`), **Dragon Breath hearth
+  (twin plumes)** toggle, and an interactive 10-scene **Milestone animation
+  previews** gallery in **Settings → Appearance & fire**:
+  - **Thatched-Roof Token Cottages** (`100M` / `1B` / `10B` cumulative tokens)
+  - **Olympic PR Lift · Personal Best** (`250k+` new peak tok/min record —
+    Trogdor driving up on an IWF hardwood & rubber lifting platform, locking out
+    a loaded whipping Olympic barbell with competition bumper plates and locking
+    collars in his beefy fist while spraying flames everywhere, followed by all
+    3 pure-white Olympic judges' lights and `GOOD LIFT! / 3 WHITE LIGHTS`)
+  - **Dragon Inferno** (`5M+` tok/min volcanic firestorm)
+  - **Dragon Reborn · 100% Quota** (exhausted account resetting back to 100%)
+  - **Dragon Torch Relay** (non-blocking seamless account switch / Maestro
+    rollover between medieval stone castle towers)
+  - **Castle Signal Braziers** (non-blocking multi-turret weathered cut-stone
+    medieval fortress castle with gothic portcullis gatehouse, fluttering
+    pennants, and 7 sculpted wrought-iron tripod cauldron braziers lighting
+    sequentially when all configured accounts verify online)
+  - **Dragon's Token Hoard** (non-blocking stacked 3D-beveled 24k gold bullion
+    ingots, 26 milled dragon-V gold coins, and 9 faceted glistening diamonds,
+    rubies, emeralds, sapphires, and amethyst when new banked reset credits are
+    discovered)
+  - **Dragon's Hearth Reign** (`7d` / `30d` / `100d` streak hearth tier upgrade)
+  - **Burninator's Hearth Draft** (`100k+` tok/min live burn convection)
+  - **Forge Bellows Reignited** (rate-limit cooldown cleared on a blacksmith
+    anvil shattering a charred `429` shackle token)
+- **Full 5-theme fire parity across celebrations:** Replaced binary light/dark
+  fire coloring with the exact 5-theme `theme_mode` palettes from
+  `burnination.wgsl` and `flame.wgsl` (**Graphite**, **Paper**, **Midnight**,
+  **Dre-Synth**, and **Pedurple**) across Navier-Stokes dragon fire, local
+  flames, braziers, stone/iron firelight bounce, scale rim lighting, bicep flex
+  arcs, and token/HUD accents while preserving `>= 7.0:1` WCAG AAA HUD
+  contrast, Tier 2/3 non-blocking click-through, `Esc` dismissal, reduced-motion
+  cards, and 0% idle animation CPU.
+- **Hearth streak tiers, burn-chart convection & Dock/tray ember pulses:** Added
+  streak-tiered hearth flame scaling (`7d Embers`, `30d Golden Core`, `100d
+  Dragon Breath`), Usage burn-chart thermal convection shimmer, and 1.5s
+  Dock/tray ember pulses on live milestones.
+
+## [0.1.10] - 2026-12-08
+
+### Added
+
+- **Dual-mode Maestro seamless session rollover:** Automatically selects native
+  `MAESTRO_SESSION_ROLLOVER=1` handshake (Option 1 — emitting a pre-exec
+  `maestro_session_rollover` v1 JSON control frame and stripping stale resume
+  args with compacted handoff context) when supported by the running Maestro
+  instance, and falls back to locked (`fs2`), mode-`0600`, symlink-safe,
+  LRU-capped session-ID aliasing (`maestro-session-aliases.json`) plus an
+  unbuffered line-by-line streaming JSON proxy (Option 2 — 4 MiB line cap,
+  field-scoped session/conversation ID rewriting, signal forwarding, fail-closed
+  `BrokenTarget` handling) on stock Maestro so open tabs never emit session
+  resume failure warnings after an account switch.
+- **Installed Maestro capability detection & CLI status:** Added a bounded
+  read-only stream probe in `src/maestro.rs` (64 KiB overlapping chunks, 32 MiB
+  cap, zero subprocesses, `app.asar` untouched) and surfaced rollover mode in
+  `trogdor shims maestro status` (human-readable `Rollover:` line and JSON
+  `rollover_mode` / `rollover_label` fields).
+
+## [0.1.9] - 2026-12-07
+
+### Added
+
+- **Frequent standby account check-ins:** Changed default standby quota refresh
+  interval to **30 minutes** (configurable from **5 minutes to 24 hours** via
+  `5m`, `15m`, `30m`, `1h`, `6h`, `24h` presets in **Settings → Refresh rates**)
+  to keep connected standby accounts fresh.
+- **Auth-file change detection & proactive CLI re-auth banner:** Automatically
+  detects regular-file mtime updates on provider auth files (ignoring symlinks)
+  to immediately re-probe quotas after sign-in, and surfaces a compact
+  **Re-auth (Launch CLI)** banner above `#workspace` for accounts needing
+  re-authentication (excluding transient HTTP 429 cooldowns and macOS Keychain
+  ACL prompts).
 
 ### Fixed
 
-- **4-provider quota telemetry & build-gate tests:** restored Grok 2.0.7 quota
-  and usage telemetry, native Claude cache handling, Codex quota/usage checks,
-  and Antigravity multi-account fairness, backed by 4-provider build-gate tests
-  (`tests/provider_telemetry.rs`).
+- **Shared Claude transcript scanner cap:** Lifted local usage scanner ceilings
+  from 4,096 / 512 files to **`12,288` total files and `4,096` files per
+  provider** (`50,000` directory entries per source) so accounts sharing
+  `~/.claude/projects` are not starved during historical attribution.
 
-- Stop repeating Fix PATH after a successful shim repair when the desktop still
-  has an older PATH. Show shell configuration separately from actual process
-  resolution, while retaining warnings for missing scripts or damaged profiles.
-- Preserve successful macOS packaging exit status during signing cleanup and
-  give Windows timestamp fixtures the write access required by that platform.
-- Reject unsupported POSIX shim installation on Windows before writing files;
-  native Windows provider launches remain available.
-- Reject backslashes in raw update archive paths before Windows can normalize
-  them into directory separators.
+## [0.1.8] - 2026-12-07
 
-- Recognize platform-specific lock contention when waiting for desktop relaunch,
-  including Windows; keep caller pipes out of detached Windows CLI monitors so
-  `trogdor start` returns when its output is captured. Make native-client test
-  startup deterministic across Unix
-  runners and keep platform-specific code clean under strict CI warnings.
+### Fixed
 
-- Label Antigravity's moving full-quota reset dates as estimates while retaining
-  the provider's reported times and observation age. Partial and exhausted
-  windows retain their exact reset dates.
-- Use shared timestamp validation for Codex API, native and log reset fields;
-  reject epoch placeholders and preserve seconds/milliseconds and explicit UTC
-  offsets. Duplicate quota windows use the latest reset rather than the earliest.
+- **Inactive Claude quota checks & per-account stats attribution:** Fixed quota
+  refreshing, local cache reconciliation, and shared-log `accountUuid` stats
+  attribution for inactive Claude profiles.
+- **Accounts & Providers navigation reset:** Clicking **Accounts** or
+  **Providers** in the top navigation bar now consistently returns from account
+  or provider detail views to the main grid.
 
-- Preserve original observation times for matching native Claude quota snapshots,
-  including scoped weekly windows. Newer local snapshots refresh existing
-  last-known readings; unknown-age responses no longer wait a full standby day.
-- Offer selected-account native recovery for last-known Claude readings while
-  preserving provider cooldowns and excluding unconfirmed quota from routing.
-- Merge quota availability notes with their readings so an older “unavailable”
-  summary cannot reappear beneath successfully displayed native limits.
-- Treat an empty public release feed as **No published release**, with actionable
-  connection and rate-limit errors. Wait for the old desktop lock during update
-  relaunch so the replacement does not fail as a duplicate instance.
-- Align installation, signing, optional Intel packaging, provider capacity,
-  Claude import budgets and update documentation with the implementation.
-
-## [0.1.0] - planned
-
-Planned first public release of Trogdor, a local desktop monitor and router for AI
-command-line accounts. One Rust process draws the window, watches usage, and
-plays the bundled soundtrack. Native CLI sessions stay separate processes.
-
-Release files, for each version, OS, and architecture the workflow builds:
-
-- `trogdor-<version>-<os>-<arch>.tar.gz` is the archive the in-app updater
-  selects, including on Windows.
-- `Trogdor-<version>-macos-<arch>.dmg` is the macOS disk image.
-- `trogdor-<version>-windows-x86_64.zip` is the Windows download. The updater
-  does not select the zip.
-- `SHA256SUMS` lists each file as 64 hex digits, two spaces, then the basename.
+## [0.1.7] - 2026-12-05
 
 ### Added
 
-- Desktop app (`trogdor-desktop`) and CLI (`trogdor`) sharing one library.
-  macOS ships both inside `Trogdor.app`. Linux and Windows build from source
-  or from the release archives. Five themes ship with their own flame palettes:
-  Graphite, Paper, Midnight, Dre-Synth, and Pedurple.
-- Crew compatibility on first launch when Crew is detected, with a saved
-  Crew / standalone switch. Standalone mode owns private account setup, import,
-  and routing for new launches and managed conversation turns. Existing
-  processes stay pinned to the profile they started with.
-- System-wide CLI shims (`trogdor shims install|status|fix-path|use|clear|uninstall`)
-  for `agy`, `claude`, `codex`, `grok`, and `gemini`. Drain-then-Flip applies a
-  new default only after the tool has been idle. `TROGDOR_BYPASS_SHIM=1` skips
-  the saved default for one command. Already-open terminals need a shell reload
-  (`source ~/.zshrc` on macOS zsh).
-- Maestro shim integration (`trogdor shims maestro status|enable|disable`).
-  Enable writes each provider `customPath` at `~/.trogdor/shims/<tool>`.
-  Already-running Maestro agents stay pinned. Gemini's tool type is `gemini-cli`.
-- In-process quota reads for Codex (including banked reset credits, displayed
-  and never redeemed), Claude (including extra usage), Antigravity
-  (`POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`),
-  Grok and OpenRouter, plus observation-only Gemini and Copilot adapters.
-  At most four HTTPS probes run at once.
-  Standby accounts use a slower cadence. The account named in
-  `active-defaults.json` stays on the active cadence. A depleted-account alert
-  is suppressed when that provider's system default is already a different
-  enabled, healthy account under the routing threshold.
-- One-click Continue and handoff: harvested context preview, compaction for
-  OpenRouter and Ollama destinations, Ollama local handoffs, and isolated
-  profile launches. Managed multi-turn routing stays on **Continue** and
-  `trogdor chat`.
-- In-app updates. `trogdor update check` reads the GitHub release and does not
-  download. `trogdor update install` verifies `SHA256SUMS` and, on a writable
-  signed macOS `.app`, verifies the code signature before replacing it.
-  Settings → About can check on launch and never installs by itself.
-- Accounts grid, usage burn charts, provider pages, OpenRouter balance and
-  model catalog, reversible local account removal, and two bundled music tracks.
+- **Per-account reset credits across providers:** Added read-only per-account
+  reset-credit fetching and parsing for **Claude**
+  (`GET /api/oauth/usage?cedar_ember=1&skip_spend=1` plus `.claude.json`
+  fallback), **Antigravity** (`retrieveUserQuotaSummary` `bankedResets`),
+  **Codex** (`wham/rate-limit-reset-credits` + `wham/usage`), and **Grok**
+  embedded reset credits, surfaced on account cards, **Limits**, and **Resets**.
+
+## [0.1.6] - 2026-12-05
+
+### Fixed
+
+- **Isolated `HOME` host Docker & toolchain inheritance:** Preserved host
+  `DOCKER_CONFIG`, `DOCKER_HOST` (capped at `<= 103` bytes for macOS
+  `sun_path`), `RUSTUP_HOME`, `CARGO_HOME`, and `GIT_CONFIG_GLOBAL` (rejecting
+  symlinks) when launching Antigravity, Grok, or Gemini in an overridden `HOME`
+  profile.
+
+## [0.1.5] - 2026-12-05
+
+### Added
+
+- **Headless Maestro rollover & account ID normalization:** Added seamless
+  cross-account session rollover for headless Maestro runs, flat
+  `data_dir/profiles/<name>` profile discovery, and shared lowercase account ID
+  normalization (`normalize_account_id`) across Accounts inline Add Account,
+  Setup Wizard, and `trogdor add`.
+
+### Fixed
+
+- **Antigravity launch, sign-in & quota diagnostics:** Added 60-minute
+  refresh-pending handling, clearer macOS Keychain `-25293` diagnostics, and
+  distinct **Limits** guidance for signed-in private accounts returning HTTP
+  403 or waiting for CLI sign-in.
+
+## [0.1.4] - 2026-12-05
+
+### Added
+
+- **Inline `+ Add account` on Accounts:** Added an inline account creation and
+  sign-in panel directly on the **Accounts** tab (available in both Crew and
+  standalone modes) alongside `trogdor verify-auth`.
+- **Dual-window quota headlines & provider resets:** Displayed both 5-hour and
+  weekly remaining percentages on account tiles along with provider reset
+  credit cards in **Limits**.
+- **Reset System (`trogdor reset-system`):** Added `trogdor reset-system`
+  (`--dry-run`, `--keep-extra-profiles`, `--keep-keychain`, `--yes`, `--json`)
+  and **Settings → System shims → Reset system (fresh single-account baseline)**
+  to revert multi-account artifacts while leaving native single-account logins
+  untouched.
+- **Hidden macOS `--capture` policy lock:** Locked macOS `--capture` mode to
+  `NSApplicationActivationPolicy::Prohibited` so automated GPU captures never
+  create Dock icons or steal window focus.
+
+## [0.1.3] - 2026-12-04
+
+### Added
+
+- **High-resolution GPU charts across all 6 timeframes:** Replaced legacy bar
+  renders with wgpu `charts.wgsl` across **`1h`** (`15s × 240`), **`24h`**
+  (`1m × 1440`), **`7d`** (`15m × 672`), **`30d`** (`1h × 720`), **`90d`**
+  (`6h × 360`), and **`1y`** (`1d × 365`) with immutable wall-clock **Actual**
+  and **Rolling avg** views.
+- **Unified opaque tooltip system:** Routed every desktop tooltip through
+  `appearance::tip`, `appearance::tip_styled`, and `appearance::hint` (100%
+  opaque surface, border, drop shadow, viewport snapping, `>= 7.0:1` WCAG AAA
+  contrast across all 5 themes, enforced by unit tests).
+
+## [0.1.2] - 2026-12-04
+
+### Added
+
+- **4-view status-bar / tray switcher:** Expanded the status panel (`Token
+  burn`, `Resets`, `Maestro`, and `Accounts` screens) with a persisted
+  **Default menu-bar/system-bar display** selector in **Settings → Appearance &
+  fire** and cross-platform tray modules (`menu.rs`, `status_panel.rs`,
+  `status_window.rs`, `tray_linux.rs`, `tray_windows.rs`).
+
+## [0.1.1] - 2026-12-04
+
+### Added
+
+- **Reset Tracker & Predictor (`Resets` tab):** Added a dedicated **Resets**
+  top-level tab tracking personal reset countdowns, banked reset credits,
+  advisory public reset feeds (`claude-resets.com`, `codex-reset.com`, plus
+  reference links to `antigravityreset.com` and `costgoat.com/resets`), and
+  opt-in expiring-quota harvest (`policy.reset_predictor_harvest`).
+- **Maestro Fleet & Between-Turns Switching (`Maestro` tab & `Policies →
+  Maestro`):** Added the **Maestro** top-level tab (`Agents`, `Provider Shims`,
+  `Switch History`), per-agent routing (`maestro-agent-routes.json`,
+  `maestro-turns/`, `maestro-switch-history.json`), `trogdor shims maestro
+  agents [--json]` and `clear-route <agent_id>`, and 2-step cross-provider
+  switch confirmation.
+- **Fullscreen Usage flame mode & 3D wind physics:** Added fullscreen hearth
+  flame mode on **Usage** with a 3D spherical wind compass and click-hold /
+  drag breeze interaction, plus an interactive playback timeline scrubber in
+  **Settings → Music**.
+- **Isolated macOS per-profile keychain bootstrap & Claude `Shared login`
+  detection:** Bootstrapped isolated per-profile macOS keychains for overridden
+  `HOME` profiles and surfaced `"Shared login"` warnings when multiple Claude
+  profiles share the same `accountUuid`.
+
+### Fixed
+
+- **4-provider quota telemetry & build-gate tests:** Restored Grok 2.0+
+  Cursor-backed quota (`api2.cursor.sh/.../GetCurrentPeriodUsage`) and usage
+  telemetry, native Claude cache handling, Codex quota/usage checks, and
+  Antigravity multi-account fairness (keeping disabled `gemini-5h` when
+  `gemini-weekly` remaining is `<= 5%`), backed by `tests/provider_telemetry.rs`.
+
+## [0.1.0] - 2026-12-03
+
+Initial Trogdor baseline — a local desktop monitor and router for AI
+command-line accounts built in Rust/Iced + wgpu.
+
+### Added
+
+- **Desktop app (`trogdor-desktop`) and CLI (`trogdor`)** sharing one library,
+  with five themes and per-theme flame palettes (**Graphite**, **Paper**,
+  **Midnight**, **Dre-Synth**, **Pedurple**), two bundled original soundtrack
+  tracks (**Burnished Grove** and **Dragon of the Build Forge**), and Burninator
+  Ink artwork.
+- **Crew compatibility & standalone routing:** Auto-detects Crew on first
+  launch with a persisted **Crew mode ON/OFF** toggle; standalone mode provides
+  the **4-step Setup Wizard** (`1 Harnesses`, `2 Discover`, `3 Accounts`,
+  `4 Routing`), isolated account creation/import, explicit **Launch CLI** and
+  macOS **Launch desktop** launchers, and reversible local account removal.
+- **System-wide CLI shims & Maestro overrides:** `trogdor shims
+  install|status|fix-path|use|clear|uninstall` and `trogdor shims maestro
+  status|enable|disable` with Drain-then-Flip hysteresis and
+  `TROGDOR_BYPASS_SHIM=1`.
+- **In-process quota monitoring & OpenRouter observer:** Bounded HTTPS probes
+  (at most 4 concurrent) for Codex, Claude (with isolated native Claude
+  fallback on desktop), Antigravity, Grok, and OpenRouter, plus
+  observation-only Gemini and Copilot adapters, smart limit-alert suppression,
+  and per-provider refresh rate controls.
+- **One-click Continue & durable managed handoffs:** Harvested workspace
+  context preview, **Hybrid Smart Summary** and token compaction, Ollama local
+  handoffs, `trogdor chat` / `trogdor context` with reviewed cross-provider
+  approvals, and unified **Policies**.
+- **Platform installers, clean-revert uninstall & in-app updates:** macOS
+  `.dmg` + `.app`, Linux `install.sh` / `uninstall.sh`, Windows `install.ps1` /
+  `uninstall.ps1`, `trogdor uninstall`, and `trogdor update check|install` with
+  `SHA256SUMS` verification and opt-in RC update channel (`--channel rc`).
 
 ### Security
 
-- Quota monitoring does not send inference or copy secrets into logs or snapshots.
-  Direct reads do not refresh credentials; the isolated Claude fallback may let
-  Claude refresh its own credentials. See [SECURITY.md](SECURITY.md).
-- Unknown or stale quota cannot authorize automatic routing. A disabled
-  Antigravity `gemini-5h` bucket counts only when the weekly Gemini window has
-  at most 1% remaining.
-- Private Unix files are created mode `0600` and private directories mode
-  `0700`. Storage paths reject symlinks and Windows reparse points. The updater
-  rejects checksum mismatches, archive path escapes, and a macOS bundle whose
-  identifier is not `dev.trogdor.desktop`.
+- Quota monitoring sends no inference requests and never writes secrets into
+  logs or snapshots; unknown or stale quota never authorizes automatic routing.
+- Private Unix files use mode `0600` and directories mode `0700`; storage paths
+  reject symlinks and Windows reparse points; updater verifies `SHA256SUMS`,
+  rejects archive path escapes, and validates macOS bundle identifier
+  `dev.trogdor.desktop`.
 
+[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.11...HEAD
+[0.1.11]: https://github.com/openasocket/Trogdor/compare/v0.1.10...v0.1.11
+[0.1.10]: https://github.com/openasocket/Trogdor/compare/v0.1.9...v0.1.10
+[0.1.9]: https://github.com/openasocket/Trogdor/compare/v0.1.8...v0.1.9
+[0.1.8]: https://github.com/openasocket/Trogdor/compare/v0.1.7...v0.1.8
+[0.1.7]: https://github.com/openasocket/Trogdor/compare/v0.1.6...v0.1.7
+[0.1.6]: https://github.com/openasocket/Trogdor/compare/v0.1.5...v0.1.6
+[0.1.5]: https://github.com/openasocket/Trogdor/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/openasocket/Trogdor/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/openasocket/Trogdor/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/openasocket/Trogdor/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/openasocket/Trogdor/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/openasocket/Trogdor/releases/tag/v0.1.0
