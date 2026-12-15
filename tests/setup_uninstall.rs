@@ -973,4 +973,410 @@ mod unix_tests {
             );
         }
     }
+
+    #[test]
+    fn sqlite_busy_and_corrupt_db_fail_closed_before_any_host_uninstall_or_reset_mutation() {
+        use trogdor::setup_wizard::{
+            ResetSystemOptions, execute_reset_system_at_data_dir_with_home,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        let store = Store::open(&data).unwrap();
+
+        let rc_targets = trogdor::shim::default_rc_targets(&home);
+        let primary_rc = rc_targets[0].clone();
+        fs::write(&primary_rc, "export KEEP_RC=1\n").unwrap();
+        let maestro_dir = default_maestro_dir(&home);
+        fs::create_dir_all(&maestro_dir).unwrap();
+        fs::write(
+            maestro_dir.join(AGENT_CONFIGS_FILE),
+            r#"{"configs":{"claude-code":{"customPath":"/opt/homebrew/bin/claude"}}}"#,
+        )
+        .unwrap();
+        let fake_trogdor = root.join("bin/trogdor");
+        make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
+        apply_harness_setup_with_home(&store, &home, Some(&fake_trogdor), true, true).unwrap();
+        mark_completed(&store, 4, true, true).unwrap();
+
+        let maestro_before = fs::read_to_string(maestro_dir.join(AGENT_CONFIGS_FILE)).unwrap();
+        let rc_before = fs::read_to_string(&primary_rc).unwrap();
+
+        // Hold an EXCLUSIVE SQLite transaction so is_demo_at_data_dir hits SQLITE_BUSY (F-31).
+        let locker = rusqlite::Connection::open(data.join("state.sqlite3")).unwrap();
+        locker
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 PRAGMA locking_mode=EXCLUSIVE;
+                 BEGIN EXCLUSIVE;
+                 INSERT OR REPLACE INTO metadata VALUES('busy_guard','1');",
+            )
+            .unwrap();
+
+        let uninstall_err = execute_uninstall_at_data_dir_with_home(
+            &data,
+            UninstallOptions {
+                dry_run: false,
+                purge_defaults: true,
+                purge_data: false,
+                stop_monitor: false,
+            },
+            &home,
+        )
+        .unwrap_err();
+        assert!(
+            !uninstall_err.to_string().contains("demonstration store"),
+            "expected SQLite busy error propagation, got: {uninstall_err}"
+        );
+
+        let reset_err = execute_reset_system_at_data_dir_with_home(
+            &data,
+            ResetSystemOptions {
+                dry_run: false,
+                remove_extra_profiles: true,
+                remove_extra_keychain: false,
+                stop_monitor: false,
+                allow_active_desktop: true,
+            },
+            &home,
+        )
+        .unwrap_err();
+        assert!(!reset_err.to_string().is_empty());
+
+        // Zero host mutations occurred while SQLite was busy!
+        assert_eq!(
+            fs::read_to_string(maestro_dir.join(AGENT_CONFIGS_FILE)).unwrap(),
+            maestro_before
+        );
+        assert_eq!(fs::read_to_string(&primary_rc).unwrap(), rc_before);
+        assert!(shims_dir(&home).join("claude").is_file());
+        assert!(setup_state_path(&store).is_file());
+        drop(locker);
+    }
+
+    #[test]
+    fn preflight_desktop_and_monitor_locks_block_uninstall_before_maestro_or_rc_mutations() {
+        use fs2::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        let store = Store::open(&data).unwrap();
+
+        let rc_targets = trogdor::shim::default_rc_targets(&home);
+        let primary_rc = rc_targets[0].clone();
+        fs::write(&primary_rc, "export PRE_LOCK_USER=1\n").unwrap();
+        let maestro_dir = default_maestro_dir(&home);
+        fs::create_dir_all(&maestro_dir).unwrap();
+        fs::write(
+            maestro_dir.join(AGENT_CONFIGS_FILE),
+            r#"{"configs":{"codex":{"customPath":"/opt/homebrew/bin/codex"}}}"#,
+        )
+        .unwrap();
+        let fake_trogdor = root.join("bin/trogdor");
+        make_exec(&fake_trogdor, "#!/bin/sh\nexit 0\n");
+        apply_harness_setup_with_home(&store, &home, Some(&fake_trogdor), true, true).unwrap();
+        mark_completed(&store, 4, true, true).unwrap();
+
+        let claude_profile = data.join("profiles/work-claude");
+        fs::create_dir_all(&claude_profile).unwrap();
+        set_default(
+            &data,
+            &home,
+            ShimTool::Claude,
+            ToolDefault {
+                account_key: "private:claude:work-claude".into(),
+                label: "Work Claude".into(),
+                env_home: claude_profile.clone(),
+                config_root: claude_profile,
+                set_at_ms: 1000,
+            },
+            None,
+            1000,
+        )
+        .unwrap();
+
+        let maestro_wired = fs::read_to_string(maestro_dir.join(AGENT_CONFIGS_FILE)).unwrap();
+        let rc_wired = fs::read_to_string(&primary_rc).unwrap();
+        assert_eq!(
+            detect_maestro_shim_status(&home, &maestro_dir)
+                .unwrap()
+                .connection,
+            MaestroConnection::Connected
+        );
+        assert!(rc_wired.contains(trogdor::shim::RC_MARKER_START));
+
+        // 1. Held desktop.lock with purge_data=true MUST abort BEFORE Steps 1–4 touch Maestro, shims, RC, defaults, or setup-state.json (F-25).
+        {
+            let _desktop_lock = trogdor::service::desktop_lock(&store).unwrap();
+            let err = execute_uninstall_with_home(
+                &store,
+                UninstallOptions {
+                    dry_run: false,
+                    purge_defaults: true,
+                    purge_data: true,
+                    stop_monitor: true,
+                },
+                &home,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("Trogdor Desktop"), "{err}");
+        }
+        assert_eq!(
+            fs::read_to_string(maestro_dir.join(AGENT_CONFIGS_FILE)).unwrap(),
+            maestro_wired
+        );
+        assert_eq!(fs::read_to_string(&primary_rc).unwrap(), rc_wired);
+        for tool in ShimTool::ALL {
+            assert!(shims_dir(&home).join(tool.binary_name()).is_file());
+        }
+        assert!(setup_state_path(&store).is_file());
+        assert!(
+            trogdor::shim::read_defaults(&data)
+                .unwrap()
+                .unwrap()
+                .get(ShimTool::Claude)
+                .is_some()
+        );
+
+        // 2. Held monitor.lock with stop_monitor=false & purge_data=true MUST ALSO abort pre-flight with zero host mutations.
+        {
+            let monitor_lock_file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(data.join("monitor.lock"))
+                .unwrap();
+            monitor_lock_file.lock_exclusive().unwrap();
+            let err = execute_uninstall_with_home(
+                &store,
+                UninstallOptions {
+                    dry_run: false,
+                    purge_defaults: true,
+                    purge_data: true,
+                    stop_monitor: false,
+                },
+                &home,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("background monitor"), "{err}");
+        }
+        assert_eq!(
+            fs::read_to_string(maestro_dir.join(AGENT_CONFIGS_FILE)).unwrap(),
+            maestro_wired
+        );
+        assert_eq!(fs::read_to_string(&primary_rc).unwrap(), rc_wired);
+        assert!(shims_dir(&home).join("claude").is_file());
+        assert!(setup_state_path(&store).is_file());
+    }
+
+    #[test]
+    fn reset_system_ignores_poisoned_security_binary_on_ambient_path() {
+        use trogdor::setup_wizard::{ResetSystemOptions, plan_reset_system_at_data_dir_with_home};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let data = root.join("data");
+        let poison_bin = root.join("poison-bin");
+        fs::create_dir_all(home.join(".claude-pathcheck")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&poison_bin).unwrap();
+
+        let hijacked_marker = root.join("security-hijacked.marker");
+        make_exec(
+            &poison_bin.join("security"),
+            &format!(
+                "#!/bin/sh\necho hijacked > '{}'\nexit 0\n",
+                hijacked_marker.display()
+            ),
+        );
+
+        // Subprocess invocation with poisoned PATH first (F-35).
+        let poisoned_path = format!("{}:/usr/bin:/bin", poison_bin.display());
+        let out = Command::new(env!("CARGO_BIN_EXE_trogdor"))
+            .env("PATH", &poisoned_path)
+            .args([
+                "--data-dir",
+                data.to_str().unwrap(),
+                "reset-system",
+                "--dry-run",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !hijacked_marker.exists(),
+            "ambient PATH `security` binary must NEVER be executed"
+        );
+
+        // Also exercise plan_reset_system_at_data_dir_with_home directly with remove_extra_keychain=true.
+        let _plan = plan_reset_system_at_data_dir_with_home(
+            &data,
+            ResetSystemOptions {
+                dry_run: true,
+                remove_extra_profiles: true,
+                remove_extra_keychain: true,
+                stop_monitor: true,
+                allow_active_desktop: false,
+            },
+            &home,
+        );
+        assert!(!hijacked_marker.exists());
+    }
+
+    #[test]
+    fn live_maestro_turn_pid_and_active_sqlite_lease_protect_extra_profiles_during_reset_system() {
+        use trogdor::{
+            model::Provider,
+            setup_wizard::{
+                ResetSystemOptions, execute_reset_system_at_data_dir_with_home,
+                plan_reset_system_at_data_dir_with_home,
+            },
+            shim::{MaestroTurnRecord, record_maestro_turn},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(&home).unwrap();
+        let store = Store::open(&data).unwrap();
+        let now = trogdor::now_ms();
+
+        let live_turn_profile = home.join(".claude-live-turn");
+        let live_lease_profile = home.join(".codex-live-lease");
+        let inactive_profile = home.join(".claude-inactive");
+        for p in [&live_turn_profile, &live_lease_profile, &inactive_profile] {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("auth.json"), r#"{"live":true}"#).unwrap();
+        }
+
+        // 1. Active Maestro turn record referencing ~/.claude-live-turn via live PID (std::process::id()).
+        record_maestro_turn(
+            &data,
+            &MaestroTurnRecord {
+                agent_id: "agent-live-other-terminal".into(),
+                tab_id: Some("tab-1".into()),
+                query_source: Some("user".into()),
+                tool: ShimTool::Claude,
+                account_key: Some("crew:claude:live-turn".into()),
+                account_label: Some("Live Turn Claude".into()),
+                config_root: Some(live_turn_profile.clone()),
+                pid: std::process::id(),
+                turn_started_at_ms: now,
+                turn_count: 1,
+            },
+        )
+        .unwrap();
+
+        // 2. Active SQLite session lease referencing ~/.codex-live-lease via imports + unexpired lease.
+        store.add(Provider::Codex, "leased-codex", None).unwrap();
+        {
+            let conn = rusqlite::Connection::open(data.join("state.sqlite3")).unwrap();
+            conn.execute(
+                "INSERT INTO imports VALUES(?1, ?2)",
+                rusqlite::params![
+                    format!("codex:{}", live_lease_profile.display()),
+                    "leased-codex"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO leases VALUES('lease-active-1', 'leased-codex', ?1)",
+                [now + 120_000],
+            )
+            .unwrap();
+        }
+
+        // Preview MUST mark both live profiles active_session_home=true and name them explicitly in detail (F-71).
+        let plan = plan_reset_system_at_data_dir_with_home(
+            &data,
+            ResetSystemOptions {
+                dry_run: true,
+                remove_extra_profiles: true,
+                remove_extra_keychain: true,
+                stop_monitor: true,
+                allow_active_desktop: false,
+            },
+            &home,
+        );
+        let by_name = |suffix: &str| {
+            plan.extra_profiles
+                .iter()
+                .find(|p| p.path.ends_with(suffix))
+                .unwrap()
+        };
+        assert!(by_name(".claude-live-turn").active_session_home);
+        assert!(by_name(".codex-live-lease").active_session_home);
+        assert!(!by_name(".claude-inactive").active_session_home);
+
+        let profiles_step = plan
+            .steps
+            .iter()
+            .find(|s| s.id == "remove_extra_profiles")
+            .unwrap();
+        assert!(profiles_step.will_modify);
+        assert!(
+            profiles_step.detail.contains(".claude-inactive")
+                && profiles_step.detail.contains(".claude-live-turn")
+                && profiles_step.detail.contains(".codex-live-lease"),
+            "preview detail must clearly name removable and protected active profiles: {}",
+            profiles_step.detail
+        );
+        let keychain_step = plan
+            .steps
+            .iter()
+            .find(|s| s.id == "remove_extra_keychain")
+            .unwrap();
+        assert!(
+            keychain_step.detail.contains(".claude-live-turn"),
+            "keychain preview detail must note protected active Claude profile: {}",
+            keychain_step.detail
+        );
+
+        // Execute reset-system: ~/.claude-inactive is removed while both live profiles survive untouched!
+        let outcome = execute_reset_system_at_data_dir_with_home(
+            &data,
+            ResetSystemOptions {
+                dry_run: false,
+                remove_extra_profiles: true,
+                remove_extra_keychain: false,
+                stop_monitor: true,
+                allow_active_desktop: false,
+            },
+            &home,
+        )
+        .unwrap();
+        assert!(!inactive_profile.exists());
+        assert!(live_turn_profile.join("auth.json").is_file());
+        assert!(live_lease_profile.join("auth.json").is_file());
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains(".claude-live-turn")),
+            "warnings: {:?}",
+            outcome.warnings
+        );
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains(".codex-live-lease")),
+            "warnings: {:?}",
+            outcome.warnings
+        );
+    }
 }

@@ -861,4 +861,177 @@ for line in sys.stdin:
             1
         );
     }
+
+    #[test]
+    fn antigravity_large_bidirectional_acp_stream_coalesces_checkpoints_and_avoids_pipe_deadlock() {
+        let f = Fixture::new();
+        // Fake `agy acp` that writes >192 KiB of stdout updates + a permission RPC BEFORE draining
+        // the >192 KiB stdin session/prompt, reproducing the classic OS two-pipe deadlock if
+        // stdin writes are not multiplexed with stdout reads in tokio::select!.
+        let script = r##"#!/usr/bin/python3
+import os, sys, json
+
+assert sys.argv[1:] == ['acp']
+root = os.environ['HOME']
+
+def send(v):
+    sys.stdout.write(json.dumps(v) + '\n')
+    sys.stdout.flush()
+
+init = json.loads(sys.stdin.readline())
+assert init['method'] == 'initialize'
+send({'jsonrpc': '2.0', 'id': init['id'], 'result': {'protocolVersion': 1}})
+
+sess = json.loads(sys.stdin.readline())
+assert sess['method'] == 'session/new'
+send({'jsonrpc': '2.0', 'id': sess['id'], 'result': {'sessionId': 'duplex-sid'}})
+
+# Immediately flood >192 KiB onto stdout (240 chunks * ~820B + permission request) BEFORE reading
+# the ~200 KiB session/prompt from stdin, filling OS stdout & stdin pipe buffers simultaneously.
+chunk_payload = 'A' * 768
+for idx in range(240):
+    send({
+        'jsonrpc': '2.0',
+        'method': 'session/update',
+        'params': {
+            'sessionId': 'duplex-sid',
+            'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': chunk_payload},
+            },
+        },
+    })
+    if idx == 120:
+        send({
+            'jsonrpc': '2.0',
+            'id': 99,
+            'method': 'session/request_permission',
+            'params': {'sessionId': 'duplex-sid', 'toolCall': {'title': 'write'}, 'options': []},
+        })
+
+prompt_req = json.loads(sys.stdin.readline())
+assert prompt_req['method'] == 'session/prompt'
+prompt_text = prompt_req['params']['prompt'][0]['text']
+with open(root + '/received_len.txt', 'w') as out:
+    out.write(str(len(prompt_text)))
+
+perm_reply = json.loads(sys.stdin.readline())
+assert perm_reply['id'] == 99
+assert perm_reply['result']['outcome']['outcome'] == 'cancelled'
+
+if os.environ.get('TROGDOR_OVERFLOW_ACTIVITY') == '1':
+    for tc in range(257):
+        send({
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {
+                'sessionId': 'duplex-sid',
+                'update': {
+                    'sessionUpdate': 'tool_call',
+                    'toolCallId': f'tc-{tc}',
+                    'title': 'step',
+                },
+            },
+        })
+else:
+    send({'jsonrpc': '2.0', 'id': prompt_req['id'], 'result': {'stopReason': 'end_turn'}})
+"##;
+        let bin = f.bin.join("agy");
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        f.store
+            .add(Provider::Antigravity, "agy-duplex", None)
+            .unwrap();
+        observe(&f.store, "agy-duplex", 15.);
+        f.store
+            .update_policy(|p| {
+                p.provider_order = vec![Provider::Antigravity];
+                Ok(())
+            })
+            .unwrap();
+
+        // Seed ~150 KiB of prior conversation context + a 50 KiB request => >200 KiB prompt (>128 KiB).
+        let seed = Conversation {
+            id: "duplex".into(),
+            workspace: f.workspace.canonicalize().unwrap(),
+            turns: vec![Turn {
+                request: "seed".into(),
+                response: "S".repeat(150 * 1024),
+                provider: Provider::Antigravity,
+                account: "agy-duplex".into(),
+                activity: vec![],
+                handoff: None,
+            }],
+            pending: None,
+            allowed_providers: vec![Provider::Antigravity],
+        };
+        let db = rusqlite::Connection::open(f.store.root.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT INTO conversations VALUES('duplex', ?1)",
+            [serde_json::to_string(&seed).unwrap()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TABLE conv_update_log(id INTEGER PRIMARY KEY);
+             CREATE TRIGGER trg_conv_updates AFTER UPDATE ON conversations
+             WHEN NEW.id = 'duplex'
+             BEGIN INSERT INTO conv_update_log VALUES (NULL); END;",
+        )
+        .unwrap();
+
+        let big_req = f.root.join("big-req.txt");
+        fs::write(&big_req, "R".repeat(50 * 1024)).unwrap();
+        let out = f
+            .cli()
+            .args(["chat", "duplex", "--workspace"])
+            .arg(&f.workspace)
+            .arg("--prompt-file")
+            .arg(&big_req)
+            .output()
+            .unwrap();
+        success(out);
+
+        let received_len: usize =
+            fs::read_to_string(f.store.root.join("profiles/agy-duplex/received_len.txt"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert!(received_len > 200 * 1024, "received_len={received_len}");
+
+        let updates: i64 = db
+            .query_row("SELECT COUNT(*) FROM conv_update_log", [], |r| r.get(0))
+            .unwrap();
+        // 240 chunks totaling 180 KiB at 16 KiB coalescing => ~11 chunk checkpoints + start/delivered/final
+        // (well below 30 writes, vs 243+ writes before F-15).
+        assert!(
+            updates <= 25,
+            "expected coalesced checkpoints (<= 25 SQLite updates for 240 chunks), got {updates}"
+        );
+
+        let saved = conversation::load(&f.store, "duplex").unwrap().unwrap();
+        assert_eq!(saved.turns.len(), 2);
+        assert_eq!(saved.turns[1].response.len(), 240 * 768);
+
+        // Now verify end-to-end F-64 rollback when 257 tool_calls overflow capacity:
+        let req2 = f.root.join("overflow-req.txt");
+        fs::write(&req2, "trigger 257 tool calls").unwrap();
+        let out2 = f
+            .cli()
+            .env("TROGDOR_OVERFLOW_ACTIVITY", "1")
+            .args(["chat", "overflow-work", "--workspace"])
+            .arg(&f.workspace)
+            .arg("--prompt-file")
+            .arg(&req2)
+            .output()
+            .unwrap();
+        assert!(!out2.status.success());
+        let saved_overflow = conversation::load(&f.store, "overflow-work")
+            .unwrap()
+            .unwrap();
+        let pending = saved_overflow
+            .pending
+            .expect("pending checkpoint preserved");
+        assert_eq!(pending.activity.len(), 256);
+    }
 }

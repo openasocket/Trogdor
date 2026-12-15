@@ -144,12 +144,12 @@ pub fn default_maestro_cli_path() -> Option<PathBuf> {
             return None;
         }
         let path = PathBuf::from(override_path);
-        return path.is_file().then_some(path);
+        return fs::symlink_metadata(&path).is_ok().then_some(path);
     }
     #[cfg(target_os = "macos")]
     {
         let bundled = PathBuf::from("/Applications/Maestro.app/Contents/Resources/maestro-cli.js");
-        if bundled.is_file() {
+        if fs::symlink_metadata(&bundled).is_ok() {
             return Some(bundled);
         }
     }
@@ -1560,7 +1560,95 @@ fn state_is_busy(state: Option<&str>) -> bool {
     })
 }
 
-fn find_node_binary() -> Option<PathBuf> {
+fn trusted_system_bin_dirs() -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ]
+    }
+    #[cfg(windows)]
+    {
+        let mut dirs = Vec::new();
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(pf).join("nodejs"));
+        }
+        if let Some(sys_root) = std::env::var_os("SystemRoot") {
+            let root = PathBuf::from(sys_root);
+            dirs.push(root.join("System32"));
+            dirs.push(root);
+        }
+        dirs
+    }
+}
+
+fn has_dot_or_parent_component(path: &Path) -> bool {
+    use std::path::Component;
+    path.components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+}
+
+fn is_trogdor_shim_path(dir: &Path) -> bool {
+    let mut prev_trogdor = false;
+    for comp in dir.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if prev_trogdor && s.eq_ignore_ascii_case("shims") {
+            return true;
+        }
+        prev_trogdor = s.eq_ignore_ascii_case(".trogdor");
+    }
+    false
+}
+
+fn is_trusted_maestro_path_dir(dir: &Path) -> bool {
+    if !dir.is_absolute() || has_dot_or_parent_component(dir) || is_trogdor_shim_path(dir) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unsafe { libc::geteuid() };
+        let uid = meta.uid();
+        if uid != 0 && uid != euid {
+            return false;
+        }
+        // Reject group-writable and world-writable directories (including /tmp, /var/tmp).
+        if meta.permissions().mode() & 0o022 != 0 {
+            return false;
+        }
+        // Reject directories nested beneath any world-writable ancestor (e.g. /tmp/subdir).
+        for ancestor in dir.ancestors().skip(1) {
+            let Ok(anc_meta) = fs::metadata(ancestor) else {
+                return false;
+            };
+            if anc_meta.permissions().mode() & 0o002 != 0 {
+                return false;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let temp = std::env::temp_dir();
+        if dir.starts_with(&temp) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_node_binary_with_paths(
+    system_dirs: &[PathBuf],
+    ambient_path: Option<&OsStr>,
+) -> Option<PathBuf> {
     let is_exec = |p: &Path| -> bool {
         let Ok(meta) = fs::metadata(p) else {
             return false;
@@ -1576,18 +1664,10 @@ fn find_node_binary() -> Option<PathBuf> {
         }
     };
 
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    #[cfg(unix)]
-    dirs.extend([
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-    ]);
     let name = if cfg!(windows) { "node.exe" } else { "node" };
-    for dir in dirs {
-        if !dir.is_absolute() {
+    // Trusted system locations MUST be searched before ambient PATH.
+    for dir in system_dirs {
+        if !is_trusted_maestro_path_dir(dir) {
             continue;
         }
         let candidate = dir.join(name);
@@ -1595,51 +1675,83 @@ fn find_node_binary() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
+    if let Some(raw) = ambient_path {
+        for dir in std::env::split_paths(raw) {
+            if !is_trusted_maestro_path_dir(&dir) {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if is_exec(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
     None
 }
 
-fn clean_maestro_cli_path(node_bin: Option<&Path>) -> std::ffi::OsString {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if p.is_absolute() && !dirs.iter().any(|existing| existing == &p) {
+fn find_node_binary() -> Option<PathBuf> {
+    let sys_dirs = trusted_system_bin_dirs();
+    let ambient = std::env::var_os("PATH");
+    find_node_binary_with_paths(&sys_dirs, ambient.as_deref())
+}
+
+fn clean_maestro_cli_path_with(
+    node_bin: Option<&Path>,
+    system_dirs: &[PathBuf],
+    ambient_path: Option<&OsStr>,
+) -> std::ffi::OsString {
+    fn push_trusted(dirs: &mut Vec<PathBuf>, p: PathBuf) {
+        if is_trusted_maestro_path_dir(&p) && !dirs.iter().any(|existing| existing == &p) {
             dirs.push(p);
         }
-    };
-    if let Some(parent) = node_bin.and_then(Path::parent) {
-        push_unique(parent.to_path_buf());
     }
-    if let Some(raw_path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&raw_path) {
-            push_unique(dir);
-        }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for sys_dir in system_dirs {
+        push_trusted(&mut dirs, sys_dir.clone());
     }
     #[cfg(unix)]
-    for std_dir in [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-    ] {
-        push_unique(PathBuf::from(std_dir));
+    for extra_sys in ["/usr/sbin", "/sbin"] {
+        push_trusted(&mut dirs, PathBuf::from(extra_sys));
+    }
+    if let Some(parent) = node_bin.and_then(Path::parent) {
+        push_trusted(&mut dirs, parent.to_path_buf());
+    }
+    if let Some(raw_path) = ambient_path {
+        for dir in std::env::split_paths(raw_path) {
+            push_trusted(&mut dirs, dir);
+        }
     }
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
+fn clean_maestro_cli_path(node_bin: Option<&Path>) -> std::ffi::OsString {
+    let sys_dirs = trusted_system_bin_dirs();
+    let ambient = std::env::var_os("PATH");
+    clean_maestro_cli_path_with(node_bin, &sys_dirs, ambient.as_deref())
+}
+
 fn build_maestro_cli_command(cli_path: &Path, args: &[&str]) -> Result<Command> {
     ensure!(
-        cli_path.is_file(),
-        "Maestro CLI is unavailable at {}.",
+        cli_path.is_absolute() && !has_dot_or_parent_component(cli_path),
+        "Maestro CLI path must be a normalized absolute path: {}.",
         cli_path.display()
     );
+    let meta = fs::symlink_metadata(cli_path)
+        .with_context(|| format!("Maestro CLI is unavailable at {}.", cli_path.display()))?;
+    ensure!(
+        !profiles::is_link(&meta) && meta.is_file(),
+        "Maestro CLI at {} must be a regular file, not a symbolic link.",
+        cli_path.display()
+    );
+    profiles::reject_symlink_ancestors(cli_path, "Maestro CLI")?;
+
     let is_js = cli_path
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("js"));
     let (mut cmd, node_path) = if is_js {
         let node = find_node_binary()
-            .context("Node.js runtime not found on PATH, /opt/homebrew/bin, or /usr/local/bin.")?;
+            .context("Node.js runtime not found in /opt/homebrew/bin, /usr/local/bin, /usr/bin, or trusted PATH.")?;
         let mut c = Command::new(&node);
         c.arg(cli_path);
         (c, Some(node))
@@ -1666,16 +1778,132 @@ struct CliCommandOutput {
     stderr: Vec<u8>,
 }
 
+#[cfg(target_os = "windows")]
+mod win_job {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, process::Child, ptr};
+
+    type Handle = *mut c_void;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(job_attributes: *const c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: i32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(object: Handle) -> i32;
+    }
+
+    pub(super) struct WindowsJob(Handle);
+
+    // SAFETY: Win32 Job Object kernel handles are process-wide handles safe to transfer/close across threads.
+    unsafe impl Send for WindowsJob {}
+    unsafe impl Sync for WindowsJob {}
+
+    impl WindowsJob {
+        pub(super) fn assign(child: &Child) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(ptr::null(), ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok_set = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok_set == 0 {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                let ok_assign = AssignProcessToJobObject(job, child.as_raw_handle() as Handle);
+                if ok_assign == 0 {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+
+        pub(super) fn terminate(&self) {
+            unsafe {
+                let _ = TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for WindowsJob {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+}
+
 struct ChildProcessGuard {
     child: std::process::Child,
     reaped: bool,
+    #[cfg(target_os = "windows")]
+    job: Option<win_job::WindowsJob>,
 }
 
 impl ChildProcessGuard {
     fn new(child: std::process::Child) -> Self {
+        #[cfg(target_os = "windows")]
+        let job = win_job::WindowsJob::assign(&child);
         Self {
             child,
             reaped: false,
+            #[cfg(target_os = "windows")]
+            job,
         }
     }
 
@@ -1687,6 +1915,10 @@ impl ChildProcessGuard {
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ref job) = self.job {
+            job.terminate();
         }
     }
 
@@ -1721,6 +1953,11 @@ fn run_command_bounded(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     let child = cmd.spawn().context("Could not spawn maestro-cli.")?;
     let mut guard = ChildProcessGuard::new(child);
     let mut stdout_pipe = guard.child.stdout.take();
@@ -1754,8 +1991,10 @@ fn run_command_bounded(
             None => {
                 if Instant::now() >= deadline {
                     guard.reap_now();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    // Detach reader threads instead of joining: surviving grandchildren in a
+                    // separate session holding pipe write ends must never wedge the caller.
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     bail!("maestro-cli timed out after {}s.", timeout.as_secs());
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -1767,23 +2006,17 @@ fn run_command_bounded(
         let remaining = deadline.saturating_duration_since(Instant::now());
         rx.recv_timeout(remaining).ok()
     };
-    let stdout = match recv_until(stdout_rx) {
-        Some(buf) => buf,
-        None => {
-            guard.kill_process_group();
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            bail!("maestro-cli timed out after {}s.", timeout.as_secs());
-        }
+    let Some(stdout) = recv_until(stdout_rx) else {
+        guard.kill_process_group();
+        drop(stdout_handle);
+        drop(stderr_handle);
+        bail!("maestro-cli timed out after {}s.", timeout.as_secs());
     };
-    let stderr = match recv_until(stderr_rx) {
-        Some(buf) => buf,
-        None => {
-            guard.kill_process_group();
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            bail!("maestro-cli timed out after {}s.", timeout.as_secs());
-        }
+    let Some(stderr) = recv_until(stderr_rx) else {
+        guard.kill_process_group();
+        drop(stdout_handle);
+        drop(stderr_handle);
+        bail!("maestro-cli timed out after {}s.", timeout.as_secs());
     };
     let _ = stdout_handle.join();
     let _ = stderr_handle.join();
@@ -2270,14 +2503,18 @@ pub fn collect_maestro_fleet_with_cli(
 
     let (maestro_running, raw_agents, session_summaries, session_state_unconfirmed) = match cli_path
     {
-        Some(cli) if cli.is_file() => match discover_via_maestro_cli(cli, &mut warnings) {
+        Some(cli) => match discover_via_maestro_cli(cli, &mut warnings) {
             Ok((agents, sessions, unconfirmed)) => (true, agents, sessions, unconfirmed),
-            Err(_) => {
+            Err(err) => {
+                warnings.push(format!(
+                    "Could not confirm live Maestro fleet via CLI ({}); falling back to saved sessions and marking agents busy fail-closed.",
+                    sanitize_single_line(&scrub_secrets(&err.to_string()), 160)
+                ));
                 let fallback = read_maestro_sessions_fallback(maestro_dir, &mut warnings);
-                (false, fallback, HashMap::new(), false)
+                (false, fallback, HashMap::new(), true)
             }
         },
-        _ => {
+        None => {
             let fallback = read_maestro_sessions_fallback(maestro_dir, &mut warnings);
             (false, fallback, HashMap::new(), false)
         }
@@ -3212,5 +3449,181 @@ mod maestro_rollover_support_tests {
             detect_maestro_rollover_support_at(Some(&huge)),
             MaestroRolloverSupport::ShimAliasingFallback
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_maestro_cli_command_rejects_symlinks_and_prioritizes_trusted_node_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let local_tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/tmp");
+        fs::create_dir_all(&local_tmp).unwrap();
+        let dir = tempfile::tempdir_in(&local_tmp).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        let real_dir = root.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real_cli = real_dir.join("maestro-cli");
+        fs::write(&real_cli, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&real_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(build_maestro_cli_command(&real_cli, &["list", "agents"]).is_ok());
+
+        // Direct symlink to CLI file must fail closed (F-61).
+        let link_cli = root.join("link-maestro-cli");
+        symlink(&real_cli, &link_cli).unwrap();
+        assert!(build_maestro_cli_command(&link_cli, &["list", "agents"]).is_err());
+
+        // Symlinked ancestor directory must fail closed (F-61).
+        let link_dir = root.join("link-dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        assert!(
+            build_maestro_cli_command(&link_dir.join("maestro-cli"), &["list", "agents"]).is_err()
+        );
+
+        // Relative and `..` traversal paths must fail closed.
+        assert!(build_maestro_cli_command(Path::new("relative-cli"), &["list", "agents"]).is_err());
+        assert!(
+            build_maestro_cli_command(&real_dir.join("../real/maestro-cli"), &["list", "agents"])
+                .is_err()
+        );
+
+        // Trusted system dirs MUST win over ambient PATH when locating `node`, and untrusted/relative
+        // entries MUST be scrubbed from both node lookup and clean_maestro_cli_path (F-61).
+        let sys_bin = root.join("sys-bin");
+        let ambient_trusted = root.join("nvm-bin");
+        let ambient_world_writable = root.join("world-writable-bin");
+        let shim_dir = root.join(".trogdor/shims");
+        for d in [
+            &sys_bin,
+            &ambient_trusted,
+            &ambient_world_writable,
+            &shim_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::set_permissions(&ambient_world_writable, fs::Permissions::from_mode(0o777)).unwrap();
+
+        for d in [&sys_bin, &ambient_trusted, &ambient_world_writable] {
+            let n = d.join("node");
+            fs::write(&n, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&n, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let ambient_joined = std::env::join_paths([
+            PathBuf::from("relative/bin"),
+            PathBuf::from("/tmp"),
+            ambient_world_writable.clone(),
+            shim_dir.clone(),
+            ambient_trusted.clone(),
+        ])
+        .unwrap();
+
+        // System dir beats ambient PATH even when ambient has an executable `node`.
+        let chosen =
+            find_node_binary_with_paths(std::slice::from_ref(&sys_bin), Some(&ambient_joined))
+                .unwrap();
+        assert_eq!(chosen, sys_bin.join("node"));
+
+        // When system dirs do not have `node`, untrusted/relative/world-writable dirs are skipped
+        // and only the owned 0755 directory is accepted.
+        let empty_sys = root.join("empty-sys");
+        fs::create_dir_all(&empty_sys).unwrap();
+        fs::set_permissions(&empty_sys, fs::Permissions::from_mode(0o755)).unwrap();
+        let fallback =
+            find_node_binary_with_paths(std::slice::from_ref(&empty_sys), Some(&ambient_joined))
+                .unwrap();
+        assert_eq!(fallback, ambient_trusted.join("node"));
+
+        // clean_maestro_cli_path_with places system dirs first and scrubs relative, /tmp, 0777, and .trogdor/shims.
+        let cleaned = clean_maestro_cli_path_with(
+            Some(&fallback),
+            std::slice::from_ref(&sys_bin),
+            Some(&ambient_joined),
+        );
+        let cleaned_dirs: Vec<PathBuf> = std::env::split_paths(&cleaned).collect();
+        assert_eq!(cleaned_dirs.first(), Some(&sys_bin));
+        assert!(cleaned_dirs.contains(&ambient_trusted));
+        assert!(!cleaned_dirs.contains(&PathBuf::from("relative/bin")));
+        assert!(!cleaned_dirs.contains(&PathBuf::from("/tmp")));
+        assert!(!cleaned_dirs.contains(&ambient_world_writable));
+        assert!(!cleaned_dirs.contains(&shim_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_returns_promptly_when_setsid_grandchild_holds_pipes_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("detached.pid");
+
+        // Case 1: Child blocks AND spawns a setsid() grandchild keeping stdout+stderr open.
+        let mut cmd1 = Command::new("/usr/bin/python3");
+        cmd1.arg("-c").arg(format!(
+            r#"import os, time
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    time.sleep(30)
+else:
+    with open({:?}, "w") as f:
+        f.write(str(pid))
+    time.sleep(30)
+"#,
+            pid_file.display().to_string()
+        ));
+
+        let start = Instant::now();
+        let err = run_command_bounded(cmd1, Duration::from_millis(250), 4096)
+            .err()
+            .expect("expected timeout error");
+        let elapsed = start.elapsed();
+        assert!(err.to_string().contains("timed out"));
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "run_command_bounded blocked joining reader threads for {elapsed:?}"
+        );
+        if let Ok(s) = fs::read_to_string(&pid_file)
+            && let Ok(gpid) = s.trim().parse::<i32>()
+        {
+            unsafe {
+                libc::kill(gpid, libc::SIGKILL);
+            }
+        }
+
+        // Case 2: Child exits 0 immediately while setsid() grandchild keeps stdout+stderr open.
+        let pid_file2 = dir.path().join("detached2.pid");
+        let mut cmd2 = Command::new("/usr/bin/python3");
+        cmd2.arg("-c").arg(format!(
+            r#"import os, time
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    time.sleep(30)
+else:
+    with open({:?}, "w") as f:
+        f.write(str(pid))
+    os._exit(0)
+"#,
+            pid_file2.display().to_string()
+        ));
+
+        let start2 = Instant::now();
+        let err2 = run_command_bounded(cmd2, Duration::from_millis(250), 4096)
+            .err()
+            .expect("expected pipe-drain timeout error");
+        let elapsed2 = start2.elapsed();
+        assert!(err2.to_string().contains("timed out"));
+        assert!(
+            elapsed2 < Duration::from_secs(3),
+            "run_command_bounded blocked on post-exit pipe drain for {elapsed2:?}"
+        );
+        if let Ok(s) = fs::read_to_string(&pid_file2)
+            && let Ok(gpid) = s.trim().parse::<i32>()
+        {
+            unsafe {
+                libc::kill(gpid, libc::SIGKILL);
+            }
+        }
     }
 }

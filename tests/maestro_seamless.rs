@@ -3050,3 +3050,104 @@ exec sleep 30
         "child PID {child_pid} must be terminated on EPIPE"
     );
 }
+
+#[test]
+fn maestro_cli_discovery_failure_and_symlink_cli_mark_fallback_sessions_busy_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let data = root.join("data");
+    let maestro = root.join("maestro");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&maestro).unwrap();
+    let now = trogdor::now_ms();
+
+    // Saved maestro-sessions.json claims the agent is "idle" — if CLI discovery fails,
+    // F-28 requires falling back for visibility while forcing busy=true (session_state_unconfirmed)
+    // and emitting a sanitized warning so auto-switching stays fail-closed.
+    fs::write(
+        maestro.join("maestro-sessions.json"),
+        serde_json::to_vec_pretty(&json!({
+            "sessions": [
+                {
+                    "id": "agent-saved-idle",
+                    "name": "Saved-Idle-Agent",
+                    "toolType": "claude-code",
+                    "cwd": "/tmp/saved",
+                    "state": "idle",
+                    "bookmarked": false
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let failing_cli = root.join("failing-maestro-cli");
+    make_exec(
+        &failing_cli,
+        "#!/bin/sh\necho 'IPC socket refused' >&2\nexit 1\n",
+    );
+
+    let snap_err = collect_maestro_fleet_with_cli(
+        &home,
+        &data,
+        &maestro,
+        Some(&failing_cli),
+        &ActiveDefaults::empty(now),
+        now,
+    );
+    assert!(!snap_err.maestro_running);
+    assert_eq!(snap_err.agents.len(), 1);
+    assert_eq!(snap_err.agents[0].id, "agent-saved-idle");
+    assert!(
+        snap_err.agents[0].busy,
+        "CLI discovery failure must keep session_state_unconfirmed=true so fallback idle agents fail closed as busy"
+    );
+    assert!(
+        snap_err
+            .warnings
+            .iter()
+            .any(|w| w.contains("marking agents busy fail-closed")),
+        "expected fail-closed warning in fleet.warnings, got: {:?}",
+        snap_err.warnings
+    );
+
+    // Symlinked cli_path must ALSO be rejected by build_maestro_cli_command (F-61) and fail closed (F-28).
+    let valid_cli = root.join("valid-maestro-cli");
+    make_exec(
+        &valid_cli,
+        r#"#!/bin/sh
+if [ "$1" = "list" ]; then
+  printf '[{"id":"agent-saved-idle","name":"Saved-Idle-Agent","toolType":"claude-code","cwd":"/tmp/saved"}]\n'
+  exit 0
+fi
+printf '{"success":true,"sessions":[{"agentId":"agent-saved-idle","state":"idle"}]}\n'
+"#,
+    );
+    let symlink_cli = root.join("symlink-maestro-cli");
+    symlink(&valid_cli, &symlink_cli).unwrap();
+
+    let snap_link = collect_maestro_fleet_with_cli(
+        &home,
+        &data,
+        &maestro,
+        Some(&symlink_cli),
+        &ActiveDefaults::empty(now),
+        now,
+    );
+    assert!(!snap_link.maestro_running);
+    assert_eq!(snap_link.agents.len(), 1);
+    assert!(snap_link.agents[0].busy);
+    assert!(
+        snap_link
+            .warnings
+            .iter()
+            .any(|w| w.contains("symbolic link") && w.contains("marking agents busy fail-closed")),
+        "expected symlink rejection warning, got: {:?}",
+        snap_link.warnings
+    );
+}

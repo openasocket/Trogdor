@@ -432,13 +432,19 @@ fn is_demo_at_data_dir(data_dir: &Path) -> Result<bool> {
     let Some(conn) = open_existing_sqlite_readonly(data_dir)? else {
         return Ok(false);
     };
-    let demo: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM metadata WHERE name='demo' AND value='true')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
+    let has_metadata: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_metadata {
+        return Ok(false);
+    }
+    let demo: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM metadata WHERE name='demo' AND value='true')",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(demo)
 }
 
@@ -1177,6 +1183,34 @@ fn execute_uninstall_at_data_dir_with_home_inner(
         "This is a demonstration store. Use a separate data directory for real accounts."
     );
 
+    // Pre-flight validation (F-25): verify owned store targets, symlinks, desktop.lock, and
+    // (when stop_monitor is false or monitor lock is held without a state DB) monitor.lock
+    // BEFORE Steps 1–4 mutate Maestro config, ~/.trogdor/shims, shell RC files, or setup-state.json.
+    if opts.purge_data {
+        validate_purge_owned_store_preflight(
+            data_dir,
+            home,
+            allow_active_desktop,
+            !opts.stop_monitor,
+        )?;
+    }
+    if opts.stop_monitor && monitor_appears_active_at_data_dir(data_dir) {
+        let db_path = data_dir.join("state.sqlite3");
+        match fs::symlink_metadata(&db_path) {
+            Ok(meta) => {
+                ensure!(
+                    !profiles::is_link(&meta) && meta.is_file(),
+                    "Unsafe link in Trogdor storage."
+                );
+            }
+            Err(_) => {
+                bail!(
+                    "Background monitor lock is held without a state database; stop the monitor before uninstalling."
+                );
+            }
+        }
+    }
+
     let mut reverted = Vec::new();
     let mut skipped = Vec::new();
     let mut warnings = Vec::new();
@@ -1185,29 +1219,23 @@ fn execute_uninstall_at_data_dir_with_home_inner(
     // Step 1: Stop background monitor (never kills running provider CLIs).
     if opts.stop_monitor {
         if monitor_appears_active_at_data_dir(data_dir) {
-            let db_path = data_dir.join("state.sqlite3");
-            if let Ok(meta) = fs::symlink_metadata(&db_path) {
-                ensure!(
-                    !profiles::is_link(&meta) && meta.is_file(),
-                    "Unsafe link in Trogdor storage."
-                );
-                let store = Store::open(data_dir)?;
-                store.require_live()?;
-                service::stop(&store)?;
-                reverted.push(
-                    "Stopped Trogdor background monitor (running CLI processes unaffected)."
-                        .to_string(),
-                );
-            } else {
-                bail!(
-                    "Background monitor lock is held without a state database; stop the monitor before uninstalling."
-                );
-            }
+            let store = Store::open(data_dir)?;
+            store.require_live()?;
+            service::stop(&store)?;
+            reverted.push(
+                "Stopped Trogdor background monitor (running CLI processes unaffected)."
+                    .to_string(),
+            );
         } else {
             skipped.push("Background monitor was not running.".to_string());
         }
     } else {
         skipped.push("Skipped stopping background monitor (stop_monitor=false).".to_string());
+    }
+
+    // Confirm monitor.lock is now completely free before Steps 2–4 mutate host config.
+    if opts.purge_data {
+        validate_purge_owned_store_preflight(data_dir, home, allow_active_desktop, true)?;
     }
 
     // Step 2: Revert Maestro shims BEFORE removing ~/.trogdor/shims so Maestro is never left
@@ -1340,6 +1368,13 @@ pub fn claude_keychain_service_for_extra_profile(dir: &Path, home: &Path) -> Opt
     Some(format!("Claude Code-credentials-{}", &hex[..8]))
 }
 
+fn path_is_within_candidate(active_path: &Path, candidate_canon: &Path) -> bool {
+    let resolved = active_path
+        .canonicalize()
+        .unwrap_or_else(|_| active_path.to_path_buf());
+    resolved == candidate_canon || resolved.starts_with(candidate_canon)
+}
+
 fn is_active_runtime_home(candidate: &Path) -> bool {
     let cand = candidate
         .canonicalize()
@@ -1354,24 +1389,237 @@ fn is_active_runtime_home(candidate: &Path) -> bool {
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "CREW_HOME",
+        "TROGDOR_MANAGED_HOME",
     ] {
         if let Some(raw) = std::env::var_os(var)
             && !raw.is_empty()
+            && path_is_within_candidate(Path::new(&raw), &cand)
         {
-            let env_p = PathBuf::from(raw);
-            let env_canon = env_p.canonicalize().unwrap_or(env_p);
-            if env_canon == cand || env_canon.starts_with(&cand) {
-                return true;
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let cwd_canon = cwd.canonicalize().unwrap_or(cwd);
-        if cwd_canon == cand || cwd_canon.starts_with(&cand) {
             return true;
         }
     }
+    if let Ok(cwd) = std::env::current_dir()
+        && path_is_within_candidate(&cwd, &cand)
+    {
+        return true;
+    }
     false
+}
+
+struct ActiveSessionRoots {
+    paths: Vec<PathBuf>,
+    fail_closed_all: bool,
+}
+
+impl ActiveSessionRoots {
+    fn protects(&self, candidate: &Path) -> bool {
+        if self.fail_closed_all || is_active_runtime_home(candidate) {
+            return true;
+        }
+        let cand = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| candidate.to_path_buf());
+        self.paths
+            .iter()
+            .any(|active| path_is_within_candidate(active, &cand))
+    }
+}
+
+fn push_account_key_matching_paths(
+    out: &mut Vec<PathBuf>,
+    home_canon: &Path,
+    account_id: &str,
+    provider_opt: Option<&str>,
+    routes: Option<&shim::MaestroAgentRoutes>,
+    defaults: Option<&shim::ActiveDefaults>,
+) {
+    let suffix = format!(":{account_id}");
+    if let Some(r) = routes {
+        for route in r.agents.values() {
+            if route.target.account_key == account_id || route.target.account_key.ends_with(&suffix)
+            {
+                out.push(route.target.env_home.clone());
+                out.push(route.target.config_root.clone());
+            }
+        }
+    }
+    if let Some(d) = defaults {
+        for def in d.tools.values() {
+            if def.account_key == account_id || def.account_key.ends_with(&suffix) {
+                out.push(def.env_home.clone());
+                out.push(def.config_root.clone());
+            }
+        }
+    }
+    if account_id.starts_with("claude-")
+        || account_id.starts_with("codex-")
+        || account_id.starts_with("opencode-")
+    {
+        out.push(home_canon.join(format!(".{account_id}")));
+    }
+    out.push(home_canon.join(".crew-homes").join(account_id));
+    if let Some(prov) = provider_opt {
+        out.push(home_canon.join(format!(".{prov}-{account_id}")));
+        out.push(
+            home_canon
+                .join(".crew-homes")
+                .join(format!("{prov}-{account_id}")),
+        );
+    }
+}
+
+fn parse_import_source_path(source: &str) -> Option<PathBuf> {
+    let (_provider, raw_path) = source.trim().split_once(':')?;
+    let p = PathBuf::from(raw_path);
+    p.is_absolute().then_some(p)
+}
+
+fn collect_active_session_roots(home_canon: &Path, data_dir: Option<&Path>) -> ActiveSessionRoots {
+    let mut paths = Vec::new();
+    let Some(dd) = data_dir else {
+        return ActiveSessionRoots {
+            paths,
+            fail_closed_all: false,
+        };
+    };
+
+    let routes = shim::read_maestro_agent_routes(dd).ok().flatten();
+    let defaults = shim::read_defaults(dd).ok().flatten();
+
+    // 1. Inspect active Maestro turn records with live PID liveness checks.
+    for rec in shim::read_maestro_turn_records(dd) {
+        if !shim::is_turn_pid_alive(&rec) {
+            continue;
+        }
+        if let Some(cfg) = rec.config_root {
+            paths.push(cfg);
+        }
+        if let Some(ref r) = routes
+            && let Some(route) = r.agents.get(&rec.agent_id)
+        {
+            paths.push(route.target.env_home.clone());
+            paths.push(route.target.config_root.clone());
+        }
+        if let Some(ref key) = rec.account_key {
+            if let Some(p) = parse_import_source_path(key) {
+                paths.push(p);
+            }
+            let id_tail = key.rsplit(':').next().unwrap_or(key.as_str());
+            push_account_key_matching_paths(
+                &mut paths,
+                home_canon,
+                id_tail,
+                Some(rec.tool.provider_key()),
+                routes.as_ref(),
+                defaults.as_ref(),
+            );
+        }
+    }
+
+    // 2. Inspect active SQLite session leases (and contended conversation locks) in data_dir.
+    let conn = match open_existing_sqlite_readonly(dd) {
+        Ok(Some(conn)) => conn,
+        Ok(None) => {
+            return ActiveSessionRoots {
+                paths,
+                fail_closed_all: false,
+            };
+        }
+        Err(_) => {
+            // Fail closed during planning if state.sqlite3 exists but is busy/corrupt.
+            return ActiveSessionRoots {
+                paths,
+                fail_closed_all: true,
+            };
+        }
+    };
+
+    let has_table = |table: &str| -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get(0),
+        )?)
+    };
+
+    let has_leases = match has_table("leases") {
+        Ok(v) => v,
+        Err(_) => {
+            return ActiveSessionRoots {
+                paths,
+                fail_closed_all: true,
+            };
+        }
+    };
+    let has_imports = has_table("imports").unwrap_or(false);
+    let has_accounts = has_table("accounts").unwrap_or(false);
+
+    if has_leases {
+        let now = crate::now_ms();
+        let leased_ids: Result<Vec<String>> = (|| {
+            let mut stmt =
+                conn.prepare("SELECT DISTINCT account_id FROM leases WHERE expires > ?1")?;
+            let rows = stmt.query_map([now], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })();
+        let Ok(leased_ids) = leased_ids else {
+            return ActiveSessionRoots {
+                paths,
+                fail_closed_all: true,
+            };
+        };
+
+        for account_id in leased_ids {
+            if has_imports
+                && let Ok(mut stmt) =
+                    conn.prepare("SELECT source FROM imports WHERE account_id = ?1")
+                && let Ok(rows) = stmt.query_map([&account_id], |r| r.get::<_, String>(0))
+            {
+                for src in rows.flatten() {
+                    if let Some(p) = parse_import_source_path(&src) {
+                        paths.push(p);
+                    }
+                }
+            }
+            let import_marker = dd
+                .join("profiles")
+                .join(&account_id)
+                .join(".trogdor-import");
+            if let Ok(raw_marker) = profiles::read_bounded(&import_marker, 4096)
+                && let Ok(marker_str) = std::str::from_utf8(&raw_marker)
+                && let Some(p) = parse_import_source_path(marker_str)
+            {
+                paths.push(p);
+            }
+            let provider_str: Option<String> = if has_accounts {
+                conn.query_row(
+                    "SELECT provider FROM accounts WHERE id = ?1",
+                    [&account_id],
+                    |r| r.get(0),
+                )
+                .ok()
+            } else {
+                None
+            };
+            push_account_key_matching_paths(
+                &mut paths,
+                home_canon,
+                &account_id,
+                provider_str.as_deref(),
+                routes.as_ref(),
+                defaults.as_ref(),
+            );
+        }
+    }
+
+    ActiveSessionRoots {
+        paths,
+        fail_closed_all: false,
+    }
 }
 
 /// Discover non-native extra multi-account profile directories under `home`
@@ -1379,10 +1627,21 @@ fn is_active_runtime_home(candidate: &Path) -> bool {
 /// strictly excluding all native single-account directories (`~/.claude`, `~/.codex`,
 /// `~/.grok`, `~/.gemini`, `~/.antigravity`, `~/.claude.json`, `~/.config/crew`).
 pub fn discover_extra_profile_dirs(home: &Path) -> Vec<ExtraProfileTarget> {
+    let default_dd = maestro::trogdor_data_dir(home);
+    discover_extra_profile_dirs_with_data_dir(home, Some(&default_dd))
+}
+
+/// Variant of `discover_extra_profile_dirs` that also inspects active Maestro turn records and
+/// active SQLite session leases in `data_dir` to protect profiles used by other live terminals.
+pub fn discover_extra_profile_dirs_with_data_dir(
+    home: &Path,
+    data_dir: Option<&Path>,
+) -> Vec<ExtraProfileTarget> {
     let mut found = Vec::new();
     let Ok(home_canon) = home.canonicalize() else {
         return found;
     };
+    let active_roots = collect_active_session_roots(&home_canon, data_dir);
 
     if let Ok(entries) = fs::read_dir(&home_canon) {
         let mut names: Vec<_> = entries.flatten().collect();
@@ -1417,7 +1676,7 @@ pub fn discover_extra_profile_dirs(home: &Path) -> Vec<ExtraProfileTarget> {
                 None
             };
             found.push(ExtraProfileTarget {
-                active_session_home: is_active_runtime_home(&path),
+                active_session_home: active_roots.protects(&path),
                 path,
                 kind: kind.to_string(),
                 keychain_service,
@@ -1442,7 +1701,7 @@ pub fn discover_extra_profile_dirs(home: &Path) -> Vec<ExtraProfileTarget> {
                 continue;
             }
             found.push(ExtraProfileTarget {
-                active_session_home: is_active_runtime_home(&path),
+                active_session_home: active_roots.protects(&path),
                 path,
                 kind: "Isolated Virtual-$HOME profile".to_string(),
                 keychain_service: None,
@@ -1454,13 +1713,32 @@ pub fn discover_extra_profile_dirs(home: &Path) -> Vec<ExtraProfileTarget> {
 }
 
 #[cfg(target_os = "macos")]
+const MACOS_SECURITY_BIN: &str = "/usr/bin/security";
+
+#[cfg(target_os = "macos")]
+fn build_macos_security_command(args: &[&str]) -> Result<std::process::Command> {
+    let real_home = crate::shim::os_home_dir()
+        .context("Could not resolve real macOS user home directory for /usr/bin/security.")?;
+    let mut cmd = std::process::Command::new(MACOS_SECURITY_BIN);
+    cmd.env_clear()
+        .env("HOME", &real_home)
+        .env("USERPROFILE", &real_home)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::null())
+        .args(args);
+    Ok(cmd)
+}
+
+#[cfg(target_os = "macos")]
 fn macos_keychain_service_exists(service: &str) -> bool {
     if !service.starts_with("Claude Code-credentials-") || service == "Claude Code-credentials" {
         return false;
     }
-    std::process::Command::new("security")
-        .args(["find-generic-password", "-s", service])
-        .stdout(std::process::Stdio::null())
+    let Ok(mut cmd) = build_macos_security_command(&["find-generic-password", "-s", service])
+    else {
+        return false;
+    };
+    cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
@@ -1482,10 +1760,9 @@ fn delete_macos_extra_keychain_service(service: &str) -> Result<bool> {
     if !macos_keychain_service_exists(service) {
         return Ok(false);
     }
-    let out = std::process::Command::new("security")
-        .args(["delete-generic-password", "-s", service])
+    let out = build_macos_security_command(&["delete-generic-password", "-s", service])?
         .output()
-        .context("Failed to run macOS security tool")?;
+        .context("Failed to run /usr/bin/security")?;
     ensure!(
         out.status.success(),
         "Could not delete Keychain item {service}: {}",
@@ -1540,24 +1817,32 @@ pub fn plan_reset_system_at_data_dir_with_home(
     );
     let mut steps = base.steps;
 
-    let extra_profiles = discover_extra_profile_dirs(home);
+    let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let rel_display = |p: &Path| -> String {
+        p.strip_prefix(&home_canon)
+            .or_else(|_| p.strip_prefix(home))
+            .unwrap_or(p)
+            .display()
+            .to_string()
+    };
+
+    let extra_profiles = discover_extra_profile_dirs_with_data_dir(home, Some(data_dir));
     let removable_profiles: Vec<&ExtraProfileTarget> = extra_profiles
         .iter()
         .filter(|p| !p.active_session_home)
         .collect();
-    let skipped_active = extra_profiles
-        .len()
-        .saturating_sub(removable_profiles.len());
+    let protected_profiles: Vec<&ExtraProfileTarget> = extra_profiles
+        .iter()
+        .filter(|p| p.active_session_home)
+        .collect();
 
     let profile_names: Vec<String> = removable_profiles
         .iter()
-        .map(|p| {
-            p.path
-                .strip_prefix(home)
-                .unwrap_or(&p.path)
-                .display()
-                .to_string()
-        })
+        .map(|p| rel_display(&p.path))
+        .collect();
+    let protected_names: Vec<String> = protected_profiles
+        .iter()
+        .map(|p| rel_display(&p.path))
         .collect();
 
     steps.push(UninstallStep {
@@ -1569,16 +1854,22 @@ pub fn plan_reset_system_at_data_dir_with_home(
                 extra_profiles.len()
             )
         } else if removable_profiles.is_empty() {
-            if skipped_active > 0 {
+            if !protected_names.is_empty() {
                 format!(
-                    "No inactive extra profile folders to remove ({skipped_active} active session home skipped)."
+                    "No inactive extra profile folders to remove (protected {} active live session profile(s): {}).",
+                    protected_names.len(),
+                    protected_names.join(", ")
                 )
             } else {
                 "No extra multi-account profile folders found.".to_string()
             }
         } else {
-            let suffix = if skipped_active > 0 {
-                format!(" ({skipped_active} active session home skipped)")
+            let suffix = if !protected_names.is_empty() {
+                format!(
+                    " (protected {} active live session profile(s): {})",
+                    protected_names.len(),
+                    protected_names.join(", ")
+                )
             } else {
                 String::new()
             };
@@ -1600,6 +1891,11 @@ pub fn plan_reset_system_at_data_dir_with_home(
             keychain_services.push(svc.clone());
         }
     }
+    let protected_claude_names: Vec<String> = protected_profiles
+        .iter()
+        .filter(|p| p.keychain_service.is_some())
+        .map(|p| rel_display(&p.path))
+        .collect();
 
     steps.push(UninstallStep {
         id: "remove_extra_keychain".to_string(),
@@ -1607,10 +1903,25 @@ pub fn plan_reset_system_at_data_dir_with_home(
         detail: if !opts.remove_extra_keychain {
             "Preserved (non-default Keychain entries kept).".to_string()
         } else if keychain_services.is_empty() {
-            "No non-default hashed Claude Keychain items found.".to_string()
+            if !protected_claude_names.is_empty() {
+                format!(
+                    "No inactive non-default hashed Claude Keychain items found (protected active live session Keychain for {}).",
+                    protected_claude_names.join(", ")
+                )
+            } else {
+                "No non-default hashed Claude Keychain items found.".to_string()
+            }
         } else {
+            let protected_note = if !protected_claude_names.is_empty() {
+                format!(
+                    "; protected active live session Keychain for {}",
+                    protected_claude_names.join(", ")
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "Remove {} hashed Keychain item(s): {} (default 'Claude Code-credentials' stays intact).",
+                "Remove {} hashed Keychain item(s): {} (default 'Claude Code-credentials' stays intact{protected_note}).",
                 keychain_services.len(),
                 keychain_services.join(", ")
             )
@@ -1681,8 +1992,14 @@ pub fn execute_reset_system_at_data_dir_with_home(
         !is_demo_at_data_dir(data_dir)?,
         "Refusing reset-system on a demonstration store."
     );
+    validate_purge_owned_store_preflight(
+        data_dir,
+        home,
+        opts.allow_active_desktop,
+        !opts.stop_monitor,
+    )?;
 
-    let extra_profiles = discover_extra_profile_dirs(home);
+    let extra_profiles = discover_extra_profile_dirs_with_data_dir(home, Some(data_dir));
 
     // Phase 1: Full clean-revert of monitor, Maestro shims, PATH shims, shell RC blocks,
     // saved defaults, setup state, and Trogdor-owned store data.
@@ -1720,7 +2037,7 @@ pub fn execute_reset_system_at_data_dir_with_home(
     if opts.remove_extra_keychain {
         let mut deleted_kc = Vec::new();
         for target in &extra_profiles {
-            if target.active_session_home {
+            if target.active_session_home || is_active_runtime_home(&target.path) {
                 continue;
             }
             if let Some(svc) = &target.keychain_service {
@@ -1753,7 +2070,7 @@ pub fn execute_reset_system_at_data_dir_with_home(
             .canonicalize()
             .context("User home directory could not be canonicalized.")?;
         for target in &extra_profiles {
-            if target.active_session_home {
+            if target.active_session_home || is_active_runtime_home(&target.path) {
                 warnings.push(format!(
                     "Skipped active session home {} (close that agent first to remove it).",
                     target.path.display()
@@ -1815,15 +2132,19 @@ pub fn execute_reset_system_at_data_dir_with_home(
     })
 }
 
-fn purge_owned_store_data_at_dir(
+/// Read-only pre-flight check verifying `data_dir` is safe to purge and neither `desktop.lock`
+/// nor (when `check_monitor_lock` is true) `monitor.lock` is held. Returns `Ok(None)` when
+/// `data_dir` does not exist on disk yet.
+fn validate_purge_owned_store_preflight(
     data_dir: &Path,
     home: &Path,
     allow_active_desktop: bool,
-) -> Result<usize> {
+    check_monitor_lock: bool,
+) -> Result<Option<PathBuf>> {
     reject_protected_data_dir(data_dir, home)?;
 
     match fs::symlink_metadata(data_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
         Ok(root_meta) => {
             ensure!(
@@ -1836,7 +2157,6 @@ fn purge_owned_store_data_at_dir(
         .canonicalize()
         .context("Trogdor data directory could not be canonicalized.")?;
 
-    // Phase 1: Validate top-level owned targets and active process locks fail-closed before removing anything.
     for name in OWNED_STORE_FILES {
         let path = root_canon.join(name);
         if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -1870,9 +2190,22 @@ fn purge_owned_store_data_at_dir(
     if !allow_active_desktop && is_lock_contended(&root_canon.join("desktop.lock"))? {
         bail!("Close Trogdor Desktop before running --purge-data.");
     }
-    if is_lock_contended(&root_canon.join("monitor.lock"))? {
+    if check_monitor_lock && is_lock_contended(&root_canon.join("monitor.lock"))? {
         bail!("Stop the Trogdor background monitor before running --purge-data.");
     }
+    Ok(Some(root_canon))
+}
+
+fn purge_owned_store_data_at_dir(
+    data_dir: &Path,
+    home: &Path,
+    allow_active_desktop: bool,
+) -> Result<usize> {
+    let Some(root_canon) =
+        validate_purge_owned_store_preflight(data_dir, home, allow_active_desktop, true)?
+    else {
+        return Ok(0);
+    };
 
     // Phase 2: Remove validated owned files and directories without ever following symlinks.
     let mut removed = 0usize;
@@ -1934,4 +2267,75 @@ fn remove_dir_nofollow(dir: &Path, depth: usize, budget: &mut usize) -> Result<(
     }
     fs::remove_dir(dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_demo_at_data_dir_handles_absent_db_missing_table_and_fails_closed_on_corrupt_or_busy() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Absent state.sqlite3 -> Ok(false)
+        let absent = dir.path().join("absent");
+        fs::create_dir_all(&absent).unwrap();
+        assert!(!is_demo_at_data_dir(&absent).unwrap());
+
+        // 2. Clean SQLite DB without metadata table -> Ok(false)
+        let bare = dir.path().join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        {
+            let conn = Connection::open(bare.join("state.sqlite3")).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated(id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        assert!(!is_demo_at_data_dir(&bare).unwrap());
+
+        // 3. Corrupt state.sqlite3 -> Err (fail-closed)
+        let corrupt = dir.path().join("corrupt");
+        fs::create_dir_all(&corrupt).unwrap();
+        fs::write(corrupt.join("state.sqlite3"), b"not-a-valid-sqlite3-header").unwrap();
+        assert!(is_demo_at_data_dir(&corrupt).is_err());
+
+        // 4. Exclusive SQLite lock (SQLITE_BUSY) -> Err (fail-closed)
+        let busy_dir = dir.path().join("busy");
+        let _store = Store::open(&busy_dir).unwrap();
+        let locker = Connection::open(busy_dir.join("state.sqlite3")).unwrap();
+        locker
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 PRAGMA locking_mode=EXCLUSIVE;
+                 BEGIN EXCLUSIVE;
+                 INSERT OR REPLACE INTO metadata VALUES('lock_holder','1');",
+            )
+            .unwrap();
+        assert!(is_demo_at_data_dir(&busy_dir).is_err());
+        drop(locker);
+        assert!(!is_demo_at_data_dir(&busy_dir).unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_security_command_uses_absolute_path_and_scrubbed_env() {
+        let cmd = build_macos_security_command(&[
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials-12345678",
+        ])
+        .unwrap();
+        assert_eq!(cmd.get_program(), OsStr::new("/usr/bin/security"));
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|val| (k.to_os_string(), val.to_os_string())))
+            .collect();
+        assert_eq!(envs.get(OsStr::new("PATH")), Some(&"/usr/bin:/bin".into()));
+        let expected_home = crate::shim::os_home_dir().unwrap();
+        assert_eq!(
+            envs.get(OsStr::new("HOME")),
+            Some(&expected_home.clone().into_os_string())
+        );
+        // Ambient variables must be cleared (only HOME, USERPROFILE, PATH retained).
+        assert_eq!(envs.len(), 3, "unexpected inherited envs: {envs:?}");
+    }
 }
