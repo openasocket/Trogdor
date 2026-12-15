@@ -16,7 +16,8 @@ use std::path::Path;
 use trogdor::{
     handoff::{
         CandidateAccount, LaunchOutcome, LimitAlert, SmartSummaryOutcome, SummarizerTarget,
-        effective_exhaustion_fallback, evaluate_alerts_with_defaults, recommend_destination,
+        effective_exhaustion_fallback, evaluate_alerts_with_cached_uuids, paths_match_in_memory,
+        precanonicalize_safe_path_blocking, recommend_destination_with_cached_uuids,
         summarize_handoff_context,
     },
     harvest::{
@@ -90,13 +91,7 @@ pub(super) fn format_kb(bytes: usize) -> String {
 }
 
 fn same_config_root(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
+    paths_match_in_memory(a, b)
 }
 
 fn preview_matches(ctx: &trogdor::harvest::HarvestedContext, session: &LiveSession) -> bool {
@@ -150,11 +145,7 @@ impl App {
                 });
             }
         }
-        let home = self
-            .crew_candidate
-            .as_ref()
-            .map(|l| l.home.clone())
-            .or_else(|| directories_next::BaseDirs::new().map(|b| b.home_dir().to_path_buf()));
+        let home = self.shim_home();
         if let Some(home) = home {
             for (harness, rel, label) in [
                 (Harness::Claude, ".claude", "Claude · local"),
@@ -265,6 +256,69 @@ impl App {
         out
     }
 
+    pub(super) fn cached_claude_uuid_for(
+        &self,
+        account_key: &str,
+        config_root: Option<&Path>,
+    ) -> Option<String> {
+        for (prefix, snap) in [
+            ("private", self.private_inventory.as_ref()),
+            (
+                "crew",
+                self.crew_inventory.as_ref().or(self.crew_snapshot.as_ref()),
+            ),
+        ] {
+            let Some(snap) = snap else { continue };
+            for a in &snap.accounts {
+                if a.harness != "claude" {
+                    continue;
+                }
+                let full_key = format!("{prefix}:{}", a.key);
+                if self.removed_accounts.contains(&full_key) {
+                    continue;
+                }
+                if (full_key == account_key
+                    || a.key == account_key
+                    || config_root.is_some_and(|r| paths_match_in_memory(&a.root, r)))
+                    && let Some(u) = a
+                        .account_uuid
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                {
+                    return Some(u.to_string());
+                }
+            }
+        }
+        if let Some(default_entry) = self
+            .shim_status
+            .as_ref()
+            .and_then(|s| s.defaults.get(trogdor::shim::ShimTool::Claude))
+            && (default_entry.account_key == account_key
+                || config_root
+                    .is_some_and(|r| paths_match_in_memory(&default_entry.config_root, r)))
+        {
+            return self.cached_default_claude_uuid.clone();
+        }
+        None
+    }
+
+    pub(super) fn handoff_candidate_uuids(
+        &self,
+        candidates: &[CandidateAccount],
+    ) -> Vec<Option<String>> {
+        candidates
+            .iter()
+            .map(|c| {
+                if c.harness == Harness::Claude {
+                    self.cached_claude_uuid_for(&c.account_key, Some(&c.config_root))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn effective_policy(&self) -> Policy {
         self.policy.clone()
     }
@@ -308,9 +362,20 @@ impl App {
             return None;
         }
         let candidates = self.handoff_candidates();
+        let candidate_uuids = self.handoff_candidate_uuids(&candidates);
         let policy = self.effective_policy();
         let active_defaults = self.shim_status.as_ref().map(|s| &s.defaults);
-        let alerts = evaluate_alerts_with_defaults(&candidates, &policy, active_defaults, now_ms());
+        let default_claude_uuid = active_defaults
+            .and_then(|d| d.get(trogdor::shim::ShimTool::Claude))
+            .and_then(|e| self.cached_claude_uuid_for(&e.account_key, Some(&e.config_root)));
+        let alerts = evaluate_alerts_with_cached_uuids(
+            &candidates,
+            &candidate_uuids,
+            &policy,
+            active_defaults,
+            default_claude_uuid.as_deref(),
+            now_ms(),
+        );
         alerts.into_iter().find(|a| {
             let dismiss_key = format!("{}:{}", a.source_account_key, a.triggering_window);
             !self.dismissed_limit_alerts.contains(&dismiss_key)
@@ -325,7 +390,11 @@ impl App {
         self.cli_installed = trogdor::handoff::probe_installed_clis();
         self.ollama_cli_installed = trogdor::ollama::cli_installed();
         let sources = self.profile_sources();
-        self.live_sessions = discover_sessions(&sources, now_ms());
+        let mut sessions = discover_sessions(&sources, now_ms());
+        for s in &mut sessions {
+            s.source_config_root = precanonicalize_safe_path_blocking(&s.source_config_root);
+        }
+        self.live_sessions = sessions;
         self.selected_session_idx = 0;
         let options = HarvestOptions::from(&self.policy.handoff);
         if let Some(sess) = self.selected_session().cloned() {
@@ -345,10 +414,16 @@ impl App {
         let epoch = self.mode_epoch;
         Task::perform(
             async move {
-                let sessions =
-                    tokio::task::spawn_blocking(move || discover_sessions(&sources, now_ms()))
-                        .await
-                        .unwrap_or_default();
+                let sessions = tokio::task::spawn_blocking(move || {
+                    let mut sessions = discover_sessions(&sources, now_ms());
+                    for s in &mut sessions {
+                        s.source_config_root =
+                            precanonicalize_safe_path_blocking(&s.source_config_root);
+                    }
+                    sessions
+                })
+                .await
+                .unwrap_or_default();
                 (epoch, sessions)
             },
             |(epoch, sessions)| Message::SessionsScanned(epoch, sessions),
@@ -405,11 +480,19 @@ impl App {
         {
             return (Some(c), c.is_verified_ready(policy, now));
         }
-        if let Ok(rec) = recommend_destination(
+        let candidate_uuids = self.handoff_candidate_uuids(candidates);
+        let source_uuid = if session.harness == Harness::Claude {
+            self.cached_claude_uuid_for(&session.account_key, Some(&session.source_config_root))
+        } else {
+            None
+        };
+        if let Ok(rec) = recommend_destination_with_cached_uuids(
             &session.account_key,
             Some(&session.source_config_root),
             session.harness,
+            source_uuid.as_deref(),
             candidates,
+            &candidate_uuids,
             policy,
             now,
         ) && let Some(c) = candidates.iter().find(|c| c.account_key == rec.account_key)

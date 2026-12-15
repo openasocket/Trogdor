@@ -374,7 +374,8 @@ impl App {
                 checkbox(s.policy.permits(provider))
                     .label(appearance::provider_name(provider.as_str()))
                     .on_toggle_maybe(
-                        (!self.busy).then_some(move |v| Message::ProviderIncluded(provider, v)),
+                        (!self.busy && !self.args.demo)
+                            .then_some(move |v| Message::ProviderIncluded(provider, v)),
                     ),
             );
         }
@@ -406,14 +407,15 @@ impl App {
                         }
                     ))
                     .on_toggle_maybe(
-                        (!self.busy).then_some(move |v| Message::RuleTarget(provider, v)),
+                        (!self.busy && !self.args.demo)
+                            .then_some(move |v| Message::RuleTarget(provider, v)),
                     ),
             );
         }
         rules = rules.push(
             checkbox(rule.confirm)
                 .label("Review same-provider account changes")
-                .on_toggle_maybe((!self.busy).then_some(Message::RuleConfirm)),
+                .on_toggle_maybe((!self.busy && !self.args.demo).then_some(Message::RuleConfirm)),
         );
         if rule.targets.is_empty() {
             rules = rules.push(
@@ -2942,11 +2944,19 @@ impl App {
                     let current_root = explicit_default
                         .map(|d| d.config_root.as_path())
                         .or_else(|| target_cand.map(|cand| cand.config_root.as_path()));
-                    if let Ok(rec) = trogdor::handoff::recommend_destination(
+                    let candidate_uuids = self.handoff_candidate_uuids(&candidates);
+                    let current_uuid = if harness == trogdor::harvest::Harness::Claude {
+                        self.cached_claude_uuid_for(current_key, current_root)
+                    } else {
+                        None
+                    };
+                    if let Ok(rec) = trogdor::handoff::recommend_destination_with_cached_uuids(
                         current_key,
                         current_root,
                         harness,
+                        current_uuid.as_deref(),
                         &candidates,
+                        &candidate_uuids,
                         &policy,
                         now,
                     ) && !rec.cross_harness

@@ -333,6 +333,7 @@ fn fmt_local_md_hm(ms: i64) -> String {
         .map_or_else(|| "—".into(), |dt| dt.format("%b %-d %H:%M").to_string())
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct TimeframeChartMeta {
     pub labels: Vec<String>,
     pub unobs_prefix: usize,
@@ -344,6 +345,51 @@ pub(super) struct TimeframeChartMeta {
     pub rolling_tag: &'static str,
     pub avg_label: &'static str,
     pub peak_label: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChartMetaCacheKey {
+    pub timeframe: trogdor::analytics::Timeframe,
+    pub series_len: usize,
+    pub anchor_bucket_ms: i64,
+    pub earliest_activity: Option<i64>,
+    pub observed_days: usize,
+    pub series_mode: trogdor::model::UsageSeriesMode,
+    pub local_utc_offset_secs: i32,
+    pub usage_snapshot_gen: u64,
+}
+
+#[derive(Default)]
+pub(super) struct UsageMemoState {
+    pub snapshot_fingerprint: u64,
+    pub snapshot_gen: u64,
+    pub snapshot_initialized: bool,
+    pub snapshot: Option<std::sync::Arc<crew::Snapshot>>,
+    pub chart_meta: Vec<(ChartMetaCacheKey, std::sync::Arc<TimeframeChartMeta>)>,
+    pub chart_meta_builds: u64,
+    pub snapshot_builds: u64,
+}
+
+fn chart_anchor_bucket_ms(
+    tf: trogdor::analytics::Timeframe,
+    series_len: usize,
+    anchor: i64,
+) -> i64 {
+    use trogdor::analytics::{
+        BUCKETS_1H, BUCKETS_7D, BUCKETS_30D, BUCKETS_90D, DAY, HOUR, HOUR6, MIN15, MINUTE, SEC15,
+    };
+    let step = match tf {
+        trogdor::analytics::Timeframe::Hour1 if series_len == BUCKETS_1H => SEC15,
+        trogdor::analytics::Timeframe::Hour1 | trogdor::analytics::Timeframe::Hours24 => MINUTE,
+        trogdor::analytics::Timeframe::Days7 if series_len == BUCKETS_7D => MIN15,
+        trogdor::analytics::Timeframe::Days30 if series_len == BUCKETS_30D => HOUR,
+        trogdor::analytics::Timeframe::Days90 if series_len == BUCKETS_90D => HOUR6,
+        trogdor::analytics::Timeframe::Days7
+        | trogdor::analytics::Timeframe::Days30
+        | trogdor::analytics::Timeframe::Days90
+        | trogdor::analytics::Timeframe::Year1 => DAY,
+    };
+    anchor.div_euclid(step) * step
 }
 
 fn unobs_for_step(
@@ -683,7 +729,7 @@ impl App {
     pub(super) fn fullscreen_flame_view(&self, c: Colors) -> Element<'_, Message> {
         let now = now_ms();
         let live_burn = self.cached_live_burn.filter(|&v| v > 0.0).or_else(|| {
-            self.usage_snapshot()
+            self.usage_snapshot_arc()
                 .map(|s| s.burn(now))
                 .filter(|&v| v.is_finite() && v > 0.0)
         });
@@ -1001,7 +1047,7 @@ impl App {
         } else if self.page == Page::Conversation {
             self.continue_view(c)
         } else if self.page == Page::Usage {
-            self.usage_snapshot().map_or_else(
+            self.usage_snapshot_arc().map_or_else(
                 || {
                     panel(
                         column![
@@ -1123,9 +1169,7 @@ impl App {
             .id("viewport")
             .into()
     }
-    /// Combine disjoint native/Crew and private Trogdor usage inventories for the Usage page,
-    /// flame animation, Dock icon, Settings burn meter, and menu bar.
-    pub(super) fn usage_snapshot(&self) -> Option<crew::Snapshot> {
+    fn resolve_usage_inventories(&self) -> (Option<&crew::Snapshot>, Option<&crew::Snapshot>) {
         let crew = self.crew_inventory.as_ref().or_else(|| {
             (self.routing_mode() == RoutingMode::Crew)
                 .then_some(self.crew_snapshot.as_ref())
@@ -1136,64 +1180,529 @@ impl App {
                 .then_some(self.crew_snapshot.as_ref())
                 .flatten()
         });
+        (crew, private)
+    }
+
+    fn usage_snapshot_fingerprint(
+        &self,
+        crew: Option<&crew::Snapshot>,
+        private: Option<&crew::Snapshot>,
+    ) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        (self.routing_mode() == RoutingMode::Crew).hash(&mut h);
+        self.removed_accounts.len().hash(&mut h);
+        for k in &self.removed_accounts {
+            k.hash(&mut h);
+        }
+        for snap_opt in [crew, private] {
+            match snap_opt {
+                None => 0u8.hash(&mut h),
+                Some(s) => {
+                    1u8.hash(&mut h);
+                    (std::ptr::from_ref(s) as usize).hash(&mut h);
+                    s.observed_at.hash(&mut h);
+                    s.source_files.hash(&mut h);
+                    s.bytes_read.hash(&mut h);
+                    s.scan_ms.hash(&mut h);
+                    s.notices.len().hash(&mut h);
+                    s.metrics.observed_at.hash(&mut h);
+                    s.metrics.tokens_1m.hash(&mut h);
+                    s.metrics.tokens_1h.hash(&mut h);
+                    s.metrics.tokens_24h.hash(&mut h);
+                    s.metrics.tokens_7d.hash(&mut h);
+                    s.metrics.daily_burn.len().hash(&mut h);
+                    s.metrics.daily_burn.last().hash(&mut h);
+                    s.metrics.daily_burn_365d.len().hash(&mut h);
+                    s.metrics.daily_burn_365d.last().hash(&mut h);
+                    s.metrics.velocity.to_bits().hash(&mut h);
+                    s.metrics.last_activity.hash(&mut h);
+                    s.providers.len().hash(&mut h);
+                    for p in &s.providers {
+                        p.harness.hash(&mut h);
+                        p.accounts.hash(&mut h);
+                        p.unassigned_tokens_24h.hash(&mut h);
+                        p.metrics.observed_at.hash(&mut h);
+                        p.metrics.tokens_24h.hash(&mut h);
+                        p.metrics.velocity.to_bits().hash(&mut h);
+                    }
+                    s.accounts.len().hash(&mut h);
+                    for a in &s.accounts {
+                        a.key.hash(&mut h);
+                        a.harness.hash(&mut h);
+                        a.root.hash(&mut h);
+                        a.account_uuid.hash(&mut h);
+                        a.quota_checked_at.hash(&mut h);
+                        a.quota_status.hash(&mut h);
+                        a.limits.len().hash(&mut h);
+                        for l in &a.limits {
+                            l.observed_at.hash(&mut h);
+                            l.used_pct.to_bits().hash(&mut h);
+                        }
+                        a.metrics.observed_at.hash(&mut h);
+                        a.metrics.tokens_1m.hash(&mut h);
+                        a.metrics.tokens_1h.hash(&mut h);
+                        a.metrics.tokens_24h.hash(&mut h);
+                        a.metrics.tokens_7d.hash(&mut h);
+                        a.metrics.velocity.to_bits().hash(&mut h);
+                        a.metrics.last_activity.hash(&mut h);
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
+
+    pub(super) fn usage_snapshot_generation(&self) -> u64 {
+        let _ = self.usage_snapshot_arc();
+        self.usage_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_gen
+    }
+
+    pub(super) fn cached_timeframe_chart_meta(
+        &self,
+        tf: trogdor::analytics::Timeframe,
+        m: &Metrics,
+        series_len: usize,
+        now: i64,
+        mode: trogdor::model::UsageSeriesMode,
+    ) -> std::sync::Arc<TimeframeChartMeta> {
+        let anchor = if m.observed_at > 0 {
+            m.observed_at
+        } else {
+            now
+        };
+        let key = ChartMetaCacheKey {
+            timeframe: tf,
+            series_len,
+            anchor_bucket_ms: chart_anchor_bucket_ms(tf, series_len, anchor),
+            earliest_activity: m.earliest_activity,
+            observed_days: m.observed_days(now).unwrap_or(0) as usize,
+            series_mode: mode,
+            local_utc_offset_secs: chrono::Local::now().offset().local_minus_utc(),
+            usage_snapshot_gen: self
+                .usage_memo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot_gen,
+        };
+        {
+            let guard = self.usage_memo.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, cached)) = guard.chart_meta.iter().find(|(k, _)| *k == key) {
+                return std::sync::Arc::clone(cached);
+            }
+        }
+        let built = std::sync::Arc::new(timeframe_chart_meta(tf, m, series_len, now, mode));
+        let mut guard = self.usage_memo.lock().unwrap_or_else(|e| e.into_inner());
+        guard.chart_meta_builds = guard.chart_meta_builds.wrapping_add(1);
+        if let Some(pos) = guard.chart_meta.iter().position(|(k, _)| *k == key) {
+            guard.chart_meta[pos].1 = std::sync::Arc::clone(&built);
+        } else {
+            if guard.chart_meta.len() >= 8 {
+                guard.chart_meta.remove(0);
+            }
+            guard.chart_meta.push((key, std::sync::Arc::clone(&built)));
+        }
+        built
+    }
+
+    /// Memoized `Arc<crew::Snapshot>` combining disjoint native/Crew and private Trogdor usage
+    /// inventories without per-frame deep clones, removed-account leakage, or overlapping-history
+    /// double-counting.
+    pub(super) fn usage_snapshot_arc(&self) -> Option<std::sync::Arc<crew::Snapshot>> {
+        let (crew, private) = self.resolve_usage_inventories();
+        if crew.is_none() && private.is_none() {
+            let mut guard = self.usage_memo.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.snapshot_initialized || guard.snapshot.is_some() {
+                guard.snapshot_initialized = true;
+                guard.snapshot_fingerprint = 0;
+                guard.snapshot_gen = guard.snapshot_gen.wrapping_add(1);
+                guard.snapshot = None;
+            }
+            return None;
+        }
+        let fp = self.usage_snapshot_fingerprint(crew, private);
+        {
+            let guard = self.usage_memo.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.snapshot_initialized && guard.snapshot_fingerprint == fp {
+                return guard.snapshot.clone();
+            }
+        }
+        let built = self
+            .build_usage_snapshot(crew, private)
+            .map(std::sync::Arc::new);
+        let mut guard = self.usage_memo.lock().unwrap_or_else(|e| e.into_inner());
+        guard.snapshot_initialized = true;
+        guard.snapshot_fingerprint = fp;
+        guard.snapshot_gen = guard.snapshot_gen.wrapping_add(1);
+        guard.snapshot_builds = guard.snapshot_builds.wrapping_add(1);
+        guard.snapshot = built.clone();
+        built
+    }
+
+    /// Owned wrapper around `usage_snapshot_arc()` for tests and external callers.
+    pub(super) fn usage_snapshot(&self) -> Option<crew::Snapshot> {
+        self.usage_snapshot_arc().map(|s| (*s).clone())
+    }
+
+    fn build_usage_snapshot(
+        &self,
+        crew: Option<&crew::Snapshot>,
+        private: Option<&crew::Snapshot>,
+    ) -> Option<crew::Snapshot> {
         if crew.is_none() && private.is_none() {
             return None;
         }
-        let crew_keys: BTreeSet<&str> = crew
-            .into_iter()
-            .flat_map(|s| s.accounts.iter().map(|a| a.key.as_str()))
-            .collect();
-        let private_keys: BTreeSet<&str> = private
-            .into_iter()
-            .flat_map(|s| s.accounts.iter().map(|a| a.key.as_str()))
-            .collect();
-        let mut accounts = Vec::new();
-        for (prefix, snap) in [("crew", crew), ("private", private)] {
-            let Some(snap) = snap else { continue };
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        enum LogProvenance {
+            ClaudeUuid(String),
+            Root(String, PathBuf),
+            SyntheticKey(String),
+        }
+
+        let provenance_for = |prefix: &str, a: &crew::Account| -> LogProvenance {
+            if a.harness == "claude"
+                && let Some(uuid) = a
+                    .account_uuid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+            {
+                return LogProvenance::ClaudeUuid(uuid.to_string());
+            }
+            if !a.root.as_os_str().is_empty() {
+                return LogProvenance::Root(
+                    a.harness.clone(),
+                    trogdor::handoff::normalize_path_in_memory(&a.root),
+                );
+            }
+            LogProvenance::SyntheticKey(format!("{prefix}:{}", a.key))
+        };
+
+        // 1. Filter out removed accounts FIRST across both inventories.
+        let mut kept_crew: Vec<&crew::Account> = Vec::new();
+        let mut kept_private: Vec<&crew::Account> = Vec::new();
+        let mut removed_by_source_harness: BTreeMap<(&str, String), usize> = BTreeMap::new();
+        let mut had_any_raw_accounts = false;
+
+        if let Some(snap) = crew {
+            had_any_raw_accounts |= !snap.accounts.is_empty();
             for a in &snap.accounts {
-                let full_key = format!("{prefix}:{}", a.key);
+                let full_key = format!("crew:{}", a.key);
                 if self.removed_accounts.contains(&full_key) {
-                    continue;
+                    *removed_by_source_harness
+                        .entry(("crew", a.harness.clone()))
+                        .or_default() += 1;
+                } else {
+                    kept_crew.push(a);
                 }
+            }
+        }
+        if let Some(snap) = private {
+            had_any_raw_accounts |= !snap.accounts.is_empty();
+            for a in &snap.accounts {
+                let full_key = format!("private:{}", a.key);
+                if self.removed_accounts.contains(&full_key) {
+                    *removed_by_source_harness
+                        .entry(("private", a.harness.clone()))
+                        .or_default() += 1;
+                } else {
+                    kept_private.push(a);
+                }
+            }
+        }
+
+        let crew_kept_keys: BTreeSet<&str> = kept_crew.iter().map(|a| a.key.as_str()).collect();
+        let priv_kept_keys: BTreeSet<&str> = kept_private.iter().map(|a| a.key.as_str()).collect();
+        let raw_providers_present = crew.is_some_and(|s| !s.providers.is_empty())
+            || private.is_some_and(|s| !s.providers.is_empty());
+
+        // 2. Keep all non-removed accounts visible for account selection, while deduplicating
+        //    overlapping canonical roots / Claude UUID identities ACROSS Crew + private inventories
+        //    so shared physical log histories are NEVER double-counted by `Metrics::combine`.
+        let mut accounts: Vec<crew::Account> =
+            Vec::with_capacity(kept_crew.len() + kept_private.len());
+        for (prefix, list) in [("crew", &kept_crew), ("private", &kept_private)] {
+            for &a in list {
                 let mut account = a.clone();
-                if crew_keys.contains(a.key.as_str()) && private_keys.contains(a.key.as_str()) {
-                    account.key = full_key;
+                if crew_kept_keys.contains(a.key.as_str())
+                    && priv_kept_keys.contains(a.key.as_str())
+                {
+                    account.key = format!("{prefix}:{}", a.key);
                 }
                 accounts.push(account);
             }
         }
+
+        let mut crew_provenances: BTreeMap<LogProvenance, usize> = BTreeMap::new();
+        let mut crew_nonempty_roots: BTreeMap<(String, PathBuf), usize> = BTreeMap::new();
+        let mut overlapped_harnesses: BTreeSet<String> = BTreeSet::new();
+        // Per-provider deduplicated account records: (harness, source_prefix, Metrics)
+        let mut deduped_entries: Vec<(String, &'static str, Metrics)> = Vec::new();
+
+        for &a in &kept_crew {
+            let idx = deduped_entries.len();
+            let prov = provenance_for("crew", a);
+            crew_provenances.entry(prov).or_insert(idx);
+            if !a.root.as_os_str().is_empty() {
+                crew_nonempty_roots
+                    .entry((
+                        a.harness.clone(),
+                        trogdor::handoff::normalize_path_in_memory(&a.root),
+                    ))
+                    .or_insert(idx);
+            }
+            deduped_entries.push((a.harness.clone(), "crew", a.metrics.clone()));
+        }
+
+        for &a in &kept_private {
+            let prov = provenance_for("private", a);
+            let norm_root = (!a.root.as_os_str().is_empty()).then(|| {
+                (
+                    a.harness.clone(),
+                    trogdor::handoff::normalize_path_in_memory(&a.root),
+                )
+            });
+            let crew_match_idx = crew_provenances.get(&prov).copied().or_else(|| {
+                norm_root
+                    .as_ref()
+                    .and_then(|rk| crew_nonempty_roots.get(rk).copied())
+            });
+            if let Some(idx) = crew_match_idx {
+                overlapped_harnesses.insert(a.harness.clone());
+                let cur_empty = deduped_entries[idx].2.observed_at == 0
+                    && deduped_entries[idx].2.last_activity.is_none();
+                let inc_empty = a.metrics.observed_at == 0 && a.metrics.last_activity.is_none();
+                if (cur_empty && !inc_empty)
+                    || a.metrics.observed_at > deduped_entries[idx].2.observed_at
+                {
+                    deduped_entries[idx].2 = a.metrics.clone();
+                }
+                continue;
+            }
+            deduped_entries.push((a.harness.clone(), "private", a.metrics.clone()));
+        }
+
+        // 3. Recompute per-provider `ProviderUsage` and fleet `Metrics` strictly from filtered,
+        //    deduplicated non-removed accounts (preserving unattributed shared-log totals ONLY
+        //    from an uncontaminated inventory with zero removed and zero overlapping accounts).
         let mut providers_map: BTreeMap<String, crew::ProviderUsage> = BTreeMap::new();
-        for snap in [crew, private].into_iter().flatten() {
-            for p in &snap.providers {
-                providers_map
-                    .entry(p.harness.clone())
-                    .and_modify(|existing| {
-                        existing.accounts = existing.accounts.saturating_add(p.accounts);
-                        let existing_empty = existing.metrics.observed_at == 0
-                            && existing.metrics.last_activity.is_none();
-                        let incoming_empty =
-                            p.metrics.observed_at == 0 && p.metrics.last_activity.is_none();
-                        if existing_empty && !incoming_empty {
-                            existing.metrics = p.metrics.clone();
-                            existing.unassigned_tokens_24h = p.unassigned_tokens_24h;
-                            existing.coverage = p.coverage.clone();
-                        } else if !incoming_empty {
-                            existing.metrics =
-                                Metrics::combine([&existing.metrics, &p.metrics].into_iter());
-                            existing.unassigned_tokens_24h = existing
-                                .unassigned_tokens_24h
-                                .saturating_add(p.unassigned_tokens_24h);
-                            if existing.coverage != p.coverage {
-                                existing.coverage = "Local & private profile logs".into();
+        if had_any_raw_accounts {
+            let mut harnesses: BTreeSet<String> = BTreeSet::new();
+            for (h, _, _) in &deduped_entries {
+                harnesses.insert(h.clone());
+            }
+            for harness in harnesses {
+                let acct_count = deduped_entries
+                    .iter()
+                    .filter(|(h, _, _)| h == &harness)
+                    .count();
+                if acct_count == 0 {
+                    continue;
+                }
+                let crew_removed = removed_by_source_harness
+                    .get(&("crew", harness.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let priv_removed = removed_by_source_harness
+                    .get(&("private", harness.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let overlapped = overlapped_harnesses.contains(&harness);
+
+                let crew_raw_prov =
+                    crew.and_then(|s| s.providers.iter().find(|p| p.harness == harness));
+                let priv_raw_prov =
+                    private.and_then(|s| s.providers.iter().find(|p| p.harness == harness));
+
+                // Determine disjoint metrics slices to combine for this provider:
+                // - If a source inventory had ZERO removed accounts for this harness AND ZERO
+                //   cross-inventory overlap for this harness, its `ProviderUsage` is uncontaminated
+                //   (preserving any shared-log `unassigned_tokens_24h` inside that single inventory).
+                // - Otherwise, combine strictly the deduplicated surviving account `Metrics` from that side.
+                let mut parts: Vec<Metrics> = Vec::new();
+                let mut unassigned_tokens_24h = 0u64;
+                let mut saw_crew = false;
+                let mut saw_priv = false;
+
+                if !overlapped && crew_removed == 0 {
+                    if let Some(cp) = crew_raw_prov {
+                        let cp_has_kept = deduped_entries
+                            .iter()
+                            .any(|(h, src, _)| h == &harness && *src == "crew");
+                        if cp_has_kept {
+                            saw_crew = true;
+                            unassigned_tokens_24h =
+                                unassigned_tokens_24h.saturating_add(cp.unassigned_tokens_24h);
+                            if cp.metrics.observed_at > 0 || cp.metrics.last_activity.is_some() {
+                                parts.push(cp.metrics.clone());
                             }
                         }
-                    })
-                    .or_insert_with(|| p.clone());
+                    }
+                } else {
+                    for (_, src, m) in deduped_entries
+                        .iter()
+                        .filter(|(h, src, _)| h == &harness && *src == "crew")
+                    {
+                        saw_crew = true;
+                        let _ = src;
+                        if m.observed_at > 0 || m.last_activity.is_some() {
+                            parts.push(m.clone());
+                        }
+                    }
+                }
+
+                if !overlapped && priv_removed == 0 {
+                    if let Some(pp) = priv_raw_prov {
+                        let pp_has_kept = deduped_entries
+                            .iter()
+                            .any(|(h, src, _)| h == &harness && *src == "private");
+                        if pp_has_kept {
+                            saw_priv = true;
+                            unassigned_tokens_24h =
+                                unassigned_tokens_24h.saturating_add(pp.unassigned_tokens_24h);
+                            if pp.metrics.observed_at > 0 || pp.metrics.last_activity.is_some() {
+                                parts.push(pp.metrics.clone());
+                            }
+                        }
+                    }
+                } else {
+                    for (_, src, m) in deduped_entries
+                        .iter()
+                        .filter(|(h, src, _)| h == &harness && *src == "private")
+                    {
+                        saw_priv = true;
+                        let _ = src;
+                        if m.observed_at > 0 || m.last_activity.is_some() {
+                            parts.push(m.clone());
+                        }
+                    }
+                }
+
+                let mut combined = if parts.is_empty() {
+                    let max_obs = deduped_entries
+                        .iter()
+                        .filter(|(h, _, _)| h == &harness)
+                        .map(|(_, _, m)| m.observed_at)
+                        .max()
+                        .unwrap_or(0);
+                    Metrics {
+                        observed_at: max_obs,
+                        ..Default::default()
+                    }
+                } else if parts.len() == 1 {
+                    parts.pop().unwrap_or_default()
+                } else {
+                    Metrics::combine(parts.iter())
+                };
+                if combined.observed_at == 0 {
+                    combined.observed_at = deduped_entries
+                        .iter()
+                        .filter(|(h, _, _)| h == &harness)
+                        .map(|(_, _, m)| m.observed_at)
+                        .max()
+                        .unwrap_or(0);
+                }
+
+                let coverage = match (saw_crew, saw_priv) {
+                    (true, true) => {
+                        let cc = crew_raw_prov.map_or("", |p| p.coverage.as_str());
+                        let pc = priv_raw_prov.map_or("", |p| p.coverage.as_str());
+                        if !cc.is_empty()
+                            && (pc.is_empty() || pc == "No local activity observed" || cc == pc)
+                        {
+                            cc.to_string()
+                        } else if !pc.is_empty() && cc == "No local activity observed" {
+                            pc.to_string()
+                        } else {
+                            "Local & private profile logs".into()
+                        }
+                    }
+                    (true, false) => crew_raw_prov
+                        .map(|p| p.coverage.clone())
+                        .unwrap_or_else(|| "Local session logs".into()),
+                    (false, true) => priv_raw_prov
+                        .map(|p| p.coverage.clone())
+                        .unwrap_or_else(|| "Private profile logs".into()),
+                    (false, false) => "No local activity observed".into(),
+                };
+
+                providers_map.insert(
+                    harness.clone(),
+                    crew::ProviderUsage {
+                        harness,
+                        accounts: acct_count,
+                        metrics: combined,
+                        unassigned_tokens_24h,
+                        coverage,
+                    },
+                );
+            }
+        } else {
+            // Account-less aggregate fixture fallback (when both snapshots carry 0 raw accounts).
+            for snap in [crew, private].into_iter().flatten() {
+                for p in &snap.providers {
+                    providers_map
+                        .entry(p.harness.clone())
+                        .and_modify(|existing| {
+                            existing.accounts = existing.accounts.saturating_add(p.accounts);
+                            let existing_empty = existing.metrics.observed_at == 0
+                                && existing.metrics.last_activity.is_none();
+                            let incoming_empty =
+                                p.metrics.observed_at == 0 && p.metrics.last_activity.is_none();
+                            if existing_empty && !incoming_empty {
+                                existing.metrics = p.metrics.clone();
+                                existing.unassigned_tokens_24h = p.unassigned_tokens_24h;
+                                existing.coverage = p.coverage.clone();
+                            } else if !incoming_empty {
+                                existing.metrics =
+                                    Metrics::combine([&existing.metrics, &p.metrics].into_iter());
+                                existing.unassigned_tokens_24h = existing
+                                    .unassigned_tokens_24h
+                                    .saturating_add(p.unassigned_tokens_24h);
+                                if existing.coverage != p.coverage {
+                                    existing.coverage = "Local & private profile logs".into();
+                                }
+                            }
+                        })
+                        .or_insert_with(|| p.clone());
+                }
             }
         }
+
         let providers: Vec<_> = providers_map.into_values().collect();
+        let observed_at = crew
+            .map_or(0, |s| s.observed_at)
+            .max(private.map_or(0, |s| s.observed_at));
         let mut metrics = if !providers.is_empty() {
-            Metrics::combine(providers.iter().map(|p| &p.metrics))
+            let active_provs: Vec<&Metrics> = providers
+                .iter()
+                .map(|p| &p.metrics)
+                .filter(|m| m.observed_at > 0 || m.last_activity.is_some())
+                .collect();
+            if !active_provs.is_empty() {
+                Metrics::combine(active_provs.into_iter())
+            } else if !raw_providers_present
+                && removed_by_source_harness.is_empty()
+                && overlapped_harnesses.is_empty()
+            {
+                Metrics::combine([crew, private].into_iter().flatten().map(|s| &s.metrics))
+            } else {
+                Metrics {
+                    observed_at,
+                    ..Default::default()
+                }
+            }
+        } else if had_any_raw_accounts {
+            // Every account in the inventory was removed: never leak removed-account totals!
+            Metrics {
+                observed_at,
+                ..Default::default()
+            }
         } else {
             Metrics::combine([crew, private].into_iter().flatten().map(|s| &s.metrics))
         };
@@ -1203,9 +1712,6 @@ impl App {
         if metrics.daily_burn.len() < 7 {
             metrics.daily_burn.resize(7, 0);
         }
-        let observed_at = crew
-            .map_or(0, |s| s.observed_at)
-            .max(private.map_or(0, |s| s.observed_at));
         let mut notices = Vec::new();
         let mut seen_notices = BTreeSet::new();
         for snap in [crew, private].into_iter().flatten() {
@@ -1413,12 +1919,12 @@ impl App {
 
         let win = m.window(tf);
         let raw_series = m.series(tf);
-        let meta = timeframe_chart_meta(tf, m, raw_series.len(), now, series_mode);
-        let bucket_labels = meta.labels;
+        let meta = self.cached_timeframe_chart_meta(tf, m, raw_series.len(), now, series_mode);
+        let bucket_labels = &meta.labels;
         let raw_unobs_prefix = meta.unobs_prefix;
-        let x_left = meta.x_left;
-        let x_mid = meta.x_mid;
-        let x_right = meta.x_right;
+        let x_left = meta.x_left.clone();
+        let x_mid = meta.x_mid.clone();
+        let x_right = meta.x_right.clone();
         let unit_short = meta.unit_short;
         // Never mark buckets with real data as unobserved, and keep observed denominator truthful
         // so avg can never exceed Peak.
@@ -1540,7 +2046,7 @@ impl App {
                     charts::time_series_chart_with_convection(
                         self.charts.usage_burn,
                         &series,
-                        &bucket_labels,
+                        bucket_labels,
                         unobs_prefix,
                         unit_short,
                         Fill,

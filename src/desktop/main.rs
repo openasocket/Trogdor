@@ -251,13 +251,9 @@ enum Message {
         bool,
         Result<trogdor::crew::Snapshot, String>,
         Option<Result<(), String>>,
+        accounts::QuotaRefreshScope,
     ),
-    PoolQuotasLoaded(
-        Box<(
-            Option<trogdor::crew::Snapshot>,
-            Option<trogdor::crew::Snapshot>,
-        )>,
-    ),
+    PoolQuotasLoaded(Box<PoolQuotaPayload>),
     CheckAccountQuota(bool, String),
     AuthorizeQuotaAccess(bool, String),
     RefreshQuotas,
@@ -541,6 +537,8 @@ enum Message {
     AddAccountVerify(String),
     AddAccountCopyLogin(String),
     PrivateAccountsLoaded(u64, Result<Vec<Account>, String>),
+    RemovedAccountsLoaded(Result<std::collections::BTreeSet<String>, String>),
+    DefaultClaudeUuidLoaded(std::path::PathBuf, Option<String>),
     RoutingModal(routing::RoutingModalAction),
     RoutingPolicySaved(Result<(Policy, String), String>),
     PolicyRefreshed(Policy),
@@ -550,10 +548,17 @@ enum Message {
     LayoutChecked(Result<(), String>),
     Captured(iced::window::Screenshot),
 }
+type ScopedQuotaSnapshot = (trogdor::crew::Snapshot, accounts::QuotaRefreshScope);
+type PoolQuotaPayload = (Option<ScopedQuotaSnapshot>, Option<ScopedQuotaSnapshot>);
 const WAIT_AUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 struct App {
     mode: RoutingMode,
+    cached_os_home: Option<PathBuf>,
+    cached_default_claude_uuid: Option<String>,
+    usage_memo: std::sync::Mutex<monitoring::UsageMemoState>,
+    last_menu_tick_key: Option<u64>,
+    menu_tick_rebuilds: u64,
     crew_candidate: Option<trogdor::crew::Locations>,
     crew_availability: trogdor::crew::Availability,
     availability_polling: bool,
@@ -791,6 +796,8 @@ enum Pending {
     Recovery,
     Budget,
     Save,
+    RemoveAccount(String),
+    RestoreAccount(String),
 }
 fn parse_capture_wind(raw: Option<&str>) -> fluid::Wind3D {
     match raw.map(str::to_ascii_lowercase).as_deref() {
@@ -1181,6 +1188,15 @@ impl App {
         } else {
             crew_candidate
         };
+        let cached_os_home = args
+            .capture_home
+            .clone()
+            .or_else(trogdor::shim::os_home_dir)
+            .map(|h| trogdor::handoff::precanonicalize_safe_path_blocking(&h));
+        let crew_candidate = crew_candidate.map(|mut l| {
+            l.home = trogdor::handoff::precanonicalize_safe_path_blocking(&l.home);
+            l
+        });
         let crew_availability = trogdor::crew::Availability {
             detected: crew_candidate.as_ref().is_some_and(|l| l.detected()),
             running: None,
@@ -1220,6 +1236,11 @@ impl App {
         };
         let mut app = Self {
             mode,
+            cached_os_home,
+            cached_default_claude_uuid: None,
+            usage_memo: Default::default(),
+            last_menu_tick_key: None,
+            menu_tick_rebuilds: 0,
             crew_candidate,
             crew_availability,
             availability_polling: false,
@@ -1900,12 +1921,19 @@ impl App {
     }
     fn action(
         &mut self,
+        pending: Option<Pending>,
         f: impl FnOnce(Store) -> anyhow::Result<String> + Send + 'static,
     ) -> Task<Message> {
+        if self.args.demo {
+            self.error =
+                Some("Demo mode is read-only. Restart without --demo to save changes.".into());
+            return Task::none();
+        }
         if self.busy {
             return Task::none();
         }
         self.busy = true;
+        self.pending = pending;
         self.error = None;
         let store = self.store.clone();
         Task::perform(
@@ -1918,12 +1946,73 @@ impl App {
             Message::Finished,
         )
     }
+    fn load_removed_accounts(&self) -> Task<Message> {
+        let store = self.store.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || store.removed_accounts())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
+            },
+            Message::RemovedAccountsLoaded,
+        )
+    }
+    fn refresh_cached_default_claude_uuid(&mut self) -> Task<Message> {
+        let Some(entry) = self
+            .shim_status
+            .as_ref()
+            .and_then(|s| s.defaults.get(trogdor::shim::ShimTool::Claude))
+        else {
+            self.cached_default_claude_uuid = None;
+            return Task::none();
+        };
+        if let Some(known) = [
+            self.private_inventory.as_ref(),
+            self.crew_inventory.as_ref(),
+            self.crew_snapshot.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|s| s.accounts.iter())
+        .find(|a| {
+            a.harness == "claude"
+                && trogdor::handoff::paths_match_in_memory(&a.root, &entry.config_root)
+        })
+        .and_then(|a| {
+            a.account_uuid
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+        }) {
+            self.cached_default_claude_uuid = Some(known.to_string());
+            return Task::none();
+        }
+        if self.args.demo || self.args.capture.is_some() {
+            return Task::none();
+        }
+        let root = entry.config_root.clone();
+        let home = self.shim_home();
+        Task::perform(
+            async move {
+                let r = root.clone();
+                let uuid = tokio::task::spawn_blocking(move || {
+                    trogdor::handoff::resolve_claude_uuid_blocking(&r, home.as_deref())
+                })
+                .await
+                .ok()
+                .flatten();
+                (root, uuid)
+            },
+            |(root, uuid)| Message::DefaultClaudeUuidLoaded(root, uuid),
+        )
+    }
     fn update(&mut self, message: Message) -> Task<Message> {
         if self.routing_target.is_some()
             && !matches!(
                 &message,
                 Message::InventoryLoaded(_, _, _)
-                    | Message::QuotasLoaded(_, _, _)
+                    | Message::QuotasLoaded(_, _, _, _)
                     | Message::PoolQuotasLoaded(_)
                     | Message::OpenRouterLoaded(_)
                     | Message::RoutingChanged(_)
@@ -1953,6 +2042,8 @@ impl App {
                     | Message::AccountLaunched(_)
                     | Message::AddAccountFinished(_)
                     | Message::PrivateAccountsLoaded(_, _)
+                    | Message::RemovedAccountsLoaded(_)
+                    | Message::DefaultClaudeUuidLoaded(_, _)
                     | Message::LoginLaunched(_)
                     | Message::AuthVerified(_)
                     | Message::WaitingAuthChecked(_, _)
@@ -1963,7 +2054,12 @@ impl App {
                     | Message::ShimDrainCommitted(_, _)
                     | Message::MaestroStatusLoaded(_, _)
                     | Message::MaestroActionDone(_, _)
-                    | Message::Maestro(_)
+                    | Message::Maestro(
+                        maestro_view::MaestroAction::FleetLoaded(_)
+                            | maestro_view::MaestroAction::AgentAutoSwitchDone(_, _)
+                            | maestro_view::MaestroAction::RouteCleared(_, _)
+                            | maestro_view::MaestroAction::SwitchDone(_, _),
+                    )
                     | Message::UninstallPreviewLoaded(_)
                     | Message::UninstallDone(_)
                     | Message::OllamaDiscovered(_)
@@ -2077,7 +2173,7 @@ impl App {
                     }
                 }
             }
-            Message::QuotasLoaded(crew_owner, result, authorization) => {
+            Message::QuotasLoaded(crew_owner, result, authorization, scope) => {
                 self.quota_polling = false;
                 let authorizing = self.quota_authorizing.take();
                 match result {
@@ -2105,12 +2201,8 @@ impl App {
                                 self.error = Some(format!("{}: {outcome}. {error}", account.label));
                             }
                         }
-                        self.apply_quotas(crew_owner, &quotas);
-                        if crew_owner {
-                            self.native_quotas = Some(quotas);
-                        } else {
-                            self.private_quotas = Some(quotas);
-                        }
+                        self.apply_quotas_scoped(crew_owner, &quotas, &scope);
+                        self.store_cached_quotas_scoped(crew_owner, quotas, &scope);
                         self.reconcile_reauth_state();
                     }
                     Err(error) => self.error = Some(error),
@@ -2124,13 +2216,13 @@ impl App {
             Message::PoolQuotasLoaded(loaded) => {
                 self.quota_polling = false;
                 let (crew_quotas, private_quotas) = *loaded;
-                if let Some(quotas) = crew_quotas {
-                    self.apply_quotas(true, &quotas);
-                    self.native_quotas = Some(quotas);
+                if let Some((quotas, scope)) = crew_quotas {
+                    self.apply_quotas_scoped(true, &quotas, &scope);
+                    self.store_cached_quotas_scoped(true, quotas, &scope);
                 }
-                if let Some(quotas) = private_quotas {
-                    self.apply_quotas(false, &quotas);
-                    self.private_quotas = Some(quotas);
+                if let Some((quotas, scope)) = private_quotas {
+                    self.apply_quotas_scoped(false, &quotas, &scope);
+                    self.store_cached_quotas_scoped(false, quotas, &scope);
                 }
                 self.reconcile_reauth_state();
                 let celeb_task = self.evaluate_celebrations();
@@ -2189,11 +2281,13 @@ impl App {
                         self.waiting_auth = None;
                     }
                     self.private_auth_details.remove(removed_id);
-                    return self.action(move |s| { s.remove_account(&key)?; Ok("Removed from Trogdor. Credentials and history are retained; restore it from Removed accounts.".into()) });
+                    let pending_key = key.clone();
+                    return self.action(Some(Pending::RemoveAccount(pending_key)), move |s| { s.remove_account(&key)?; Ok("Removed from Trogdor. Credentials and history are retained; restore it from Removed accounts.".into()) });
                 }
             }
             Message::RestoreAccount(key) => {
-                return self.action(move |s| {
+                let pending_key = key.clone();
+                return self.action(Some(Pending::RestoreAccount(pending_key)), move |s| {
                     s.restore_account(&key)?;
                     Ok(
                         "Account restored. Managed accounts remain disabled until you enable them."
@@ -2313,10 +2407,12 @@ impl App {
             }
             Message::ResetTrackersLoaded(fetched) => {
                 self.reset_tracker_polling = false;
-                if !fetched.events.is_empty() || fetched.codex_live_forecast.is_some() {
-                    self.reset_tracker_cache = fetched;
-                } else if !fetched.source_errors.is_empty() {
-                    self.reset_tracker_cache.source_errors = fetched.source_errors;
+                if fetched.validate().is_ok() {
+                    if !fetched.events.is_empty() || fetched.codex_live_forecast.is_some() {
+                        self.reset_tracker_cache = fetched;
+                    } else if !fetched.source_errors.is_empty() {
+                        self.reset_tracker_cache.source_errors = fetched.source_errors;
+                    }
                 }
                 return self.evaluate_auto_handoffs();
             }
@@ -3119,9 +3215,8 @@ impl App {
                 }
             }
             Message::SaveBudget => {
-                self.pending = Some(Pending::Budget);
                 if let Some((id, value)) = self.budget_edit.clone() {
-                    return self.action(move |s| {
+                    return self.action(Some(Pending::Budget), move |s| {
                         s.set_budget(
                             &id,
                             value.trim().parse().map_err(|_| {
@@ -3139,7 +3234,7 @@ impl App {
                 if self.routing_mode() != RoutingMode::Standalone {
                     return Task::none();
                 }
-                return self.action(move |s| {
+                return self.action(None, move |s| {
                     s.update_policy(|p| {
                         p.excluded_providers.retain(|x| *x != provider);
                         if !included {
@@ -3163,7 +3258,7 @@ impl App {
                 if self.routing_mode() != RoutingMode::Standalone {
                     return Task::none();
                 }
-                return self.action(move |s| {
+                return self.action(None, move |s| {
                     s.update_policy(|p| {
                         let mut rule = p.client_rule(client, source);
                         rule.targets.retain(|x| *x != target);
@@ -3184,7 +3279,7 @@ impl App {
                 if self.routing_mode() != RoutingMode::Standalone {
                     return Task::none();
                 }
-                return self.action(move |s| {
+                return self.action(None, move |s| {
                     s.update_policy(|p| {
                         let mut rule = p.client_rule(client, source);
                         rule.confirm = confirm;
@@ -3666,6 +3761,7 @@ impl App {
                     if probed_path.is_some() {
                         self.shim_inherited_path = probed_path;
                     }
+                    let uuid_task = self.refresh_cached_default_claude_uuid();
                     let auto_h = self.evaluate_auto_handoffs();
                     if has_defaults
                         && !had_defaults
@@ -3673,9 +3769,9 @@ impl App {
                         && !self.args.demo
                         && self.args.capture.is_none()
                     {
-                        return Task::batch([self.load_quotas(false), auto_h]);
+                        return Task::batch([uuid_task, self.load_quotas(false), auto_h]);
                     }
-                    return auto_h;
+                    return Task::batch([uuid_task, auto_h]);
                 }
             }
             Message::ShimInstall => {
@@ -3710,8 +3806,9 @@ impl App {
                                 custom_data_dir.as_deref(),
                                 &rc_targets,
                             )?;
-                            let (status, probed) =
+                            let (mut status, probed) =
                                 trogdor::shim::inspect_status_live_with_path(&data_dir, &home);
+                            precanonicalize_shim_status_blocking(&mut status);
                             let reload = status.reload_snippet.clone();
                             let msg = if !report.rc_skipped_symlinks.is_empty() {
                                 "Shims installed in ~/.trogdor/shims. Skipped symlinked shell profile — copy the PATH snippet manually."
@@ -3766,8 +3863,9 @@ impl App {
                                 custom_data_dir.as_deref(),
                                 &rc_targets,
                             )?;
-                            let (status, probed) =
+                            let (mut status, probed) =
                                 trogdor::shim::inspect_status_live_with_path(&data_dir, &home);
+                            precanonicalize_shim_status_blocking(&mut status);
                             let reload = status.reload_snippet.clone();
                             let msg = if !report.rc_skipped_symlinks.is_empty()
                                 && report.rc_updated.is_empty()
@@ -3812,11 +3910,12 @@ impl App {
                             let rc_targets = trogdor::shim::default_rc_targets(&home);
                             let _ = trogdor::shim::uninstall_shims(&home, &rc_targets)?;
                             let fallback = std::env::var_os("PATH");
-                            let status = trogdor::shim::inspect_status(
+                            let mut status = trogdor::shim::inspect_status(
                                 &data_dir,
                                 &home,
                                 cached_path.as_deref().or(fallback.as_deref()),
                             );
+                            precanonicalize_shim_status_blocking(&mut status);
                             Ok::<_, anyhow::Error>((
                                 "Trogdor shims removed. Native CLIs now run directly.".to_string(),
                                 status,
@@ -3937,11 +4036,12 @@ impl App {
                         tokio::task::spawn_blocking(move || {
                             trogdor::shim::clear_default(&data_dir, Some(tool), now_ms())?;
                             let fallback = std::env::var_os("PATH");
-                            let status = trogdor::shim::inspect_status(
+                            let mut status = trogdor::shim::inspect_status(
                                 &data_dir,
                                 &home,
                                 cached_path.as_deref().or(fallback.as_deref()),
                             );
+                            precanonicalize_shim_status_blocking(&mut status);
                             Ok::<_, anyhow::Error>((
                                 format!(
                                     "Cleared {} system default. New launches use the native CLI profile.",
@@ -4027,13 +4127,14 @@ impl App {
                 self.uninstall_busy = true;
                 self.uninstall_error = None;
                 self.uninstall_reload_copied = false;
-                // Stop the in-process embedded monitor before reverting host integrations.
-                self.embedded = None;
+                // Stop the in-process embedded monitor on the blocking worker before reverting host integrations.
+                let prior = self.embedded.take();
                 let store = self.store.clone();
                 let purge_defaults = self.uninstall_purge_defaults;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            drop(prior);
                             trogdor::setup_wizard::execute_uninstall(
                                 &store,
                                 trogdor::setup_wizard::UninstallOptions {
@@ -4136,14 +4237,15 @@ impl App {
                 self.reset_busy = true;
                 self.reset_error = None;
                 self.reset_reload_copied = false;
-                // Stop the in-process embedded monitor before resetting host integrations and store.
-                self.embedded = None;
+                // Stop the in-process embedded monitor on the blocking worker before resetting host integrations and store.
+                let prior = self.embedded.take();
                 let data_dir = self.store.root.clone();
                 let remove_extra_profiles = self.reset_remove_extra_profiles;
                 let remove_extra_keychain = self.reset_remove_extra_keychain;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            drop(prior);
                             trogdor::setup_wizard::execute_reset_system_at_data_dir(
                                 &data_dir,
                                 trogdor::setup_wizard::ResetSystemOptions {
@@ -4225,6 +4327,7 @@ impl App {
                         }
                         self.shim_error = None;
                         self.notice = Some(msg.clone());
+                        let uuid_task = self.refresh_cached_default_claude_uuid();
                         if defaults_changed
                             && has_defaults
                             && self.routing_target.is_none()
@@ -4233,8 +4336,9 @@ impl App {
                         {
                             let relay = self.trigger_ignition_relay(&msg);
                             let quotas = self.load_quotas(false);
-                            return Task::batch([relay, quotas]);
+                            return Task::batch([uuid_task, relay, quotas]);
                         }
+                        return uuid_task;
                     }
                     Err(e) => {
                         self.shim_error = Some(e.clone());
@@ -4254,6 +4358,7 @@ impl App {
                         }
                         self.shim_error = None;
                         self.notice = Some(msg.clone());
+                        let uuid_task = self.refresh_cached_default_claude_uuid();
                         if has_defaults
                             && self.routing_target.is_none()
                             && !self.args.demo
@@ -4261,8 +4366,9 @@ impl App {
                         {
                             let relay = self.trigger_ignition_relay(&msg);
                             let quotas = self.load_quotas(false);
-                            return Task::batch([relay, quotas]);
+                            return Task::batch([uuid_task, relay, quotas]);
                         }
+                        return uuid_task;
                     }
                     Err(e) => {
                         self.shim_error = Some(e.clone());
@@ -4421,15 +4527,16 @@ impl App {
                 }
             }
             Message::ChatRecover => {
-                self.pending = Some(Pending::Recovery);
                 let (id, summary) = (self.chat_id.clone(), self.chat_request.text());
-                return self.action(move|s|{conversation::recover(&s,&id,&summary)?;Ok("Recovery summary recorded. Review saved context before sending the next request.".into())});
+                return self.action(Some(Pending::Recovery), move |s| {
+                    conversation::recover(&s, &id, &summary)?;
+                    Ok("Recovery summary recorded. Review saved context before sending the next request.".into())
+                });
             }
             Message::ChatApprove => {
-                self.pending = Some(Pending::ChatUpdate);
                 let (id, client, primary) =
                     (self.chat_id.clone(), self.chat_client, self.chat_provider);
-                return self.action(move |s| {
+                return self.action(Some(Pending::ChatUpdate), move |s| {
                     let p=s.policy()?;
                     let saved=conversation::load(&s,&id)?;
                     let source=saved.as_ref().and_then(|c|c.turns.last()).map_or(primary,|t|t.provider);
@@ -4823,6 +4930,12 @@ impl App {
                             }
                             Some(Pending::Budget) => self.budget_edit = None,
                             Some(Pending::Save) => self.policy_edited = false,
+                            Some(Pending::RemoveAccount(key)) => {
+                                self.removed_accounts.insert(key);
+                            }
+                            Some(Pending::RestoreAccount(key)) => {
+                                self.removed_accounts.remove(&key);
+                            }
                             None => {}
                         }
                         self.notice = Some(n);
@@ -4833,10 +4946,7 @@ impl App {
                         self.error = Some(e);
                     }
                 }
-                self.removed_accounts = self
-                    .store
-                    .removed_accounts()
-                    .unwrap_or_else(|_| self.removed_accounts.clone());
+                let removed = self.load_removed_accounts();
                 let load = self.load(false);
                 let inventory = self.load_inventory(false);
                 let private = if self.routing_mode() == RoutingMode::Standalone {
@@ -4845,7 +4955,7 @@ impl App {
                     Task::none()
                 };
                 let accounts = self.load_private_accounts();
-                return Task::batch([load, inventory, private, accounts]);
+                return Task::batch([removed, load, inventory, private, accounts]);
             }
             Message::Refresh => {
                 let load = self.load(true);
@@ -4900,9 +5010,19 @@ impl App {
                 }
             }
             Message::Stop => {
-                self.embedded = None;
+                let prior = self.embedded.take();
                 self.notice = Some("Monitoring paused. Native CLI sessions continue.".into());
-                return self.load(false);
+                let load = self.load(false);
+                if let Some(prior) = prior {
+                    let drop_task = Task::perform(
+                        async move {
+                            let _ = tokio::task::spawn_blocking(move || drop(prior)).await;
+                        },
+                        |_| Message::Poll,
+                    );
+                    return Task::batch([drop_task, load]);
+                }
+                return load;
             }
             Message::Threshold(v) => {
                 self.threshold = v;
@@ -4935,8 +5055,7 @@ impl App {
             Message::Save => {
                 let (threshold, strategy, window) =
                     (self.threshold.clone(), self.strategy, self.window.clone());
-                self.pending = Some(Pending::Save);
-                return self.action(move |s| {
+                return self.action(Some(Pending::Save), move |s| {
                     let n = threshold.trim().parse::<f64>()?;
                     s.update_policy(|p| {
                         if window == "All windows" {
@@ -4952,7 +5071,7 @@ impl App {
                 });
             }
             Message::Pause => {
-                return self.action(|s| {
+                return self.action(None, |s| {
                     let p = s.update_policy(|p| {
                         p.paused = !p.paused;
                         Ok(())
@@ -4967,7 +5086,7 @@ impl App {
                 });
             }
             Message::Select(id) => {
-                return self.action(move |s| {
+                return self.action(None, move |s| {
                     let a = s.account(&id)?;
                     s.select(a.provider, Some(&id), false, now_ms())?;
                     Ok(format!(
@@ -4976,7 +5095,7 @@ impl App {
                 });
             }
             Message::Toggle(id, enabled) => {
-                return self.action(move |s| {
+                return self.action(None, move |s| {
                     s.set_enabled(&id, enabled)?;
                     s.reconcile(now_ms())?;
                     Ok("Account availability updated.".into())
@@ -5504,18 +5623,48 @@ impl App {
                     return self.force_private_quota_refresh_batch(&newly_authenticated);
                 }
             }
-            Message::Launch(id) => match (service::cli_binary(), self.store.account(&id)) {
-                (Ok(binary), Ok(a)) => {
-                    let command = profiles::cli_command(
-                        &binary,
-                        &self.store.root,
-                        &["run", a.provider.as_str(), "--account", &id],
-                    );
-                    self.notice=Some("Explicit launch command copied. Quota is unverified; run it only when you intend to use this account.".into());
-                    return iced::clipboard::write(command);
+            Message::RemovedAccountsLoaded(result) => {
+                if let Ok(removed) = result {
+                    self.removed_accounts = removed;
                 }
-                _ => self.error = Some("Build the CLI alongside the desktop first.".into()),
-            },
+            }
+            Message::DefaultClaudeUuidLoaded(root, uuid) => {
+                if self
+                    .shim_status
+                    .as_ref()
+                    .and_then(|s| s.defaults.get(trogdor::shim::ShimTool::Claude))
+                    .is_some_and(|e| trogdor::handoff::paths_match_in_memory(&e.config_root, &root))
+                {
+                    self.cached_default_claude_uuid = uuid;
+                }
+            }
+            Message::Launch(id) => {
+                let in_mem_provider = self
+                    .private_accounts
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.provider)
+                    .or_else(|| {
+                        self.snapshot.as_ref().and_then(|s| {
+                            s.accounts
+                                .iter()
+                                .find(|v| v.account.id == id)
+                                .map(|v| v.account.provider)
+                        })
+                    });
+                match (service::cli_binary(), in_mem_provider) {
+                    (Ok(binary), Some(provider)) => {
+                        let command = profiles::cli_command(
+                            &binary,
+                            &self.store.root,
+                            &["run", provider.as_str(), "--account", &id],
+                        );
+                        self.notice = Some("Explicit launch command copied. Quota is unverified; run it only when you intend to use this account.".into());
+                        return iced::clipboard::write(command);
+                    }
+                    _ => self.error = Some("Build the CLI alongside the desktop first.".into()),
+                }
+            }
             Message::RoutingModal(action) => {
                 return self.handle_routing_modal_action(action);
             }
@@ -5804,7 +5953,37 @@ impl App {
         self.crew_candidate
             .as_ref()
             .map(|l| l.home.clone())
-            .or_else(|| directories_next::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+            .or_else(|| self.cached_os_home.clone())
+    }
+
+    fn store_cached_quotas_scoped(
+        &mut self,
+        crew_owner: bool,
+        mut quotas: trogdor::crew::Snapshot,
+        scope: &accounts::QuotaRefreshScope,
+    ) {
+        let slot = if crew_owner {
+            &mut self.native_quotas
+        } else {
+            &mut self.private_quotas
+        };
+        if let Some(existing) = slot {
+            accounts::merge_quotas_scoped(existing, &quotas, scope);
+            if let accounts::QuotaRefreshScope::Keys(keys) = scope {
+                for key in keys {
+                    if !existing.accounts.iter().any(|a| &a.key == key)
+                        && let Some(q) = quotas.accounts.iter().find(|a| &a.key == key)
+                    {
+                        existing.accounts.push(q.clone());
+                    }
+                }
+            }
+        } else {
+            if let accounts::QuotaRefreshScope::Keys(keys) = scope {
+                quotas.accounts.retain(|a| keys.contains(&a.key));
+            }
+            *slot = Some(quotas);
+        }
     }
 
     fn resolve_trogdor_cli_bin() -> Option<PathBuf> {
@@ -6499,7 +6678,23 @@ impl App {
             manual_app_removal_hint: trogdor::setup_wizard::manual_app_removal_hint(),
         }
     }
+}
 
+fn precanonicalize_shim_status_blocking(status: &mut trogdor::shim::ShimSystemStatus) {
+    for entry in status.defaults.tools.values_mut() {
+        entry.config_root =
+            trogdor::handoff::precanonicalize_safe_path_blocking(&entry.config_root);
+        entry.env_home = trogdor::handoff::precanonicalize_safe_path_blocking(&entry.env_home);
+    }
+    for ts in &mut status.tools {
+        if let Some(d) = &mut ts.default {
+            d.config_root = trogdor::handoff::precanonicalize_safe_path_blocking(&d.config_root);
+            d.env_home = trogdor::handoff::precanonicalize_safe_path_blocking(&d.env_home);
+        }
+    }
+}
+
+impl App {
     fn load_shim_status(&mut self) -> Task<Message> {
         if self.args.demo || self.host_mutation_busy() || self.shim_loading {
             return Task::none();
@@ -6514,7 +6709,10 @@ impl App {
         Task::perform(
             async move {
                 let loaded = tokio::task::spawn_blocking(move || {
-                    trogdor::shim::inspect_status_live_with_path(&data_dir, &home)
+                    let (mut status, probed) =
+                        trogdor::shim::inspect_status_live_with_path(&data_dir, &home);
+                    precanonicalize_shim_status_blocking(&mut status);
+                    (status, probed)
                 })
                 .await
                 .ok();
@@ -6630,13 +6828,19 @@ impl App {
             async move {
                 tokio::task::spawn_blocking(move || {
                     let now = now_ms();
-                    let fleet = trogdor::maestro::collect_maestro_fleet(
+                    let mut fleet = trogdor::maestro::collect_maestro_fleet(
                         &home,
                         &data_dir,
                         &maestro_dir,
                         &active_defaults,
                         now,
                     );
+                    for agent in &mut fleet.agents {
+                        if let Some(root) = &agent.bound_config_root {
+                            agent.bound_config_root =
+                                Some(trogdor::handoff::precanonicalize_safe_path_blocking(root));
+                        }
+                    }
                     let history = trogdor::maestro::read_maestro_switch_history(&data_dir);
                     Ok::<_, anyhow::Error>((fleet, history))
                 })
@@ -6781,13 +6985,10 @@ impl App {
                     appearance::compact(&target_acc.label, 32)
                 ));
             }
-            if (target_acc.account_uuid.is_some()
-                && target_acc.account_uuid == bound_acc.account_uuid)
-                || trogdor::handoff::accounts_share_claude_identity(
-                    &bound_acc.root,
-                    &target_acc.root,
-                )
-            {
+            if trogdor::handoff::cached_claude_uuids_match(
+                target_acc.account_uuid.as_deref(),
+                bound_acc.account_uuid.as_deref(),
+            ) {
                 return Err(format!(
                     "Cancelled queued switch for {}: {} shares the same Anthropic login as {}.",
                     appearance::compact(&pending.agent_name, 32),
@@ -6852,7 +7053,12 @@ impl App {
     }
 
     fn evaluate_maestro_switches(&mut self) -> Task<Message> {
-        if self.args.demo || self.args.capture.is_some() {
+        if self.args.demo
+            || self.args.capture.is_some()
+            || self.host_mutation_busy()
+            || self.routing_mode() != RoutingMode::Standalone
+            || self.routing_target.is_some()
+        {
             return Task::none();
         }
         let Some(fleet) = self.maestro_fleet.clone() else {
@@ -6912,6 +7118,7 @@ impl App {
         if self.maestro_auto_switch_enabled && !self.policy.paused && connected {
             let now = now_ms();
             let candidates = self.handoff_candidates();
+            let candidate_uuids = self.handoff_candidate_uuids(&candidates);
             let policy = self.effective_policy();
             let stale_after_ms = i64::try_from(policy.stale_after_secs)
                 .unwrap_or(180)
@@ -6970,11 +7177,13 @@ impl App {
                     if primary_used < threshold {
                         continue;
                     }
-                    let Ok(rec) = trogdor::handoff::recommend_destination(
+                    let Ok(rec) = trogdor::handoff::recommend_destination_with_cached_uuids(
                         bound_full_key,
                         Some(&bound_acc.root),
                         from_harness,
+                        bound_acc.account_uuid.as_deref(),
                         &candidates,
+                        &candidate_uuids,
                         &policy,
                         now,
                     ) else {
@@ -7126,18 +7335,32 @@ impl App {
                 }
             }
             MaestroAction::ToggleGlobalAutoSwitch(enabled) => {
+                if self.host_mutation_busy()
+                    || self.args.demo
+                    || self.routing_target.is_some()
+                    || self.routing_mode() != RoutingMode::Standalone
+                {
+                    return Task::none();
+                }
                 self.maestro_auto_switch_enabled = enabled;
                 if enabled {
                     return self.evaluate_maestro_switches();
                 }
             }
             MaestroAction::ToggleAgentAutoSwitch(agent_id, enabled) => {
+                if self.host_mutation_busy()
+                    || self.args.demo
+                    || self.routing_target.is_some()
+                    || self.routing_mode() != RoutingMode::Standalone
+                {
+                    return Task::none();
+                }
                 if let Some(fleet) = &mut self.maestro_fleet
                     && let Some(agent) = fleet.agents.iter_mut().find(|a| a.id == agent_id)
                 {
                     agent.auto_switch = enabled;
                 }
-                if self.args.demo || self.args.capture.is_some() {
+                if self.args.capture.is_some() {
                     return Task::none();
                 }
                 let data_dir = self.store.root.clone();
@@ -7174,13 +7397,36 @@ impl App {
                 }
             },
             MaestroAction::OpenSwitchPicker(agent_id) => {
+                if agent_id.is_some()
+                    && (self.host_mutation_busy()
+                        || self.args.demo
+                        || self.routing_target.is_some()
+                        || self.routing_mode() != RoutingMode::Standalone)
+                {
+                    return Task::none();
+                }
                 self.maestro_switch_picker_agent = agent_id;
                 self.maestro_confirm_cross_switch = None;
             }
             MaestroAction::PromptCrossSwitch(confirm) => {
+                if confirm.is_some()
+                    && (self.host_mutation_busy()
+                        || self.args.demo
+                        || self.routing_target.is_some()
+                        || self.routing_mode() != RoutingMode::Standalone)
+                {
+                    return Task::none();
+                }
                 self.maestro_confirm_cross_switch = confirm;
             }
             MaestroAction::QueueOrApplySwitch(pending) => {
+                if self.host_mutation_busy()
+                    || self.args.demo
+                    || self.routing_target.is_some()
+                    || self.routing_mode() != RoutingMode::Standalone
+                {
+                    return Task::none();
+                }
                 self.maestro_switch_picker_agent = None;
                 self.maestro_confirm_cross_switch = None;
                 let id = pending.agent_id.clone();
@@ -7272,6 +7518,13 @@ impl App {
                 ));
             }
             MaestroAction::CancelPendingSwitch(agent_id) => {
+                if self.host_mutation_busy()
+                    || self.args.demo
+                    || self.routing_target.is_some()
+                    || self.routing_mode() != RoutingMode::Standalone
+                {
+                    return Task::none();
+                }
                 if let Some(removed) = self.maestro_pending_switches.remove(&agent_id) {
                     self.notice = Some(format!(
                         "Cancelled queued Maestro switch for {}.",
@@ -7280,10 +7533,17 @@ impl App {
                 }
             }
             MaestroAction::ClearAgentRoute(agent_id) => {
+                if self.host_mutation_busy()
+                    || self.args.demo
+                    || self.routing_target.is_some()
+                    || self.routing_mode() != RoutingMode::Standalone
+                {
+                    return Task::none();
+                }
                 self.maestro_switch_picker_agent = None;
                 self.maestro_confirm_cross_switch = None;
                 self.maestro_failed_switches.remove(&agent_id);
-                if self.args.demo || self.args.capture.is_some() {
+                if self.args.capture.is_some() {
                     if let Some(fleet) = &mut self.maestro_fleet
                         && let Some(agent) = fleet.agents.iter_mut().find(|a| a.id == agent_id)
                     {
@@ -7395,16 +7655,7 @@ impl App {
         if has_exact_match {
             return false;
         }
-        let roots_equal = |a: &std::path::Path, b: &std::path::Path| -> bool {
-            if a == b {
-                return true;
-            }
-            match (a.canonicalize(), b.canonicalize()) {
-                (Ok(ca), Ok(cb)) => ca == cb,
-                _ => false,
-            }
-        };
-        if !roots_equal(&default.config_root, config_root) {
+        if !trogdor::handoff::paths_match_in_memory(&default.config_root, config_root) {
             return false;
         }
         // If no exact key match exists and BOTH Crew and Private contain this root,
@@ -7414,7 +7665,7 @@ impl App {
                 s.accounts.iter().any(|a| {
                     let key = format!("crew:{}", a.key);
                     !self.removed_accounts.contains(&key)
-                        && roots_equal(&a.root, &default.config_root)
+                        && trogdor::handoff::paths_match_in_memory(&a.root, &default.config_root)
                 })
             })
         {
@@ -7448,13 +7699,7 @@ impl App {
             return false;
         };
         let native = home.join(tool.native_rel());
-        if config_root == native {
-            return true;
-        }
-        match (config_root.canonicalize(), native.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
+        trogdor::handoff::paths_match_in_memory(config_root, &native)
     }
 
     fn any_account_marked_active(&self, harness: &str) -> bool {
@@ -7646,7 +7891,7 @@ impl App {
                         expected_tool_set_at_ms,
                         now_ms(),
                     )?;
-                    let (status, probed) = if let Some(cached) = cached_path {
+                    let (mut status, probed) = if let Some(cached) = cached_path {
                         (
                             trogdor::shim::inspect_status(
                                 &data_dir,
@@ -7658,6 +7903,7 @@ impl App {
                     } else {
                         trogdor::shim::inspect_status_live_with_path(&data_dir, &home)
                     };
+                    precanonicalize_shim_status_blocking(&mut status);
                     let reload = status.reload_snippet.clone();
                     let suffix = match status.master {
                         trogdor::shim::MasterShimState::Active => {
@@ -7775,11 +8021,18 @@ impl App {
         };
         let now = now_ms();
         let candidates = self.handoff_candidates();
+        let candidate_uuids = self.handoff_candidate_uuids(&candidates);
         let policy = self.effective_policy();
-        let alerts = trogdor::handoff::evaluate_alerts_with_defaults(
+        let default_claude_uuid = shim_status
+            .defaults
+            .get(trogdor::shim::ShimTool::Claude)
+            .and_then(|e| self.cached_claude_uuid_for(&e.account_key, Some(&e.config_root)));
+        let alerts = trogdor::handoff::evaluate_alerts_with_cached_uuids(
             &candidates,
+            &candidate_uuids,
             &policy,
             Some(&shim_status.defaults),
+            default_claude_uuid.as_deref(),
             now,
         );
         let mut standby_refresh_harness: Option<trogdor::harvest::Harness> = None;
@@ -7824,8 +8077,9 @@ impl App {
                 set_at_ms: now,
             };
             let baseline = shim_status.defaults.get(tool).map(|d| d.set_at_ms);
-            let (active_sessions, burning) = self.provider_active_work(tool);
-            if active_sessions == 0 && !burning {
+            let activity = self.provider_activity_for_drain(tool, &entry.account_key, now);
+            let burning = !activity.burn_velocity.is_finite() || activity.burn_velocity > 0.0;
+            if activity.snapshot_fresh && activity.active_sessions == 0 && !burning {
                 self.notice = Some(format!(
                     "Auto-handoff: {} hit {:.0}% ({}) — switching {} default → {} ({:.0}%). Running sessions stay pinned.",
                     appearance::compact(&alert.source_label, 28),
@@ -7844,8 +8098,8 @@ impl App {
                     entry.clone(),
                     baseline,
                     now,
-                    active_sessions,
-                    burning,
+                    activity.active_sessions,
+                    burning || !activity.snapshot_fresh,
                 ),
             );
             self.notice = Some(format!(
@@ -7868,8 +8122,9 @@ impl App {
             self.pick_reset_harvest_switch(&candidates, &policy, &shim_status.defaults, now)
         {
             let baseline = shim_status.defaults.get(tool).map(|d| d.set_at_ms);
-            let (active_sessions, burning) = self.provider_active_work(tool);
-            if active_sessions == 0 && !burning {
+            let activity = self.provider_activity_for_drain(tool, &entry.account_key, now);
+            let burning = !activity.burn_velocity.is_finite() || activity.burn_velocity > 0.0;
+            if activity.snapshot_fresh && activity.active_sessions == 0 && !burning {
                 self.notice = Some(format!(
                     "Reset Predictor: {} — switching {} default → {} ({:.0}% unused before reset).",
                     headline,
@@ -7886,8 +8141,8 @@ impl App {
                     entry.clone(),
                     baseline,
                     now,
-                    active_sessions,
-                    burning,
+                    activity.active_sessions,
+                    burning || !activity.snapshot_fresh,
                 ),
             );
             self.notice = Some(format!(
@@ -8196,7 +8451,7 @@ impl App {
         }
     }
     pub(crate) fn current_streak_days(&self) -> u32 {
-        let Some(snap) = self.usage_snapshot() else {
+        let Some(snap) = self.usage_snapshot_arc() else {
             return 0;
         };
         let series: &[u64] = if !snap.metrics.daily_burn_365d.is_empty() {
@@ -8228,7 +8483,7 @@ impl App {
         )
     }
     fn cumulative_observed_tokens(&self) -> u64 {
-        let Some(snap) = self.usage_snapshot() else {
+        let Some(snap) = self.usage_snapshot_arc() else {
             return 0;
         };
         let daily_sum = if !snap.metrics.daily_burn_365d.is_empty() {
@@ -8582,7 +8837,7 @@ impl App {
         if self.args.demo {
             return self.snapshot.as_ref().map_or(0., Snapshot::burn);
         }
-        self.usage_snapshot().map_or_else(
+        self.usage_snapshot_arc().map_or_else(
             || self.snapshot.as_ref().map_or(0., Snapshot::burn),
             |s| s.burn(now_ms()),
         )
@@ -9484,7 +9739,12 @@ mod ux_tests {
             }],
             ..Default::default()
         };
-        let _ = app.update(Message::QuotasLoaded(false, Ok(checked), None));
+        let _ = app.update(Message::QuotasLoaded(
+            false,
+            Ok(checked),
+            None,
+            accounts::QuotaRefreshScope::All,
+        ));
 
         // Subsequent StandaloneUsage poll returns fresh usage without direct quota windows;
         // checked private quotas must be preserved on both private_inventory and crew_snapshot.
@@ -12937,5 +13197,842 @@ mod ux_tests {
             app.celebrations.active().map(|a| a.kind),
             Some(celebrations::CelebrationKind::ForgeGlint)
         );
+    }
+
+    #[test]
+    fn phase5_in_memory_paths_uuids_and_cached_os_home_avoid_render_syscalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let mut app = app(store);
+
+        // F-52 desktop half: shim_home() uses cached_os_home / crew_candidate, never mutable BaseDirs/$HOME.
+        let fake_os_home = dir.path().join("real-os-home");
+        app.crew_candidate = None;
+        app.cached_os_home = Some(fake_os_home.clone());
+        assert_eq!(app.shim_home().as_deref(), Some(fake_os_home.as_path()));
+
+        // F-37..F-40: pure in-memory path & Claude UUID matching works even on non-existent paths.
+        assert!(trogdor::handoff::paths_match_in_memory(
+            std::path::Path::new("/nonexistent/root/./alpha/../beta"),
+            std::path::Path::new("/nonexistent/root/beta"),
+        ));
+        #[cfg(target_os = "macos")]
+        assert!(trogdor::handoff::paths_match_in_memory(
+            std::path::Path::new("/var/folders/ab/cd/T/.claude"),
+            std::path::Path::new("/private/var/folders/ab/cd/T/.claude"),
+        ));
+        assert!(trogdor::handoff::cached_claude_uuids_match(
+            Some("  uuid-shared "),
+            Some("uuid-shared"),
+        ));
+        assert!(!trogdor::handoff::cached_claude_uuids_match(
+            Some(""),
+            Some("")
+        ));
+        assert!(!trogdor::handoff::cached_claude_uuids_match(None, None));
+
+        // Untrusted user symlinks remain unresolved in precanonicalize_safe_path_blocking so
+        // downstream mutation guards still detect and reject symlink escapes.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target-claude");
+            std::fs::create_dir_all(&target).unwrap();
+            let sym = dir.path().join("symlink-claude");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            let precanon = trogdor::handoff::precanonicalize_safe_path_blocking(&sym);
+            assert!(
+                std::fs::symlink_metadata(&precanon)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false),
+                "precanonicalize_safe_path_blocking must preserve user symlink leaf for downstream rejection"
+            );
+        }
+
+        // evaluate_alerts_with_cached_uuids suppresses duplicate-UUID Claude recommendations
+        // purely from in-memory cached UUIDs without touching disk.
+        let now = now_ms();
+        let policy = Policy::default();
+        let cands = vec![
+            trogdor::handoff::CandidateAccount {
+                account_key: "crew:claude:a".into(),
+                account_id: "a".into(),
+                harness: trogdor::harvest::Harness::Claude,
+                label: "Claude A".into(),
+                active: true,
+                enabled: true,
+                removed: false,
+                cli_installed: true,
+                health: "healthy".into(),
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly".into(),
+                    used_pct: 96.0,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now - 1_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                standalone_readiness: None,
+                env_home: std::path::PathBuf::from("/nonexistent/claude-a"),
+                config_root: std::path::PathBuf::from("/nonexistent/claude-a"),
+            },
+            trogdor::handoff::CandidateAccount {
+                account_key: "crew:claude:b-same-uuid".into(),
+                account_id: "b".into(),
+                harness: trogdor::harvest::Harness::Claude,
+                label: "Claude B (same login)".into(),
+                active: false,
+                enabled: true,
+                removed: false,
+                cli_installed: true,
+                health: "healthy".into(),
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly".into(),
+                    used_pct: 10.0,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now - 1_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                standalone_readiness: None,
+                env_home: std::path::PathBuf::from("/nonexistent/claude-b"),
+                config_root: std::path::PathBuf::from("/nonexistent/claude-b"),
+            },
+            trogdor::handoff::CandidateAccount {
+                account_key: "crew:claude:c-distinct".into(),
+                account_id: "c".into(),
+                harness: trogdor::harvest::Harness::Claude,
+                label: "Claude C (distinct)".into(),
+                active: false,
+                enabled: true,
+                removed: false,
+                cli_installed: true,
+                health: "healthy".into(),
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly".into(),
+                    used_pct: 25.0,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now - 1_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                standalone_readiness: None,
+                env_home: std::path::PathBuf::from("/nonexistent/claude-c"),
+                config_root: std::path::PathBuf::from("/nonexistent/claude-c"),
+            },
+        ];
+        let uuids = vec![
+            Some("uuid-1".to_string()),
+            Some("uuid-1".to_string()),
+            Some("uuid-2".to_string()),
+        ];
+        let alerts = trogdor::handoff::evaluate_alerts_with_cached_uuids(
+            &cands, &uuids, &policy, None, None, now,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0]
+                .destination
+                .as_ref()
+                .map(|d| d.account_key.as_str()),
+            Some("crew:claude:c-distinct"),
+            "duplicate cached UUID must be excluded without reading .claude.json from disk"
+        );
+    }
+
+    #[test]
+    fn phase5_usage_snapshot_excludes_removed_dedupes_overlap_and_memoizes_arcs_and_chart_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let mut app = app(store);
+        let now = now_ms();
+
+        let mk_metrics = |tok: u64, vel: f64| trogdor::analytics::Metrics {
+            observed_at: now,
+            tokens_1h: tok,
+            tokens_24h: tok,
+            tokens_7d: tok,
+            velocity: vel,
+            minute_burn: vec![tok / 60; 60],
+            minute_burn_24h: vec![1; 1440],
+            daily_burn: vec![tok / 7; 7],
+            last_activity: Some(now - 500),
+            ..Default::default()
+        };
+
+        let shared_claude_root = dir.path().join("shared-claude");
+        let crew_codex_root = dir.path().join("crew-codex");
+        let priv_codex_root = dir.path().join("priv-codex");
+
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "claude:main".into(),
+                    id: "main".into(),
+                    harness: "claude".into(),
+                    label: "Claude Main".into(),
+                    root: shared_claude_root.clone(),
+                    account_uuid: Some("uuid-shared-1".into()),
+                    metrics: mk_metrics(1_000, 100.0),
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "codex:crew-work".into(),
+                    id: "crew-work".into(),
+                    harness: "codex".into(),
+                    label: "Codex Crew".into(),
+                    root: crew_codex_root,
+                    metrics: mk_metrics(600, 60.0),
+                    ..Default::default()
+                },
+            ],
+            providers: vec![
+                trogdor::crew::ProviderUsage {
+                    harness: "claude".into(),
+                    accounts: 1,
+                    metrics: mk_metrics(1_000, 100.0),
+                    coverage: "Local session logs".into(),
+                    ..Default::default()
+                },
+                trogdor::crew::ProviderUsage {
+                    harness: "codex".into(),
+                    accounts: 1,
+                    metrics: mk_metrics(600, 60.0),
+                    coverage: "Local session logs".into(),
+                    ..Default::default()
+                },
+            ],
+            metrics: mk_metrics(1_600, 160.0),
+            ..Default::default()
+        });
+
+        // Private inventory contains:
+        // (1) an overlapping Claude account (same UUID/root -> must NOT double-count 1_000 to 2_000), and
+        // (2) a disjoint private Codex account (400 tokens).
+        app.private_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "claude:imported-alias".into(),
+                    id: "imported-alias".into(),
+                    harness: "claude".into(),
+                    label: "Claude Alias".into(),
+                    root: dir.path().join("other-claude-dir-same-uuid"),
+                    account_uuid: Some("uuid-shared-1".into()),
+                    metrics: mk_metrics(1_000, 100.0),
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "codex:priv-work".into(),
+                    id: "priv-work".into(),
+                    harness: "codex".into(),
+                    label: "Codex Private".into(),
+                    root: priv_codex_root,
+                    metrics: mk_metrics(400, 40.0),
+                    ..Default::default()
+                },
+            ],
+            providers: vec![
+                trogdor::crew::ProviderUsage {
+                    harness: "claude".into(),
+                    accounts: 1,
+                    metrics: mk_metrics(1_000, 100.0),
+                    coverage: "Private profile logs".into(),
+                    ..Default::default()
+                },
+                trogdor::crew::ProviderUsage {
+                    harness: "codex".into(),
+                    accounts: 1,
+                    metrics: mk_metrics(400, 40.0),
+                    coverage: "Private profile logs".into(),
+                    ..Default::default()
+                },
+            ],
+            metrics: mk_metrics(1_400, 140.0),
+            ..Default::default()
+        });
+
+        // 1. Overlapping Claude provenance is deduplicated (1_000, NOT 2_000); disjoint Codex sums (600 + 400 = 1_000).
+        let arc1 = app.usage_snapshot_arc().expect("merged snapshot");
+        let claude_p = arc1
+            .providers
+            .iter()
+            .find(|p| p.harness == "claude")
+            .unwrap();
+        let codex_p = arc1
+            .providers
+            .iter()
+            .find(|p| p.harness == "codex")
+            .unwrap();
+        assert_eq!(claude_p.accounts, 1);
+        assert_eq!(claude_p.metrics.tokens_24h, 1_000);
+        assert_eq!(codex_p.accounts, 2);
+        assert_eq!(codex_p.metrics.tokens_24h, 1_000);
+        assert_eq!(arc1.metrics.tokens_24h, 2_000);
+
+        // 2. Memoization: repeated render-frame calls return the exact same Arc without rebuilding.
+        let arc2 = app.usage_snapshot_arc().expect("cached snapshot");
+        assert!(std::sync::Arc::ptr_eq(&arc1, &arc2));
+        assert_eq!(app.usage_memo.lock().unwrap().snapshot_builds, 1);
+
+        let meta_24h_a = app.cached_timeframe_chart_meta(
+            trogdor::analytics::Timeframe::Hours24,
+            &arc1.metrics,
+            1440,
+            now,
+            trogdor::model::UsageSeriesMode::Actual,
+        );
+        let meta_24h_b = app.cached_timeframe_chart_meta(
+            trogdor::analytics::Timeframe::Hours24,
+            &arc1.metrics,
+            1440,
+            now,
+            trogdor::model::UsageSeriesMode::Actual,
+        );
+        assert!(std::sync::Arc::ptr_eq(&meta_24h_a, &meta_24h_b));
+        assert_eq!(meta_24h_a.labels.len(), 1440);
+        assert_eq!(app.usage_memo.lock().unwrap().chart_meta_builds, 1);
+
+        // 3. Removing `crew:codex:crew-work` immediately invalidates the cache and removes its 600 tokens
+        //    and account count from BOTH `codex` ProviderUsage and fleet `metrics` (F-02)!
+        app.removed_accounts.insert("crew:codex:crew-work".into());
+        let arc3 = app.usage_snapshot_arc().expect("post-removal snapshot");
+        assert!(!std::sync::Arc::ptr_eq(&arc1, &arc3));
+        let codex_after = arc3
+            .providers
+            .iter()
+            .find(|p| p.harness == "codex")
+            .unwrap();
+        assert_eq!(codex_after.accounts, 1);
+        assert_eq!(codex_after.metrics.tokens_24h, 400);
+        assert_eq!(arc3.metrics.tokens_24h, 1_400);
+
+        // Removing all remaining accounts yields 0 providers and 0 fleet tokens (zero leakage!).
+        app.removed_accounts.insert("crew:claude:main".into());
+        app.removed_accounts
+            .insert("private:claude:imported-alias".into());
+        app.removed_accounts
+            .insert("private:codex:priv-work".into());
+        let arc4 = app.usage_snapshot_arc().expect("all-removed snapshot");
+        assert!(arc4.accounts.is_empty());
+        assert!(arc4.providers.is_empty());
+        assert_eq!(arc4.metrics.tokens_24h, 0);
+        assert_eq!(arc4.metrics.velocity, 0.0);
+    }
+
+    #[test]
+    fn phase5_twenty_account_scale_maestro_switch_drawer_and_menu_resets_kpis() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let mut app = app(store);
+        let now = now_ms();
+
+        // Build 20 Claude accounts:
+        // - Index 0: bound active exhausted account (99% used)
+        // - Indices 1..=5: exhausted/unverified/stale accounts that previously clogged the unsorted 4-item cap
+        // - Indices 6..=19: 14 healthy fresh standby accounts with varying used_pct (lowest at index 19: 3% used!)
+        //   and accounts 13..=19 holding imminent resets (<= 12h) + banked reset credits!
+        let mut accounts = Vec::with_capacity(20);
+        for i in 0..20usize {
+            let (used_pct, obs_at, unconfirmed, health, reset_offset_ms, credits) = if i == 0 {
+                (
+                    99.0,
+                    now - 1_000,
+                    false,
+                    "quota_exhausted",
+                    48 * 3_600_000,
+                    0,
+                )
+            } else if i <= 3 {
+                (97.0, now - 1_000, false, "healthy", 48 * 3_600_000, 0)
+            } else if i == 4 {
+                (50.0, 0, true, "healthy", 48 * 3_600_000, 0)
+            } else if i == 5 {
+                (40.0, now - 7_200_000, false, "healthy", 48 * 3_600_000, 0)
+            } else {
+                // Healthy fresh standby accounts: index 19 has 3% used, index 6 has 68% used.
+                // Give indices 6..=12 distant resets (36h) and indices 13..=19 distant-sorted or late-ranked
+                // banked credits / imminent resets to test full-fleet KPI aggregation!
+                let pct = 3.0 + ((19 - i) as f64) * 5.0;
+                let reset_off = if i >= 13 {
+                    // Make all 20-account imminent/credit items extend past rank 12:
+                    // give indices 1..=12 a 2h reset and indices 13..=19 a 6h reset (still <= 12h imminent!) + 2 credits each!
+                    6 * 3_600_000
+                } else {
+                    36 * 3_600_000
+                };
+                let cred = if i >= 13 { 2 } else { 0 };
+                (pct, now - 1_000, false, "healthy", reset_off, cred)
+            };
+            // Ensure indices 1..=12 sort BEFORE indices 13..=19 in menu_resets_summary (so 13..=19 sit at ranks 13..=19!)
+            let effective_reset_off = if (1..=12).contains(&i) {
+                2 * 3_600_000 + (i as i64) * 1_000
+            } else {
+                reset_offset_ms + (i as i64) * 1_000
+            };
+            accounts.push(trogdor::crew::Account {
+                key: format!("claude:slot-{i:02}"),
+                id: format!("slot-{i:02}"),
+                harness: "claude".into(),
+                label: format!("Claude Slot {i:02}"),
+                root: dir.path().join(format!("claude-slot-{i:02}")),
+                health: health.into(),
+                quota_status: if unconfirmed { "unknown" } else { "fresh" }.into(),
+                quota_checked_at: obs_at,
+                account_uuid: Some(format!("uuid-slot-{i:02}")),
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly · All models".into(),
+                    used_pct,
+                    reset_at: Some(now + effective_reset_off),
+                    observed_at: obs_at,
+                    local_budget: false,
+                    unconfirmed,
+                }],
+                reset_credits: (credits > 0).then(|| trogdor::quota::ResetCredits {
+                    available_count: credits,
+                    items: vec![],
+                }),
+                ..Default::default()
+            });
+        }
+
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts,
+            ..Default::default()
+        });
+
+        // F-01: Verify rank_same_provider_switch_candidates sorts healthiest lowest-used_pct first
+        // and keeps ALL 19 non-bound candidates reachable (no 4-account truncation!).
+        let indexed = app.collect_local_accounts_indexed();
+        let bound = Some((indexed[0].0.as_str(), indexed[0].1));
+        let ranked = maestro_view::rank_same_provider_switch_candidates(
+            trogdor::shim::ShimTool::Claude,
+            bound,
+            &indexed,
+            90.0,
+            now,
+        );
+        assert_eq!(
+            ranked.len(),
+            19,
+            "all 19 non-bound candidates must remain reachable"
+        );
+        assert_eq!(
+            ranked[0].0, "crew:claude:slot-19",
+            "freshest lowest-used account at index 19 (3% used) must rank #1"
+        );
+        assert_eq!(ranked[1].0, "crew:claude:slot-18");
+        // Exhausted 97%-used accounts (slots 01..=03) sort after all healthy standby/stale/unconfirmed candidates.
+        assert!(ranked[16..].iter().all(|(k, _)| {
+            *k == "crew:claude:slot-01"
+                || *k == "crew:claude:slot-02"
+                || *k == "crew:claude:slot-03"
+        }));
+
+        // Render Maestro view with the 20-account switch drawer open to prove clean widget tree building.
+        let (mut fleet, history) = maestro_view::demo_maestro_fleet(now);
+        fleet.agents[0].shim_tool = Some(trogdor::shim::ShimTool::Claude);
+        fleet.agents[0].bound_account_key = Some("crew:claude:slot-00".into());
+        let open_id = fleet.agents[0].id.clone();
+        app.maestro_fleet = Some(fleet);
+        app.maestro_switch_history = history;
+        app.maestro_switch_picker_agent = Some(open_id);
+        app.page = Page::Maestro;
+        let _ = app.window_view(app.main_window);
+
+        // F-19 & F-67: menu_dashboard() at 20-account scale counts imminent resets and banked credits
+        // across ALL 20 accounts (slots 1..=12 + slots 13..=19 = 19 imminent; slots 13..=19 * 2 = 14 credits)
+        // even though `personal` slices to 12 display cards, and `menu_tick_dirty_key` stays stable when unchanged.
+        let dash = app.menu_dashboard();
+        assert_eq!(dash.resets.total_accounts, 20);
+        assert_eq!(dash.resets.personal.len(), 12);
+        assert_eq!(
+            dash.resets.imminent_count, 19,
+            "imminent_count must include accounts ranked 13..=19"
+        );
+        assert_eq!(
+            dash.resets.banked_credits, 14,
+            "banked_credits must include credits on accounts ranked 13..=19"
+        );
+
+        let key_a = app.menu_tick_dirty_key(now);
+        let key_b = app.menu_tick_dirty_key(now + 500);
+        assert_eq!(
+            key_a, key_b,
+            "unchanged state within 30s bucket must skip menu rebuild"
+        );
+        app.status_bar_view = trogdor::model::StatusBarView::Resets;
+        let key_c = app.menu_tick_dirty_key(now + 500);
+        assert_ne!(
+            key_a, key_c,
+            "view change must invalidate menu_tick dirty key"
+        );
+    }
+
+    #[test]
+    fn phase5_stale_usage_telemetry_queues_pending_drain_instead_of_immediate_flip() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root_a = base.join(".claude");
+        let root_b = base.join(".claude-standby");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        let store = Store::open(base.join("data")).unwrap();
+        let _ = trogdor::setup_wizard::mark_completed(&store, 4, false, false);
+        let mut app = app(store);
+        app.args.capture = None;
+        app.args.demo = false;
+        app.mode = RoutingMode::Standalone;
+        app.cli_installed = [true; 4];
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            base.clone(),
+            base.join(".config/crew"),
+        ));
+        app.shim_status = Some(trogdor::shim::inspect_status(
+            &base.join("data"),
+            &base,
+            None,
+        ));
+
+        let now = now_ms();
+        // Quota windows are fresh & confirmed (98% used -> 10% used),
+        // BUT usage metrics (`metrics.observed_at = 0`, `velocity = 0.0`) are STALE!
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: 0,
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "claude:local".into(),
+                    id: "local".into(),
+                    label: "Claude Local".into(),
+                    harness: "claude".into(),
+                    root: root_a,
+                    health: "healthy".into(),
+                    active: true,
+                    account_uuid: Some("uuid-local".into()),
+                    metrics: trogdor::analytics::Metrics::default(), // observed_at == 0 (stale!)
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly".into(),
+                        used_pct: 98.0,
+                        reset_at: Some(now + 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "claude:standby".into(),
+                    id: "standby".into(),
+                    label: "Claude Standby".into(),
+                    harness: "claude".into(),
+                    root: root_b,
+                    health: "healthy".into(),
+                    active: false,
+                    account_uuid: Some("uuid-standby".into()),
+                    metrics: trogdor::analytics::Metrics::default(),
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly".into(),
+                        used_pct: 10.0,
+                        reset_at: Some(now + 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        let task = app.evaluate_auto_handoffs();
+        assert_eq!(
+            task.units(),
+            0,
+            "stale usage telemetry (!snapshot_fresh) must NOT commit active-defaults.json immediately"
+        );
+        assert!(
+            !app.shim_busy,
+            "commit_shim_default must not run when usage telemetry is stale"
+        );
+        let drain = app
+            .pending_drains
+            .get(&trogdor::shim::ShimTool::Claude)
+            .expect("stale usage telemetry must queue a fail-closed PendingDrain");
+        assert_eq!(drain.target.account_key, "crew:claude:standby");
+    }
+
+    #[test]
+    fn phase5_maestro_switches_respect_crew_mode_host_mutation_busy_routing_transition_and_demo() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let claude_a = home.join(".claude");
+        let claude_b = home.join(".claude-b");
+        std::fs::create_dir_all(&claude_a).unwrap();
+        std::fs::create_dir_all(&claude_b).unwrap();
+
+        let store = Store::open(dir.path().join("data")).unwrap();
+        let now = now_ms();
+        let mut app = app(store);
+        app.args.capture = None;
+        app.args.demo = false;
+        app.cli_installed = [true; 4];
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            home.clone(),
+            home.join(".config/crew"),
+        ));
+        app.maestro_status = Some(App::capture_maestro_fixture(Some(
+            CaptureMaestro::Connected,
+        )));
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                trogdor::crew::Account {
+                    key: "claude:local".into(),
+                    id: "local".into(),
+                    harness: "claude".into(),
+                    label: "Claude Local".into(),
+                    root: claude_a.clone(),
+                    health: "healthy".into(),
+                    account_uuid: Some("uuid-a".into()),
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly".into(),
+                        used_pct: 97.0,
+                        reset_at: Some(now + 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+                trogdor::crew::Account {
+                    key: "claude:backup".into(),
+                    id: "backup".into(),
+                    harness: "claude".into(),
+                    label: "Claude Backup".into(),
+                    root: claude_b.clone(),
+                    health: "healthy".into(),
+                    account_uuid: Some("uuid-b".into()),
+                    limits: vec![trogdor::usage::Limit {
+                        label: "Weekly".into(),
+                        used_pct: 8.0,
+                        reset_at: Some(now + 3_600_000),
+                        observed_at: now - 1_000,
+                        local_budget: false,
+                        unconfirmed: false,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let (mut fleet, _) = maestro_view::demo_maestro_fleet(now);
+        fleet.agents.truncate(1);
+        fleet.agents[0].id = "agent-1".into();
+        fleet.agents[0].busy = false;
+        fleet.agents[0].remote = false;
+        fleet.agents[0].auto_switch = true;
+        fleet.agents[0].shim_tool = Some(trogdor::shim::ShimTool::Claude);
+        fleet.agents[0].bound_account_key = Some("crew:claude:local".into());
+        app.maestro_fleet = Some(fleet);
+
+        let manual_sw = trogdor::maestro::PendingMaestroSwitch {
+            agent_id: "agent-1".into(),
+            agent_name: "Agent 1".into(),
+            from_tool: trogdor::shim::ShimTool::Claude,
+            from_account_label: "Claude Local".into(),
+            kind: trogdor::maestro::PendingMaestroSwitchKind::SameProviderAccount {
+                target: trogdor::shim::ToolDefault {
+                    account_key: "crew:claude:backup".into(),
+                    label: "Claude Backup".into(),
+                    env_home: claude_b.clone(),
+                    config_root: claude_b,
+                    set_at_ms: now,
+                },
+            },
+            reason: "Manual switch".into(),
+            queued_at_ms: now,
+            auto_triggered: false,
+        };
+
+        // 1. Blocked in Crew mode
+        app.mode = RoutingMode::Crew;
+        app.crew_locations = app.crew_candidate.clone();
+        assert_eq!(app.evaluate_maestro_switches().units(), 0);
+        assert!(app.maestro_pending_switches.is_empty());
+        assert_eq!(
+            app.update(Message::Maestro(
+                maestro_view::MaestroAction::QueueOrApplySwitch(manual_sw.clone())
+            ))
+            .units(),
+            0
+        );
+        assert!(app.maestro_pending_switches.is_empty());
+
+        // 2. Blocked when host_mutation_busy() is true (e.g. uninstall_busy)
+        app.mode = RoutingMode::Standalone;
+        app.crew_locations = None;
+        app.uninstall_busy = true;
+        assert_eq!(app.evaluate_maestro_switches().units(), 0);
+        assert_eq!(
+            app.update(Message::Maestro(
+                maestro_view::MaestroAction::ToggleAgentAutoSwitch("agent-1".into(), false)
+            ))
+            .units(),
+            0
+        );
+        assert!(app.maestro_fleet.as_ref().unwrap().agents[0].auto_switch);
+        app.uninstall_busy = false;
+
+        // 3. Blocked during routing_target transition
+        app.routing_target = Some(RoutingMode::Crew);
+        assert_eq!(app.evaluate_maestro_switches().units(), 0);
+        assert_eq!(
+            app.update(Message::Maestro(
+                maestro_view::MaestroAction::QueueOrApplySwitch(manual_sw.clone())
+            ))
+            .units(),
+            0
+        );
+        assert!(app.maestro_pending_switches.is_empty());
+        app.routing_target = None;
+
+        // 4. Blocked in demo mode
+        app.args.demo = true;
+        assert_eq!(
+            app.update(Message::Maestro(
+                maestro_view::MaestroAction::ClearAgentRoute("agent-1".into())
+            ))
+            .units(),
+            0
+        );
+    }
+
+    #[test]
+    fn phase5_scoped_monotonic_merge_quotas_and_action_pending_demo_reset_tracker_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let mut app = app(store);
+        let now = 1_800_000_000_000_i64;
+
+        let root_a = dir.path().join("a");
+        let root_b = dir.path().join("b");
+        let mk_acc =
+            |key: &str, root: &std::path::Path, pct: f64, checked_at: i64| trogdor::crew::Account {
+                key: key.into(),
+                id: key.into(),
+                harness: "claude".into(),
+                root: root.to_path_buf(),
+                vendor_source: trogdor::quota::SOURCE.into(),
+                quota_status: "fresh".into(),
+                quota_checked_at: checked_at,
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly".into(),
+                    used_pct: pct,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: checked_at,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                ..Default::default()
+            };
+
+        // Current inventory has claude:a at t=100 (50%) and claude:b updated concurrently at t=200 (15%).
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                mk_acc("claude:a", &root_a, 50.0, 100),
+                mk_acc("claude:b", &root_b, 15.0, 200),
+            ],
+            ..Default::default()
+        });
+
+        // Single-account refresh scoped ONLY to `claude:a` (t=250, 55%) carries a stale pre-flight clone of `claude:b` (t=90, 88%).
+        let preflight_scoped_result = trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                mk_acc("claude:a", &root_a, 55.0, 250),
+                mk_acc("claude:b", &root_b, 88.0, 90),
+            ],
+            ..Default::default()
+        };
+        let only_a_scope = accounts::QuotaRefreshScope::Keys(std::collections::BTreeSet::from([
+            "claude:a".to_string(),
+        ]));
+        let _ = app.update(Message::QuotasLoaded(
+            true,
+            Ok(preflight_scoped_result),
+            None,
+            only_a_scope,
+        ));
+        let inv = app.crew_inventory.as_ref().unwrap();
+        assert_eq!(inv.accounts[0].limits[0].used_pct, 55.0);
+        assert_eq!(inv.accounts[0].quota_checked_at, 250);
+        assert_eq!(
+            inv.accounts[1].limits[0].used_pct, 15.0,
+            "scoped refresh for claude:a must never clobber sibling claude:b"
+        );
+        assert_eq!(inv.accounts[1].quota_checked_at, 200);
+
+        // Even under QuotaRefreshScope::All, an older quota_checked_at / observed_at must NOT regress newer data.
+        let stale_all = trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![
+                mk_acc("claude:a", &root_a, 12.0, 180), // 180 < 250 -> rejected!
+                mk_acc("claude:b", &root_b, 22.0, 260), // 260 > 200 -> accepted!
+            ],
+            ..Default::default()
+        };
+        let _ = app.update(Message::QuotasLoaded(
+            true,
+            Ok(stale_all),
+            None,
+            accounts::QuotaRefreshScope::All,
+        ));
+        let inv2 = app.crew_inventory.as_ref().unwrap();
+        assert_eq!(inv2.accounts[0].limits[0].used_pct, 55.0);
+        assert_eq!(inv2.accounts[0].quota_checked_at, 250);
+        assert_eq!(inv2.accounts[1].limits[0].used_pct, 22.0);
+        assert_eq!(inv2.accounts[1].quota_checked_at, 260);
+
+        // F-54: While an action is busy with Pending::Save, clicking SaveBudget / ChatRecover / ChatApprove
+        // MUST NOT overwrite self.pending!
+        app.busy = true;
+        app.pending = Some(Pending::Save);
+        app.budget_edit = Some(("acc-1".into(), "50000".into()));
+        let _ = app.update(Message::SaveBudget);
+        assert!(matches!(app.pending, Some(Pending::Save)));
+        let _ = app.update(Message::ChatRecover);
+        assert!(matches!(app.pending, Some(Pending::Save)));
+        let _ = app.update(Message::ChatApprove);
+        assert!(matches!(app.pending, Some(Pending::Save)));
+
+        // F-85 desktop half: App::action rejects mutations in demo mode without setting busy or pending.
+        app.busy = false;
+        app.pending = None;
+        app.args.demo = true;
+        let policy_before = app.store.policy().unwrap();
+        let demo_task = app.update(Message::Save);
+        assert_eq!(demo_task.units(), 0);
+        assert!(!app.busy);
+        assert!(app.pending.is_none());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Demo mode is read-only"))
+        );
+        assert_eq!(app.store.policy().unwrap(), policy_before);
+
+        // F-54: ResetTrackersLoaded rejects invalid cache payloads (e.g. negative fetched_at_ms).
+        app.args.demo = false;
+        let valid_before = app.reset_tracker_cache.clone();
+        let invalid_cache = trogdor::resets::ResetTrackerCache {
+            fetched_at_ms: -1, // fails validate()!
+            source_errors: vec!["corrupted payload".into()],
+            ..Default::default()
+        };
+        let _ = app.update(Message::ResetTrackersLoaded(invalid_cache));
+        assert_eq!(app.reset_tracker_cache, valid_before);
     }
 }

@@ -1283,11 +1283,7 @@ impl App {
         if crew_snap.is_none() && private_snap.is_none() {
             return Task::none();
         }
-        let home = if let Some(locations) = &self.crew_candidate {
-            locations.home.clone()
-        } else if let Some(dirs) = directories_next::BaseDirs::new() {
-            dirs.home_dir().to_path_buf()
-        } else {
+        let Some(home) = self.shim_home() else {
             return Task::none();
         };
         let force_crew = self.quota_refresh_pending[0];
@@ -1309,6 +1305,8 @@ impl App {
             (!self.args.demo && self.args.capture.is_none()).then(|| self.store.clone());
         Task::perform(
             async move {
+                let crew_before = crew_snap.as_ref().map(snapshot_quota_state);
+                let priv_before = private_snap.as_ref().map(snapshot_quota_state);
                 let persisted = {
                     let mut guard = collector.lock().await;
                     let mut dirty = false;
@@ -1356,7 +1354,25 @@ impl App {
                     let _ =
                         tokio::task::spawn_blocking(move || store.save_quota_cache(&cache)).await;
                 }
-                (crew_snap, private_snap)
+                let crew_out = crew_snap.map(|s| {
+                    let scope = compute_refresh_scope(
+                        crew_before.as_ref(),
+                        &s,
+                        None,
+                        trogdor::quota::RefreshFilter::All,
+                    );
+                    (s, scope)
+                });
+                let priv_out = private_snap.map(|s| {
+                    let scope = compute_refresh_scope(
+                        priv_before.as_ref(),
+                        &s,
+                        None,
+                        trogdor::quota::RefreshFilter::All,
+                    );
+                    (s, scope)
+                });
+                (crew_out, priv_out)
             },
             |(crew_q, priv_q)| Message::PoolQuotasLoaded(Box::new((crew_q, priv_q))),
         )
@@ -1386,11 +1402,7 @@ impl App {
         if crew_snap.is_none() && private_snap.is_none() {
             return Task::none();
         }
-        let home = if let Some(locations) = &self.crew_candidate {
-            locations.home.clone()
-        } else if let Some(dirs) = directories_next::BaseDirs::new() {
-            dirs.home_dir().to_path_buf()
-        } else {
+        let Some(home) = self.shim_home() else {
             return Task::none();
         };
         let store_root = self.store.root.clone();
@@ -1404,6 +1416,8 @@ impl App {
         let harness_key = harness.as_str();
         Task::perform(
             async move {
+                let crew_before = crew_snap.as_ref().map(snapshot_quota_state);
+                let priv_before = private_snap.as_ref().map(snapshot_quota_state);
                 let persisted = {
                     let mut guard = collector.lock().await;
                     let mut dirty = false;
@@ -1455,7 +1469,25 @@ impl App {
                     let _ =
                         tokio::task::spawn_blocking(move || store.save_quota_cache(&cache)).await;
                 }
-                (crew_snap, private_snap)
+                let crew_out = crew_snap.map(|s| {
+                    let scope = compute_refresh_scope(
+                        crew_before.as_ref(),
+                        &s,
+                        None,
+                        trogdor::quota::RefreshFilter::ProviderStandby(harness_key),
+                    );
+                    (s, scope)
+                });
+                let priv_out = private_snap.map(|s| {
+                    let scope = compute_refresh_scope(
+                        priv_before.as_ref(),
+                        &s,
+                        None,
+                        trogdor::quota::RefreshFilter::ProviderStandby(harness_key),
+                    );
+                    (s, scope)
+                });
+                (crew_out, priv_out)
             },
             |(crew_q, priv_q)| Message::PoolQuotasLoaded(Box::new((crew_q, priv_q))),
         )
@@ -1525,11 +1557,7 @@ impl App {
         }) else {
             return Task::none();
         };
-        let home = if let Some(locations) = &self.crew_candidate {
-            locations.home.clone()
-        } else if let Some(dirs) = directories_next::BaseDirs::new() {
-            dirs.home_dir().to_path_buf()
-        } else {
+        let Some(home) = self.shim_home() else {
             return Task::none();
         };
         let store_root = (!crew_owner).then(|| self.store.root.clone());
@@ -1546,6 +1574,7 @@ impl App {
             (!self.args.demo && self.args.capture.is_none()).then(|| self.store.clone());
         Task::perform(
             async move {
+                let before = snapshot_quota_state(&snapshot);
                 let (persisted, authorization) = {
                     let mut guard = collector.lock().await;
                     let dirty = guard
@@ -1583,29 +1612,38 @@ impl App {
                     let _ =
                         tokio::task::spawn_blocking(move || store.save_quota_cache(&cache)).await;
                 }
-                (crew_owner, Ok(snapshot), authorization)
+                let scope =
+                    compute_refresh_scope(Some(&before), &snapshot, only_key.as_deref(), filter);
+                (crew_owner, Ok(snapshot), authorization, scope)
             },
-            |(owner, res, authorization)| Message::QuotasLoaded(owner, res, authorization),
+            |(owner, res, authorization, scope)| {
+                Message::QuotasLoaded(owner, res, authorization, scope)
+            },
         )
     }
-    pub(super) fn apply_quotas(&mut self, crew_owner: bool, quotas: &crew::Snapshot) {
+    pub(super) fn apply_quotas_scoped(
+        &mut self,
+        crew_owner: bool,
+        quotas: &crew::Snapshot,
+        scope: &QuotaRefreshScope,
+    ) {
         if crew_owner {
             if let Some(current) = &mut self.crew_inventory {
-                merge_quotas(current, quotas);
+                merge_quotas_scoped(current, quotas, scope);
             }
             if self.routing_mode() == RoutingMode::Crew
                 && let Some(current) = &mut self.crew_snapshot
             {
-                merge_quotas(current, quotas);
+                merge_quotas_scoped(current, quotas, scope);
             }
         } else {
             if let Some(current) = &mut self.private_inventory {
-                merge_quotas(current, quotas);
+                merge_quotas_scoped(current, quotas, scope);
             }
             if self.routing_mode() == RoutingMode::Standalone
                 && let Some(current) = &mut self.crew_snapshot
             {
-                merge_quotas(current, quotas);
+                merge_quotas_scoped(current, quotas, scope);
             }
         }
     }
@@ -1649,15 +1687,18 @@ impl App {
         let store = self.store.clone();
         let epoch = self.mode_epoch;
         let settings = self.refresh.clone();
+        let home = self.shim_home();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    observer
+                    let mut snap = observer
                         .lock()
                         .map_err(|_| anyhow::anyhow!("Account reader stopped."))
                         .and_then(|mut o| {
                             o.standalone_scheduled(&store, now_ms(), &settings, force)
-                        })
+                        })?;
+                    precanonicalize_snapshot_blocking(&mut snap, home.as_deref());
+                    Ok::<_, anyhow::Error>(snap)
                 })
                 .await
                 .map_err(|_| "Account reader could not finish.".to_string())?
@@ -1713,6 +1754,7 @@ impl App {
         if read_activity {
             self.activity_polled = Some(Instant::now());
         }
+        let home = self.shim_home();
         Task::perform(
             async move {
                 let activity = if let Some(l) = locations.clone().filter(|_| read_activity) {
@@ -1732,13 +1774,15 @@ impl App {
                     }
                 } else {
                     tokio::task::spawn_blocking(move || {
-                        observer
+                        let mut snap = observer
                             .lock()
-                            .map_err(|_| "Account reader stopped.".into())
+                            .map_err(|_| "Account reader stopped.".to_string())
                             .and_then(|mut o| {
                                 o.standalone_scheduled(&store, now_ms(), &settings, force)
-                                    .map_err(|_| "Private usage could not be read.".into())
-                            })
+                                    .map_err(|_| "Private usage could not be read.".to_string())
+                            })?;
+                        precanonicalize_snapshot_blocking(&mut snap, home.as_deref());
+                        Ok(snap)
                     })
                     .await
                     .unwrap_or_else(|_| Err("Account reader stopped.".into()))
@@ -3778,13 +3822,13 @@ impl App {
                 let win = m.window(tf);
                 let raw_series = m.series(tf);
                 let meta =
-                    monitoring::timeframe_chart_meta(tf, m, raw_series.len(), now, series_mode);
+                    self.cached_timeframe_chart_meta(tf, m, raw_series.len(), now, series_mode);
                 let avg_win = trogdor::analytics::rolling_avg_window_for_len(tf, raw_series.len());
-                let labels = meta.labels;
+                let labels = &meta.labels;
                 let raw_unobs = meta.unobs_prefix;
-                let x_l = meta.x_left;
-                let x_m = meta.x_mid;
-                let x_r = meta.x_right;
+                let x_l = meta.x_left.clone();
+                let x_m = meta.x_mid.clone();
+                let x_r = meta.x_right.clone();
                 let unit_short = meta.unit_short;
                 let first_data = raw_series
                     .iter()
@@ -3863,7 +3907,7 @@ impl App {
                 let chart_widget: Element<'_, Message> = charts::time_series_chart(
                     self.charts.account_usage,
                     &plot_series,
-                    &labels,
+                    labels,
                     unobs,
                     unit_short,
                     Length::Fixed(chart_height),
@@ -4007,10 +4051,10 @@ impl App {
                         ));
                     } else {
                         let provider_unassigned_24h = self
-                            .usage_snapshot()
+                            .usage_snapshot_arc()
                             .and_then(|snap| {
                                 snap.providers
-                                    .into_iter()
+                                    .iter()
                                     .find(|p| p.harness == a.harness)
                                     .map(|p| p.unassigned_tokens_24h)
                             })
@@ -6210,8 +6254,109 @@ pub(super) fn quota_summary(a: &crew::Account, now: i64) -> String {
         QuotaDisplayState::Unconfirmed => "Provider quota unavailable".into(),
     }
 }
-/// A slow quota job may update allowances, never replace newer usage or inventory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum QuotaRefreshScope {
+    #[default]
+    All,
+    Keys(std::collections::BTreeSet<String>),
+}
+
+type AccountQuotaFingerprint = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    Vec<trogdor::usage::Limit>,
+    Option<trogdor::quota::ResetCredits>,
+    Option<trogdor::quota::ExtraUsage>,
+);
+
+fn snapshot_quota_state(
+    snap: &crew::Snapshot,
+) -> std::collections::BTreeMap<String, AccountQuotaFingerprint> {
+    snap.accounts
+        .iter()
+        .map(|a| {
+            (
+                a.key.clone(),
+                (
+                    a.quota_checked_at,
+                    a.quota_status.clone(),
+                    a.vendor_source.clone(),
+                    a.quota_summary.clone(),
+                    a.limits.clone(),
+                    a.reset_credits.clone(),
+                    a.extra_usage.clone(),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn limits_eq(a: &[trogdor::usage::Limit], b: &[trogdor::usage::Limit]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.label == y.label
+                && x.used_pct.to_bits() == y.used_pct.to_bits()
+                && x.reset_at == y.reset_at
+                && x.observed_at == y.observed_at
+                && x.local_budget == y.local_budget
+                && x.unconfirmed == y.unconfirmed
+        })
+}
+
+fn compute_refresh_scope(
+    before: Option<&std::collections::BTreeMap<String, AccountQuotaFingerprint>>,
+    after: &crew::Snapshot,
+    only_key: Option<&str>,
+    filter: trogdor::quota::RefreshFilter<'_>,
+) -> QuotaRefreshScope {
+    if let Some(k) = only_key {
+        return QuotaRefreshScope::Keys(std::collections::BTreeSet::from([k.to_string()]));
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for a in &after.accounts {
+        if let trogdor::quota::RefreshFilter::ProviderStandby(h) = filter
+            && a.harness != h
+        {
+            continue;
+        }
+        let changed = before.and_then(|m| m.get(&a.key)).is_none_or(|prev| {
+            prev.0 != a.quota_checked_at
+                || prev.1 != a.quota_status
+                || prev.2 != a.vendor_source
+                || prev.3 != a.quota_summary
+                || !limits_eq(&prev.4, &a.limits)
+                || prev.5 != a.reset_credits
+                || prev.6 != a.extra_usage
+        });
+        if changed {
+            keys.insert(a.key.clone());
+        }
+    }
+    QuotaRefreshScope::Keys(keys)
+}
+
+fn max_non_local_observed_at(limits: &[trogdor::usage::Limit]) -> i64 {
+    limits
+        .iter()
+        .filter(|l| !l.local_budget)
+        .map(|l| l.observed_at)
+        .max()
+        .unwrap_or(0)
+}
+
+/// A slow quota job may update allowances for targeted accounts, never replace newer usage,
+/// untouched sibling accounts, or fresher concurrent quota observations.
 pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot) {
+    merge_quotas_scoped(current, quotas, &QuotaRefreshScope::All);
+}
+
+pub(super) fn merge_quotas_scoped(
+    current: &mut crew::Snapshot,
+    quotas: &crew::Snapshot,
+    scope: &QuotaRefreshScope,
+) {
     for note in quotas
         .notices
         .iter()
@@ -6222,11 +6367,29 @@ pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot
         }
     }
     for account in &mut current.accounts {
+        if let QuotaRefreshScope::Keys(keys) = scope
+            && !keys.contains(&account.key)
+        {
+            continue;
+        }
         if let Some(q) = quotas.accounts.iter().find(|q| {
             q.key == account.key
-                && q.root == account.root
+                && trogdor::handoff::paths_match_in_memory(&q.root, &account.root)
                 && trogdor::quota::is_trogdor_source(&q.vendor_source)
         }) {
+            if account.quota_checked_at > 0 && q.quota_checked_at < account.quota_checked_at {
+                continue;
+            }
+            let existing_obs = max_non_local_observed_at(&account.limits);
+            let incoming_obs = max_non_local_observed_at(&q.limits);
+            if existing_obs > 0 {
+                if incoming_obs > 0 && incoming_obs < existing_obs {
+                    continue;
+                }
+                if incoming_obs == 0 && q.quota_checked_at < existing_obs {
+                    continue;
+                }
+            }
             account.limits = q.limits.clone();
             account.plan_type = q.plan_type.clone();
             account.vendor_source = q.vendor_source.clone();
@@ -6239,6 +6402,22 @@ pub(super) fn merge_quotas(current: &mut crew::Snapshot, quotas: &crew::Snapshot
     }
 }
 
+pub(super) fn precanonicalize_snapshot_blocking(
+    snapshot: &mut crew::Snapshot,
+    home: Option<&std::path::Path>,
+) {
+    let canon_home = home.map(trogdor::handoff::precanonicalize_safe_path_blocking);
+    for a in &mut snapshot.accounts {
+        if !a.root.as_os_str().is_empty() {
+            a.root = trogdor::handoff::precanonicalize_safe_path_blocking(&a.root);
+        }
+        if a.harness == "claude" && a.account_uuid.is_none() && !a.root.as_os_str().is_empty() {
+            a.account_uuid =
+                trogdor::handoff::resolve_claude_uuid_blocking(&a.root, canon_home.as_deref());
+        }
+    }
+}
+
 pub(super) async fn read_observed(
     observer: std::sync::Arc<std::sync::Mutex<crew::Observer>>,
     locations: crew::Locations,
@@ -6247,10 +6426,14 @@ pub(super) async fn read_observed(
     published: bool,
 ) -> Result<crew::Snapshot, String> {
     let snapshot = tokio::task::spawn_blocking(move || {
-        observer
+        let mut snap = observer
             .lock()
             .map_err(|_| anyhow::anyhow!("Account reader stopped."))
-            .and_then(|mut o| o.read_scheduled(&locations, now_ms(), published, &settings, force))
+            .and_then(|mut o| {
+                o.read_scheduled(&locations, now_ms(), published, &settings, force)
+            })?;
+        precanonicalize_snapshot_blocking(&mut snap, Some(&locations.home));
+        Ok::<_, anyhow::Error>(snap)
     })
     .await
     .map_err(|_| "Account reader stopped.".to_string())?
@@ -6306,6 +6489,7 @@ mod tests {
                 } else {
                     Err(status.into())
                 }),
+                QuotaRefreshScope::All,
             ));
             assert!(app.quota_authorizing.is_none());
             assert!(!app.quota_polling);
@@ -6341,6 +6525,7 @@ mod tests {
                 ..Default::default()
             }),
             Some(Err("Keychain access required".into())),
+            QuotaRefreshScope::All,
         ));
         assert!(
             app.error
@@ -6401,6 +6586,7 @@ mod tests {
             true,
             Err("Authorization cancelled".into()),
             None,
+            QuotaRefreshScope::All,
         ));
         assert!(app.quota_authorizing.is_none());
         assert!(follow_up.units() > 0);
@@ -6475,6 +6661,7 @@ mod tests {
             false,
             Err("unavailable".into()),
             None,
+            QuotaRefreshScope::All,
         ));
         assert!(next.units() > 0);
         assert_eq!(app.quota_refresh_pending, [false; 2]);

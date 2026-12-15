@@ -371,9 +371,9 @@ impl App {
         }
         items.sort_by(|(_, a), (_, b)| projections::compare_accounts(a, b));
         let cards: Vec<AccountCard> = items.into_iter().map(|(c, _)| c).collect();
-        let usage_snap = self.usage_snapshot();
+        let usage_snap = self.usage_snapshot_arc();
         let burn_breakdown =
-            projections::burn_breakdown(&burn_inputs, usage_snap.as_ref(), cards.len(), now);
+            projections::burn_breakdown(&burn_inputs, usage_snap.as_deref(), cards.len(), now);
         let entries = self.menu_sections();
         let next = if self.routing_mode() == RoutingMode::Crew {
             "Crew selects the next account".into()
@@ -443,10 +443,8 @@ impl App {
         let imminent_cutoff = now.saturating_add(12 * 3_600 * 1_000);
         let mut imminent_count = 0usize;
         let mut banked_credits = 0u32;
-        let mut personal = Vec::new();
-        for acc in inputs.iter().take(12) {
+        for acc in &inputs {
             let primary = accounts::primary_quota_limits_from_slice(&acc.limits);
-            let peak = accounts::peak_used_pct(&primary).and_then(valid_percent);
             let soonest_reset = primary
                 .iter()
                 .filter_map(|l| l.reset_at.filter(|&r| r > now))
@@ -459,6 +457,20 @@ impl App {
                 .as_ref()
                 .map_or(0, |rc| accounts::effective_reset_credits(rc, now).0);
             banked_credits = banked_credits.saturating_add(acc_credits);
+        }
+
+        let mut personal = Vec::new();
+        for acc in inputs.iter().take(12) {
+            let primary = accounts::primary_quota_limits_from_slice(&acc.limits);
+            let peak = accounts::peak_used_pct(&primary).and_then(valid_percent);
+            let soonest_reset = primary
+                .iter()
+                .filter_map(|l| l.reset_at.filter(|&r| r > now))
+                .min();
+            let acc_credits = acc
+                .reset_credits
+                .as_ref()
+                .map_or(0, |rc| accounts::effective_reset_credits(rc, now).0);
 
             let countdown = soonest_reset
                 .map(|r| resets::format_countdown(r - now))
@@ -572,31 +584,88 @@ impl App {
             };
         };
 
-        let near_limit_count = fleet
-            .agents
-            .iter()
-            .filter(|a| maestro_view::agent_is_near_limit(a, &local_accounts, threshold_pct, now))
-            .count();
+        // O(A) account indexes so per-agent bound-account resolution is O(1) with zero syscalls.
+        let mut by_full_key: std::collections::HashMap<
+            (&str, &str),
+            (&str, &trogdor::crew::Account),
+        > = std::collections::HashMap::with_capacity(local_accounts.len());
+        let mut by_short_key: std::collections::HashMap<
+            (&str, &str),
+            (&str, &trogdor::crew::Account),
+        > = std::collections::HashMap::with_capacity(local_accounts.len());
+        let mut by_norm_root: std::collections::HashMap<
+            (&str, std::path::PathBuf),
+            (&str, &trogdor::crew::Account),
+        > = std::collections::HashMap::with_capacity(local_accounts.len());
+        for (full_key, acc) in &local_accounts {
+            by_full_key
+                .entry((acc.harness.as_str(), full_key.as_str()))
+                .or_insert((full_key.as_str(), *acc));
+            by_short_key
+                .entry((acc.harness.as_str(), acc.key.as_str()))
+                .or_insert((full_key.as_str(), *acc));
+            if !acc.root.as_os_str().is_empty() {
+                by_norm_root
+                    .entry((
+                        acc.harness.as_str(),
+                        trogdor::handoff::normalize_path_in_memory(&acc.root),
+                    ))
+                    .or_insert((full_key.as_str(), *acc));
+            }
+        }
+        let resolve_fast = |agent: &trogdor::maestro::MaestroAgentInfo| {
+            let tool = agent.shim_tool?;
+            let provider = tool.provider_key();
+            if let Some(bound_key) = agent.bound_account_key.as_deref() {
+                if let Some(&hit) = by_full_key.get(&(provider, bound_key)) {
+                    return Some(hit);
+                }
+                if let Some(&hit) = by_short_key.get(&(provider, bound_key)) {
+                    return Some(hit);
+                }
+            }
+            if let Some(bound_root) = agent.bound_config_root.as_deref()
+                && !bound_root.as_os_str().is_empty()
+            {
+                let norm = trogdor::handoff::normalize_path_in_memory(bound_root);
+                if let Some(&hit) = by_norm_root.get(&(provider, norm)) {
+                    return Some(hit);
+                }
+            }
+            None
+        };
 
         let recent_cutoff = now.saturating_sub(24 * 60 * 60 * 1_000);
-        let mut ranked: Vec<&trogdor::maestro::MaestroAgentInfo> = fleet.agents.iter().collect();
-        ranked.sort_by(|a, b| {
-            let a_queued = self.maestro_pending_switches.contains_key(&a.id);
-            let b_queued = self.maestro_pending_switches.contains_key(&b.id);
-            let a_near = maestro_view::agent_is_near_limit(a, &local_accounts, threshold_pct, now);
-            let b_near = maestro_view::agent_is_near_limit(b, &local_accounts, threshold_pct, now);
-            b.busy
-                .cmp(&a.busy)
-                .then_with(|| b_queued.cmp(&a_queued))
-                .then_with(|| b_near.cmp(&a_near))
-                .then_with(|| b.last_activity_at_ms.cmp(&a.last_activity_at_ms))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        let mut near_limit_count = 0usize;
+        let mut ranked = Vec::with_capacity(fleet.agents.len());
+        for agent in &fleet.agents {
+            let bound = resolve_fast(agent);
+            let near = bound.is_some_and(|(_, acc)| {
+                matches!(
+                    accounts::classify_quota(acc, now),
+                    accounts::QuotaDisplayState::Fresh(p) if p >= threshold_pct
+                )
+            });
+            if near {
+                near_limit_count += 1;
+            }
+            ranked.push((agent, bound, near));
+        }
+        ranked.sort_by_cached_key(|&(a, _, near)| {
+            let queued = self.maestro_pending_switches.contains_key(&a.id);
+            (
+                std::cmp::Reverse(a.busy),
+                std::cmp::Reverse(queued),
+                std::cmp::Reverse(near),
+                std::cmp::Reverse(a.last_activity_at_ms),
+                a.name.to_lowercase(),
+            )
         });
 
         let agents = ranked
             .into_iter()
             .take(12)
-            .map(|agent| {
+            .map(|(agent, bound, _)| {
                 let provider = agent
                     .shim_tool
                     .map(|t| t.provider_key().to_string())
@@ -632,7 +701,6 @@ impl App {
                         appearance::compact(&target_account.label, 18)
                     ),
                 });
-                let bound = maestro_view::resolve_bound_account(agent, &local_accounts);
                 let bound_account = bound
                     .map(|(_, acc)| acc.label.clone())
                     .or_else(|| agent.bound_account_label.clone())
@@ -747,6 +815,84 @@ impl App {
         native::activate();
         Task::batch([close, nav, iced::window::gain_focus(self.main_window)])
     }
+    pub(super) fn menu_tick_dirty_key(&self, now: i64) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        self.menu_bar_enabled.hash(&mut h);
+        std::mem::discriminant(&self.theme).hash(&mut h);
+        std::mem::discriminant(&self.status_bar_view).hash(&mut h);
+        std::mem::discriminant(&self.tray_view).hash(&mut h);
+        self.tray_page.hash(&mut h);
+        (self.page as u8).hash(&mut h);
+        (self.routing_mode() == RoutingMode::Crew).hash(&mut h);
+        self.routing_target.is_some().hash(&mut h);
+        self.usage_snapshot_generation().hash(&mut h);
+        if let Some(s) = &self.snapshot {
+            1u8.hash(&mut h);
+            s.now_ms.hash(&mut h);
+            s.accounts.len().hash(&mut h);
+            for v in &s.accounts {
+                v.account.id.hash(&mut h);
+                v.account.enabled.hash(&mut h);
+                v.active.hash(&mut h);
+                v.sessions.hash(&mut h);
+                (std::mem::discriminant(&v.readiness)).hash(&mut h);
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+        if let Some(r) = &self.next_routes {
+            1u8.hash(&mut h);
+            r.at.hash(&mut h);
+            r.rows.len().hash(&mut h);
+            r.warnings.len().hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        self.shim_generation.hash(&mut h);
+        self.pending_drains.len().hash(&mut h);
+        for (tool, d) in &self.pending_drains {
+            tool.provider_key().hash(&mut h);
+            d.target.account_key.hash(&mut h);
+            d.last_observed_at_ms.hash(&mut h);
+        }
+        self.maestro_generation.hash(&mut h);
+        self.maestro_loading.hash(&mut h);
+        self.maestro_auto_switch_enabled.hash(&mut h);
+        self.maestro_pending_switches.len().hash(&mut h);
+        for (id, sw) in &self.maestro_pending_switches {
+            id.hash(&mut h);
+            sw.queued_at_ms.hash(&mut h);
+        }
+        self.maestro_switch_history.len().hash(&mut h);
+        if let Some(f) = &self.maestro_fleet {
+            1u8.hash(&mut h);
+            f.captured_at_ms.hash(&mut h);
+            f.agents.len().hash(&mut h);
+            f.running_count.hash(&mut h);
+            for a in &f.agents {
+                a.id.hash(&mut h);
+                a.busy.hash(&mut h);
+                a.auto_switch.hash(&mut h);
+                a.bound_account_key.hash(&mut h);
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+        self.reset_tracker_cache.fetched_at_ms.hash(&mut h);
+        self.reset_tracker_cache.events.len().hash(&mut h);
+        self.openrouter.observed_at.hash(&mut h);
+        self.openrouter.credits_at.hash(&mut h);
+        self.openrouter.models.len().hash(&mut h);
+        ((self.live_burn() * 10.0).round() as i64).hash(&mut h);
+        // Bucket wall-clock to 30s so relative countdowns refresh cleanly while skipping
+        // 59/60 unchanged 500ms ticks.
+        (now / 30_000).hash(&mut h);
+        h.finish()
+    }
+
     pub(super) fn menu_tick(&mut self) -> Task<Message> {
         if self.args.capture.is_some() {
             return Task::none();
@@ -754,11 +900,17 @@ impl App {
         #[cfg(target_os = "macos")]
         {
             if !self.menu_bar_enabled {
+                self.last_menu_tick_key = None;
                 native::disable();
                 return Task::none();
             }
-            let dashboard = self.menu_dashboard();
-            native::update(true, &dashboard, false);
+            let dirty_key = self.menu_tick_dirty_key(now_ms());
+            if self.last_menu_tick_key != Some(dirty_key) {
+                let dashboard = self.menu_dashboard();
+                native::update(true, &dashboard, false);
+                self.last_menu_tick_key = Some(dirty_key);
+                self.menu_tick_rebuilds = self.menu_tick_rebuilds.wrapping_add(1);
+            }
             if let Some(action) = native::take_action() {
                 return self.handle_tray_action(action);
             }
@@ -766,12 +918,18 @@ impl App {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             if !self.menu_bar_enabled {
+                self.last_menu_tick_key = None;
                 native::shutdown();
                 return Task::none();
             }
-            let dashboard = self.menu_dashboard();
-            let heat = (self.fire.intensity(self.live_burn()) * 4.) as u8;
-            native::update(true, &dashboard, heat);
+            let dirty_key = self.menu_tick_dirty_key(now_ms());
+            if self.last_menu_tick_key != Some(dirty_key) {
+                let dashboard = self.menu_dashboard();
+                let heat = (self.fire.intensity(self.live_burn()) * 4.) as u8;
+                native::update(true, &dashboard, heat);
+                self.last_menu_tick_key = Some(dirty_key);
+                self.menu_tick_rebuilds = self.menu_tick_rebuilds.wrapping_add(1);
+            }
             if let Some(action) = native::take_action() {
                 return self.handle_tray_action(action);
             }

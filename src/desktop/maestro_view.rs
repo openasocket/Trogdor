@@ -67,15 +67,75 @@ pub(super) enum MaestroAction {
     SwitchDone(String, Result<MaestroSwitchOutcome, String>),
 }
 
-/// Canonical path equality helper that tolerates missing paths in tests/fixtures.
+/// Pure in-memory canonical path equality helper — zero filesystem syscalls on UI render/tick paths.
 pub(super) fn roots_match(a: &std::path::Path, b: &std::path::Path) -> bool {
-    if a == b {
-        return true;
+    trogdor::handoff::paths_match_in_memory(a, b)
+}
+
+fn candidate_switch_rank(acc: &trogdor::crew::Account, threshold_pct: f64, now: i64) -> (u8, f64) {
+    let unhealthy = matches!(
+        acc.health.to_ascii_lowercase().as_str(),
+        "quota_exhausted" | "auth_required" | "unhealthy" | "error"
+    );
+    match accounts::classify_quota(acc, now) {
+        accounts::QuotaDisplayState::Fresh(p) if !unhealthy && p < threshold_pct => (0, p),
+        accounts::QuotaDisplayState::Standby(p) if !unhealthy && p < threshold_pct => (1, p),
+        accounts::QuotaDisplayState::Stale(p) if !unhealthy && p < threshold_pct => (2, p),
+        accounts::QuotaDisplayState::Unconfirmed if !unhealthy => (3, 100.0),
+        accounts::QuotaDisplayState::Fresh(p)
+        | accounts::QuotaDisplayState::Standby(p)
+        | accounts::QuotaDisplayState::Stale(p) => (4, p),
+        accounts::QuotaDisplayState::Unconfirmed => (5, 100.0),
     }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
+}
+
+/// Filter and deterministically rank all same-provider distinct-login candidate accounts
+/// by readiness and remaining headroom (fresh lowest `used_pct` first, stale/exhausted last).
+pub(super) fn rank_same_provider_switch_candidates<'a, 'b>(
+    from_tool: ShimTool,
+    bound_acc: Option<(&str, &'a trogdor::crew::Account)>,
+    local_accounts: &'b [(String, &'a trogdor::crew::Account)],
+    threshold_pct: f64,
+    now: i64,
+) -> Vec<(&'b str, &'a trogdor::crew::Account)> {
+    let mut candidates: Vec<(&'b str, &'a trogdor::crew::Account)> = Vec::new();
+    let mut seen_roots: Vec<std::path::PathBuf> = Vec::new();
+    for (full_key, acc) in local_accounts {
+        if acc.harness != from_tool.provider_key() {
+            continue;
+        }
+        if let Some((bound_key, bound)) = bound_acc {
+            if full_key == bound_key || roots_match(&acc.root, &bound.root) {
+                continue;
+            }
+            if from_tool == ShimTool::Claude
+                && trogdor::handoff::cached_claude_uuids_match(
+                    acc.account_uuid.as_deref(),
+                    bound.account_uuid.as_deref(),
+                )
+            {
+                continue;
+            }
+        }
+        if !acc.root.as_os_str().is_empty() {
+            let norm = trogdor::handoff::normalize_path_in_memory(&acc.root);
+            if seen_roots.iter().any(|r| r == &norm) {
+                continue;
+            }
+            seen_roots.push(norm);
+        }
+        candidates.push((full_key.as_str(), *acc));
     }
+    candidates.sort_by(|(ka, a), (kb, b)| {
+        let (tier_a, pct_a) = candidate_switch_rank(a, threshold_pct, now);
+        let (tier_b, pct_b) = candidate_switch_rank(b, threshold_pct, now);
+        tier_a
+            .cmp(&tier_b)
+            .then_with(|| pct_a.total_cmp(&pct_b))
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| ka.cmp(kb))
+    });
+    candidates
 }
 
 /// Resolve the local Trogdor account currently bound to a Maestro agent.
@@ -1179,28 +1239,24 @@ impl App {
             "Switch now"
         };
 
-        // 1. Same-provider distinct-UUID accounts (laid out 2-up so 980px never clips)
-        let mut same_items: Vec<Element<'a, Message>> = Vec::new();
-        let mut seen_roots: Vec<&std::path::Path> = Vec::new();
-        for (full_key, acc) in local_accounts {
-            if acc.harness != from_tool.provider_key() {
-                continue;
-            }
-            if let Some((bound_key, bound)) = bound_acc {
-                if full_key == bound_key || roots_match(&acc.root, &bound.root) {
-                    continue;
-                }
-                if from_tool == ShimTool::Claude
-                    && ((acc.account_uuid.is_some() && acc.account_uuid == bound.account_uuid)
-                        || trogdor::handoff::accounts_share_claude_identity(&bound.root, &acc.root))
-                {
-                    continue;
-                }
-            }
-            if seen_roots.iter().any(|r| roots_match(r, &acc.root)) {
-                continue;
-            }
-            seen_roots.push(acc.root.as_path());
+        // 1. Same-provider distinct-UUID accounts, deterministically ranked by readiness & headroom
+        //    and rendered without a 4-account cap so all 20 accounts stay reachable.
+        let threshold_pct = trogdor::harvest::Harness::parse(from_tool.provider_key())
+            .map(|h| {
+                self.effective_policy()
+                    .effective_provider_threshold(h.into())
+                    .min(trogdor::handoff::HARD_LIMIT_PCT)
+            })
+            .unwrap_or(self.effective_policy().threshold_pct);
+        let ranked_same = rank_same_provider_switch_candidates(
+            from_tool,
+            bound_acc,
+            local_accounts,
+            threshold_pct,
+            now,
+        );
+        let mut same_items: Vec<Element<'a, Message>> = Vec::with_capacity(ranked_same.len());
+        for (full_key, acc) in ranked_same {
             let rem_txt = match accounts::classify_quota(acc, now) {
                 accounts::QuotaDisplayState::Fresh(p) => {
                     format!("{:.0}% left", (100.0 - p).clamp(0.0, 100.0))
@@ -1217,7 +1273,7 @@ impl App {
                 from_account_label: from_label.clone(),
                 kind: PendingMaestroSwitchKind::SameProviderAccount {
                     target: ToolDefault {
-                        account_key: full_key.clone(),
+                        account_key: full_key.to_string(),
                         label: acc.label.clone(),
                         env_home: from_tool.env_home_from_config_root(&acc.root),
                         config_root: acc.root.clone(),
@@ -1242,9 +1298,6 @@ impl App {
                 .on_press(Message::Maestro(MaestroAction::QueueOrApplySwitch(pending)))
                 .into(),
             );
-            if same_items.len() >= 4 {
-                break;
-            }
         }
 
         // 2. Cross-provider options via Maestro `--convert` (2-up grid + 2-step confirmation)
@@ -1377,15 +1430,24 @@ impl App {
         .spacing(7);
 
         if !same_items.is_empty() {
-            drawer = drawer.push(
-                column![
-                    text(format!("Same provider ({}):", from_tool.display_name()))
-                        .size(11)
-                        .color(c.muted),
-                    two_up_grid(same_items),
-                ]
-                .spacing(4),
-            );
+            let same_count = same_items.len();
+            let same_header = if same_count > 4 {
+                format!(
+                    "Same provider ({} · {same_count} accounts):",
+                    from_tool.display_name()
+                )
+            } else {
+                format!("Same provider ({}):", from_tool.display_name())
+            };
+            let same_grid_el: Element<'a, Message> = if same_count > 4 {
+                scrollable(container(two_up_grid(same_items)).padding(iced::padding::right(8)))
+                    .height(Length::Fixed(132.0))
+                    .into()
+            } else {
+                two_up_grid(same_items)
+            };
+            drawer = drawer
+                .push(column![text(same_header).size(11).color(c.muted), same_grid_el,].spacing(4));
         } else {
             drawer = drawer.push(
                 text(format!(

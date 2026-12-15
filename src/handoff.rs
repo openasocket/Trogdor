@@ -239,6 +239,110 @@ pub enum LaunchOutcome {
     },
 }
 
+/// Pure in-memory lexical path normalizer — zero filesystem or OS syscalls.
+/// Used by UI render/update paths on pre-canonicalized roots (including macOS `/var`, `/tmp`,
+/// and `/etc` OS-managed top-level `/private/*` aliases in fixtures/tests).
+pub fn normalize_path_in_memory(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for (alias, real) in [
+            (Path::new("/var"), Path::new("/private/var")),
+            (Path::new("/tmp"), Path::new("/private/tmp")),
+            (Path::new("/etc"), Path::new("/private/etc")),
+        ] {
+            if let Ok(rest) = out.strip_prefix(alias) {
+                return if rest.as_os_str().is_empty() {
+                    real.to_path_buf()
+                } else {
+                    real.join(rest)
+                };
+            }
+        }
+    }
+    out
+}
+
+/// Pure in-memory path equality for UI render/tick paths — zero `canonicalize()` syscalls.
+pub fn paths_match_in_memory(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    normalize_path_in_memory(a) == normalize_path_in_memory(b)
+}
+
+/// Pure in-memory Claude `accountUuid` comparison — zero disk or `getpwuid_r` syscalls.
+pub fn cached_claude_uuids_match(uuid_a: Option<&str>, uuid_b: Option<&str>) -> bool {
+    let a = uuid_a.map(str::trim).filter(|u| !u.is_empty());
+    let b = uuid_b.map(str::trim).filter(|u| !u.is_empty());
+    matches!((a, b), (Some(ua), Some(ub)) if ua == ub)
+}
+
+/// Off-UI-thread (`spawn_blocking`) canonicalizer for profile/config roots.
+/// Preserves untrusted user symlinks un-resolved when `profiles::reject_symlink_ancestors` fails
+/// so downstream mutation guards continue to reject symlink escapes, while canonicalizing
+/// legitimate paths (including the deepest existing ancestor when leaf directories are not yet created).
+pub fn precanonicalize_safe_path_blocking(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    if profiles::reject_symlink_ancestors(path, "profile root").is_err() {
+        return normalize_path_in_memory(path);
+    }
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let cleaned = normalize_path_in_memory(path);
+    let mut probe = cleaned.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while let Some(name) = probe.file_name() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        tail.push(name);
+        if let Ok(canon_parent) = parent.canonicalize() {
+            let mut rebuilt = canon_parent;
+            for seg in tail.into_iter().rev() {
+                rebuilt.push(seg);
+            }
+            return rebuilt;
+        }
+        probe = parent;
+    }
+    cleaned
+}
+
+/// Off-UI-thread (`spawn_blocking`) Claude `accountUuid` resolver using an optional pre-resolved `home`.
+pub fn resolve_claude_uuid_blocking(root: &Path, home: Option<&Path>) -> Option<String> {
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    let native = match home {
+        Some(h) => is_native_claude_root_for_home(root, h),
+        None => is_native_claude_root(root),
+    };
+    claude_uuid_for_root_with_native(root, native)
+}
+
 fn same_profile_root(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -271,7 +375,10 @@ fn is_native_claude_root(root: &Path) -> bool {
 }
 
 fn claude_uuid_for_root(root: &Path) -> Option<String> {
-    let native = is_native_claude_root(root);
+    claude_uuid_for_root_with_native(root, is_native_claude_root(root))
+}
+
+fn claude_uuid_for_root_with_native(root: &Path, native: bool) -> Option<String> {
     let state_path = crate::quota::native_claude::claude_state_path(root, native);
     if profiles::reject_symlink_ancestors(&state_path, "Claude state file").is_err() {
         return None;
@@ -352,7 +459,8 @@ fn candidate_has_non_depleted_known_limits(c: &CandidateAccount, threshold: f64)
 /// healthy, non-depleted account of the same provider as the active system default in
 /// `active-defaults.json`. If the system-default target itself is missing, disabled, unhealthy,
 /// depleted, or an alias to `source`'s own profile root, returns false so the alert still fires.
-fn is_covered_by_system_default(
+#[allow(clippy::too_many_arguments)]
+fn is_covered_by_system_default_with(
     source: &CandidateAccount,
     source_claude_uuid: Option<&str>,
     candidates: &[CandidateAccount],
@@ -360,6 +468,7 @@ fn is_covered_by_system_default(
     active_defaults: Option<&crate::shim::ActiveDefaults>,
     default_claude_uuid: Option<&str>,
     threshold: f64,
+    root_eq: fn(&Path, &Path) -> bool,
 ) -> bool {
     let Some(defaults) = active_defaults else {
         return false;
@@ -371,23 +480,23 @@ fn is_covered_by_system_default(
         return false;
     };
     if entry.account_key == source.account_key
-        || same_profile_root(&entry.config_root, &source.config_root)
+        || root_eq(&entry.config_root, &source.config_root)
         || (source.harness == Harness::Claude
-            && source_claude_uuid.is_some()
-            && source_claude_uuid == default_claude_uuid)
+            && cached_claude_uuids_match(source_claude_uuid, default_claude_uuid))
     {
         return false;
     }
     let Some((target_idx, target)) = candidates.iter().enumerate().find(|(_, c)| {
         c.harness == source.harness
-            && (c.account_key == entry.account_key
-                || same_profile_root(&c.config_root, &entry.config_root))
+            && (c.account_key == entry.account_key || root_eq(&c.config_root, &entry.config_root))
     }) else {
         return false;
     };
     if source.harness == Harness::Claude
-        && source_claude_uuid.is_some()
-        && candidate_uuids.get(target_idx).and_then(|u| u.as_deref()) == source_claude_uuid
+        && cached_claude_uuids_match(
+            source_claude_uuid,
+            candidate_uuids.get(target_idx).and_then(|u| u.as_deref()),
+        )
     {
         return false;
     }
@@ -403,7 +512,8 @@ fn is_covered_by_system_default(
     candidate_has_non_depleted_known_limits(target, threshold)
 }
 
-fn has_same_harness_needing_refresh(
+#[allow(clippy::too_many_arguments)]
+fn has_same_harness_needing_refresh_with(
     source: &CandidateAccount,
     source_claude_uuid: Option<&str>,
     candidates: &[CandidateAccount],
@@ -411,14 +521,17 @@ fn has_same_harness_needing_refresh(
     policy: &Policy,
     now_ms: i64,
     threshold: f64,
+    root_eq: fn(&Path, &Path) -> bool,
 ) -> bool {
     candidates.iter().enumerate().any(|(idx, c)| {
         c.harness == source.harness
             && c.account_key != source.account_key
-            && !same_profile_root(&c.config_root, &source.config_root)
+            && !root_eq(&c.config_root, &source.config_root)
             && !(source.harness == Harness::Claude
-                && source_claude_uuid.is_some()
-                && candidate_uuids.get(idx).and_then(|u| u.as_deref()) == source_claude_uuid)
+                && cached_claude_uuids_match(
+                    source_claude_uuid,
+                    candidate_uuids.get(idx).and_then(|u| u.as_deref()),
+                ))
             && c.enabled
             && !c.removed
             && c.cli_installed
@@ -466,6 +579,68 @@ pub fn evaluate_alerts_with_defaults(
                 .map(|idx| candidate_uuids[idx].clone())
                 .unwrap_or_else(|| claude_uuid_for_root(&e.config_root))
         });
+    evaluate_alerts_core(
+        candidates,
+        &candidate_uuids,
+        policy,
+        active_defaults,
+        default_claude_uuid.as_deref(),
+        now_ms,
+        same_profile_root,
+        canonical_root_key,
+    )
+}
+
+/// Pure in-memory zero-syscall limit detection for UI render/tick/update paths using
+/// pre-canonicalized `config_root`s and pre-cached Claude `account_uuid`s.
+pub fn evaluate_alerts_with_cached_uuids(
+    candidates: &[CandidateAccount],
+    candidate_uuids: &[Option<String>],
+    policy: &Policy,
+    active_defaults: Option<&crate::shim::ActiveDefaults>,
+    default_claude_uuid: Option<&str>,
+    now_ms: i64,
+) -> Vec<LimitAlert> {
+    if policy.paused {
+        return vec![];
+    }
+    let resolved_default_uuid = default_claude_uuid.map(str::to_string).or_else(|| {
+        active_defaults
+            .and_then(|d| d.get(crate::shim::ShimTool::Claude))
+            .and_then(|e| {
+                candidates
+                    .iter()
+                    .position(|c| {
+                        c.harness == Harness::Claude
+                            && (c.account_key == e.account_key
+                                || paths_match_in_memory(&c.config_root, &e.config_root))
+                    })
+                    .and_then(|idx| candidate_uuids.get(idx).cloned().flatten())
+            })
+    });
+    evaluate_alerts_core(
+        candidates,
+        candidate_uuids,
+        policy,
+        active_defaults,
+        resolved_default_uuid.as_deref(),
+        now_ms,
+        paths_match_in_memory,
+        normalize_path_in_memory,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_alerts_core(
+    candidates: &[CandidateAccount],
+    candidate_uuids: &[Option<String>],
+    policy: &Policy,
+    active_defaults: Option<&crate::shim::ActiveDefaults>,
+    default_claude_uuid: Option<&str>,
+    now_ms: i64,
+    root_eq: fn(&Path, &Path) -> bool,
+    root_key: fn(&Path) -> PathBuf,
+) -> Vec<LimitAlert> {
     let mut alerts = Vec::new();
     for (src_idx, source) in candidates.iter().enumerate() {
         if !source.enabled || source.removed || !source.active {
@@ -485,30 +660,33 @@ pub fn evaluate_alerts_with_defaults(
         if !limited {
             continue;
         }
-        let source_uuid = candidate_uuids[src_idx].as_deref();
-        if is_covered_by_system_default(
+        let source_uuid = candidate_uuids.get(src_idx).and_then(|u| u.as_deref());
+        if is_covered_by_system_default_with(
             source,
             source_uuid,
             candidates,
-            &candidate_uuids,
+            candidate_uuids,
             active_defaults,
-            default_claude_uuid.as_deref(),
+            default_claude_uuid,
             threshold,
+            root_eq,
         ) {
             continue;
         }
         let (window, peak) = source
             .triggering_window()
             .unwrap_or_else(|| ("Allowance".into(), 100.0));
-        match recommend_destination_with_uuids(
+        match recommend_destination_core(
             &source.account_key,
             Some(&source.config_root),
             source.harness,
             source_uuid,
             candidates,
-            &candidate_uuids,
+            candidate_uuids,
             policy,
             now_ms,
+            root_eq,
+            root_key,
         ) {
             Ok(dest) => alerts.push(LimitAlert {
                 source_account_key: source.account_key.clone(),
@@ -521,14 +699,15 @@ pub fn evaluate_alerts_with_defaults(
                 same_harness_needs_refresh: false,
             }),
             Err(reason) => {
-                let needs_refresh = has_same_harness_needing_refresh(
+                let needs_refresh = has_same_harness_needing_refresh_with(
                     source,
                     source_uuid,
                     candidates,
-                    &candidate_uuids,
+                    candidate_uuids,
                     policy,
                     now_ms,
                     threshold,
+                    root_eq,
                 );
                 alerts.push(LimitAlert {
                     source_account_key: source.account_key.clone(),
@@ -568,6 +747,7 @@ fn confirmed_exhausted_count_with_uuids(
     candidate_uuids: &[Option<String>],
     policy: &Policy,
     now_ms: i64,
+    root_key: fn(&Path) -> PathBuf,
 ) -> usize {
     let target_harness = Harness::from(provider);
     let threshold = policy
@@ -587,11 +767,12 @@ fn confirmed_exhausted_count_with_uuids(
                 && let Some(uuid) = candidate_uuids
                     .get(idx)
                     .and_then(|u| u.as_deref())
+                    .map(str::trim)
                     .filter(|u| !u.is_empty())
             {
                 ExhaustedIdentity::ClaudeUuid(uuid.to_string())
             } else {
-                ExhaustedIdentity::Root(canonical_root_key(&c.config_root))
+                ExhaustedIdentity::Root(root_key(&c.config_root))
             };
             identities.insert(key);
         }
@@ -607,7 +788,14 @@ fn confirmed_exhausted_count(
     now_ms: i64,
 ) -> usize {
     let candidate_uuids = resolve_candidate_claude_uuids(candidates);
-    confirmed_exhausted_count_with_uuids(provider, candidates, &candidate_uuids, policy, now_ms)
+    confirmed_exhausted_count_with_uuids(
+        provider,
+        candidates,
+        &candidate_uuids,
+        policy,
+        now_ms,
+        canonical_root_key,
+    )
 }
 
 fn pick_stage_candidate<'a>(
@@ -683,7 +871,7 @@ pub fn recommend_destination(
     } else {
         None
     };
-    recommend_destination_with_uuids(
+    recommend_destination_core(
         source_key,
         source_config_root,
         source_harness,
@@ -692,11 +880,14 @@ pub fn recommend_destination(
         &candidate_uuids,
         policy,
         now_ms,
+        same_profile_root,
+        canonical_root_key,
     )
 }
 
+/// Pure in-memory zero-syscall destination recommender for UI render/tick/update paths.
 #[allow(clippy::too_many_arguments)]
-fn recommend_destination_with_uuids(
+pub fn recommend_destination_with_cached_uuids(
     source_key: &str,
     source_config_root: Option<&Path>,
     source_harness: Harness,
@@ -706,7 +897,47 @@ fn recommend_destination_with_uuids(
     policy: &Policy,
     now_ms: i64,
 ) -> std::result::Result<RecommendedDestination, String> {
-    let source_root_canon = source_config_root.and_then(|p| p.canonicalize().ok());
+    let resolved_source_uuid = source_claude_uuid.map(str::to_string).or_else(|| {
+        if source_harness != Harness::Claude {
+            return None;
+        }
+        candidates
+            .iter()
+            .position(|c| {
+                c.harness == Harness::Claude
+                    && (c.account_key == source_key
+                        || source_config_root
+                            .is_some_and(|sr| paths_match_in_memory(&c.config_root, sr)))
+            })
+            .and_then(|idx| candidate_uuids.get(idx).cloned().flatten())
+    });
+    recommend_destination_core(
+        source_key,
+        source_config_root,
+        source_harness,
+        resolved_source_uuid.as_deref(),
+        candidates,
+        candidate_uuids,
+        policy,
+        now_ms,
+        paths_match_in_memory,
+        normalize_path_in_memory,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recommend_destination_core(
+    source_key: &str,
+    source_config_root: Option<&Path>,
+    source_harness: Harness,
+    source_claude_uuid: Option<&str>,
+    candidates: &[CandidateAccount],
+    candidate_uuids: &[Option<String>],
+    policy: &Policy,
+    now_ms: i64,
+    root_eq: fn(&Path, &Path) -> bool,
+    root_key: fn(&Path) -> PathBuf,
+) -> std::result::Result<RecommendedDestination, String> {
     let mut eligible: Vec<&CandidateAccount> = candidates
         .iter()
         .enumerate()
@@ -716,18 +947,16 @@ fn recommend_destination_with_uuids(
             {
                 return false;
             }
-            if let Some(src_root) = &source_root_canon
-                && c.config_root.canonicalize().ok().as_ref() == Some(src_root)
+            if let Some(src_root) = source_config_root
+                && root_eq(&c.config_root, src_root)
             {
                 return false;
             }
-            if c.harness == Harness::Claude
-                && let Some(src_uuid) = source_claude_uuid
-                && candidate_uuids.get(*idx).and_then(|u| u.as_deref()) == Some(src_uuid)
-            {
-                return false;
-            }
-            true
+            !(c.harness == Harness::Claude
+                && cached_claude_uuids_match(
+                    source_claude_uuid,
+                    candidate_uuids.get(*idx).and_then(|u| u.as_deref()),
+                ))
         })
         .map(|(_, c)| c)
         .collect();
@@ -776,6 +1005,7 @@ fn recommend_destination_with_uuids(
                         candidate_uuids,
                         policy,
                         now_ms,
+                        root_key,
                     );
                     let skip_same_provider = matches!(
                         stage.exhaustion,
