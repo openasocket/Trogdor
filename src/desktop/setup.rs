@@ -189,6 +189,68 @@ impl Setup {
         })
     }
 
+    fn is_provider_installed(&self, p: Provider) -> bool {
+        if let Some(r) = &self.report
+            && let Some(h) = r
+                .harnesses
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(p.as_str()))
+        {
+            return h.installed;
+        }
+        if let Some(env) = &self.env_scan
+            && let Some(item) = env
+                .harnesses
+                .iter()
+                .find(|item| item.tool.provider_key() == p.as_str())
+        {
+            return item.detected_path.is_some() || item.state != PathResolutionState::NotInstalled;
+        }
+        true
+    }
+
+    fn connected_provider_order(&self, snapshot: Option<&Snapshot>) -> Vec<Provider> {
+        let Some(s) = snapshot else {
+            return Vec::new();
+        };
+        if !self.is_provider_installed(self.provider)
+            || !s
+                .accounts
+                .iter()
+                .any(|a| a.account.provider == self.provider)
+        {
+            return Vec::new();
+        }
+        let mut order = vec![self.provider];
+        if self.fallback {
+            for p in Provider::ALL.into_iter().filter(|p| *p != self.provider) {
+                if self.is_provider_installed(p)
+                    && s.accounts.iter().any(|a| a.account.provider == p)
+                {
+                    order.push(p);
+                }
+            }
+        }
+        order
+    }
+
+    fn can_finish_current(&self, snapshot: Option<&Snapshot>) -> bool {
+        let valid_threshold = self
+            .threshold
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|n| n.is_finite() && (1.0..=100.0).contains(&n));
+        if !valid_threshold {
+            return false;
+        }
+        let order = self.connected_provider_order(snapshot);
+        if self.fallback {
+            order.len() >= 2
+        } else {
+            !order.is_empty()
+        }
+    }
+
     fn wants_harness_apply(&self) -> bool {
         let Some(env) = &self.env_scan else {
             return false;
@@ -623,15 +685,24 @@ impl Setup {
                         .trim()
                         .parse::<f64>()
                         .map_err(|_| anyhow::anyhow!("Enter a switch threshold from 1 to 100."))?;
+                    let accounts = s.accounts()?;
+                    profiles::executable(provider)?;
+                    anyhow::ensure!(
+                        accounts.iter().any(|a| a.provider == provider),
+                        "Add an account for {provider} before enabling it."
+                    );
                     let mut order = vec![provider];
                     if fallback {
-                        order.extend(Provider::ALL.into_iter().filter(|p| *p != provider));
-                    }
-                    for p in &order {
-                        profiles::executable(*p)?;
+                        for p in Provider::ALL.into_iter().filter(|p| *p != provider) {
+                            if accounts.iter().any(|a| a.provider == p)
+                                && profiles::executable(p).is_ok()
+                            {
+                                order.push(p);
+                            }
+                        }
                         anyhow::ensure!(
-                            s.accounts()?.iter().any(|a| a.provider == *p),
-                            "Add an account for {p} before enabling it."
+                            order.len() >= 2,
+                            "Connect accounts for at least two installed providers to enable cross-provider sharing, or turn it off."
                         );
                     }
                     s.update_policy(|p| {
@@ -1456,7 +1527,7 @@ impl Setup {
                     ]
                     .spacing(5),
                     checkbox(self.fallback)
-                        .label("Allow context sharing across Codex, Claude and Antigravity")
+                        .label("Allow context sharing across connected providers")
                         .on_toggle(Message::Fallback),
                     row![
                         text("Switch at % used")
@@ -1487,15 +1558,27 @@ impl Setup {
                             .size(12)
                             .color(c.negative),
                     );
-                } else if !can_finish(snapshot, self.provider, self.fallback, &self.threshold) {
-                    form = form.push(
-                        text(format!(
-                            "Connect at least one {} account (or disable cross-provider sharing) before starting.",
-                            super::appearance::provider_name(&self.provider.to_string())
-                        ))
-                        .size(12)
-                        .color(c.muted),
-                    );
+                } else if !self.can_finish_current(snapshot) {
+                    let primary_name = super::appearance::provider_name(self.provider.as_str());
+                    let has_primary = snapshot.is_some_and(|s| {
+                        s.accounts
+                            .iter()
+                            .any(|a| a.account.provider == self.provider)
+                    });
+                    let guidance = if !has_primary {
+                        format!(
+                            "Connect at least one {primary_name} account in Step 3 before starting."
+                        )
+                    } else if !self.is_provider_installed(self.provider) {
+                        format!(
+                            "{primary_name} CLI was not detected — install it or choose an installed preferred provider."
+                        )
+                    } else {
+                        format!(
+                            "Connect at least one account on a second installed provider for cross-provider sharing, or uncheck it to stay within {primary_name}."
+                        )
+                    };
+                    form = form.push(text(guidance).size(12).color(c.muted));
                 }
 
                 let (harness_check, harness_dot) = if self
@@ -1613,17 +1696,15 @@ impl Setup {
         } else {
             Some(
                 row![
-                    container(hint(
+                    container(super::appearance::hint_colored(
                         compact(status, 100),
-                        status,
                         if self.error.is_some() {
-                            super::appearance::Colors {
-                                ink: c.negative,
-                                ..c
-                            }
+                            c.negative
                         } else {
-                            c
-                        }
+                            c.ink
+                        },
+                        status,
+                        c,
                     ))
                     .width(Fill),
                     button("Copy details")
@@ -1637,7 +1718,7 @@ impl Setup {
             )
         };
 
-        let finish_ready = can_finish(snapshot, self.provider, self.fallback, &self.threshold);
+        let finish_ready = self.can_finish_current(snapshot);
         let locked = self.is_locked();
         let cancel_label = if self.auto_launched {
             "Skip setup"
@@ -1762,23 +1843,18 @@ fn valid_budget(value: &str, required: bool) -> bool {
     }
 }
 
+#[cfg(test)]
 fn can_finish(
     snapshot: Option<&Snapshot>,
     provider: Provider,
     fallback: bool,
     threshold: &str,
 ) -> bool {
-    threshold
-        .trim()
-        .parse::<f64>()
-        .is_ok_and(|n| n.is_finite() && (1.0..=100.0).contains(&n))
-        && snapshot.is_some_and(|s| {
-            s.accounts.iter().any(|a| a.account.provider == provider)
-                && (!fallback
-                    || Provider::ALL
-                        .iter()
-                        .all(|p| s.accounts.iter().any(|a| a.account.provider == *p)))
-        })
+    let mut setup = Setup::new(None);
+    setup.provider = provider;
+    setup.fallback = fallback;
+    setup.threshold = threshold.into();
+    setup.can_finish_current(snapshot)
 }
 
 fn display_name(name: &str) -> String {
@@ -1993,5 +2069,52 @@ mod tests {
         assert!(setup.waiting_auth.is_none());
         assert!(setup.notice.contains("session refresh pending"));
         let _ = setup.view(Some(&snap), c);
+    }
+
+    #[test]
+    fn setup_step4_allows_two_provider_cross_sharing_without_requiring_all_three_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.add(Provider::Claude, "claude-primary", None).unwrap();
+        let one_provider_snap = store.snapshot(0).unwrap();
+
+        let mut setup = Setup::new(None);
+        setup.step = 3;
+        setup.provider = Provider::Claude;
+        setup.fallback = true;
+        setup.threshold = "85".into();
+        let mut env = sample_env(true, true, false, false);
+        env.harnesses.push(HarnessScanItem {
+            tool: ShimTool::Codex,
+            display_name: "Codex".into(),
+            binary_name: "codex".into(),
+            detected_path: Some(PathBuf::from("/opt/homebrew/bin/codex")),
+            state: PathResolutionState::Shimmed,
+            active_default: None,
+        });
+        env.harnesses.push(HarnessScanItem {
+            tool: ShimTool::Antigravity,
+            display_name: "Antigravity".into(),
+            binary_name: "agy".into(),
+            detected_path: None,
+            state: PathResolutionState::NotInstalled,
+            active_default: None,
+        });
+        setup.set_capture_env(env);
+        let c = super::super::appearance::colors(DesktopTheme::Graphite);
+
+        // Only 1 provider connected with cross-provider sharing enabled -> blocked until 2nd connected.
+        assert!(!setup.can_finish_current(Some(&one_provider_snap)));
+        let _ = setup.view(Some(&one_provider_snap), c);
+
+        // Connect 2nd installed provider (Codex) while Antigravity remains uninstalled/unconnected.
+        store.add(Provider::Codex, "codex-backup", None).unwrap();
+        let two_provider_snap = store.snapshot(0).unwrap();
+        assert!(setup.can_finish_current(Some(&two_provider_snap)));
+        assert_eq!(
+            setup.connected_provider_order(Some(&two_provider_snap)),
+            vec![Provider::Claude, Provider::Codex]
+        );
+        let _ = setup.view(Some(&two_provider_snap), c);
     }
 }

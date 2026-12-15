@@ -74,36 +74,48 @@ fn accent_card<'a>(
         .into()
 }
 
+pub(super) fn prob_bar_portions(pct: u8) -> (u16, u16) {
+    let filled = u16::from(pct.min(100));
+    (filled, 100 - filled)
+}
+
 fn prob_bar<'a>(
     label: &'a str,
     pct: u8,
     fill_color: iced::Color,
     c: Colors,
 ) -> Element<'a, Message> {
-    let frac = (f32::from(pct) / 100.0).clamp(0.0, 1.0);
-    let track = container(
-        container(Space::new().height(6))
-            .width(Length::FillPortion(((frac * 100.0).round() as u16).max(1)))
-            .style(move |_| container::Style {
-                background: Some(fill_color.into()),
-                border: Border {
-                    radius: 3.into(),
+    let (filled, empty) = prob_bar_portions(pct);
+    let mut bar = row![].width(Fill).height(6);
+    if filled > 0 {
+        bar = bar.push(
+            container(Space::new().width(Fill).height(6))
+                .width(Length::FillPortion(filled))
+                .style(move |_| container::Style {
+                    background: Some(fill_color.into()),
+                    border: Border {
+                        radius: 3.into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            }),
-    )
-    .width(Fill)
-    .height(6)
-    .style(move |_| container::Style {
-        background: Some(c.surface.into()),
-        border: Border {
-            width: 1.0,
-            color: c.border_subtle,
-            radius: 3.into(),
-        },
-        ..Default::default()
-    });
+                }),
+        );
+    }
+    if empty > 0 {
+        bar = bar.push(Space::new().width(Length::FillPortion(empty)));
+    }
+    let track = container(bar)
+        .width(Fill)
+        .height(6)
+        .style(move |_| container::Style {
+            background: Some(c.surface.into()),
+            border: Border {
+                width: 1.0,
+                color: c.border_subtle,
+                radius: 3.into(),
+            },
+            ..Default::default()
+        });
     column![
         row![
             text(label).size(10).color(c.muted).width(Fill),
@@ -507,7 +519,7 @@ impl App {
             a.limits
                 .iter()
                 .filter(|l| !l.local_budget)
-                .filter_map(|l| l.reset_at.filter(|&r| r > now))
+                .filter_map(|l| l.reset_at.filter(|&r| r > 0 && r > now))
                 .min()
                 .unwrap_or(i64::MAX)
         });
@@ -536,6 +548,7 @@ impl App {
                 for w in windows.iter().take(3) {
                     let cd = w
                         .reset_at
+                        .filter(|&r| r > 0)
                         .map(|r| {
                             format!("{} ({})", format_countdown(r - now), format_date_short(r))
                         })
@@ -797,5 +810,24 @@ impl App {
         )
         .height(Fill)
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prob_bar_portions_split_filled_and_empty_proportionally_across_full_range() {
+        assert_eq!(prob_bar_portions(0), (0, 100));
+        assert_eq!(prob_bar_portions(5), (5, 95));
+        assert_eq!(prob_bar_portions(42), (42, 58));
+        assert_eq!(prob_bar_portions(99), (99, 1));
+        assert_eq!(prob_bar_portions(100), (100, 0));
+        assert_eq!(prob_bar_portions(255), (100, 0));
+        let c = appearance::colors(trogdor::model::DesktopTheme::Graphite);
+        for pct in [0u8, 5, 50, 100, 250] {
+            let _ = prob_bar("24h reset probability", pct, c.accent, c);
+        }
     }
 }

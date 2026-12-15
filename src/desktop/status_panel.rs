@@ -17,13 +17,29 @@ use objc2_app_kit::{
 use objc2_foundation::{
     MainThreadMarker, NSData, NSDictionary, NSObject, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
 };
-use std::{cell::RefCell, collections::BTreeMap, path::Path, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    path::Path,
+    sync::OnceLock,
+};
 const WIDTH: f64 = 480.;
 const PAGE_SIZE: usize = 8;
+const MAX_QUEUED_ACTIONS: usize = 16;
 thread_local! {
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
-    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+    static ACTION: RefCell<VecDeque<Action>> = const { RefCell::new(VecDeque::new()) };
     static PAINT: RefCell<BTreeMap<usize, Paint>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn push_action(action: Action) {
+    ACTION.with(|a| {
+        if let Ok(mut queue) = a.try_borrow_mut()
+            && queue.len() < MAX_QUEUED_ACTIONS
+        {
+            queue.push_back(action);
+        }
+    });
 }
 #[derive(Clone)]
 enum Paint {
@@ -308,6 +324,22 @@ extern "C" fn draw(view: *mut AnyObject, _: Sel, _: NSRect) {
         });
     });
 }
+extern "C" fn dealloc_visual_view(this: *mut AnyObject, _: Sel) {
+    let address = this as usize;
+    let _ = std::panic::catch_unwind(|| {
+        let _ = PAINT.try_with(|paints| {
+            if let Ok(mut paints) = paints.try_borrow_mut() {
+                paints.remove(&address);
+            }
+        });
+    });
+    if !this.is_null() {
+        unsafe {
+            let _: () = msg_send![super(&*this, NSView::class()), dealloc];
+        }
+    }
+}
+
 fn view_class() -> &'static AnyClass {
     static CLASS: OnceLock<&AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
@@ -326,6 +358,10 @@ fn view_class() -> &'static AnyClass {
                 sel!(drawRect:),
                 draw as extern "C" fn(*mut AnyObject, Sel, NSRect),
             );
+            c.add_method(
+                sel!(dealloc),
+                dealloc_visual_view as extern "C" fn(*mut AnyObject, Sel),
+            );
         }
         c.register()
     })
@@ -335,9 +371,18 @@ fn view(frame: NSRect, paint: Option<Paint>, main: MainThreadMarker) -> Retained
     unsafe {
         let v: Retained<NSView> = msg_send_id![view_class(), new];
         v.setFrame(frame);
-        if let Some(paint) = paint {
-            PAINT.with(|p| p.borrow_mut().insert(&*v as *const NSView as usize, paint));
-        }
+        let addr = &*v as *const NSView as usize;
+        PAINT.with(|p| {
+            let mut map = p.borrow_mut();
+            match paint {
+                Some(paint) => {
+                    map.insert(addr, paint);
+                }
+                None => {
+                    map.remove(&addr);
+                }
+            }
+        });
         v
     }
 }
@@ -506,7 +551,6 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
     panel.page = panel.page.min(page_count - 1);
     let start = panel.page * PAGE_SIZE;
     let end = (start + PAGE_SIZE).min(panel.model.accounts.len());
-    PAINT.with(|p| p.borrow_mut().clear());
     let root = view(
         rect(0., 0., WIDTH, panel.height),
         Some(Paint::Surface(c.background, 0.)),
@@ -990,13 +1034,21 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
                         if g.fresh { colors.ink } else { colors.muted },
                         main,
                     );
+                    let valid_pct = g.percent.and_then(super::valid_percent);
                     graphic(
                         &card,
                         rect(x, gy + 37., 196., 7.),
                         Paint::Gauge {
-                            ink: if g.fresh { colors.accent } else { colors.muted },
+                            ink: match valid_pct {
+                                Some(u) if g.fresh => appearance::semantic_quota_color(
+                                    u as f32,
+                                    colors.accent,
+                                    colors,
+                                ),
+                                _ => colors.muted,
+                            },
                             line: colors.line,
-                            percent: g.percent.and_then(super::valid_percent),
+                            percent: valid_pct,
                         },
                         &format!("{}: {} · {}", g.label, g.value, g.note),
                         main,
@@ -1316,12 +1368,18 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
                         pc.muted,
                         main,
                     );
-                    let rem_pct = item.primary_used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
+                    let valid_used = item.primary_used_pct.and_then(super::valid_percent);
+                    let rem_pct = valid_used.map(|u| (100.0 - u).clamp(0.0, 100.0));
                     graphic(
                         &card,
                         rect(12., 50., 400., 8.),
                         Paint::Gauge {
-                            ink: if item.fresh { pc.accent } else { pc.muted },
+                            ink: match valid_used {
+                                Some(u) if item.fresh => {
+                                    appearance::semantic_quota_color(u as f32, pc.accent, pc)
+                                }
+                                _ => pc.muted,
+                            },
                             line: pc.line,
                             percent: rem_pct,
                         },
@@ -1522,15 +1580,17 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
                         pc.accent,
                         main,
                     );
-                    let rem_pct = agent.quota_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
+                    let valid_used = agent.quota_pct.and_then(super::valid_percent);
+                    let rem_pct = valid_used.map(|u| (100.0 - u).clamp(0.0, 100.0));
                     graphic(
                         &card,
                         rect(12., 50., 250., 8.),
                         Paint::Gauge {
-                            ink: if agent.quota_fresh {
-                                pc.accent
-                            } else {
-                                pc.muted
+                            ink: match valid_used {
+                                Some(u) if agent.quota_fresh => {
+                                    appearance::semantic_quota_color(u as f32, pc.accent, pc)
+                                }
+                                _ => pc.muted,
                             },
                             line: pc.line,
                             percent: rem_pct,
@@ -1659,15 +1719,17 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
                     },
                     main,
                 );
-                let rem_pct = a.primary_used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
+                let valid_used = a.primary_used_pct.and_then(super::valid_percent);
+                let rem_pct = valid_used.map(|u| (100.0 - u).clamp(0.0, 100.0));
                 graphic(
                     &card,
                     rect(12., 68., 294., 8.),
                     Paint::Gauge {
-                        ink: if a.quota_fresh {
-                            colors.accent
-                        } else {
-                            colors.muted
+                        ink: match valid_used {
+                            Some(u) if a.quota_fresh => {
+                                appearance::semantic_quota_color(u as f32, colors.accent, colors)
+                            }
+                            _ => colors.muted,
                         },
                         line: colors.line,
                         percent: rem_pct,
@@ -1809,10 +1871,13 @@ fn rebuild(panel: &mut Panel, main: MainThreadMarker, preserve: bool) {
             window.makeFirstResponder(Some(b));
         }
     }
-    panel.root = root;
-    panel.scroll = scroll;
-    panel.buttons = buttons;
+    let old_root = std::mem::replace(&mut panel.root, root);
+    let old_scroll = std::mem::replace(&mut panel.scroll, scroll);
+    let old_buttons = std::mem::replace(&mut panel.buttons, buttons);
     panel.button_keys = button_keys;
+    drop(old_buttons);
+    drop(old_scroll);
+    drop(old_root);
 }
 extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
     if sender.is_null() {
@@ -1873,11 +1938,7 @@ extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
                 panel.model.default_view = chosen;
                 panel.last_default_view = chosen;
                 rebuild(panel, main, true);
-                ACTION.with(|a| {
-                    if let Ok(mut a) = a.try_borrow_mut() {
-                        *a = Some(Action::SetStatusBarDefault(chosen));
-                    }
-                });
+                push_action(Action::SetStatusBarDefault(chosen));
                 return;
             }
             if tag == 6 || tag == 7 {
@@ -1917,11 +1978,7 @@ extern "C" fn clicked(_: *mut AnyObject, _: Sel, sender: *mut AnyObject) {
                         panel.popover.close();
                     }
                 }
-                ACTION.with(|a| {
-                    if let Ok(mut a) = a.try_borrow_mut() {
-                        *a = Some(action);
-                    }
-                });
+                push_action(action);
             }
         });
     });
@@ -2032,7 +2089,7 @@ pub(super) fn update(enabled: bool, model: &Dashboard, hidden: bool) {
     });
 }
 pub(super) fn take_action() -> Option<Action> {
-    ACTION.with(|a| a.borrow_mut().take())
+    ACTION.with(|a| a.borrow_mut().pop_front())
 }
 pub(super) fn activate() {
     if let Some(main) = MainThreadMarker::new() {
@@ -2232,4 +2289,40 @@ pub(crate) fn verify(model: &Dashboard, path: &Path) {
         "Native visual menu: {} accounts; branded image; actual AppKit charts captured; account/Settings actions delivered; paging, stable identities, live-scroll retention and hostile/empty/compact states checked; popover/status item removed",
         model.accounts.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_queue_preserves_fifo_bursts_up_to_cap_without_dropping_set_default_or_refresh() {
+        while take_action().is_some() {}
+        push_action(Action::SetStatusBarDefault(
+            trogdor::model::StatusBarView::Resets,
+        ));
+        push_action(Action::Refresh);
+        push_action(Action::Settings);
+        assert_eq!(
+            take_action(),
+            Some(Action::SetStatusBarDefault(
+                trogdor::model::StatusBarView::Resets
+            ))
+        );
+        assert_eq!(take_action(), Some(Action::Refresh));
+        assert_eq!(take_action(), Some(Action::Settings));
+        assert_eq!(take_action(), None);
+
+        // Cap 16 bounds hostile click storms cleanly in FIFO order.
+        for i in 0..24 {
+            push_action(Action::Account(format!("acc-{i}")));
+        }
+        let mut drained = Vec::new();
+        while let Some(a) = take_action() {
+            drained.push(a);
+        }
+        assert_eq!(drained.len(), MAX_QUEUED_ACTIONS);
+        assert_eq!(drained[0], Action::Account("acc-0".into()));
+        assert_eq!(drained[15], Action::Account("acc-15".into()));
+    }
 }

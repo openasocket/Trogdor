@@ -8427,10 +8427,14 @@ impl App {
                     if let Ok(handle) = window.window_handle()
                         && let RawWindowHandle::Win32(win32) = handle.as_raw()
                     {
-                        menu::native::set_taskbar_icon(
-                            win32.hwnd.get() as *mut std::ffi::c_void,
-                            &taskbar_rgba,
-                        );
+                        // SAFETY: `win32.hwnd` comes directly from `window.window_handle()` on the
+                        // active main window inside `iced::window::run`.
+                        unsafe {
+                            menu::native::set_taskbar_icon(
+                                win32.hwnd.get() as *mut std::ffi::c_void,
+                                &taskbar_rgba,
+                            );
+                        }
                     }
                 })
                 .discard(),

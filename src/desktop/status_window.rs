@@ -220,6 +220,38 @@ fn gauge_bar<'a>(percent: Option<f64>, fresh: bool, c: Colors) -> Element<'a, Me
     charts::dashed_track(8., c)
 }
 
+pub(super) fn remaining_bar_spec(
+    used_pct: Option<f64>,
+    fresh: bool,
+    c: Colors,
+) -> Option<(f32, iced::Color)> {
+    let used = used_pct.filter(|n| n.is_finite() && (0.0..=100.0).contains(n))?;
+    let rem_pct = (100.0 - used).clamp(0.0, 100.0) as f32;
+    let fill = if fresh {
+        appearance::semantic_quota_color(used as f32, c.accent, c)
+    } else {
+        c.muted
+    };
+    Some((rem_pct, fill))
+}
+
+fn remaining_bar<'a>(used_pct: Option<f64>, fresh: bool, c: Colors) -> Element<'a, Message> {
+    match remaining_bar_spec(used_pct, fresh, c) {
+        Some((rem_pct, fill)) => iced::widget::progress_bar(0.0..=100.0, rem_pct)
+            .girth(8.0)
+            .style(move |_| iced::widget::progress_bar::Style {
+                background: c.well.into(),
+                bar: fill.into(),
+                border: iced::Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+            })
+            .into(),
+        None => charts::dashed_track(8., c),
+    }
+}
+
 fn account_card<'a>(card: &AccountCard, base: Colors) -> Element<'a, Message> {
     let c = provider_colors(&card.provider, base);
     let badge = if card.burning {
@@ -451,7 +483,6 @@ fn reset_item_card<'a>(item: &ResetCard, base: Colors) -> Element<'a, Message> {
     if item.banked_credits > 0 {
         meta.push(format!("{} banked", item.banked_credits));
     }
-    let rem_pct = item.primary_used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
     panel(
         column![
             row![
@@ -467,7 +498,7 @@ fn reset_item_card<'a>(item: &ResetCard, base: Colors) -> Element<'a, Message> {
             .spacing(6)
             .align_y(Alignment::Center),
             text(meta.join(" · ")).size(10).color(c.muted),
-            gauge_bar(rem_pct, item.fresh, c),
+            remaining_bar(item.primary_used_pct, item.fresh, c),
             row![
                 text(compact(&clean(&item.reset_detail), 44))
                     .size(10)
@@ -590,7 +621,6 @@ fn maestro_agent_card<'a>(agent: &MaestroMenuCard, base: Colors) -> Element<'a, 
         ),
         None => compact(&clean(&agent.name), 32),
     };
-    let rem_pct = agent.quota_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
     let mut col = column![
         row![
             text(name_line)
@@ -617,7 +647,7 @@ fn maestro_agent_card<'a>(agent: &MaestroMenuCard, base: Colors) -> Element<'a, 
         .size(11)
         .color(c.accent),
         row![
-            container(gauge_bar(rem_pct, agent.quota_fresh, c)).width(Fill),
+            container(remaining_bar(agent.quota_pct, agent.quota_fresh, c)).width(Fill),
             text(compact(&clean(&agent.quota_label), 22))
                 .size(10)
                 .font(Font::MONOSPACE)
@@ -655,7 +685,6 @@ fn compact_account_card<'a>(card: &AccountCard, base: Colors) -> Element<'a, Mes
     } else {
         c.muted
     };
-    let rem_pct = card.primary_used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
     panel(
         column![
             row![
@@ -690,7 +719,7 @@ fn compact_account_card<'a>(card: &AccountCard, base: Colors) -> Element<'a, Mes
                 .size(12)
                 .font(appearance::font_mono_bold())
                 .color(if card.quota_fresh { c.ink } else { c.muted }),
-            gauge_bar(rem_pct, card.quota_fresh, c),
+            remaining_bar(card.primary_used_pct, card.quota_fresh, c),
             row![
                 text(compact(&clean(&card.reset_summary), 40))
                     .size(10)
@@ -974,5 +1003,44 @@ impl App {
             })
             .id("viewport")
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remaining_bar_spec_keeps_healthy_accounts_accent_and_exhausted_accounts_red() {
+        for theme in trogdor::model::DesktopTheme::ALL {
+            let c = appearance::provider_colors("claude", appearance::colors(theme));
+            // 0% used (100% remaining) -> full bar in healthy provider accent, NEVER red!
+            let (rem_zero, col_zero) = remaining_bar_spec(Some(0.0), true, c).expect("0% used");
+            assert_eq!(rem_zero, 100.0);
+            assert_eq!(col_zero, c.accent);
+            assert_ne!(col_zero, c.negative);
+
+            // 75% used (25% remaining) -> 25% bar in warning amber.
+            let (rem_warn, col_warn) = remaining_bar_spec(Some(75.0), true, c).expect("75% used");
+            assert_eq!(rem_warn, 25.0);
+            assert_eq!(col_warn, c.warning);
+
+            // 95% used (5% remaining) -> 5% bar in danger red.
+            let (rem_crit, col_crit) = remaining_bar_spec(Some(95.0), true, c).expect("95% used");
+            assert_eq!(rem_crit, 5.0);
+            assert_eq!(col_crit, c.negative);
+
+            // Stale 95% used -> muted bar regardless of percentage.
+            let (rem_stale, col_stale) =
+                remaining_bar_spec(Some(95.0), false, c).expect("stale 95% used");
+            assert_eq!(rem_stale, 5.0);
+            assert_eq!(col_stale, c.muted);
+
+            // Hostile / unreported inputs -> None (renders dashed neutral track).
+            assert!(remaining_bar_spec(None, true, c).is_none());
+            assert!(remaining_bar_spec(Some(f64::NAN), true, c).is_none());
+            assert!(remaining_bar_spec(Some(-5.0), true, c).is_none());
+            assert!(remaining_bar_spec(Some(105.0), true, c).is_none());
+        }
     }
 }

@@ -20,6 +20,31 @@ pub(super) const NAV_TABS: [(Page, &str); 8] = [
     (Page::Settings, "Settings"),
 ];
 
+pub(super) fn account_detail_freshness_and_guidance(
+    a: &AccountView,
+    stale_after_secs: u64,
+    now: i64,
+) -> (bool, &'static str) {
+    let stale_ms = i64::try_from(stale_after_secs)
+        .unwrap_or(180)
+        .saturating_mul(1_000);
+    let obs_fresh = a.observation.as_ref().is_some_and(|o| {
+        o.observed_at_ms > 0
+            && o.observed_at_ms <= now + 5_000
+            && now.saturating_sub(o.observed_at_ms) <= stale_ms
+            && o.windows
+                .iter()
+                .all(|w| w.resets_at_ms.filter(|&r| r > 0).is_none_or(|r| r > now))
+    });
+    let bar_fresh = matches!(a.readiness, Readiness::Ready | Readiness::Limited) && obs_fresh;
+    let empty_guidance = if a.account.authenticated {
+        "Signed in · refresh to check current quota capacity."
+    } else {
+        "Sign in, then refresh to check capacity."
+    };
+    (bar_fresh, empty_guidance)
+}
+
 pub(super) fn routing_signals_well<'a>(
     criteria: &trogdor::routing::ActiveRoutingCriteria,
     c: Colors,
@@ -296,17 +321,15 @@ impl App {
                         } else {
                             c.positive
                         }),
-                        hint(
+                        appearance::hint_colored(
                             compact(message, 83),
-                            message,
                             if self.error.is_some() {
-                                Colors {
-                                    ink: c.negative,
-                                    ..c
-                                }
+                                c.negative
                             } else {
-                                c
+                                c.ink
                             },
+                            message,
+                            c,
                         ),
                         Space::new().width(Fill),
                         button("Copy")
@@ -375,6 +398,9 @@ impl App {
             .color(state_color(&a.readiness, c))
         ]
         .spacing(8);
+        let now = now_ms();
+        let (bar_fresh, empty_guidance) =
+            account_detail_freshness_and_guidance(a, self.effective_policy().stale_after_secs, now);
         if let Some(o) = &a.observation {
             for w in o.windows.iter().take(3) {
                 let valid_pct = (w.used_pct.is_finite() && (0.0..=100.0).contains(&w.used_pct))
@@ -396,23 +422,25 @@ impl App {
                             text(valid_pct.map_or("Unavailable".into(), |p| format!("{p:.0}%")))
                                 .size(12)
                                 .font(Font::MONOSPACE)
+                                .color(if bar_fresh { c.ink } else { c.muted })
                         ]
                         .spacing(6),
-                        accounts::capacity_bar(valid_pct, true, 5.0, c),
+                        accounts::capacity_bar(valid_pct, bar_fresh, 5.0, c),
                     ]
                     .spacing(4),
                 );
             }
             if let Some(note) = &o.note {
-                body = body.push(hint(compact(note, 84), note, Colors { ink: c.muted, ..c }));
+                body = body.push(appearance::hint_colored(
+                    compact(note, 84),
+                    c.muted,
+                    note,
+                    c,
+                ));
             }
         }
         if a.observation.as_ref().is_none_or(|o| o.windows.is_empty()) {
-            body = body.push(
-                text("Sign in, then refresh to check capacity.")
-                    .size(13)
-                    .color(c.muted),
-            );
+            body = body.push(text(empty_guidance).size(13).color(c.muted));
         }
         body = body.push(Space::new().height(Fill));
         let next = if a.readiness == Readiness::Ready && !a.active {
@@ -1416,7 +1444,11 @@ pub fn pager<'a, M: Clone + 'a>(
     on_page: impl Fn(usize) -> M,
     c: Colors,
 ) -> Element<'a, M> {
-    let pages = len.div_ceil(size).max(1);
+    let pages = if size == 0 {
+        1
+    } else {
+        len.div_ceil(size).max(1)
+    };
     container(
         row![
             text(format!("{} items · page {} of {pages}", len, page + 1))
@@ -1453,4 +1485,78 @@ pub(super) fn pager_for_monitor(
     c: Colors,
 ) -> Element<'static, Message> {
     pager(page, total, size, message, c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_detail_marks_stale_observations_muted_and_never_tells_signed_in_users_to_sign_in() {
+        let now = 1_800_000_000_000_i64;
+        let mk_view = |authenticated: bool, readiness: Readiness, observed_at_ms: i64| {
+            let account = trogdor::model::Account {
+                id: "claude-work".into(),
+                provider: Provider::Claude,
+                enabled: true,
+                daily_token_limit: None,
+                authenticated,
+            };
+            AccountView {
+                account,
+                observation: Some(Observation {
+                    observed_at_ms,
+                    source: "https".into(),
+                    windows: vec![trogdor::model::QuotaWindow {
+                        key: "weekly".into(),
+                        label: "Weekly allowance".into(),
+                        used_pct: 64.0,
+                        resets_at_ms: Some(now + 3_600_000),
+                    }],
+                    tokens_24h: 12_000,
+                    tokens_per_minute: 0.0,
+                    usage_complete: true,
+                    quota_complete: true,
+                    note: None,
+                }),
+                readiness,
+                active: false,
+                sessions: 0,
+            }
+        };
+
+        // Fresh Ready -> fresh bar; authenticated guidance avoids "Sign in".
+        let (fresh_ok, signed_in_msg) = account_detail_freshness_and_guidance(
+            &mk_view(true, Readiness::Ready, now - 15_000),
+            180,
+            now,
+        );
+        assert!(fresh_ok);
+        assert!(signed_in_msg.starts_with("Signed in"));
+        assert!(!signed_in_msg.starts_with("Sign in,"));
+
+        // Stale readiness -> muted stale bar (false), even if windows exist.
+        let (stale_bar, _) = account_detail_freshness_and_guidance(
+            &mk_view(true, Readiness::Stale, now - 600_000),
+            180,
+            now,
+        );
+        assert!(!stale_bar);
+
+        // Limited readiness whose observation aged out (> stale_after_secs) -> muted stale bar (false).
+        let (aged_limited_bar, _) = account_detail_freshness_and_guidance(
+            &mk_view(true, Readiness::Limited, now - 600_000),
+            180,
+            now,
+        );
+        assert!(!aged_limited_bar);
+
+        // Unauthenticated account -> tells user to sign in.
+        let (_, unauth_msg) = account_detail_freshness_and_guidance(
+            &mk_view(false, Readiness::Unknown, now - 15_000),
+            180,
+            now,
+        );
+        assert_eq!(unauth_msg, "Sign in, then refresh to check capacity.");
+    }
 }

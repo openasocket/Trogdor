@@ -414,7 +414,7 @@ fn streak_embers(
 
     // Sharp physical combustion boundary: tanh(6 * fuel) + crisp temperature threshold => ZERO watery halo!
     let eff_temp = (temp + fuel * 0.22) * depth_radiance;
-    let fuel_vis = (exp(6.0 * fuel) - exp(-6.0 * fuel)) / (exp(6.0 * fuel) + exp(-6.0 * fuel));
+    let fuel_vis = tanh(min(6.0 * fuel, 20.0));
     let thermal_vis = smoothstep(0.18, 0.42, eff_temp);
     let flame_vis = max(thermal_vis, fuel_vis * smoothstep(0.12, 0.30, temp));
 

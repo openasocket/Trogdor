@@ -805,6 +805,7 @@ struct ShaderPipeline {
     draw_active: bool,
     last_gen: Option<u64>,
     last_time: Option<f32>,
+    sim_accum: f32,
     frozen_latch: Option<(u64, u32, Option<CaptureStick>)>,
     stick: StickTracker,
 }
@@ -987,6 +988,7 @@ impl shader::Pipeline for ShaderPipeline {
             draw_active: false,
             last_gen: None,
             last_time: None,
+            sim_accum: 0.0,
             frozen_latch: None,
             stick: StickTracker::default(),
         }
@@ -1020,6 +1022,7 @@ impl shader::Primitive for BurninationShader {
             pipeline.stick.reset();
             pipeline.last_gen = Some(self.generation);
             pipeline.last_time = None;
+            pipeline.sim_accum = 0.0;
             pipeline.frozen_latch = None;
         }
 
@@ -1058,6 +1061,7 @@ impl shader::Primitive for BurninationShader {
                 }
                 pipeline.frozen_latch = Some(key);
                 pipeline.last_time = Some(self.time);
+                pipeline.sim_accum = 0.0;
             }
         } else {
             pipeline.frozen_latch = None;
@@ -1069,37 +1073,56 @@ impl shader::Primitive for BurninationShader {
             if self.cursor_uv.is_none() {
                 pipeline.stick.reset();
             }
-            let prev = pipeline.last_time.unwrap_or(self.time);
-            let raw_dt = (self.time - prev).max(0.0);
-            if pipeline.last_time.is_none() || raw_dt > 0.002 {
-                let steps = if raw_dt > 0.25 || pipeline.last_time.is_none() {
-                    1
-                } else {
-                    ((raw_dt / SPLASH_FIXED_DT).round() as u32).clamp(1, 2)
-                };
-                let seg = pipeline.stick.begin_frame(self.cursor_uv, raw_dt);
-                for k in 0..steps {
-                    let st = if steps == 1 {
-                        self.time
-                    } else {
-                        prev + (k as f32 + 1.0) * (raw_dt / steps as f32)
-                    };
-                    let stick = StickTracker::substep_input(
-                        seg,
-                        k,
-                        steps,
-                        SPLASH_FIXED_DT,
-                        pipeline.sim.config,
-                        0.048,
-                    );
-                    pipeline.sim.step(
-                        device,
-                        queue,
-                        splash_step_input(st, bounds.width, bounds.height, stick),
-                    );
+            if let Some(prev) = pipeline.last_time {
+                let raw_dt = (self.time - prev).max(0.0);
+                pipeline.last_time = Some(self.time);
+                let (steps, rem) = super::flame::advance_fixed_timestep(
+                    pipeline.sim_accum,
+                    raw_dt,
+                    SPLASH_FIXED_DT,
+                    2,
+                );
+                pipeline.sim_accum = rem;
+                if steps > 0 {
+                    let step_span = (steps as f32) * SPLASH_FIXED_DT;
+                    let base_t = (self.time - rem - step_span).max(0.0);
+                    let seg = pipeline.stick.begin_frame(self.cursor_uv, step_span);
+                    for k in 0..steps {
+                        let st = base_t + (k as f32 + 1.0) * SPLASH_FIXED_DT;
+                        let stick = StickTracker::substep_input(
+                            seg,
+                            k,
+                            steps,
+                            SPLASH_FIXED_DT,
+                            pipeline.sim.config,
+                            0.048,
+                        );
+                        pipeline.sim.step(
+                            device,
+                            queue,
+                            splash_step_input(st, bounds.width, bounds.height, stick),
+                        );
+                    }
+                    pipeline.stick.commit(self.cursor_uv);
                 }
+            } else {
+                let seg = pipeline.stick.begin_frame(self.cursor_uv, SPLASH_FIXED_DT);
+                let stick = StickTracker::substep_input(
+                    seg,
+                    0,
+                    1,
+                    SPLASH_FIXED_DT,
+                    pipeline.sim.config,
+                    0.048,
+                );
+                pipeline.sim.step(
+                    device,
+                    queue,
+                    splash_step_input(self.time, bounds.width, bounds.height, stick),
+                );
                 pipeline.stick.commit(self.cursor_uv);
                 pipeline.last_time = Some(self.time);
+                pipeline.sim_accum = 0.0;
             }
         }
 

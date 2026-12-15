@@ -474,13 +474,11 @@ impl App {
 
             if !outcome.warnings.is_empty() {
                 let warn = outcome.warnings.join(" ");
-                body = body.push(appearance::hint(
+                body = body.push(appearance::hint_colored(
                     appearance::compact(&warn, 90),
+                    c.warning,
                     warn,
-                    appearance::Colors {
-                        ink: c.warning,
-                        ..c
-                    },
+                    c,
                 ));
             }
             appearance::sub_card(body, c)
@@ -711,13 +709,11 @@ impl App {
             );
             if !outcome.warnings.is_empty() {
                 let warn = outcome.warnings.join(" ");
-                body = body.push(appearance::hint(
+                body = body.push(appearance::hint_colored(
                     appearance::compact(&warn, 90),
+                    c.warning,
                     warn,
-                    appearance::Colors {
-                        ink: c.warning,
-                        ..c
-                    },
+                    c,
                 ));
             }
             appearance::sub_card(body, c)

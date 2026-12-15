@@ -3,11 +3,11 @@
 use super::{Action, Dashboard};
 use crate::icon;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ffi::c_void,
     ptr,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -27,11 +27,11 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-            HICON, ICON_BIG, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-            RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
-            TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage,
-            WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-            WM_RBUTTONUP, WM_SETICON, WNDCLASSW,
+            HICON, ICON_BIG, ICONINFO, IsWindow, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+            PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+            SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+            TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+            WM_NULL, WM_RBUTTONUP, WM_SETICON, WNDCLASSW,
         },
     },
 };
@@ -81,8 +81,24 @@ fn shared() -> &'static Shared {
 }
 
 struct Handle {
+    alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     last: Desired,
+}
+
+impl Handle {
+    fn is_dead(&self) -> bool {
+        !self.alive.load(Ordering::Acquire)
+            || self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
+struct ExitGuard(Arc<AtomicBool>);
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for Handle {
@@ -101,7 +117,11 @@ impl Drop for Handle {
 }
 
 static TRAY: Mutex<Option<Handle>> = Mutex::new(None);
-static TASKBAR_ICON: Mutex<isize> = Mutex::new(0);
+static TASKBAR_ICONS: OnceLock<Mutex<BTreeMap<isize, isize>>> = OnceLock::new();
+
+fn taskbar_icons() -> &'static Mutex<BTreeMap<isize, isize>> {
+    TASKBAR_ICONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
 
 fn push_action(action: Action) {
     if let Ok(mut queue) = shared().actions.lock()
@@ -413,11 +433,14 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn spawn_tray() -> Option<JoinHandle<()>> {
+fn spawn_tray() -> Option<(Arc<AtomicBool>, JoinHandle<()>)> {
     shared().stop_requested.store(false, Ordering::SeqCst);
-    thread::Builder::new()
+    let alive = Arc::new(AtomicBool::new(true));
+    let worker_alive = Arc::clone(&alive);
+    let thread = thread::Builder::new()
         .name("trogdor-win-tray".into())
-        .spawn(|| unsafe {
+        .spawn(move || unsafe {
+            let _exit = ExitGuard(worker_alive);
             if shared().stop_requested.load(Ordering::SeqCst) {
                 return;
             }
@@ -487,7 +510,8 @@ fn spawn_tray() -> Option<JoinHandle<()>> {
             shared().hwnd.store(0, Ordering::SeqCst);
             DestroyWindow(hwnd);
         })
-        .ok()
+        .ok()?;
+    Some((alive, thread))
 }
 
 pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
@@ -498,6 +522,9 @@ pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
         guard.take();
         return;
     }
+    if guard.as_ref().is_some_and(Handle::is_dead) {
+        guard.take();
+    }
     let desired = Desired {
         tooltip: format!("Trogdor · {}", model.summary),
         heat: heat.min(4),
@@ -507,19 +534,26 @@ pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
         *slot = desired.clone();
     }
     if let Some(handle) = guard.as_mut() {
+        let mut post_failed = false;
         if handle.last != desired {
-            handle.last = desired;
             let raw = shared().hwnd.load(Ordering::Acquire);
             if raw != 0 {
-                unsafe {
-                    PostMessageW(raw as HWND, WM_UPDATE_TRAY, 0, 0);
+                let posted = unsafe { PostMessageW(raw as HWND, WM_UPDATE_TRAY, 0, 0) };
+                if posted != 0 {
+                    handle.last = desired.clone();
+                } else {
+                    post_failed = true;
                 }
             }
         }
-        return;
+        if !post_failed && !handle.is_dead() {
+            return;
+        }
+        guard.take();
     }
-    if let Some(thread) = spawn_tray() {
+    if let Some((alive, thread)) = spawn_tray() {
         *guard = Some(Handle {
+            alive,
             thread: Some(thread),
             last: desired,
         });
@@ -531,27 +565,34 @@ pub(super) fn take_action() -> Option<Action> {
 }
 
 /// Update the Windows taskbar icon (`WM_SETICON` / `ICON_BIG`) with the live Burninator Ink icon.
-pub(crate) fn set_taskbar_icon(hwnd: *mut c_void, rgba: &[u8]) {
-    if hwnd.is_null() {
+///
+/// # Safety
+/// `hwnd` must be null or a valid Win32 `HWND` owned by the current process (e.g. extracted from a
+/// live `raw_window_handle::Win32WindowHandle`).
+pub(crate) unsafe fn set_taskbar_icon(hwnd: *mut c_void, rgba: &[u8]) {
+    if hwnd.is_null() || unsafe { IsWindow(hwnd as HWND) } == 0 {
         return;
     }
     let next = unsafe { create_hicon_from_rgba(icon::ICON_SIZE as i32, rgba) };
     if next.is_null() {
         return;
     }
+    let mut icons = taskbar_icons().lock().unwrap_or_else(|e| e.into_inner());
+    if unsafe { IsWindow(hwnd as HWND) } == 0 {
+        unsafe {
+            DestroyIcon(next);
+        }
+        return;
+    }
     unsafe {
         SendMessageW(hwnd as HWND, WM_SETICON, ICON_BIG as WPARAM, next as LPARAM);
     }
-    if let Ok(mut prev) = TASKBAR_ICON.lock() {
-        if *prev != 0 {
-            unsafe {
-                DestroyIcon(*prev as HICON);
-            }
-        }
-        *prev = next as isize;
-    } else {
+    if let Some(prev) = icons.insert(hwnd as isize, next as isize)
+        && prev != 0
+        && prev != next as isize
+    {
         unsafe {
-            DestroyIcon(next);
+            DestroyIcon(prev as HICON);
         }
     }
 }
@@ -560,12 +601,15 @@ pub(super) fn shutdown() {
     if let Ok(mut guard) = TRAY.lock() {
         guard.take();
     }
-    if let Ok(mut prev) = TASKBAR_ICON.lock()
-        && *prev != 0
-    {
-        unsafe {
-            DestroyIcon(*prev as HICON);
+    let mut icons = taskbar_icons().lock().unwrap_or_else(|e| e.into_inner());
+    for (hwnd_raw, icon_raw) in std::mem::take(&mut *icons) {
+        if icon_raw != 0 {
+            unsafe {
+                if hwnd_raw != 0 && IsWindow(hwnd_raw as HWND) != 0 {
+                    SendMessageW(hwnd_raw as HWND, WM_SETICON, ICON_BIG as WPARAM, 0);
+                }
+                DestroyIcon(icon_raw as HICON);
+            }
         }
-        *prev = 0;
     }
 }

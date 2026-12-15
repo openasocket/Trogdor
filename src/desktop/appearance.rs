@@ -248,7 +248,7 @@ fn luminance(c: Color) -> f32 {
     0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.7152 * 0.0 + 0.0722 * channel(c.b)
 }
 
-fn contrast(a: Color, b: Color) -> f32 {
+pub(crate) fn contrast(a: Color, b: Color) -> f32 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -857,14 +857,25 @@ pub fn hint<'a, M: 'a>(
     full: impl Into<String>,
     c: Colors,
 ) -> Element<'a, M> {
+    hint_colored(label, c.ink, full, c)
+}
+
+/// Inline trigger label tinted with `label_color` while preserving unmodified `base_c.ink`
+/// and `tooltip_surface(base_c, base_c.line)` (>= 7.0:1 WCAG AAA contrast) on the floating tooltip.
+pub fn hint_colored<'a, M: 'a>(
+    label: impl Into<String>,
+    label_color: Color,
+    full: impl Into<String>,
+    base_c: Colors,
+) -> Element<'a, M> {
     let clean_label = sanitize_display(&label.into(), 256);
     let clean_full = sanitize_display(&full.into(), 512);
     tooltip(
-        text(clean_label).size(13).color(c.ink),
-        container(text(clean_full).size(13).color(c.ink))
+        text(clean_label).size(13).color(label_color),
+        container(text(clean_full).size(13).color(base_c.ink))
             .padding(10)
             .max_width(650)
-            .style(move |_| tooltip_surface(c, c.line)),
+            .style(move |_| tooltip_surface(base_c, base_c.line)),
         tooltip::Position::FollowCursor,
     )
     .gap(6)
@@ -873,7 +884,10 @@ pub fn hint<'a, M: 'a>(
 }
 
 pub fn page_range(page: usize, len: usize, size: usize) -> std::ops::Range<usize> {
-    let page = page.min(len.saturating_sub(1) / size);
+    if size == 0 || len == 0 {
+        return 0..0;
+    }
+    let page = page.min((len - 1) / size);
     let start = page * size;
     start..(start + size).min(len)
 }
@@ -980,10 +994,39 @@ mod tests {
     }
     #[test]
     fn shrinking_or_empty_collections_keep_pagination_in_bounds() {
+        assert_eq!(page_range(0, 10, 0), 0..0);
+        assert_eq!(page_range(99, 0, 0), 0..0);
         assert_eq!(page_range(99, 0, 5), 0..0);
         assert_eq!(page_range(3, 20, 5), 15..20);
         assert_eq!(page_range(3, 6, 5), 5..6);
         assert_eq!(compact("工作账户abcdef", 5), "工作账户…");
+    }
+
+    #[test]
+    fn no_desktop_module_overrides_colors_ink_to_tint_tooltips() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/desktop");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("read src/desktop") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            if path.file_name().and_then(|s| s.to_str()) == Some("appearance.rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read desktop source");
+            if src.contains("Colors {") && src.contains("ink:") {
+                for (idx, line) in src.lines().enumerate() {
+                    if line.contains("Colors {") {
+                        offenders.push(format!("{}:{}", path.display(), idx + 1));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "Do not mutate Colors.ink in desktop modules (use appearance::hint_colored to preserve >= 7.0:1 tooltip contrast): {offenders:?}"
+        );
     }
 
     #[test]

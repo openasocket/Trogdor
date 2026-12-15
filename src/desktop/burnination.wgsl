@@ -216,7 +216,7 @@ fn sd_seg(p: vec2f, a: vec2f, b: vec2f) -> f32 {
     let temp = max(fluid.x, 0.0);
     let fuel = max(fluid.y, 0.0);
     let eff_temp = temp + fuel * 0.24;
-    let fuel_vis = (exp(6.5 * fuel) - exp(-6.5 * fuel)) / (exp(6.5 * fuel) + exp(-6.5 * fuel));
+    let fuel_vis = tanh(min(6.5 * fuel, 20.0));
     let thermal_vis = smoothstep(0.16, 0.38, eff_temp);
     let sim_vis = clamp(max(thermal_vis, fuel_vis * smoothstep(0.10, 0.28, temp)), 0.0, 1.0);
     // Clean fadeout during Act 3 finale so lingering embers clear smoothly.

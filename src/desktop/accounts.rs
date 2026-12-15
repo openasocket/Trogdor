@@ -551,8 +551,11 @@ fn private_auth_card_state(
     }
 }
 
-pub(super) fn earliest_reset_at(limits: &[&trogdor::usage::Limit]) -> Option<i64> {
-    limits.iter().filter_map(|l| l.reset_at).min()
+pub(super) fn earliest_reset_at(limits: &[&trogdor::usage::Limit], now: i64) -> Option<i64> {
+    limits
+        .iter()
+        .filter_map(|l| l.reset_at.filter(|&r| r > 0 && r > now))
+        .min()
 }
 
 pub(super) fn compact_dual_reset(
@@ -623,11 +626,13 @@ pub(super) fn quota_reset_summary(a: &crew::Account, now: i64) -> String {
         return "Reset due · awaiting refresh".into();
     }
     compact_dual_reset(&limits, now, &a.harness).unwrap_or_else(|| {
-        let at = earliest_reset_at(&limits);
+        let at = earliest_reset_at(&limits, now);
         let summary = reset(at, now);
-        if limits
-            .iter()
-            .any(|l| l.reset_at == at && trogdor::quota::reset_is_estimate(&a.harness, l))
+        if at.is_some()
+            && limits.iter().any(|l| {
+                l.reset_at.filter(|&r| r > 0) == at
+                    && trogdor::quota::reset_is_estimate(&a.harness, l)
+            })
         {
             format!("{summary} · estimate")
         } else {
@@ -1134,6 +1139,41 @@ pub(super) fn quota_windows(a: &crew::Account) -> Vec<(&str, Option<&trogdor::us
     }
     windows
 }
+pub(super) fn format_quota_card_footer(
+    harness: &str,
+    l: &trogdor::usage::Limit,
+    next_due: Option<&str>,
+    standby: bool,
+    now: i64,
+) -> String {
+    let valid_reset = l.reset_at.filter(|&r| r > 0);
+    let mut foot = format!(
+        "{} · {}",
+        if valid_reset.is_some() && trogdor::quota::reset_is_estimate(harness, l) {
+            format!("{} · estimate", reset(valid_reset, now))
+        } else {
+            reset(valid_reset, now)
+        },
+        if l.observed_at > 0 {
+            format!("observed {}", age(l.observed_at, now))
+        } else {
+            "Observation time not supplied".into()
+        }
+    );
+    if let Some(at) = valid_reset.and_then(chrono::DateTime::from_timestamp_millis) {
+        foot.push_str(&format!(
+            " · {}",
+            at.with_timezone(&chrono::Local)
+                .format("%b %-d, %-I:%M %p %Z")
+        ));
+    }
+    if standby && let Some(next) = next_due {
+        foot.push_str(" · ");
+        foot.push_str(next);
+    }
+    foot
+}
+
 fn quota_cards<'a>(
     a: &crew::Account,
     standby_quota_secs: u64,
@@ -1163,31 +1203,9 @@ fn quota_cards<'a>(
                     let standby = !fresh
                         && !l.unconfirmed
                         && a.quota_status == "standby_daily"
-                        && l.reset_at.is_none_or(|r| r > now);
-                    let mut foot = format!(
-                        "{} · {}",
-                        if trogdor::quota::reset_is_estimate(&a.harness, l) {
-                            format!("{} · estimate", reset(l.reset_at, now))
-                        } else {
-                            reset(l.reset_at, now)
-                        },
-                        if l.observed_at > 0 {
-                            format!("observed {}", age(l.observed_at, now))
-                        } else {
-                            "Observation time not supplied".into()
-                        }
-                    );
-                    if let Some(at) = l.reset_at.and_then(chrono::DateTime::from_timestamp_millis) {
-                        foot.push_str(&format!(
-                            " · {}",
-                            at.with_timezone(&chrono::Local)
-                                .format("%b %-d, %-I:%M %p %Z")
-                        ));
-                    }
-                    if standby && let Some(next) = &next_due {
-                        foot.push_str(" · ");
-                        foot.push_str(next);
-                    }
+                        && l.reset_at.filter(|&r| r > 0).is_none_or(|r| r > now);
+                    let foot =
+                        format_quota_card_footer(&a.harness, l, next_due.as_deref(), standby, now);
                     (
                         valid_pct,
                         match valid_pct {
@@ -1505,6 +1523,14 @@ impl App {
             false,
         )
     }
+    pub(super) fn can_authorize_account_keychain(a: &crew::Account) -> bool {
+        a.harness.parse::<Provider>().is_ok()
+            && (trogdor::quota::needs_keychain_access(&a.quota_status)
+                || (cfg!(target_os = "macos")
+                    && a.harness == "claude"
+                    && a.vendor_source == trogdor::quota::SOURCE_NATIVE_CLAUDE))
+    }
+
     pub(super) fn authorize_account_quota(
         &mut self,
         crew_owner: bool,
@@ -1515,17 +1541,21 @@ impl App {
         } else {
             &self.private_inventory
         };
-        let eligible = snapshot.as_ref().is_some_and(|s| {
-            s.accounts.iter().any(|a| {
-                a.key == key
-                    && a.harness.parse::<Provider>().is_ok()
-                    && (trogdor::quota::needs_keychain_access(&a.quota_status)
-                        || (cfg!(target_os = "macos")
-                            && a.harness == "claude"
-                            && a.vendor_source == trogdor::quota::SOURCE_NATIVE_CLAUDE))
-            })
-        });
-        if !eligible {
+        let found = snapshot
+            .as_ref()
+            .and_then(|s| s.accounts.iter().find(|a| a.key == key));
+        let Some(acc) = found else {
+            return Task::none();
+        };
+        if acc.harness.parse::<Provider>().is_err() {
+            let name = appearance::provider_name(&acc.harness);
+            self.error = None;
+            self.notice = Some(format!(
+                "{name} quota reads local profile files rather than macOS Keychain; use Check quota now."
+            ));
+            return Task::none();
+        }
+        if !Self::can_authorize_account_keychain(acc) {
             return Task::none();
         }
         self.load_quotas_for(
@@ -4388,12 +4418,7 @@ impl App {
                     a.harness.as_str(),
                     "claude" | "codex" | "antigravity" | "gemini" | "copilot" | "grok"
                 ) {
-                    let can_authorize_keychain =
-                        trogdor::quota::needs_keychain_access(&a.quota_status)
-                            || (cfg!(target_os = "macos")
-                                && a.harness == "claude"
-                                && a.vendor_source == trogdor::quota::SOURCE_NATIVE_CLAUDE);
-                    if can_authorize_keychain {
+                    if Self::can_authorize_account_keychain(a) {
                         let authorizing = self
                             .quota_authorizing
                             .as_ref()
@@ -5497,7 +5522,7 @@ impl App {
                         let standby = !fresh
                             && !lim.unconfirmed
                             && a.quota_status == "standby_daily"
-                            && lim.reset_at.is_none_or(|r| r > now);
+                            && lim.reset_at.filter(|&r| r > 0).is_none_or(|r| r > now);
                         let valid_pct = valid_quota_pct(lim.used_pct);
                         let (val_text, val_col) = match valid_pct {
                             Some(used) => (
@@ -7150,7 +7175,7 @@ mod tests {
             QuotaDisplayState::Fresh(42.0)
         );
         let lims: Vec<_> = fresh_acc.limits.iter().collect();
-        assert_eq!(reset(earliest_reset_at(&lims), now), "Resets in 5d 2h");
+        assert_eq!(reset(earliest_reset_at(&lims, now), now), "Resets in 5d 2h");
 
         let standby_acc = crew::Account {
             quota_status: "standby_daily".into(),
@@ -8697,5 +8722,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn phase6_epoch_zero_resets_keychain_harness_gate_and_setup_demo_locks_hold() {
+        let now = 1_800_000_000_000_i64;
+        // F-74 & F-86: reset_at == Some(0) or negative is treated as unreported everywhere.
+        assert_eq!(monitoring::reset(Some(0), now), "Reset not reported");
+        assert_eq!(monitoring::reset(Some(-100), now), "Reset not reported");
+        let zero_lim = trogdor::usage::Limit {
+            label: "Weekly".into(),
+            used_pct: 40.0,
+            reset_at: Some(0),
+            observed_at: now - 10_000,
+            local_budget: false,
+            unconfirmed: false,
+        };
+        let elapsed_lim = trogdor::usage::Limit {
+            label: "5h".into(),
+            used_pct: 15.0,
+            reset_at: Some(now - 5_000),
+            observed_at: now - 10_000,
+            local_budget: false,
+            unconfirmed: false,
+        };
+        let future_lim = trogdor::usage::Limit {
+            label: "Weekly".into(),
+            used_pct: 40.0,
+            reset_at: Some(now + 7_200_000),
+            observed_at: now - 10_000,
+            local_budget: false,
+            unconfirmed: false,
+        };
+        assert_eq!(earliest_reset_at(&[&zero_lim, &elapsed_lim], now), None);
+        assert_eq!(
+            earliest_reset_at(&[&zero_lim, &elapsed_lim, &future_lim], now),
+            Some(now + 7_200_000)
+        );
+        let footer = format_quota_card_footer("claude", &zero_lim, None, false, now);
+        assert!(footer.starts_with("Reset not reported · observed"));
+        assert!(!footer.contains("1970"));
+        assert!(!footer.contains("1969"));
+        assert!(!footer.contains("Reset due"));
+
+        // F-81: Keychain authorization gate excludes Gemini/Copilot/Grok and surfaces honest notice.
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = quota_refresh_app(dir.path());
+        app.crew_inventory = Some(crew::Snapshot {
+            accounts: vec![
+                crew::Account {
+                    key: "gemini:gem-1".into(),
+                    harness: "gemini".into(),
+                    quota_status: "unavailable · Keychain access required (macOS -25293).".into(),
+                    ..Default::default()
+                },
+                crew::Account {
+                    key: "grok:grok-1".into(),
+                    harness: "grok".into(),
+                    quota_status: "unavailable · Keychain access required (macOS -25293).".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        for a in &app.crew_inventory.as_ref().unwrap().accounts {
+            assert!(!App::can_authorize_account_keychain(a));
+        }
+        let task = app.authorize_account_quota(true, "gemini:gem-1".into());
+        assert_eq!(task.units(), 0);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("local profile files"))
+        );
+
+        // F-62: active_reauth_alert returns None when Setup Wizard is open; demo/busy lock reasons populate.
+        app.args.capture = None;
+        app.args.demo = false;
+        app.crew_inventory = Some(crew::Snapshot {
+            accounts: vec![crew::Account {
+                key: "claude:expired".into(),
+                label: "Claude Expired".into(),
+                harness: "claude".into(),
+                quota_status: "auth_required · HTTP 401 unauthorized".into(),
+                quota_checked_at: now - 10_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(app.active_reauth_alert().is_some());
+        app.setup = Some(setup::Setup::new(None));
+        assert!(app.active_reauth_alert().is_none());
+        app.setup = None;
+
+        app.args.demo = true;
+        assert!(app.policy_mutation_lock_reason().is_some());
+        assert!(app.maestro_switch_lock_reason().is_some());
+        app.args.demo = false;
+        app.uninstall_busy = true;
+        assert!(app.policy_mutation_lock_reason().is_some());
+        assert!(app.maestro_switch_lock_reason().is_some());
     }
 }

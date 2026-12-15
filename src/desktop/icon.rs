@@ -1298,43 +1298,55 @@ pub fn dock(rgba: &[u8]) {
 pub fn prepare_capture() {
     use objc2::{
         ClassType, msg_send,
-        runtime::{AnyObject, Bool, ClassBuilder, Sel},
+        runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
         sel,
     };
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::MainThreadMarker;
+    use std::sync::{Once, OnceLock};
+
+    let Some(_main) = MainThreadMarker::new() else {
+        return;
+    };
     extern "C" fn ignore_activation_legacy(_: *mut AnyObject, _: Sel, _: Bool) {}
     extern "C" fn ignore_activation(_: *mut AnyObject, _: Sel) {}
     extern "C" fn reject_policy_change(_: *mut AnyObject, _: Sel, _: isize) -> Bool {
         Bool::NO
     }
-    let mut builder = ClassBuilder::new("TrogdorCaptureApplication", NSApplication::class())
-        .expect("unique capture application class");
-    // Match AppKit's -(void)activateIgnoringOtherApps:(BOOL), -(void)activate,
-    // and -(BOOL)setActivationPolicy:(NSApplicationActivationPolicy).
-    unsafe {
-        builder.add_method(
-            sel!(activateIgnoringOtherApps:),
-            ignore_activation_legacy as extern "C" fn(*mut AnyObject, Sel, Bool),
-        );
-        builder.add_method(
-            sel!(activate),
-            ignore_activation as extern "C" fn(*mut AnyObject, Sel),
-        );
-        builder.add_method(
-            sel!(setActivationPolicy:),
-            reject_policy_change as extern "C" fn(*mut AnyObject, Sel, isize) -> Bool,
-        );
-    }
-    let class = builder.register();
-    // Initialize the singleton as our capture-only subclass before winit requests it,
-    // and set the real NSApplication policy to Prohibited before winit's delegate runs.
-    let app: *mut AnyObject = unsafe { msg_send![class, sharedApplication] };
-    if !app.is_null() {
-        let prohibited: isize = NSApplicationActivationPolicy::Prohibited.0;
-        let _: Bool = unsafe {
-            msg_send![super(&*app, NSApplication::class()), setActivationPolicy: prohibited]
-        };
-    }
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    static INIT_APP: Once = Once::new();
+    let class = *CLASS.get_or_init(|| {
+        let mut builder = ClassBuilder::new("TrogdorCaptureApplication", NSApplication::class())
+            .expect("unique capture application class");
+        // Match AppKit's -(void)activateIgnoringOtherApps:(BOOL), -(void)activate,
+        // and -(BOOL)setActivationPolicy:(NSApplicationActivationPolicy).
+        unsafe {
+            builder.add_method(
+                sel!(activateIgnoringOtherApps:),
+                ignore_activation_legacy as extern "C" fn(*mut AnyObject, Sel, Bool),
+            );
+            builder.add_method(
+                sel!(activate),
+                ignore_activation as extern "C" fn(*mut AnyObject, Sel),
+            );
+            builder.add_method(
+                sel!(setActivationPolicy:),
+                reject_policy_change as extern "C" fn(*mut AnyObject, Sel, isize) -> Bool,
+            );
+        }
+        builder.register()
+    });
+    INIT_APP.call_once(|| {
+        // Initialize the singleton as our capture-only subclass before winit requests it,
+        // and set the real NSApplication policy to Prohibited before winit's delegate runs.
+        let app: *mut AnyObject = unsafe { msg_send![class, sharedApplication] };
+        if !app.is_null() {
+            let prohibited: isize = NSApplicationActivationPolicy::Prohibited.0;
+            let _: Bool = unsafe {
+                msg_send![super(&*app, NSApplication::class()), setActivationPolicy: prohibited]
+            };
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1704,5 +1716,17 @@ mod tests {
         let pulsed_dock = pixels_with_pulse(0.0, 0.0, 1.0, DesktopTheme::Graphite);
         assert_eq!(calm_dock.len(), pulsed_dock.len());
         assert_ne!(calm_dock, pulsed_dock);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepare_capture_noops_off_main_thread_without_panicking_on_repeated_calls() {
+        let handle = std::thread::spawn(|| {
+            prepare_capture();
+            prepare_capture();
+        });
+        handle
+            .join()
+            .expect("off-main-thread prepare_capture must not panic");
     }
 }

@@ -354,14 +354,41 @@ impl App {
     }
 }
 
+fn wrap_lock_tip<'a>(
+    el: impl Into<Element<'a, Message>>,
+    lock_reason: Option<&str>,
+    c: appearance::Colors,
+) -> Element<'a, Message> {
+    let el = el.into();
+    match lock_reason {
+        Some(reason) => appearance::tip(el, reason, iced::widget::tooltip::Position::Top, c),
+        None => el,
+    }
+}
+
 impl App {
-    pub(super) fn client_policy_view(
-        &self,
-        s: &Snapshot,
+    pub(super) fn policy_mutation_lock_reason(&self) -> Option<&'static str> {
+        if self.args.demo {
+            Some("Demo mode is read-only — launch Trogdor without --demo to save policy changes.")
+        } else if self.busy || self.host_mutation_busy() {
+            Some("Wait for the active host or policy update to finish.")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn client_policy_view<'a>(
+        &'a self,
+        s: &'a Snapshot,
         c: appearance::Colors,
-    ) -> Element<'_, Message> {
+    ) -> Element<'a, Message> {
         use appearance::{panel, primary, secondary};
         use iced::widget::{checkbox, pick_list, row};
+        let lock_reason = self.policy_mutation_lock_reason();
+        let can_mutate = lock_reason.is_none();
+        let wrap_lock = |el: Element<'a, Message>| -> Element<'a, Message> {
+            wrap_lock_tip(el, lock_reason, c)
+        };
         let mut providers = column![
             text("Allowed providers").size(22),
             text("Applies to all Trogdor-managed launches and turns.")
@@ -370,14 +397,14 @@ impl App {
         ]
         .spacing(14);
         for provider in Provider::ALL {
-            providers = providers.push(
+            providers = providers.push(wrap_lock(
                 checkbox(s.policy.permits(provider))
                     .label(appearance::provider_name(provider.as_str()))
                     .on_toggle_maybe(
-                        (!self.busy && !self.args.demo)
-                            .then_some(move |v| Message::ProviderIncluded(provider, v)),
-                    ),
-            );
+                        can_mutate.then_some(move |v| Message::ProviderIncluded(provider, v)),
+                    )
+                    .into(),
+            ));
         }
         let rule = s.policy.client_rule(self.rule_client, self.rule_source);
         let mut rules = column![
@@ -395,7 +422,7 @@ impl App {
         ]
         .spacing(12);
         for provider in Provider::ALL {
-            rules = rules.push(
+            rules = rules.push(wrap_lock(
                 checkbox(rule.targets.contains(&provider))
                     .label(format!(
                         "{}{}",
@@ -407,16 +434,17 @@ impl App {
                         }
                     ))
                     .on_toggle_maybe(
-                        (!self.busy && !self.args.demo)
-                            .then_some(move |v| Message::RuleTarget(provider, v)),
-                    ),
-            );
+                        can_mutate.then_some(move |v| Message::RuleTarget(provider, v)),
+                    )
+                    .into(),
+            ));
         }
-        rules = rules.push(
+        rules = rules.push(wrap_lock(
             checkbox(rule.confirm)
                 .label("Review same-provider account changes")
-                .on_toggle_maybe((!self.busy && !self.args.demo).then_some(Message::RuleConfirm)),
-        );
+                .on_toggle_maybe(can_mutate.then_some(Message::RuleConfirm))
+                .into(),
+        ));
         if rule.targets.is_empty() {
             rules = rules.push(
                 text("No destinations selected — routing is blocked for this source/client.")
@@ -424,12 +452,13 @@ impl App {
                     .color(c.negative),
             );
         }
-        rules = rules.push(
+        rules = rules.push(wrap_lock(
             button("Review transfer in Trogdor")
                 .padding(10)
                 .style(primary)
-                .on_press_maybe((!self.busy).then_some(Message::OpenChat)),
-        );
+                .on_press_maybe(can_mutate.then_some(Message::OpenChat))
+                .into(),
+        ));
         column![
             button("← Routing & handoff")
                 .padding(10)
@@ -1180,6 +1209,11 @@ impl App {
         &mut self,
         action: HandoffPolicyAction,
     ) -> Task<Message> {
+        if !matches!(action, HandoffPolicyAction::SelectTab(_))
+            && self.policy_mutation_lock_reason().is_some()
+        {
+            return Task::none();
+        }
         match action {
             HandoffPolicyAction::SelectTab(tab) => {
                 self.policies_tab = tab;
@@ -1256,7 +1290,10 @@ impl App {
 
     /// Unified Policies screen shared across Crew mode and Trogdor mode.
     /// Consolidates account rotation, multi-provider failover chains, handoff defaults, and history.
-    pub(super) fn unified_routing_view(&self, c: appearance::Colors) -> Element<'_, Message> {
+    pub(super) fn unified_routing_view<'a>(
+        &'a self,
+        c: appearance::Colors,
+    ) -> Element<'a, Message> {
         use appearance::{
             compact, panel, primary, provider_colors, rail_card, secondary, status_pill,
         };
@@ -1391,32 +1428,40 @@ impl App {
         if self.policies_tab == PoliciesTab::Defaults {
             let d = &self.handoff_draft;
             let smart = d.context_mode == HandoffContextMode::SmartSummary;
+            let lock_reason = self.policy_mutation_lock_reason();
+            let can_mutate = lock_reason.is_none();
+            let wrap_lock = |el: Element<'a, Message>| -> Element<'a, Message> {
+                wrap_lock_tip(el, lock_reason, c)
+            };
 
-            let mode_seg = appearance::segmented_track(
-                row![
-                    button(text("Smart summary").size(12).font(if smart {
-                        appearance::font_semibold()
-                    } else {
-                        Font::DEFAULT
-                    }))
-                    .padding([5, 12])
-                    .style(appearance::segment_button(smart))
-                    .on_press(Message::HandoffPolicy(
-                        HandoffPolicyAction::ContextMode(HandoffContextMode::SmartSummary)
-                    )),
-                    button(text("Full context").size(12).font(if !smart {
-                        appearance::font_semibold()
-                    } else {
-                        Font::DEFAULT
-                    }))
-                    .padding([5, 12])
-                    .style(appearance::segment_button(!smart))
-                    .on_press(Message::HandoffPolicy(
-                        HandoffPolicyAction::ContextMode(HandoffContextMode::FullContext)
-                    )),
-                ]
-                .spacing(2),
-                c,
+            let mode_seg = wrap_lock(
+                appearance::segmented_track(
+                    row![
+                        button(text("Smart summary").size(12).font(if smart {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        }))
+                        .padding([5, 12])
+                        .style(appearance::segment_button(smart))
+                        .on_press_maybe(can_mutate.then_some(Message::HandoffPolicy(
+                            HandoffPolicyAction::ContextMode(HandoffContextMode::SmartSummary)
+                        ))),
+                        button(text("Full context").size(12).font(if !smart {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        }))
+                        .padding([5, 12])
+                        .style(appearance::segment_button(!smart))
+                        .on_press_maybe(can_mutate.then_some(Message::HandoffPolicy(
+                            HandoffPolicyAction::ContextMode(HandoffContextMode::FullContext)
+                        ))),
+                    ]
+                    .spacing(2),
+                    c,
+                )
+                .into(),
             );
 
             let mut turns_seg_row = row![].spacing(2);
@@ -1430,8 +1475,8 @@ impl App {
                     }))
                     .padding([4, 9])
                     .style(appearance::segment_button(active))
-                    .on_press(Message::HandoffPolicy(
-                        HandoffPolicyAction::MaxTurns(preset),
+                    .on_press_maybe(can_mutate.then_some(
+                        Message::HandoffPolicy(HandoffPolicyAction::MaxTurns(preset)),
                     )),
                 );
             }
@@ -1453,11 +1498,15 @@ impl App {
                     .push(
                         row![
                             text("Summarizer").size(11).color(c.muted).width(78),
-                            pick_list(HandoffSummarizer::ALL, Some(d.summarizer), |s| {
-                                Message::HandoffPolicy(HandoffPolicyAction::Summarizer(s))
-                            },)
-                            .padding([5, 8])
-                            .text_size(11)
+                            container(wrap_lock(
+                                pick_list(HandoffSummarizer::ALL, Some(d.summarizer), |s| {
+                                    Message::HandoffPolicy(HandoffPolicyAction::Summarizer(s))
+                                },)
+                                .padding([5, 8])
+                                .text_size(11)
+                                .width(Fill)
+                                .into()
+                            ))
                             .width(Fill),
                         ]
                         .spacing(8)
@@ -1470,43 +1519,55 @@ impl App {
                 .push(appearance::kicker("Workspace memory layers", c))
                 .push(
                     row![
-                        checkbox(d.include_git_state)
-                            .label("Git branch & diff")
-                            .size(14)
-                            .text_size(11)
-                            .width(Length::FillPortion(1))
-                            .on_toggle(|v| Message::HandoffPolicy(
-                                HandoffPolicyAction::IncludeGit(v)
-                            )),
-                        checkbox(d.include_project_docs)
-                            .label("Project rules (AGENTS/CLAUDE)")
-                            .size(14)
-                            .text_size(11)
-                            .width(Length::FillPortion(1))
-                            .on_toggle(|v| Message::HandoffPolicy(
-                                HandoffPolicyAction::IncludeDocs(v)
-                            )),
+                        container(wrap_lock(
+                            checkbox(d.include_git_state)
+                                .label("Git branch & diff")
+                                .size(14)
+                                .text_size(11)
+                                .on_toggle_maybe(can_mutate.then_some(|v| {
+                                    Message::HandoffPolicy(HandoffPolicyAction::IncludeGit(v))
+                                }))
+                                .into()
+                        ))
+                        .width(Length::FillPortion(1)),
+                        container(wrap_lock(
+                            checkbox(d.include_project_docs)
+                                .label("Project rules (AGENTS/CLAUDE)")
+                                .size(14)
+                                .text_size(11)
+                                .on_toggle_maybe(can_mutate.then_some(|v| {
+                                    Message::HandoffPolicy(HandoffPolicyAction::IncludeDocs(v))
+                                }))
+                                .into()
+                        ))
+                        .width(Length::FillPortion(1)),
                     ]
                     .spacing(8),
                 )
                 .push(
                     row![
-                        checkbox(d.include_artifacts)
-                            .label("Saved plans & artifacts")
-                            .size(14)
-                            .text_size(11)
-                            .width(Length::FillPortion(1))
-                            .on_toggle(|v| Message::HandoffPolicy(
-                                HandoffPolicyAction::IncludeArtifacts(v)
-                            )),
-                        checkbox(d.include_tool_trail && d.include_checkpoint)
-                            .label("Checkpoints & touched files")
-                            .size(14)
-                            .text_size(11)
-                            .width(Length::FillPortion(1))
-                            .on_toggle(|v| Message::HandoffPolicy(
-                                HandoffPolicyAction::IncludeTrail(v)
-                            )),
+                        container(wrap_lock(
+                            checkbox(d.include_artifacts)
+                                .label("Saved plans & artifacts")
+                                .size(14)
+                                .text_size(11)
+                                .on_toggle_maybe(can_mutate.then_some(|v| {
+                                    Message::HandoffPolicy(HandoffPolicyAction::IncludeArtifacts(v))
+                                }))
+                                .into()
+                        ))
+                        .width(Length::FillPortion(1)),
+                        container(wrap_lock(
+                            checkbox(d.include_tool_trail && d.include_checkpoint)
+                                .label("Checkpoints & touched files")
+                                .size(14)
+                                .text_size(11)
+                                .on_toggle_maybe(can_mutate.then_some(|v| {
+                                    Message::HandoffPolicy(HandoffPolicyAction::IncludeTrail(v))
+                                }))
+                                .into()
+                        ))
+                        .width(Length::FillPortion(1)),
                     ]
                     .spacing(8),
                 )
@@ -1515,42 +1576,45 @@ impl App {
                     row![
                         text("Recent messages to carry").size(11).color(c.muted),
                         Space::new().width(Fill),
-                        appearance::segmented_track(turns_seg_row, c),
+                        wrap_lock(appearance::segmented_track(turns_seg_row, c).into()),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                 );
 
             let terminal_primary = d.delivery == HandoffDeliveryMode::Terminal;
-            let delivery_seg = appearance::segmented_track(
-                row![
-                    button(text("Open in Terminal").size(11).font(if terminal_primary {
-                        appearance::font_semibold()
-                    } else {
-                        Font::DEFAULT
-                    }))
-                    .padding([5, 10])
-                    .style(appearance::segment_button(terminal_primary))
-                    .on_press(Message::HandoffPolicy(
-                        HandoffPolicyAction::Delivery(HandoffDeliveryMode::Terminal)
-                    )),
-                    button(
-                        text("Copy for Desktop")
-                            .size(11)
-                            .font(if !terminal_primary {
-                                appearance::font_semibold()
-                            } else {
-                                Font::DEFAULT
-                            })
-                    )
-                    .padding([5, 10])
-                    .style(appearance::segment_button(!terminal_primary))
-                    .on_press(Message::HandoffPolicy(
-                        HandoffPolicyAction::Delivery(HandoffDeliveryMode::ClipboardOnly)
-                    )),
-                ]
-                .spacing(2),
-                c,
+            let delivery_seg = wrap_lock(
+                appearance::segmented_track(
+                    row![
+                        button(text("Open in Terminal").size(11).font(if terminal_primary {
+                            appearance::font_semibold()
+                        } else {
+                            Font::DEFAULT
+                        }))
+                        .padding([5, 10])
+                        .style(appearance::segment_button(terminal_primary))
+                        .on_press_maybe(can_mutate.then_some(Message::HandoffPolicy(
+                            HandoffPolicyAction::Delivery(HandoffDeliveryMode::Terminal)
+                        ))),
+                        button(
+                            text("Copy for Desktop")
+                                .size(11)
+                                .font(if !terminal_primary {
+                                    appearance::font_semibold()
+                                } else {
+                                    Font::DEFAULT
+                                })
+                        )
+                        .padding([5, 10])
+                        .style(appearance::segment_button(!terminal_primary))
+                        .on_press_maybe(can_mutate.then_some(Message::HandoffPolicy(
+                            HandoffPolicyAction::Delivery(HandoffDeliveryMode::ClipboardOnly)
+                        ))),
+                    ]
+                    .spacing(2),
+                    c,
+                )
+                .into(),
             );
 
             let fb_choice = FallbackChoice::from_fallback(&d.fallback);
@@ -1604,36 +1668,52 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                checkbox(d.update_system_default)
-                    .label("Also switch system default CLI account on launch")
-                    .size(14)
-                    .text_size(11)
-                    .on_toggle(|v| Message::HandoffPolicy(
-                        HandoffPolicyAction::UpdateSystemDefault(v)
-                    )),
+                wrap_lock(
+                    checkbox(d.update_system_default)
+                        .label("Also switch system default CLI account on launch")
+                        .size(14)
+                        .text_size(11)
+                        .on_toggle_maybe(can_mutate.then_some(|v| {
+                            Message::HandoffPolicy(HandoffPolicyAction::UpdateSystemDefault(v))
+                        }))
+                        .into(),
+                ),
                 text("New terminal sessions use the new account; running sessions stay untouched.")
                     .size(10)
                     .color(c.muted),
-                checkbox(d.expand_preview)
-                    .label("Always open context preview before switching")
-                    .size(14)
-                    .text_size(11)
-                    .on_toggle(|v| Message::HandoffPolicy(HandoffPolicyAction::ExpandPreview(v))),
-                checkbox(d.show_limit_banner)
-                    .label("Show limit-reached alert banner")
-                    .size(14)
-                    .text_size(11)
-                    .on_toggle(|v| Message::HandoffPolicy(HandoffPolicyAction::ShowLimitBanner(v))),
+                wrap_lock(
+                    checkbox(d.expand_preview)
+                        .label("Always open context preview before switching")
+                        .size(14)
+                        .text_size(11)
+                        .on_toggle_maybe(can_mutate.then_some(|v| {
+                            Message::HandoffPolicy(HandoffPolicyAction::ExpandPreview(v))
+                        }))
+                        .into(),
+                ),
+                wrap_lock(
+                    checkbox(d.show_limit_banner)
+                        .label("Show limit-reached alert banner")
+                        .size(14)
+                        .text_size(11)
+                        .on_toggle_maybe(can_mutate.then_some(|v| {
+                            Message::HandoffPolicy(HandoffPolicyAction::ShowLimitBanner(v))
+                        }))
+                        .into(),
+                ),
                 Space::new().height(Fill),
                 row![
                     text("If all CLI accounts are full").size(11).color(c.muted),
                     Space::new().width(Fill),
-                    pick_list(FallbackChoice::ALL, Some(fb_choice), |ch| {
-                        Message::HandoffPolicy(HandoffPolicyAction::Fallback(ch))
-                    },)
-                    .padding([5, 8])
-                    .text_size(11)
-                    .width(188),
+                    wrap_lock(
+                        pick_list(FallbackChoice::ALL, Some(fb_choice), |ch| {
+                            Message::HandoffPolicy(HandoffPolicyAction::Fallback(ch))
+                        },)
+                        .padding([5, 8])
+                        .text_size(11)
+                        .width(188)
+                        .into()
+                    ),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -1654,7 +1734,7 @@ impl App {
             .spacing(10)
             .height(Fill);
 
-            let can_save = !self.busy && !self.args.demo && self.handoff_draft_dirty;
+            let can_save = can_mutate && self.handoff_draft_dirty;
             let action_bar = row![
                 appearance::status_pill("Secrets redacted", c.positive, c),
                 appearance::status_pill("Nonce-fenced", c.positive, c),
@@ -1673,22 +1753,28 @@ impl App {
                 } else {
                     c.muted
                 }),
-                button(text("Reset").size(12))
-                    .padding([6, 11])
-                    .style(secondary)
+                wrap_lock(
+                    button(text("Reset").size(12))
+                        .padding([6, 11])
+                        .style(secondary)
+                        .on_press_maybe(
+                            (can_mutate && self.handoff_draft_dirty)
+                                .then_some(Message::HandoffPolicy(HandoffPolicyAction::Reset))
+                        )
+                        .into()
+                ),
+                wrap_lock(
+                    button(
+                        text("Save defaults")
+                            .size(12)
+                            .font(appearance::font_semibold())
+                    )
+                    .padding([6, 13])
+                    .style(primary)
                     .on_press_maybe(
-                        self.handoff_draft_dirty
-                            .then_some(Message::HandoffPolicy(HandoffPolicyAction::Reset))
-                    ),
-                button(
-                    text("Save defaults")
-                        .size(12)
-                        .font(appearance::font_semibold())
-                )
-                .padding([6, 13])
-                .style(primary)
-                .on_press_maybe(
-                    can_save.then_some(Message::HandoffPolicy(HandoffPolicyAction::Save))
+                        can_save.then_some(Message::HandoffPolicy(HandoffPolicyAction::Save))
+                    )
+                    .into()
                 ),
             ]
             .spacing(8)
@@ -1743,9 +1829,12 @@ impl App {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        let rules_lock = self.policy_mutation_lock_reason();
+        let wrap_rules_lock =
+            |el: Element<'a, Message>| -> Element<'a, Message> { wrap_lock_tip(el, rules_lock, c) };
         if !crew_mode {
             rules_bar = rules_bar
-                .push(
+                .push(wrap_rules_lock(
                     button(
                         text(if self.policy.paused {
                             "Resume"
@@ -1756,8 +1845,9 @@ impl App {
                     )
                     .padding([5, 10])
                     .style(secondary)
-                    .on_press_maybe((!self.busy).then_some(Message::Pause)),
-                )
+                    .on_press_maybe(rules_lock.is_none().then_some(Message::Pause))
+                    .into(),
+                ))
                 .push(
                     button(text("Client rules").size(11))
                         .padding([5, 10])
@@ -1842,13 +1932,17 @@ impl App {
                         provider.as_str().parse::<Provider>()
                         && self.routing_mode() == RoutingMode::Standalone
                     {
-                        button(text("Re-enable").size(11).font(appearance::font_semibold()))
-                            .padding([3, 9])
-                            .style(secondary)
-                            .on_press_maybe(
-                                (!self.busy).then_some(Message::ProviderIncluded(mp, true)),
-                            )
-                            .into()
+                        wrap_rules_lock(
+                            button(text("Re-enable").size(11).font(appearance::font_semibold()))
+                                .padding([3, 9])
+                                .style(secondary)
+                                .on_press_maybe(
+                                    rules_lock
+                                        .is_none()
+                                        .then_some(Message::ProviderIncluded(mp, true)),
+                                )
+                                .into(),
+                        )
                     } else {
                         Space::new().width(0).into()
                     };
@@ -2279,17 +2373,25 @@ impl App {
                 .padding([7, 12])
                 .style(secondary)
                 .on_press(Message::RoutingModal(RoutingModalAction::Close)),
-            button(
-                text("Save rotation")
-                    .size(12)
-                    .font(appearance::font_semibold())
-            )
-            .padding([7, 14])
-            .style(primary)
-            .on_press_maybe(
-                (!self.busy && !self.args.demo && parsed_threshold.is_some())
-                    .then_some(Message::RoutingModal(RoutingModalAction::SaveRotation))
-            ),
+            {
+                let save_btn = button(
+                    text("Save rotation")
+                        .size(12)
+                        .font(appearance::font_semibold()),
+                )
+                .padding([7, 14])
+                .style(primary)
+                .on_press_maybe(
+                    (self.policy_mutation_lock_reason().is_none() && parsed_threshold.is_some())
+                        .then_some(Message::RoutingModal(RoutingModalAction::SaveRotation)),
+                );
+                match self.policy_mutation_lock_reason() {
+                    Some(reason) => {
+                        appearance::tip(save_btn, reason, iced::widget::tooltip::Position::Top, c)
+                    }
+                    None => save_btn.into(),
+                }
+            },
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -2658,21 +2760,26 @@ impl App {
             card_col = card_col.push(text(err.clone()).size(11).color(c.negative));
         }
 
-        let can_save = !self.busy
-            && !self.args.demo
-            && !draft.name.trim().is_empty()
-            && draft.stages.len() >= 2;
+        let modal_lock = self.policy_mutation_lock_reason();
+        let can_save =
+            modal_lock.is_none() && !draft.name.trim().is_empty() && draft.stages.len() >= 2;
         let mut footer = row![].spacing(8).align_y(Alignment::Center);
         if draft.editing_id.is_some() {
-            footer = footer.push(
-                button(text("Delete chain").size(12).color(c.negative))
-                    .padding([7, 11])
-                    .style(secondary)
-                    .on_press_maybe(
-                        (!self.busy && !self.args.demo)
-                            .then_some(Message::RoutingModal(RoutingModalAction::DeleteChain)),
-                    ),
-            );
+            let del_btn = button(text("Delete chain").size(12).color(c.negative))
+                .padding([7, 11])
+                .style(secondary)
+                .on_press_maybe(
+                    modal_lock
+                        .is_none()
+                        .then_some(Message::RoutingModal(RoutingModalAction::DeleteChain)),
+                );
+            let del_el: Element<'a, Message> = match modal_lock {
+                Some(reason) => {
+                    appearance::tip(del_btn, reason, iced::widget::tooltip::Position::Top, c)
+                }
+                None => del_btn.into(),
+            };
+            footer = footer.push(del_el);
         }
         if self.args.demo {
             footer = footer.push(
@@ -2681,6 +2788,23 @@ impl App {
                     .color(c.muted),
             );
         }
+        let save_chain_btn = button(
+            text("Save & apply")
+                .size(12)
+                .font(appearance::font_semibold()),
+        )
+        .padding([7, 14])
+        .style(primary)
+        .on_press_maybe(can_save.then_some(Message::RoutingModal(RoutingModalAction::SaveChain)));
+        let save_chain_el: Element<'a, Message> = match modal_lock {
+            Some(reason) => appearance::tip(
+                save_chain_btn,
+                reason,
+                iced::widget::tooltip::Position::Top,
+                c,
+            ),
+            None => save_chain_btn.into(),
+        };
         footer = footer
             .push(Space::new().width(Fill))
             .push(
@@ -2689,18 +2813,7 @@ impl App {
                     .style(secondary)
                     .on_press(Message::RoutingModal(RoutingModalAction::Close)),
             )
-            .push(
-                button(
-                    text("Save & apply")
-                        .size(12)
-                        .font(appearance::font_semibold()),
-                )
-                .padding([7, 14])
-                .style(primary)
-                .on_press_maybe(
-                    can_save.then_some(Message::RoutingModal(RoutingModalAction::SaveChain)),
-                ),
-            );
+            .push(save_chain_el);
 
         card_col = card_col.push(appearance::divider(c)).push(footer);
 
@@ -2719,7 +2832,7 @@ impl App {
             .into()
     }
 
-    fn maestro_policies_body(&self, c: appearance::Colors) -> Element<'_, Message> {
+    fn maestro_policies_body<'a>(&'a self, c: appearance::Colors) -> Element<'a, Message> {
         use appearance::{compact, primary, provider_colors, secondary, status_pill, sub_card};
         use iced::{
             Alignment, Length,
@@ -2728,6 +2841,21 @@ impl App {
         use trogdor::maestro::{MaestroConnection, ToolWireState, connection_pill};
 
         let locked = self.host_mutation_busy() || self.args.demo;
+        let lock_reason = if self.args.demo {
+            Some("Demo mode is read-only — launch Trogdor without --demo to modify Maestro shims.")
+        } else if self.host_mutation_busy() {
+            Some("Wait for the active host or shim update to finish.")
+        } else {
+            None
+        };
+        let wrap_host_lock = |el: Element<'a, Message>, missing: bool| -> Element<'a, Message> {
+            let reason = if missing {
+                Some("Maestro was not detected on this system.")
+            } else {
+                lock_reason
+            };
+            wrap_lock_tip(el, reason, c)
+        };
         let connection = self.maestro_status.as_ref().map(|s| s.connection);
         let (pill, pill_color) = match connection {
             Some(conn) => (
@@ -2757,14 +2885,16 @@ impl App {
             } else {
                 "Connect Maestro"
             };
-            header_actions = header_actions.push(
+            header_actions = header_actions.push(wrap_host_lock(
                 button(text(lbl).size(12).font(appearance::font_semibold()))
                     .padding([6, 12])
                     .style(primary)
                     .on_press_maybe(
                         (!locked && !maestro_missing).then_some(Message::MaestroConnect),
-                    ),
-            );
+                    )
+                    .into(),
+                maestro_missing,
+            ));
         }
         if show_disconnect {
             let lbl = if self.maestro_busy && !self.maestro_connecting {
@@ -2772,12 +2902,14 @@ impl App {
             } else {
                 "Disconnect"
             };
-            header_actions = header_actions.push(
+            header_actions = header_actions.push(wrap_host_lock(
                 button(text(lbl).size(12).font(appearance::font_semibold()))
                     .padding([6, 12])
                     .style(secondary)
-                    .on_press_maybe((!locked).then_some(Message::MaestroDisconnect)),
-            );
+                    .on_press_maybe((!locked).then_some(Message::MaestroDisconnect))
+                    .into(),
+                false,
+            ));
         }
         header_actions = header_actions
             .push(
@@ -2923,18 +3055,22 @@ impl App {
                             c.accent,
                             c,
                         ))
-                        .push(
+                        .push(wrap_host_lock(
                             button(text("Flip now").size(11))
                                 .padding([5, 9])
                                 .style(primary)
-                                .on_press_maybe((!locked).then_some(Message::ShimFlipNow(tool))),
-                        )
-                        .push(
+                                .on_press_maybe((!locked).then_some(Message::ShimFlipNow(tool)))
+                                .into(),
+                            false,
+                        ))
+                        .push(wrap_host_lock(
                             button(text("Cancel").size(11))
                                 .padding([5, 8])
                                 .style(secondary)
-                                .on_press(Message::ShimCancelDrain(tool)),
-                        );
+                                .on_press_maybe((!locked).then_some(Message::ShimCancelDrain(tool)))
+                                .into(),
+                            false,
+                        ));
                 } else if let Some(harness) = trogdor::harvest::Harness::parse(tool.provider_key())
                 {
                     let current_key = explicit_default
@@ -2982,12 +3118,14 @@ impl App {
                             compact(&backup.label, 18),
                             rec.max_used_pct
                         );
-                        action_row = action_row.push(
+                        action_row = action_row.push(wrap_host_lock(
                             button(text(btn_text).size(11).font(appearance::font_semibold()))
                                 .padding([5, 10])
                                 .style(secondary)
-                                .on_press_maybe((!locked).then_some(msg)),
-                        );
+                                .on_press_maybe((!locked).then_some(msg))
+                                .into(),
+                            false,
+                        ));
                     }
                 }
 

@@ -488,9 +488,39 @@ impl App {
         out
     }
 
+    pub(super) fn maestro_connect_lock_reason(
+        &self,
+        maestro_missing: bool,
+    ) -> Option<&'static str> {
+        if maestro_missing {
+            Some("Maestro was not detected on this system.")
+        } else if self.args.demo {
+            Some("Demo mode is read-only — launch Trogdor without --demo to modify Maestro shims.")
+        } else if self.host_mutation_busy() || self.routing_target.is_some() {
+            Some("Wait for the active host or routing update to finish.")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn maestro_switch_lock_reason(&self) -> Option<&'static str> {
+        if self.args.demo {
+            Some("Demo mode is read-only — launch Trogdor without --demo to switch Maestro agents.")
+        } else if self.routing_mode() != RoutingMode::Standalone {
+            Some(
+                "Crew mode owns live routing — switch to Trogdor mode in Settings to manage Maestro switches here.",
+            )
+        } else if self.host_mutation_busy() || self.routing_target.is_some() {
+            Some("Wait for the active host or routing update to finish.")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn maestro_view(&self, c: Colors) -> Element<'_, Message> {
         let now = now_ms();
-        let locked = self.host_mutation_busy() || self.args.demo;
+        let locked = self.host_mutation_busy() || self.args.demo || self.routing_target.is_some();
+        let switch_lock_reason = self.maestro_switch_lock_reason();
         let connection = self.maestro_status.as_ref().map(|s| s.connection);
         let (conn_label, conn_col) = match connection {
             Some(conn) => (
@@ -521,14 +551,15 @@ impl App {
             } else {
                 "Connect Maestro"
             };
-            header_actions = header_actions.push(
-                button(text(lbl).size(12).font(appearance::font_semibold()))
-                    .padding([6, 12])
-                    .style(primary)
-                    .on_press_maybe(
-                        (!locked && !maestro_missing).then_some(Message::MaestroConnect),
-                    ),
-            );
+            let btn = button(text(lbl).size(12).font(appearance::font_semibold()))
+                .padding([6, 12])
+                .style(primary)
+                .on_press_maybe((!locked && !maestro_missing).then_some(Message::MaestroConnect));
+            let el: Element<'_, Message> = match self.maestro_connect_lock_reason(maestro_missing) {
+                Some(reason) => appearance::tip(btn, reason, tooltip::Position::Top, c),
+                None => btn.into(),
+            };
+            header_actions = header_actions.push(el);
         }
         if show_disconnect {
             let lbl = if self.maestro_busy && !self.maestro_connecting {
@@ -536,38 +567,46 @@ impl App {
             } else {
                 "Disconnect"
             };
-            header_actions = header_actions.push(
-                button(text(lbl).size(12).font(appearance::font_semibold()))
-                    .padding([6, 12])
-                    .style(secondary)
-                    .on_press_maybe((!locked).then_some(Message::MaestroDisconnect)),
-            );
-        }
-
-        header_actions = header_actions
-            .push(
-                checkbox(self.maestro_auto_switch_enabled)
-                    .label("Auto-switch")
-                    .text_size(12)
-                    .on_toggle(|v| Message::Maestro(MaestroAction::ToggleGlobalAutoSwitch(v))),
-            )
-            .push(
-                button(
-                    text(if self.maestro_fleet_loading {
-                        "Refreshing…"
-                    } else {
-                        "Refresh"
-                    })
-                    .size(12)
-                    .font(appearance::font_semibold()),
-                )
+            let btn = button(text(lbl).size(12).font(appearance::font_semibold()))
                 .padding([6, 12])
                 .style(secondary)
-                .on_press_maybe(
-                    (!self.maestro_fleet_loading)
-                        .then_some(Message::Maestro(MaestroAction::RefreshFleet)),
-                ),
+                .on_press_maybe((!locked).then_some(Message::MaestroDisconnect));
+            let el: Element<'_, Message> = match self.maestro_connect_lock_reason(false) {
+                Some(reason) => appearance::tip(btn, reason, tooltip::Position::Top, c),
+                None => btn.into(),
+            };
+            header_actions = header_actions.push(el);
+        }
+
+        let auto_cb = checkbox(self.maestro_auto_switch_enabled)
+            .label("Auto-switch")
+            .text_size(12)
+            .on_toggle_maybe(
+                switch_lock_reason
+                    .is_none()
+                    .then_some(|v| Message::Maestro(MaestroAction::ToggleGlobalAutoSwitch(v))),
             );
+        let auto_cb_el: Element<'_, Message> = match switch_lock_reason {
+            Some(reason) => appearance::tip(auto_cb, reason, tooltip::Position::Top, c),
+            None => auto_cb.into(),
+        };
+        header_actions = header_actions.push(auto_cb_el).push(
+            button(
+                text(if self.maestro_fleet_loading {
+                    "Refreshing…"
+                } else {
+                    "Refresh"
+                })
+                .size(12)
+                .font(appearance::font_semibold()),
+            )
+            .padding([6, 12])
+            .style(secondary)
+            .on_press_maybe(
+                (!self.maestro_fleet_loading)
+                    .then_some(Message::Maestro(MaestroAction::RefreshFleet)),
+            ),
+        );
 
         let header = row![
             column![
@@ -996,34 +1035,52 @@ impl App {
         if !agent.remote && agent.shim_tool.is_some() {
             let agent_id_auto = agent.id.clone();
             let agent_id_pick = agent.id.clone();
-            title_row = title_row
-                .push(
-                    checkbox(agent.auto_switch)
-                        .label("Auto")
-                        .text_size(11)
-                        .on_toggle_maybe((!switch_in_flight).then_some(move |v| {
-                            Message::Maestro(MaestroAction::ToggleAgentAutoSwitch(
-                                agent_id_auto.clone(),
-                                v,
-                            ))
-                        })),
+            let switch_lock_reason = self.maestro_switch_lock_reason();
+            let item_reason = if switch_in_flight {
+                Some("Maestro switch already in progress for this agent.")
+            } else {
+                switch_lock_reason
+            };
+            let auto_cb = checkbox(agent.auto_switch)
+                .label("Auto")
+                .text_size(11)
+                .on_toggle_maybe(item_reason.is_none().then_some(move |v| {
+                    Message::Maestro(MaestroAction::ToggleAgentAutoSwitch(
+                        agent_id_auto.clone(),
+                        v,
+                    ))
+                }));
+            let auto_el: Element<'a, Message> = match item_reason {
+                Some(reason) => appearance::tip(auto_cb, reason, tooltip::Position::Top, c),
+                None => auto_cb.into(),
+            };
+            let can_pick = picker_open || item_reason.is_none();
+            let pick_btn =
+                button(
+                    text(if picker_open { "Close" } else { "Switch…" })
+                        .size(11)
+                        .font(appearance::font_semibold()),
                 )
-                .push(
-                    button(
-                        text(if picker_open { "Close" } else { "Switch…" })
-                            .size(11)
-                            .font(appearance::font_semibold()),
-                    )
-                    .padding([4, 10])
-                    .style(if picker_open { primary } else { secondary })
-                    .on_press_maybe((!switch_in_flight).then_some(Message::Maestro(
-                        MaestroAction::OpenSwitchPicker(if picker_open {
-                            None
-                        } else {
-                            Some(agent_id_pick)
-                        }),
-                    ))),
-                );
+                .padding([4, 10])
+                .style(if picker_open { primary } else { secondary })
+                .on_press_maybe(can_pick.then_some(Message::Maestro(
+                    MaestroAction::OpenSwitchPicker(if picker_open {
+                        None
+                    } else {
+                        Some(agent_id_pick)
+                    }),
+                )));
+            let pick_el: Element<'a, Message> = if !can_pick {
+                appearance::tip(
+                    pick_btn,
+                    item_reason.unwrap_or("Maestro switch unavailable."),
+                    tooltip::Position::Top,
+                    c,
+                )
+            } else {
+                pick_btn.into()
+            };
+            title_row = title_row.push(auto_el).push(pick_el);
         }
 
         // Row 2: bound account + route source + Shared login warning + live quota gauge
@@ -1180,12 +1237,25 @@ impl App {
                     .font(appearance::font_semibold())
                     .color(c.ink)
                     .width(Fill),
-                    button(text("Cancel").size(11))
-                        .padding([3, 9])
-                        .style(secondary)
-                        .on_press(Message::Maestro(MaestroAction::CancelPendingSwitch(
-                            cancel_id
-                        ))),
+                    {
+                        let cancel_reason = if switch_in_flight {
+                            Some("Maestro switch already in progress for this agent.")
+                        } else {
+                            self.maestro_switch_lock_reason()
+                        };
+                        let cancel_btn = button(text("Cancel").size(11))
+                            .padding([3, 9])
+                            .style(secondary)
+                            .on_press_maybe(cancel_reason.is_none().then_some(Message::Maestro(
+                                MaestroAction::CancelPendingSwitch(cancel_id),
+                            )));
+                        match cancel_reason {
+                            Some(reason) => {
+                                appearance::tip(cancel_btn, reason, tooltip::Position::Top, c)
+                            }
+                            None => cancel_btn.into(),
+                        }
+                    },
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -1255,6 +1325,12 @@ impl App {
             threshold_pct,
             now,
         );
+        let switch_in_flight = self.maestro_switch_busy.contains(&agent.id);
+        let drawer_lock_reason = if switch_in_flight {
+            Some("Maestro switch already in progress for this agent.")
+        } else {
+            self.maestro_switch_lock_reason()
+        };
         let mut same_items: Vec<Element<'a, Message>> = Vec::with_capacity(ranked_same.len());
         for (full_key, acc) in ranked_same {
             let rem_txt = match accounts::classify_quota(acc, now) {
@@ -1284,20 +1360,26 @@ impl App {
                 queued_at_ms: now,
                 auto_triggered: false,
             };
-            same_items.push(
-                button(
-                    text(format!(
-                        "{} ({rem_txt}) · {action_verb}",
-                        compact(&acc.label, 22)
-                    ))
-                    .size(11),
-                )
-                .padding([5, 9])
-                .width(Fill)
-                .style(secondary)
-                .on_press(Message::Maestro(MaestroAction::QueueOrApplySwitch(pending)))
-                .into(),
+            let btn = button(
+                text(format!(
+                    "{} ({rem_txt}) · {action_verb}",
+                    compact(&acc.label, 22)
+                ))
+                .size(11),
+            )
+            .padding([5, 9])
+            .width(Fill)
+            .style(secondary)
+            .on_press_maybe(
+                drawer_lock_reason
+                    .is_none()
+                    .then_some(Message::Maestro(MaestroAction::QueueOrApplySwitch(pending))),
             );
+            let btn_el: Element<'a, Message> = match drawer_lock_reason {
+                Some(reason) => appearance::tip(btn, reason, tooltip::Position::Top, c),
+                None => btn.into(),
+            };
+            same_items.push(btn_el);
         }
 
         // 2. Cross-provider options via Maestro `--convert` (2-up grid + 2-step confirmation)
@@ -1371,15 +1453,13 @@ impl App {
                 .padding([5, 9])
                 .width(Fill)
                 .style(secondary)
-                .on_press_maybe(target_shimmed.then(|| {
+                .on_press_maybe((target_shimmed && drawer_lock_reason.is_none()).then(|| {
                     Message::Maestro(MaestroAction::PromptCrossSwitch(Some((
                         agent.id.clone(),
                         pending,
                     ))))
                 }));
-            let btn_el: Element<'a, Message> = if target_shimmed {
-                btn.into()
-            } else {
+            let btn_el: Element<'a, Message> = if !target_shimmed {
                 appearance::tip_styled(
                     btn,
                     format!(
@@ -1391,6 +1471,10 @@ impl App {
                     320.0,
                     c,
                 )
+            } else if let Some(reason) = drawer_lock_reason {
+                appearance::tip(btn, reason, tooltip::Position::Top, c)
+            } else {
+                btn.into()
             };
             cross_items.push(btn_el);
         }
@@ -1491,16 +1575,26 @@ impl App {
                     .font(appearance::font_semibold())
                     .color(c.ink)
                     .width(Fill),
-                    button(
-                        text("Confirm convert")
-                            .size(11)
-                            .font(appearance::font_semibold())
-                    )
-                    .padding([4, 10])
-                    .style(primary)
-                    .on_press(Message::Maestro(
-                        MaestroAction::QueueOrApplySwitch(confirm_pending.clone())
-                    )),
+                    {
+                        let confirm_btn = button(
+                            text("Confirm convert")
+                                .size(11)
+                                .font(appearance::font_semibold()),
+                        )
+                        .padding([4, 10])
+                        .style(primary)
+                        .on_press_maybe(drawer_lock_reason.is_none().then(|| {
+                            Message::Maestro(MaestroAction::QueueOrApplySwitch(
+                                confirm_pending.clone(),
+                            ))
+                        }));
+                        match drawer_lock_reason {
+                            Some(reason) => {
+                                appearance::tip(confirm_btn, reason, tooltip::Position::Top, c)
+                            }
+                            None => confirm_btn.into(),
+                        }
+                    },
                     button(text("Cancel").size(11))
                         .padding([4, 9])
                         .style(secondary)
@@ -1524,15 +1618,18 @@ impl App {
         }
 
         if agent.route_source == MaestroRouteSource::PinnedAgent {
-            drawer = drawer.push(row![
+            let clear_btn =
                 button(text("Use provider default").size(11))
                     .padding([4, 9])
                     .style(secondary)
-                    .on_press(Message::Maestro(MaestroAction::ClearAgentRoute(
-                        agent.id.clone()
-                    ))),
-                Space::new().width(Fill),
-            ]);
+                    .on_press_maybe(drawer_lock_reason.is_none().then(|| {
+                        Message::Maestro(MaestroAction::ClearAgentRoute(agent.id.clone()))
+                    }));
+            let clear_el: Element<'a, Message> = match drawer_lock_reason {
+                Some(reason) => appearance::tip(clear_btn, reason, tooltip::Position::Top, c),
+                None => clear_btn.into(),
+            };
+            drawer = drawer.push(row![clear_el, Space::new().width(Fill)]);
         }
 
         well_box(drawer, c).padding([8, 10]).into()

@@ -68,7 +68,7 @@ pub(super) fn compact_duration(delta_ms: i64) -> String {
     }
 }
 pub(super) fn reset(at: Option<i64>, now: i64) -> String {
-    match at {
+    match at.filter(|&t| t > 0) {
         None => "Reset not reported".into(),
         Some(t) if t <= now => "Reset due · awaiting refresh".into(),
         Some(t) => {
@@ -1113,14 +1113,7 @@ impl App {
         let footer: Option<Element<'_, Message>> = if let Some(e) = &self.error {
             Some(
                 row![
-                    hint(
-                        compact(e, 100),
-                        e,
-                        Colors {
-                            ink: c.negative,
-                            ..c
-                        },
-                    ),
+                    appearance::hint_colored(compact(e, 100), c.negative, e, c),
                     Space::new().width(Fill),
                     button("Copy")
                         .padding([3, 8])
@@ -1138,7 +1131,7 @@ impl App {
         } else {
             self.notice.as_ref().map(|note| {
                 row![
-                    hint(compact(note, 100), note, Colors { ink: c.accent, ..c }),
+                    appearance::hint_colored(compact(note, 100), c.accent, note, c),
                     Space::new().width(Fill),
                     button("Dismiss")
                         .padding([3, 10])
@@ -1911,11 +1904,14 @@ impl App {
         if let Some(badge) = coverage_badge(tf, m, now, c) {
             tf_row = tf_row.push(badge);
         }
-        tf_row = tf_row.push(Space::new().width(Fill)).push(hint(
-            compact(&coverage_line, 40),
-            coverage_line.clone(),
-            Colors { ink: c.muted, ..c },
-        ));
+        tf_row = tf_row
+            .push(Space::new().width(Fill))
+            .push(appearance::hint_colored(
+                compact(&coverage_line, 40),
+                c.muted,
+                coverage_line.clone(),
+                c,
+            ));
 
         let win = m.window(tf);
         let raw_series = m.series(tf);

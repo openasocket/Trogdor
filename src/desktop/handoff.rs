@@ -1333,7 +1333,7 @@ impl App {
     }
 
     pub(super) fn active_reauth_alert(&self) -> Option<ReauthAlert> {
-        if self.args.demo || self.args.capture.is_some() {
+        if self.setup.is_some() || self.args.demo || self.args.capture.is_some() {
             return None;
         }
         let mut candidates: Vec<(bool, ReauthAlert)> = Vec::new();
@@ -1627,10 +1627,11 @@ impl App {
                     container(
                         column![
                             top_row,
-                            hint(
+                            appearance::hint_colored(
                                 compact(&sess.title, 46),
+                                c.muted,
                                 &sess.title,
-                                Colors { ink: c.muted, ..c },
+                                c,
                             ),
                         ]
                         .spacing(5),
@@ -2356,11 +2357,7 @@ impl App {
             let mut ctx_card_col = column![
                 ctx_header_row,
                 chip_row,
-                hint(
-                    compact(&cross_note, 64),
-                    ws_full,
-                    Colors { ink: c.muted, ..c }
-                ),
+                appearance::hint_colored(compact(&cross_note, 64), c.muted, ws_full, c,),
             ]
             .spacing(6);
 

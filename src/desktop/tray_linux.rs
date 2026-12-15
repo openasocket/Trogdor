@@ -6,7 +6,10 @@ use super::{Action, Dashboard};
 use crate::icon;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 use zbus::{
@@ -394,9 +397,26 @@ impl DbusMenu {
 
 struct Handle {
     tx: tokio::sync::mpsc::UnboundedSender<Command>,
+    alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     last: TrayState,
     last_progress: i32,
+}
+
+impl Handle {
+    fn is_dead(&self) -> bool {
+        !self.alive.load(Ordering::Acquire)
+            || self.tx.is_closed()
+            || self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
+struct ExitGuard(Arc<AtomicBool>);
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for Handle {
@@ -521,12 +541,19 @@ async fn run_dbus_tray(shared: Arc<Shared>, mut rx: tokio::sync::mpsc::Unbounded
     }
 }
 
-fn spawn_tray() -> Option<(tokio::sync::mpsc::UnboundedSender<Command>, JoinHandle<()>)> {
+fn spawn_tray() -> Option<(
+    tokio::sync::mpsc::UnboundedSender<Command>,
+    Arc<AtomicBool>,
+    JoinHandle<()>,
+)> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let shared = shared().clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    let worker_alive = Arc::clone(&alive);
     let thread = thread::Builder::new()
         .name("trogdor-linux-tray".into())
         .spawn(move || {
+            let _exit = ExitGuard(worker_alive);
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -536,7 +563,7 @@ fn spawn_tray() -> Option<(tokio::sync::mpsc::UnboundedSender<Command>, JoinHand
             rt.block_on(run_dbus_tray(shared, rx));
         })
         .ok()?;
-    Some((tx, thread))
+    Some((tx, alive, thread))
 }
 
 pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
@@ -547,23 +574,33 @@ pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
         guard.take();
         return;
     }
+    if guard.as_ref().is_some_and(Handle::is_dead) {
+        guard.take();
+    }
     let summary = model.summary.clone();
     let heat = heat.min(4);
     let theme = model.theme;
     if let Some(handle) = guard.as_mut() {
+        let mut send_failed = false;
         if handle.last.summary != summary || handle.last.heat != heat || handle.last.theme != theme
         {
             let revision = handle.last.revision.wrapping_add(1).max(1);
             let next = TrayState {
-                summary,
+                summary: summary.clone(),
                 heat,
                 theme,
                 revision,
             };
-            handle.last = next.clone();
-            let _ = handle.tx.send(Command::Update(next));
+            if handle.tx.send(Command::Update(next.clone())).is_ok() {
+                handle.last = next;
+            } else {
+                send_failed = true;
+            }
         }
-        return;
+        if !send_failed {
+            return;
+        }
+        guard.take();
     }
     let initial = TrayState {
         summary,
@@ -574,9 +611,10 @@ pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
     if let Ok(mut s) = shared().state.lock() {
         *s = initial.clone();
     }
-    if let Some((tx, thread)) = spawn_tray() {
+    if let Some((tx, alive, thread)) = spawn_tray() {
         *guard = Some(Handle {
             tx,
+            alive,
             thread: Some(thread),
             last: initial,
             last_progress: -1,
@@ -586,14 +624,25 @@ pub(super) fn update(enabled: bool, model: &Dashboard, heat: u8) {
 
 pub(crate) fn update_launcher_progress(intensity: f32) {
     let pct = (intensity.clamp(0.0, 1.0) * 100.0).round() as i32;
-    if let Ok(mut guard) = TRAY.lock()
-        && let Some(handle) = guard.as_mut()
-        && handle.last_progress != pct
-    {
-        handle.last_progress = pct;
-        let _ = handle
-            .tx
-            .send(Command::LauncherProgress(f64::from(pct) / 100.0));
+    if let Ok(mut guard) = TRAY.lock() {
+        if guard.as_ref().is_some_and(Handle::is_dead) {
+            guard.take();
+            return;
+        }
+        let send_failed = if let Some(handle) = guard.as_mut()
+            && handle.last_progress != pct
+        {
+            handle.last_progress = pct;
+            handle
+                .tx
+                .send(Command::LauncherProgress(f64::from(pct) / 100.0))
+                .is_err()
+        } else {
+            false
+        };
+        if send_failed {
+            guard.take();
+        }
     }
 }
 

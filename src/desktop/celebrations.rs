@@ -770,6 +770,7 @@ struct CelebrationPalette {
     gold_border: Color,
     gold_ink: Color,
     cinder_bg: Color,
+    cinder_ink: Color,
     crack_hot: Color,
     crack_mid: Color,
     flash_bg: Color,
@@ -803,11 +804,12 @@ fn palette(theme: DesktopTheme) -> CelebrationPalette {
             gold_border: Color::from_rgb8(255, 208, 88),
             gold_ink: Color::from_rgb8(255, 240, 192),
             cinder_bg: Color::from_rgb8(24, 18, 16),
+            cinder_ink: Color::from_rgb8(176, 164, 154),
             crack_hot: Color::from_rgb8(255, 228, 132),
             crack_mid: Color::from_rgb8(255, 108, 24),
             flash_bg: Color::from_rgb8(255, 244, 210),
             flash_border: Color::from_rgb8(255, 178, 64),
-            ash: Color::from_rgb8(116, 106, 98),
+            ash: Color::from_rgb8(146, 134, 124),
             spark: Color::from_rgb8(255, 196, 82),
             callout_bg: Color::from_rgb8(48, 20, 12),
             callout_ink: Color::from_rgb8(255, 232, 168),
@@ -832,11 +834,12 @@ fn palette(theme: DesktopTheme) -> CelebrationPalette {
             gold_border: Color::from_rgb8(116, 212, 255),
             gold_ink: Color::from_rgb8(232, 248, 255),
             cinder_bg: Color::from_rgb8(12, 20, 38),
+            cinder_ink: Color::from_rgb8(154, 176, 206),
             crack_hot: Color::from_rgb8(181, 240, 255),
             crack_mid: Color::from_rgb8(56, 198, 255),
             flash_bg: Color::from_rgb8(228, 248, 255),
             flash_border: Color::from_rgb8(99, 197, 255),
-            ash: Color::from_rgb8(86, 108, 138),
+            ash: Color::from_rgb8(126, 148, 178),
             spark: Color::from_rgb8(120, 222, 255),
             callout_bg: Color::from_rgb8(14, 34, 68),
             callout_ink: Color::from_rgb8(224, 246, 255),
@@ -863,11 +866,12 @@ fn palette(theme: DesktopTheme) -> CelebrationPalette {
                 gold_border: Color::from_rgb8(178, 102, 14),
                 gold_ink: Color::from_rgb8(72, 34, 4),
                 cinder_bg: Color::from_rgb8(34, 24, 20),
+                cinder_ink: Color::from_rgb8(188, 174, 164),
                 crack_hot: Color::from_rgb8(255, 212, 92),
                 crack_mid: Color::from_rgb8(224, 72, 16),
                 flash_bg: Color::from_rgb8(255, 242, 196),
                 flash_border: Color::from_rgb8(216, 86, 18),
-                ash: Color::from_rgb8(96, 86, 78),
+                ash: Color::from_rgb8(156, 144, 134),
                 spark: Color::from_rgb8(228, 96, 18),
                 callout_bg: Color::from_rgb8(64, 22, 10),
                 callout_ink: Color::from_rgb8(255, 236, 184),
@@ -893,11 +897,12 @@ fn palette(theme: DesktopTheme) -> CelebrationPalette {
             gold_border: Color::from_rgb8(0, 245, 196),
             gold_ink: Color::from_rgb8(224, 255, 248),
             cinder_bg: Color::from_rgb8(24, 4, 46),
+            cinder_ink: Color::from_rgb8(184, 162, 214),
             crack_hot: Color::from_rgb8(0, 255, 204),
             crack_mid: Color::from_rgb8(255, 68, 238),
             flash_bg: Color::from_rgb8(224, 255, 248),
             flash_border: Color::from_rgb8(0, 255, 204),
-            ash: Color::from_rgb8(118, 92, 148),
+            ash: Color::from_rgb8(154, 132, 184),
             spark: Color::from_rgb8(255, 68, 238),
             callout_bg: Color::from_rgb8(54, 8, 72),
             callout_ink: Color::from_rgb8(224, 255, 248),
@@ -922,11 +927,12 @@ fn palette(theme: DesktopTheme) -> CelebrationPalette {
             gold_border: Color::from_rgb8(192, 146, 255),
             gold_ink: Color::from_rgb8(244, 238, 255),
             cinder_bg: Color::from_rgb8(30, 22, 46),
+            cinder_ink: Color::from_rgb8(186, 174, 212),
             crack_hot: Color::from_rgb8(208, 166, 255),
             crack_mid: Color::from_rgb8(145, 70, 255),
             flash_bg: Color::from_rgb8(242, 234, 255),
             flash_border: Color::from_rgb8(176, 124, 255),
-            ash: Color::from_rgb8(116, 104, 140),
+            ash: Color::from_rgb8(156, 144, 182),
             spark: Color::from_rgb8(198, 148, 255),
             callout_bg: Color::from_rgb8(48, 26, 82),
             callout_ink: Color::from_rgb8(242, 234, 255),
@@ -1430,6 +1436,7 @@ struct CelebrationPipeline {
     last_gen: Option<u64>,
     last_kind: Option<CelebrationKind>,
     last_time: Option<f32>,
+    sim_accum: f32,
     frozen_latch: Option<(u64, u32, u32)>,
 }
 
@@ -1615,6 +1622,7 @@ impl shader::Pipeline for CelebrationPipeline {
             last_gen: None,
             last_kind: None,
             last_time: None,
+            sim_accum: 0.0,
             frozen_latch: None,
         }
     }
@@ -1653,6 +1661,7 @@ impl shader::Primitive for CelebrationShader {
             pipeline.last_gen = Some(self.generation);
             pipeline.last_kind = Some(self.kind);
             pipeline.last_time = None;
+            pipeline.sim_accum = 0.0;
             pipeline.frozen_latch = None;
         }
 
@@ -1677,30 +1686,39 @@ impl shader::Primitive for CelebrationShader {
                 }
                 pipeline.frozen_latch = Some(key);
                 pipeline.last_time = Some(t);
+                pipeline.sim_accum = 0.0;
             }
         } else {
             pipeline.frozen_latch = None;
-            let prev = pipeline.last_time.unwrap_or(t);
-            let raw_dt = (t - prev).max(0.0);
-            if pipeline.last_time.is_none() || raw_dt > 0.002 {
-                let steps = if raw_dt > 0.25 || pipeline.last_time.is_none() {
-                    1
-                } else {
-                    ((raw_dt / CELEB_FIXED_DT).round() as u32).clamp(1, 2)
-                };
-                for k in 0..steps {
-                    let st = if steps == 1 {
-                        t
-                    } else {
-                        prev + (k as f32 + 1.0) * (raw_dt / steps as f32)
-                    };
-                    pipeline.sim.step(
-                        device,
-                        queue,
-                        scene_step_input(self.kind, st, dur, bounds.width, bounds.height),
-                    );
-                }
+            if let Some(prev) = pipeline.last_time {
+                let raw_dt = (t - prev).max(0.0);
                 pipeline.last_time = Some(t);
+                let (steps, rem) = super::flame::advance_fixed_timestep(
+                    pipeline.sim_accum,
+                    raw_dt,
+                    CELEB_FIXED_DT,
+                    2,
+                );
+                pipeline.sim_accum = rem;
+                if steps > 0 {
+                    let base_t = (t - rem - (steps as f32) * CELEB_FIXED_DT).max(0.0);
+                    for k in 0..steps {
+                        let st = (base_t + (k as f32 + 1.0) * CELEB_FIXED_DT).clamp(0.0, dur);
+                        pipeline.sim.step(
+                            device,
+                            queue,
+                            scene_step_input(self.kind, st, dur, bounds.width, bounds.height),
+                        );
+                    }
+                }
+            } else {
+                pipeline.sim.step(
+                    device,
+                    queue,
+                    scene_step_input(self.kind, t, dur, bounds.width, bounds.height),
+                );
+                pipeline.last_time = Some(t);
+                pipeline.sim_accum = 0.0;
             }
         }
 
@@ -2843,6 +2861,32 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for MedievalTokenSceneWidget {
     }
 }
 
+fn reborn_token_colors(pal: CelebrationPalette, age: f32) -> (Color, Color, Color) {
+    if age < 0.0 {
+        (pal.cinder_bg, pal.ash, pal.cinder_ink)
+    } else if age < 0.22 {
+        let f = (age / 0.22).clamp(0.0, 1.0);
+        if f < 0.42 {
+            // Pure incandescent flash phase: light flash surface + dark cinder ink (>= 11:1 contrast)
+            (
+                pal.flash_bg,
+                lerp_color(pal.flash_border, pal.gold_border, f / 0.42),
+                pal.cinder_bg,
+            )
+        } else {
+            // Same-polarity golden settle phase: zero mid-gray crossover on dark or light themes
+            let g = (f - 0.42) / 0.58;
+            (
+                lerp_color(pal.pill_bg, pal.gold_bg, g),
+                lerp_color(pal.flash_border, pal.gold_border, g),
+                pal.gold_ink,
+            )
+        }
+    } else {
+        (pal.gold_bg, pal.gold_border, pal.gold_ink)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_token_slice(
     renderer: &mut iced::Renderer,
@@ -3054,22 +3098,15 @@ fn draw_token_slice(
                     let age = t - t_forge;
                     let a = depth_alpha * exit_fade * smoothstep(0.02, 0.14, p);
 
-                    let (label, bg, border, ink, scale_mul) = if age < 0.0 {
-                        // Charred dark-ash exhausted token lifting off coals
-                        (old_label, pal.cinder_bg, pal.ash, pal.ash, 0.94)
+                    let (bg, border, ink) = reborn_token_colors(pal, age);
+                    let (label, scale_mul) = if age < 0.0 {
+                        // Charred dark-ash exhausted token lifting off coals (>= 4.5:1 WCAG AA contrast)
+                        (old_label, 0.94)
                     } else if age < 0.22 {
-                        // Incandescent mid-air re-forge flash!
-                        let f = age / 0.22;
-                        (
-                            tok.label,
-                            lerp_color(pal.flash_bg, pal.gold_bg, f),
-                            lerp_color(pal.flash_border, pal.gold_border, f),
-                            lerp_color(pal.cinder_bg, pal.gold_ink, f),
-                            1.14 - 0.10 * f,
-                        )
+                        let f = (age / 0.22).clamp(0.0, 1.0);
+                        (tok.label, 1.14 - 0.10 * f)
                     } else {
-                        // Gleaming golden-amber reborn token!
-                        (tok.label, pal.gold_bg, pal.gold_border, pal.gold_ink, 1.04)
+                        (tok.label, 1.04)
                     };
 
                     let pill_w = (label.len() as f32 * font_size * 0.66 + 22.0).max(50.0);
@@ -3845,7 +3882,9 @@ fn flourish_overlay<'a, M: Clone + 'static>(
     }
 
     let pill_body = row![
-        column![header, text(detail).size(12).color(pal.card_muted)].spacing(4),
+        column![header, text(detail).size(12).color(pal.card_muted)]
+            .spacing(4)
+            .width(Fill),
         button(text("×").size(13).font(font_semibold()))
             .padding([4, 8])
             .style(secondary)
@@ -5551,7 +5590,7 @@ fn draw_castle_tower(
     let temp = max(fluid.x, 0.0);
     let fuel = max(fluid.y, 0.0);
     let eff_temp = temp + fuel * 0.26;
-    let fuel_vis = tanh(6.5 * fuel);
+    let fuel_vis = tanh(min(6.5 * fuel, 20.0));
     let thermal_vis = smoothstep(0.15, 0.36, eff_temp);
     let sim_vis = clamp(max(thermal_vis, fuel_vis * smoothstep(0.09, 0.26, temp)), 0.0, 1.0);
     let jet_vis = sim_vis * u.global_fade;
@@ -6265,5 +6304,55 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn pre_forge_reborn_cinder_tokens_pass_wcag_aa_contrast_across_all_five_themes() {
+        for theme in DesktopTheme::ALL {
+            let pal = palette(theme);
+            let ink_ratio = super::super::appearance::contrast(pal.cinder_ink, pal.cinder_bg);
+            assert!(
+                ink_ratio >= 4.5,
+                "{theme}: pre-forge Reborn cinder_ink contrast {ink_ratio:.2}:1 < 4.5:1 WCAG AA"
+            );
+            let ash_ratio = super::super::appearance::contrast(pal.ash, pal.cinder_bg);
+            assert!(
+                ash_ratio >= 4.5,
+                "{theme}: pre-forge ash contrast {ash_ratio:.2}:1 < 4.5:1 WCAG AA"
+            );
+            // Verify EVERY instant of Reborn pre-forge, mid-flash, and post-forge holds >= 4.5:1!
+            for step in -10..=30 {
+                let age = (step as f32) * 0.01;
+                let (bg, _border, ink) = reborn_token_colors(pal, age);
+                let ratio = super::super::appearance::contrast(ink, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme} at age={age:.2}s: Reborn token contrast {ratio:.2}:1 < 4.5:1 WCAG AA"
+                );
+            }
+        }
+        // Also verify flourish_overlay builds cleanly with an extra-long wrapping detail line.
+        let mut st = CelebrationState::new(Instant::now());
+        let _ = st.trigger_preview(
+            CelebrationKind::StreakUpgrade,
+            true,
+            CelebrationLevel::Full,
+            Instant::now(),
+        );
+        if let Some(active) = st.active() {
+            let mut wide = active.clone();
+            wide.payload.detail =
+                "Sustained 30-day unbroken burn streak across 20 isolated accounts with zero stalled sessions or clipped toast dismiss controls.".into();
+            let pal = palette(DesktopTheme::Paper);
+            let _: Element<'_, ()> = flourish_overlay(
+                &wide,
+                1.2,
+                3.2,
+                DesktopTheme::Paper,
+                pal,
+                pal.gold_accent,
+                (),
+            );
+        }
     }
 }

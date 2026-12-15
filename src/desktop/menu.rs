@@ -435,7 +435,7 @@ impl App {
         inputs.sort_by_key(|a| {
             accounts::primary_quota_limits_from_slice(&a.limits)
                 .into_iter()
-                .filter_map(|l| l.reset_at.filter(|&r| r > now))
+                .filter_map(|l| l.reset_at.filter(|&r| r > 0 && r > now))
                 .min()
                 .unwrap_or(i64::MAX)
         });
@@ -447,7 +447,7 @@ impl App {
             let primary = accounts::primary_quota_limits_from_slice(&acc.limits);
             let soonest_reset = primary
                 .iter()
-                .filter_map(|l| l.reset_at.filter(|&r| r > now))
+                .filter_map(|l| l.reset_at.filter(|&r| r > 0 && r > now))
                 .min();
             if soonest_reset.is_some_and(|r| r <= imminent_cutoff) {
                 imminent_count += 1;
@@ -465,7 +465,7 @@ impl App {
             let peak = accounts::peak_used_pct(&primary).and_then(valid_percent);
             let soonest_reset = primary
                 .iter()
-                .filter_map(|l| l.reset_at.filter(|&r| r > now))
+                .filter_map(|l| l.reset_at.filter(|&r| r > 0 && r > now))
                 .min();
             let acc_credits = acc
                 .reset_credits
@@ -480,7 +480,7 @@ impl App {
                 if let Some(p) = valid_percent(l.used_pct) {
                     let cd = l
                         .reset_at
-                        .filter(|&r| r > now)
+                        .filter(|&r| r > 0 && r > now)
                         .map(|r| resets::format_countdown(r - now))
                         .unwrap_or_else(|| "—".into());
                     detail_parts.push(format!(
@@ -911,8 +911,12 @@ impl App {
                 self.last_menu_tick_key = Some(dirty_key);
                 self.menu_tick_rebuilds = self.menu_tick_rebuilds.wrapping_add(1);
             }
-            if let Some(action) = native::take_action() {
-                return self.handle_tray_action(action);
+            let mut tasks = Vec::new();
+            while let Some(action) = native::take_action() {
+                tasks.push(self.handle_tray_action(action));
+            }
+            if !tasks.is_empty() {
+                return Task::batch(tasks);
             }
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -930,8 +934,12 @@ impl App {
                 self.last_menu_tick_key = Some(dirty_key);
                 self.menu_tick_rebuilds = self.menu_tick_rebuilds.wrapping_add(1);
             }
-            if let Some(action) = native::take_action() {
-                return self.handle_tray_action(action);
+            let mut tasks = Vec::new();
+            while let Some(action) = native::take_action() {
+                tasks.push(self.handle_tray_action(action));
+            }
+            if !tasks.is_empty() {
+                return Task::batch(tasks);
             }
         }
         Task::none()
