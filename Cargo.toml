@@ -30,7 +30,8 @@ tempfile = "3"
 directories-next = "2"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 zeroize = "1"
 shlex = "1"
 ring = "0.17"
@@ -49,13 +50,19 @@ objc2 = { version = "0.5.3", optional = true }
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSMenu", "NSMenuItem", "NSButton", "NSControl", "NSView", "NSResponder", "NSCell", "NSPopover", "NSViewController", "NSScrollView", "NSClipView", "NSTextField", "NSFont", "NSColor", "NSBezierPath", "NSGraphicsContext", "NSBitmapImageRep", "NSImageView", "NSScreen", "NSWindow", "NSParagraphStyle", "NSAppearance"], optional = true }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSData", "NSString", "NSGeometry", "NSDictionary"], optional = true }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-keyring = { version = "4.2", default-features = false, features = ["v1"] }
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+keyring = { version = "4.2", default-features = false, features = ["v1", "zbus-secret-service-keyring-store"] }
+keyring-core = "1"
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+linux-keyutils-keyring-store = "1"
 zbus = { version = "5", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "4.2", default-features = false, features = ["v1", "windows-native-keyring-store"] }
+keyring-core = "1"
+windows-native-keyring-store = "1"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]

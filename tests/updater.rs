@@ -10,9 +10,13 @@ use trogdor::{
     model::DesktopPreferences,
     store::Store,
     updater::{
-        MAX_BUNDLE_BYTES, MAX_RELEASE_JSON_BYTES, PlatformTarget, SUMS_NAME, SemVer, Sha256Sums,
-        UpdateAsset, UpdateCheckState, UpdateConfig, UpdateInfo, parse_latest_release,
-        platform_asset_name, sanitize_release_notes, validate_asset_url, validate_release_page_url,
+        MAX_BUNDLE_BYTES, MAX_RELEASE_JSON_BYTES, PlatformTarget, ReleaseVerifyingKey, SUMS_NAME,
+        SUMS_SIG_NAME, SemVer, Sha256Sums, UpdateAsset, UpdateCheckState, UpdateConfig, UpdateInfo,
+        configured_release_verifying_keys, designated_requirement_for_team, enforce_codesign_team,
+        parse_codesign_metadata, parse_latest_release, parse_release_verifying_keys,
+        platform_asset_name, sanitize_release_notes, validate_apple_team_id, validate_asset_url,
+        validate_release_page_url, verify_staged_manifest_with_keys,
+        verify_sums_signature_with_keys,
     },
 };
 
@@ -73,6 +77,8 @@ fn platform_assets(tag: &str, version: &str) -> Vec<(String, String, Option<u64>
     }
     let sums = SUMS_NAME.to_string();
     assets.push((sums.clone(), asset_url(tag, &sums), Some(128)));
+    let sums_sig = SUMS_SIG_NAME.to_string();
+    assets.push((sums_sig.clone(), asset_url(tag, &sums_sig), Some(256)));
     assets
 }
 
@@ -162,6 +168,7 @@ fn release_parser_selects_one_platform_asset() {
         let info = state.update().unwrap();
         assert_eq!(info.asset.name, expect);
         assert_eq!(info.sums.name, SUMS_NAME);
+        assert_eq!(info.sums_sig.name, SUMS_SIG_NAME);
         assert!(
             info.html_url
                 .starts_with("https://github.com/openasocket/Trogdor/")
@@ -191,6 +198,11 @@ fn prerelease_tags_do_not_outrank_the_stable_release() {
         &[
             (rc_name, &asset_url("v0.2.0-rc.1", rc_name), Some(2048)),
             (SUMS_NAME, &asset_url("v0.2.0-rc.1", SUMS_NAME), Some(64)),
+            (
+                SUMS_SIG_NAME,
+                &asset_url("v0.2.0-rc.1", SUMS_SIG_NAME),
+                Some(256),
+            ),
         ],
     );
     assert!(matches!(
@@ -220,6 +232,11 @@ fn prerelease_tags_do_not_outrank_the_stable_release() {
         &[
             (stable_name, &asset_url("v0.2.0", stable_name), Some(2048)),
             (SUMS_NAME, &asset_url("v0.2.0", SUMS_NAME), Some(64)),
+            (
+                SUMS_SIG_NAME,
+                &asset_url("v0.2.0", SUMS_SIG_NAME),
+                Some(256),
+            ),
         ],
     );
     let upgrade = parse_latest_release(&stable, &config("0.2.0-rc.1", "macos", "arm64")).unwrap();
@@ -238,6 +255,11 @@ fn release_parser_rejects_hostile_pages_assets_and_ansi_notes() {
             SUMS_NAME.to_string(),
             asset_url("v0.2.0", SUMS_NAME),
             Some(64u64),
+        ),
+        (
+            SUMS_SIG_NAME.to_string(),
+            asset_url("v0.2.0", SUMS_SIG_NAME),
+            Some(256u64),
         ),
     ];
     let good = borrowed(&good_assets);
@@ -350,9 +372,27 @@ fn release_parser_rejects_hostile_pages_assets_and_ansi_notes() {
             (name, &asset_url("v0.2.0", name), Some(1024)),
             (name, &asset_url("v0.2.0", name), Some(1024)),
             (SUMS_NAME, &asset_url("v0.2.0", SUMS_NAME), Some(64)),
+            (
+                SUMS_SIG_NAME,
+                &asset_url("v0.2.0", SUMS_SIG_NAME),
+                Some(256),
+            ),
         ],
     );
     assert!(parse_latest_release(&duplicated, &cfg).is_err());
+    let unsigned_manifest = release_json(
+        "v0.2.0",
+        &page("v0.2.0"),
+        "x",
+        &[
+            (name, &asset_url("v0.2.0", name), Some(1024)),
+            (SUMS_NAME, &asset_url("v0.2.0", SUMS_NAME), Some(64)),
+        ],
+    );
+    assert!(
+        parse_latest_release(&unsigned_manifest, &cfg).is_err(),
+        "release missing SHA256SUMS.sig must fail closed"
+    );
     let oversized = release_json(
         "v0.2.0",
         &page("v0.2.0"),
@@ -364,6 +404,11 @@ fn release_parser_rejects_hostile_pages_assets_and_ansi_notes() {
                 Some(MAX_BUNDLE_BYTES as u64 + 1),
             ),
             (SUMS_NAME, &asset_url("v0.2.0", SUMS_NAME), Some(64)),
+            (
+                SUMS_SIG_NAME,
+                &asset_url("v0.2.0", SUMS_SIG_NAME),
+                Some(256),
+            ),
         ],
     );
     assert!(parse_latest_release(&oversized, &cfg).is_err());
@@ -378,6 +423,7 @@ fn release_parser_rejects_hostile_pages_assets_and_ansi_notes() {
         &[
             (name, build_url.as_str(), Some(1024)),
             (SUMS_NAME, &asset_url(tagged, SUMS_NAME), Some(64)),
+            (SUMS_SIG_NAME, &asset_url(tagged, SUMS_SIG_NAME), Some(256)),
         ],
     );
     let offered = parse_latest_release(&with_build, &cfg).unwrap();
@@ -452,6 +498,11 @@ async fn install_refuses_hostile_urls_before_creating_a_stage() {
             name: SUMS_NAME.into(),
             url: asset_url("v0.2.0", SUMS_NAME),
             size: 128,
+        },
+        sums_sig: UpdateAsset {
+            name: SUMS_SIG_NAME.into(),
+            url: asset_url("v0.2.0", SUMS_SIG_NAME),
+            size: 256,
         },
     };
 
@@ -846,5 +897,265 @@ fn channel_preferences_are_strict_persistent_and_migrate_to_stable() {
         let mut raw = serde_json::to_value(&prefs).unwrap();
         raw["update_channel"] = value;
         assert!(serde_json::from_value::<DesktopPreferences>(raw).is_err());
+    }
+}
+
+#[test]
+fn sha256sums_rejects_multibyte_utf8_crossing_byte_64_without_panicking() {
+    let asset = "trogdor-0.2.0-linux-x86_64.tar.gz";
+    // 4-byte UTF-8 sequence ('🔥') spanning bytes 63..67 -> offset 64 is mid-character.
+    let span_4 = format!("{}🔥  {asset}\n", "a".repeat(63));
+    assert!(Sha256Sums::parse(&span_4).is_err());
+    // 2-byte UTF-8 sequence ('é') spanning bytes 63..65 -> offset 64 is mid-character.
+    let span_2 = format!("{}é  {asset}\n", "a".repeat(63));
+    assert!(Sha256Sums::parse(&span_2).is_err());
+    // 3-byte UTF-8 sequence ('€') spanning bytes 62..65 -> offset 64 is mid-character.
+    let span_3 = format!("{}€  {asset}\n", "a".repeat(62));
+    assert!(Sha256Sums::parse(&span_3).is_err());
+    // Non-ASCII character aligned before byte 64 still fails hex validation cleanly.
+    let non_hex_aligned = format!("{}é{}  {asset}\n", "a".repeat(60), "b".repeat(2));
+    assert!(Sha256Sums::parse(&non_hex_aligned).is_err());
+}
+
+#[test]
+fn ed25519_sums_signature_verifies_and_rejects_tampered_missing_or_wrong_envelopes() {
+    use base64::Engine as _;
+    use ring::signature::KeyPair as _;
+
+    assert!(!configured_release_verifying_keys().unwrap().is_empty());
+    assert!(ReleaseVerifyingKey::new("../invalid", [0u8; 32]).is_err());
+
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8_a = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp_a = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8_a.as_ref()).unwrap();
+    let mut pub_a = [0u8; 32];
+    pub_a.copy_from_slice(kp_a.public_key().as_ref());
+
+    let pkcs8_b = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp_b = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8_b.as_ref()).unwrap();
+    let mut pub_b = [0u8; 32];
+    pub_b.copy_from_slice(kp_b.public_key().as_ref());
+
+    let pub_a_b64 = base64::engine::general_purpose::STANDARD.encode(pub_a);
+    let pub_b_hex: String = pub_b.iter().map(|b| format!("{b:02x}")).collect();
+    let rotation_keys = parse_release_verifying_keys(&format!(
+        "trogdor-rel-old:{pub_a_b64}, trogdor-rel-new:{pub_b_hex}"
+    ))
+    .unwrap();
+    assert_eq!(rotation_keys.len(), 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let asset_name = "trogdor-0.2.0-linux-x86_64.tar.gz";
+    let archive_path = dir.path().join(asset_name);
+    let archive_bytes = b"verified-linux-release-tarball";
+    fs::write(&archive_path, archive_bytes).unwrap();
+    let digest = sha256_hex(archive_bytes);
+    let sums_text = format!("{digest}  {asset_name}\n");
+    let sums_path = dir.path().join(SUMS_NAME);
+    fs::write(&sums_path, &sums_text).unwrap();
+
+    let sig_b = kp_b.sign(sums_text.as_bytes());
+    let sig_b_b64 = base64::engine::general_purpose::STANDARD.encode(sig_b.as_ref());
+    let valid_env = serde_json::json!({
+        "v": 1,
+        "alg": "Ed25519",
+        "kid": "trogdor-rel-new",
+        "sig": sig_b_b64,
+    })
+    .to_string();
+    let sig_path = dir.path().join(SUMS_SIG_NAME);
+    fs::write(&sig_path, &valid_env).unwrap();
+
+    verify_sums_signature_with_keys(sums_text.as_bytes(), valid_env.as_bytes(), &rotation_keys)
+        .unwrap();
+    verify_staged_manifest_with_keys(
+        &sums_path,
+        &sig_path,
+        &archive_path,
+        asset_name,
+        &rotation_keys,
+    )
+    .unwrap();
+
+    // Missing SHA256SUMS.sig must fail closed.
+    let missing_sig = dir.path().join("missing.sig");
+    assert!(
+        verify_staged_manifest_with_keys(
+            &sums_path,
+            &missing_sig,
+            &archive_path,
+            asset_name,
+            &rotation_keys,
+        )
+        .is_err()
+    );
+
+    // Tampered SHA256SUMS with attacker archive digest must fail Ed25519 verification.
+    let tampered_digest = sha256_hex(b"attacker-trojan-tarball");
+    let tampered_sums = format!("{tampered_digest}  {asset_name}\n");
+    assert!(
+        verify_sums_signature_with_keys(
+            tampered_sums.as_bytes(),
+            valid_env.as_bytes(),
+            &rotation_keys
+        )
+        .is_err()
+    );
+
+    // Tampered signature byte must fail closed.
+    let mut flipped_sig = sig_b.as_ref().to_vec();
+    flipped_sig[0] ^= 0x01;
+    let bad_sig_env = serde_json::json!({
+        "v": 1,
+        "alg": "Ed25519",
+        "kid": "trogdor-rel-new",
+        "sig": base64::engine::general_purpose::STANDARD.encode(&flipped_sig),
+    })
+    .to_string();
+    assert!(
+        verify_sums_signature_with_keys(
+            sums_text.as_bytes(),
+            bad_sig_env.as_bytes(),
+            &rotation_keys
+        )
+        .is_err()
+    );
+
+    // Wrong version, wrong alg, wrong/untrusted kid, key-confusion kid, and unknown JSON fields all fail closed.
+    for hostile_env in [
+        serde_json::json!({"v": 2, "alg": "Ed25519", "kid": "trogdor-rel-new", "sig": sig_b_b64}),
+        serde_json::json!({"v": 0, "alg": "Ed25519", "kid": "trogdor-rel-new", "sig": sig_b_b64}),
+        serde_json::json!({"v": 1, "alg": "none", "kid": "trogdor-rel-new", "sig": sig_b_b64}),
+        serde_json::json!({"v": 1, "alg": "ed25519", "kid": "trogdor-rel-new", "sig": sig_b_b64}),
+        serde_json::json!({"v": 1, "alg": "HS256", "kid": "trogdor-rel-new", "sig": sig_b_b64}),
+        serde_json::json!({"v": 1, "alg": "Ed25519", "kid": "untrusted-key", "sig": sig_b_b64}),
+        serde_json::json!({"v": 1, "alg": "Ed25519", "kid": "trogdor-rel-old", "sig": sig_b_b64}),
+        serde_json::json!({"v": 1, "alg": "Ed25519", "kid": "../evil", "sig": sig_b_b64}),
+        serde_json::json!({"v": 1, "alg": "Ed25519", "kid": "trogdor-rel-new", "sig": sig_b_b64, "extra": 1}),
+    ] {
+        let raw = hostile_env.to_string();
+        assert!(
+            verify_sums_signature_with_keys(sums_text.as_bytes(), raw.as_bytes(), &rotation_keys)
+                .is_err(),
+            "{raw}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let linked_sig = dir.path().join("linked.sig");
+        std::os::unix::fs::symlink(&sig_path, &linked_sig).unwrap();
+        assert!(
+            verify_staged_manifest_with_keys(
+                &sums_path,
+                &linked_sig,
+                &archive_path,
+                asset_name,
+                &rotation_keys,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn codesign_metadata_and_designated_requirement_reject_adhoc_and_wrong_team() {
+    assert_eq!(validate_apple_team_id("ABCDE12345").unwrap(), "ABCDE12345");
+    for bad_team in [
+        "",
+        "short",
+        "TOO_LONG_123",
+        "abcde12345",
+        "ABCDE-1234",
+        "ABC\" or 1=1",
+        "not set",
+    ] {
+        assert!(validate_apple_team_id(bad_team).is_err(), "{bad_team:?}");
+        assert!(designated_requirement_for_team(bad_team).is_err());
+    }
+    let req = designated_requirement_for_team("TEAM123456").unwrap();
+    assert_eq!(
+        req,
+        "anchor apple generic and identifier \"dev.trogdor.desktop\" and certificate leaf[subject.OU] = \"TEAM123456\""
+    );
+
+    let adhoc_stderr = "\
+Executable=/Applications/Trogdor.app/Contents/MacOS/trogdor-desktop
+Identifier=dev.trogdor.desktop
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20400 size=512 flags=0x2(adhoc) hashes=12+3 location=embedded
+Signature=adhoc
+TeamIdentifier=not set
+";
+    let adhoc_meta = parse_codesign_metadata(adhoc_stderr).unwrap();
+    assert!(adhoc_meta.is_adhoc);
+    assert!(enforce_codesign_team(&adhoc_meta, "TEAM123456").is_err());
+
+    let dev_cert_not_developer_id = "\
+Identifier=dev.trogdor.desktop
+Authority=Apple Development: Alice (TEAM123456)
+TeamIdentifier=TEAM123456
+";
+    let dev_meta = parse_codesign_metadata(dev_cert_not_developer_id).unwrap();
+    assert!(enforce_codesign_team(&dev_meta, "TEAM123456").is_err());
+
+    let valid_developer_id = "\
+Executable=/Applications/Trogdor.app/Contents/MacOS/trogdor-desktop
+Identifier=dev.trogdor.desktop
+Authority=Developer ID Application: Trogdor Release (TEAM123456)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+TeamIdentifier=TEAM123456
+";
+    let valid_meta = parse_codesign_metadata(valid_developer_id).unwrap();
+    enforce_codesign_team(&valid_meta, "TEAM123456").unwrap();
+    assert!(enforce_codesign_team(&valid_meta, "OTHER99999").is_err());
+
+    #[cfg(target_os = "macos")]
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let app = dir.path().canonicalize().unwrap().join("Trogdor.app");
+            let macos = app.join("Contents/MacOS");
+            fs::create_dir_all(&macos).unwrap();
+            fs::write(
+                app.join("Contents/Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.trogdor.desktop</string>
+<key>CFBundleExecutable</key><string>trogdor-desktop</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            fs::copy("/usr/bin/true", macos.join("trogdor-desktop")).unwrap();
+            let status = std::process::Command::new("/usr/bin/codesign")
+                .args([
+                    "--force",
+                    "--sign",
+                    "-",
+                    "--identifier",
+                    "dev.trogdor.desktop",
+                ])
+                .arg(&app)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(trogdor::updater::verify_codesign(&app, None).await.is_err());
+            assert!(
+                trogdor::updater::verify_codesign(&app, Some(&app))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                trogdor::updater::verify_codesign_for_team(&app, "TEAM123456")
+                    .await
+                    .is_err()
+            );
+        });
     }
 }

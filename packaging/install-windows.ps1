@@ -53,14 +53,123 @@ function Assert-SafeDirectoryPath {
     return $full
 }
 
+if (-not ('TrogdorWin32Reparse' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class TrogdorWin32Reparse {
+    private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+    private const uint IO_REPARSE_TAG_MOUNT_POINT   = 0xA0000003;
+    private const uint IO_REPARSE_TAG_SYMLINK       = 0xA000000C;
+    private const int  ERROR_FILE_NOT_FOUND         = 2;
+    private const int  ERROR_PATH_NOT_FOUND         = 3;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WIN32_FIND_DATAW {
+        public uint dwFileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint dwReserved0;
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string cAlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindClose(IntPtr hFindFile);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr SendMessageTimeoutW(
+        IntPtr hWnd,
+        uint Msg,
+        UIntPtr wParam,
+        string lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out UIntPtr lpdwResult
+    );
+
+    public static bool TryGetReparseTag(string path, out bool isReparse, out uint reparseTag) {
+        isReparse = false;
+        reparseTag = 0;
+        if (string.IsNullOrWhiteSpace(path)) {
+            return false;
+        }
+        string trimmed = path.TrimEnd('\\', '/');
+        if (trimmed.Length == 2 && trimmed[1] == ':') {
+            return true;
+        }
+        WIN32_FIND_DATAW data;
+        IntPtr handle = FindFirstFileW(trimmed, out data);
+        if (handle == INVALID_HANDLE_VALUE) {
+            int err = Marshal.GetLastWin32Error();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                return true;
+            }
+            return false;
+        }
+        try {
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                isReparse = true;
+                reparseTag = data.dwReserved0;
+            }
+            return true;
+        } finally {
+            FindClose(handle);
+        }
+    }
+
+    public static bool IsDangerousLinkTag(uint reparseTag) {
+        return reparseTag == IO_REPARSE_TAG_SYMLINK || reparseTag == IO_REPARSE_TAG_MOUNT_POINT;
+    }
+
+    public static void BroadcastEnvironmentChange() {
+        UIntPtr result;
+        SendMessageTimeoutW(new IntPtr(0xffff), 0x001A, UIntPtr.Zero, "Environment", 0x0002, 5000, out result);
+    }
+}
+"@
+}
+
 function Test-IsReparsePoint {
     param([Parameter(Mandatory = $true)][string]$PathValue)
+    $isReparse = $false
+    $reparseTag = [uint32]0
+    if ([TrogdorWin32Reparse]::TryGetReparseTag($PathValue, [ref]$isReparse, [ref]$reparseTag)) {
+        if (-not $isReparse) {
+            return $false
+        }
+        # Reject only POSIX/NTFS symlinks (IO_REPARSE_TAG_SYMLINK = 0xA000000C) and
+        # NTFS junctions / mount points (IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003).
+        # Permit OneDrive Known Folder Move / Cloud Files reparse tags (0x9000*01A, 0x80000018, 0x8000001B, etc.).
+        return [TrogdorWin32Reparse]::IsDangerousLinkTag($reparseTag)
+    }
     try {
-        $attrs = [System.IO.File]::GetAttributes($PathValue)
-        return (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+        $item = Get-Item -LiteralPath $PathValue -Force -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+            return $false
+        }
+        $linkType = $item.PSObject.Properties['LinkType']
+        if ($null -ne $linkType -and -not [string]::IsNullOrEmpty([string]$linkType.Value)) {
+            return ($linkType.Value -in @('SymbolicLink', 'Junction'))
+        }
+        return $true
     } catch [System.IO.FileNotFoundException] {
         return $false
     } catch [System.IO.DirectoryNotFoundException] {
+        return $false
+    } catch [System.Management.Automation.ItemNotFoundException] {
         return $false
     }
 }
@@ -75,7 +184,7 @@ function Assert-NoSymlinkChain {
     foreach ($part in $parts) {
         $current = Join-Path $current $part
         if (Test-IsReparsePoint -PathValue $current) {
-            throw "Refusing to follow symbolic link or reparse point at $current"
+            throw "Refusing to follow symbolic link or NTFS mount point at $current"
         }
     }
 }
@@ -138,25 +247,38 @@ function Resolve-DisplayVersion {
 function Add-ToUserPath {
     param([Parameter(Mandatory = $true)][string]$Directory)
     $normalizedTarget = $Directory.Trim().TrimEnd('\')
-    $existing = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $entries = New-Object System.Collections.Generic.List[string]
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if ($null -eq $envKey) {
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    }
     $alreadyPresent = $false
-    if (-not [string]::IsNullOrEmpty($existing)) {
-        foreach ($entry in $existing.Split(';')) {
-            $trimmed = $entry.Trim()
-            if ([string]::IsNullOrEmpty($trimmed)) {
-                continue
-            }
-            $entries.Add($trimmed)
-            if ($trimmed.TrimEnd('\') -ieq $normalizedTarget) {
-                $alreadyPresent = $true
+    try {
+        $rawExisting = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $existing = if ($null -eq $rawExisting) { '' } else { [string]$rawExisting }
+        $entries = New-Object System.Collections.Generic.List[string]
+        if (-not [string]::IsNullOrEmpty($existing)) {
+            foreach ($entry in $existing.Split(';')) {
+                $trimmed = $entry.Trim()
+                if ([string]::IsNullOrEmpty($trimmed)) {
+                    continue
+                }
+                $entries.Add($trimmed)
+                $expanded = [Environment]::ExpandEnvironmentVariables($trimmed).Trim().TrimEnd('\')
+                if (($trimmed.TrimEnd('\') -ieq $normalizedTarget) -or ($expanded -ieq $normalizedTarget)) {
+                    $alreadyPresent = $true
+                }
             }
         }
-    }
-    if (-not $alreadyPresent) {
-        $entries.Add($Directory)
-        $updated = ($entries.ToArray() -join ';')
-        [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
+        if (-not $alreadyPresent) {
+            $entries.Add($Directory)
+            $newPath = ($entries.ToArray() -join ';')
+            $envKey.SetValue('Path', $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            [TrogdorWin32Reparse]::BroadcastEnvironmentChange()
+        }
+    } finally {
+        if ($null -ne $envKey) {
+            $envKey.Dispose()
+        }
     }
     # Refresh current session PATH idempotently.
     $processEntries = @()

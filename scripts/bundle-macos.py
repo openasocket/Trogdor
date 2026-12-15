@@ -17,6 +17,7 @@ import os
 import pathlib
 import plistlib
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -25,6 +26,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+try:
+    import tomllib  # Python 3.11+ stdlib
+except ModuleNotFoundError:  # pragma: no cover - Xcode /usr/bin/python3 3.9 fallback
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 import urllib.parse
 
 
@@ -57,12 +65,67 @@ def ensure_private_dir(path: pathlib.Path, mode: int = 0o700, stop_at: pathlib.P
 
 def cargo_version(repo_root: pathlib.Path) -> str:
     cargo_toml = repo_root / "Cargo.toml"
-    if cargo_toml.is_file():
-        text = cargo_toml.read_text(encoding="utf-8")
-        m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
-        if m:
-            return m.group(1)
-    return "0.1.0"
+    if cargo_toml.is_symlink() or not cargo_toml.is_file():
+        raise RuntimeError(f"Cargo.toml must be a regular non-symlink file: {cargo_toml}")
+    try:
+        raw_text = cargo_toml.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"Could not read Cargo.toml at {cargo_toml}") from exc
+    if tomllib is not None:
+        try:
+            doc = tomllib.loads(raw_text)
+        except Exception as exc:
+            raise RuntimeError(f"Could not parse Cargo.toml at {cargo_toml}") from exc
+        package = doc.get("package")
+        if not isinstance(package, dict):
+            raise RuntimeError("Cargo.toml is missing a [package] table.")
+        version = package.get("version")
+        if not isinstance(version, str) or not version or version.strip() != version:
+            raise RuntimeError("Cargo.toml [package].version must be a non-empty string.")
+        return version
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import release_common as _rc
+
+    try:
+        return _rc._parse_cargo_package_version_fallback(raw_text)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def _open_atomic_staging_file(
+    dest: pathlib.Path,
+    *,
+    mode: int = 0o600,
+    read_write: bool = False,
+) -> tuple[int, pathlib.Path]:
+    reject_symlink_chain(dest)
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        raise RuntimeError(f"Refusing to overwrite non-file at {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.parent.is_symlink() or not dest.parent.is_dir():
+        raise RuntimeError(f"Expected real directory at {dest.parent}")
+    access = os.O_RDWR if read_write else os.O_WRONLY
+    flags = os.O_CREAT | os.O_EXCL | access | getattr(os, "O_NOFOLLOW", 0)
+    for _ in range(8):
+        tmp = dest.parent / f".{dest.name}.partial.{secrets.token_hex(16)}"
+        try:
+            fd = os.open(str(tmp), flags, mode)
+            return fd, tmp
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"Could not allocate atomic staging file in {dest.parent}")
+
+
+def _make_private_staging_dir(parent: pathlib.Path, prefix: str) -> pathlib.Path:
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink() or not parent.is_dir():
+        raise RuntimeError(f"Expected real directory at {parent}")
+    raw = tempfile.mkdtemp(dir=str(parent), prefix=prefix)
+    stage = pathlib.Path(raw)
+    if stage.is_symlink() or not stage.is_dir():
+        raise RuntimeError(f"Unexpected staging directory at {stage}")
+    os.chmod(stage, 0o700)
+    return stage
 
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -338,14 +401,14 @@ def write_release_archive(bundle: pathlib.Path, dest: pathlib.Path, version: str
     if len(entries) > UPDATER_MAX_TAR_ENTRIES:
         raise RuntimeError("Release archive has too many entries.")
 
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".{dest.name}.partial.{os.getpid()}"
-    if tmp.is_symlink() or tmp.exists():
-        raise RuntimeError(f"Unexpected staging path {tmp}")
+    fd, tmp = _open_atomic_staging_file(dest, mode=0o600)
     try:
-        with tarfile.open(str(tmp), "w:gz", format=tarfile.USTAR_FORMAT) as tar:
-            for arcname, path, is_dir in entries:
-                _add_ustar_member(tar, arcname, path, is_dir)
+        with os.fdopen(fd, "wb") as raw_handle:
+            with tarfile.open(fileobj=raw_handle, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
+                for arcname, path, is_dir in entries:
+                    _add_ustar_member(tar, arcname, path, is_dir)
+        if tmp.is_symlink() or not tmp.is_file():
+            raise RuntimeError(f"Unexpected staging path {tmp}")
         if tmp.stat().st_size > UPDATER_MAX_ARCHIVE_BYTES:
             raise RuntimeError(
                 "Release archive is "
@@ -368,38 +431,42 @@ def write_dmg(bundle: pathlib.Path, dest: pathlib.Path) -> None:
     require_asset_name(dest.name, "Disk image")
     reject_symlink_chain(dest)
     _reject_path_inside(dest, bundle, "disk image")
-    if dest.exists() and (dest.is_symlink() or not dest.is_file()):
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
         raise RuntimeError(f"Refusing to overwrite non-file at {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dmg = dest.parent / f".{dest.name}.partial.{os.getpid()}.dmg"
-    if tmp_dmg.exists() or tmp_dmg.is_symlink():
-        raise RuntimeError(f"Unexpected staging path {tmp_dmg}")
-    try:
-        with tempfile.TemporaryDirectory(prefix="trogdor-dmg-") as tmp:
-            stage = pathlib.Path(tmp) / "stage"
-            stage.mkdir()
-            run_command(["ditto", str(bundle), str(stage / "Trogdor.app")])
-            os.symlink("/Applications", stage / "Applications")
-            run_command(
-                [
-                    "hdiutil",
-                    "create",
-                    "-volname",
-                    "Trogdor",
-                    "-srcfolder",
-                    str(stage),
-                    "-ov",
-                    "-format",
-                    "UDZO",
-                    str(tmp_dmg),
-                ]
-            )
+    if dest.parent.is_symlink() or not dest.parent.is_dir():
+        raise RuntimeError(f"Expected real directory at {dest.parent}")
+    with tempfile.TemporaryDirectory(
+        dir=str(dest.parent),
+        prefix=f".{dest.name}.dmg-stage.",
+    ) as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        if tmp_dir.is_symlink() or not tmp_dir.is_dir():
+            raise RuntimeError(f"Unexpected DMG staging directory at {tmp_dir}")
+        os.chmod(tmp_dir, 0o700)
+        stage = tmp_dir / "stage"
+        stage.mkdir(mode=0o700)
+        tmp_dmg = tmp_dir / f".{dest.name}.partial.{secrets.token_hex(8)}.dmg"
+        run_command(["ditto", str(bundle), str(stage / "Trogdor.app")])
+        os.symlink("/Applications", stage / "Applications")
+        run_command(
+            [
+                "hdiutil",
+                "create",
+                "-volname",
+                "Trogdor",
+                "-srcfolder",
+                str(stage),
+                "-ov",
+                "-format",
+                "UDZO",
+                str(tmp_dmg),
+            ]
+        )
+        if tmp_dmg.is_symlink() or not tmp_dmg.is_file():
+            raise RuntimeError(f"Unexpected DMG output at {tmp_dmg}")
         os.chmod(tmp_dmg, 0o644)
         os.replace(tmp_dmg, dest)
-    except Exception:
-        if tmp_dmg.exists() and not tmp_dmg.is_symlink():
-            tmp_dmg.unlink()
-        raise
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -440,14 +507,11 @@ def write_checksums(artifacts: list[pathlib.Path], dest: pathlib.Path) -> None:
     payload = "".join(lines).encode("ascii")
     if len(payload) > 256 * 1024:
         raise RuntimeError("Checksum file is too large.")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".{dest.name}.partial.{os.getpid()}"
-    if tmp.exists() or tmp.is_symlink():
-        raise RuntimeError(f"Unexpected staging path {tmp}")
+    fd, tmp = _open_atomic_staging_file(dest, mode=0o600)
     try:
-        fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
+        os.chmod(tmp, 0o644)
         os.replace(tmp, dest)
     except Exception:
         if tmp.exists() and not tmp.is_symlink():
@@ -482,12 +546,8 @@ def _atomic_replace_dir(stage: pathlib.Path, dest: pathlib.Path) -> None:
     if dest.exists() and not dest.is_dir():
         raise RuntimeError(f"Refusing to overwrite non-directory at {dest}")
 
-    backup = dest.parent / f".{dest.name}.old.{os.getpid()}"
-    if backup.is_symlink():
-        raise RuntimeError(f"Unexpected symlink at backup path {backup}")
-    if backup.exists():
-        shutil.rmtree(backup)
-
+    backup_root = _make_private_staging_dir(dest.parent, f".{dest.name}.old.")
+    backup = backup_root / dest.name
     moved_old = False
     try:
         if dest.exists():
@@ -499,10 +559,10 @@ def _atomic_replace_dir(stage: pathlib.Path, dest: pathlib.Path) -> None:
             os.replace(backup, dest)
         if stage.exists():
             shutil.rmtree(stage, ignore_errors=True)
+        shutil.rmtree(backup_root, ignore_errors=True)
         raise
     else:
-        if backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
+        shutil.rmtree(backup_root, ignore_errors=True)
 
 
 def build_bundle(
@@ -521,12 +581,7 @@ def build_bundle(
     if output.exists() and not output.is_dir():
         raise RuntimeError(f"Output path exists and is not a directory: {output}")
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    stage = output.parent / f".{output.name}.stage.{os.getpid()}"
-    if stage.is_symlink():
-        raise RuntimeError(f"Unexpected symlink at staging path {stage}")
-    if stage.exists():
-        shutil.rmtree(stage)
+    stage = _make_private_staging_dir(output.parent, f".{output.name}.stage.")
 
     try:
         contents = stage / "Contents"
@@ -652,13 +707,63 @@ def _check_sqlite_sidecars(directory: pathlib.Path) -> None:
             raise RuntimeError(f"Refusing to follow symbolic link at {p}")
 
 
+def _stage_and_commit_profiles(
+    src_profiles: pathlib.Path,
+    dst_profiles: pathlib.Path,
+    app_support_dir: pathlib.Path,
+) -> bool:
+    if (
+        not src_profiles.is_dir()
+        or src_profiles.is_symlink()
+        or dst_profiles.exists()
+        or dst_profiles.is_symlink()
+    ):
+        return False
+    tmp_profiles = _make_private_staging_dir(app_support_dir, ".profiles.migrating.")
+    try:
+        _copy_real_dir_tree(src_profiles, tmp_profiles)
+        os.replace(tmp_profiles, dst_profiles)
+    except Exception:
+        if tmp_profiles.exists() and not tmp_profiles.is_symlink():
+            shutil.rmtree(tmp_profiles, ignore_errors=True)
+        raise
+    return True
+
+
 def migrate_legacy_state(legacy_dir: pathlib.Path, app_support_dir: pathlib.Path) -> str:
-    """WAL-safe migration of non-demo `.local/desktop/state.sqlite3` + `profiles/` if destination is missing."""
+    """WAL-safe migration of non-demo `.local/desktop/state.sqlite3` + `profiles/` if destination is missing.
+
+    Commits `profiles/` BEFORE `os.replace(tmp_db, dst_db)` (rolling back `dst_profiles` if DB commit
+    fails), and resumes an incomplete `profiles/` migration when `dst_db` already exists while
+    `src_profiles` exists and `dst_profiles` does not.
+    """
     reject_symlink_chain(app_support_dir)
     _check_sqlite_sidecars(app_support_dir)
 
     dst_db = app_support_dir / "state.sqlite3"
-    if dst_db.exists() or dst_db.is_symlink():
+    dst_profiles = app_support_dir / "profiles"
+    if dst_db.is_symlink() or dst_profiles.is_symlink():
+        raise RuntimeError(f"Refusing to follow symbolic link inside {app_support_dir}")
+
+    if dst_db.exists():
+        if not dst_profiles.exists() and legacy_dir.exists():
+            reject_symlink_chain(legacy_dir)
+            _check_sqlite_sidecars(legacy_dir)
+            src_profiles = legacy_dir / "profiles"
+            if src_profiles.is_dir() and not src_profiles.is_symlink():
+                src_db = legacy_dir / "state.sqlite3"
+                is_demo = False
+                if src_db.is_file() and not src_db.is_symlink():
+                    src_uri = f"file:{urllib.parse.quote(str(src_db.resolve()))}?mode=ro"
+                    src_conn = sqlite3.connect(src_uri, uri=True)
+                    try:
+                        is_demo = _is_demo_db(src_conn)
+                    finally:
+                        src_conn.close()
+                if not is_demo:
+                    ensure_private_dir(app_support_dir, 0o700)
+                    _stage_and_commit_profiles(src_profiles, dst_profiles, app_support_dir)
+                    return "migrated"
         return "existing_dest_kept"
 
     if not legacy_dir.exists():
@@ -667,6 +772,8 @@ def migrate_legacy_state(legacy_dir: pathlib.Path, app_support_dir: pathlib.Path
     _check_sqlite_sidecars(legacy_dir)
 
     src_db = legacy_dir / "state.sqlite3"
+    if src_db.is_symlink():
+        raise RuntimeError(f"Refusing to follow symbolic link at {src_db}")
     if not src_db.exists() or not src_db.is_file():
         return "no_legacy_db"
 
@@ -678,11 +785,9 @@ def migrate_legacy_state(legacy_dir: pathlib.Path, app_support_dir: pathlib.Path
         if _is_demo_db(src_conn):
             return "skipped_demo"
 
-        tmp_db = app_support_dir / f".state.sqlite3.migrating.{os.getpid()}"
-        if tmp_db.exists() or tmp_db.is_symlink():
-            tmp_db.unlink()
-        fd = os.open(tmp_db, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        fd, tmp_db = _open_atomic_staging_file(dst_db, mode=0o600, read_write=True)
         os.close(fd)
+        committed_profiles = False
         try:
             dst_conn = sqlite3.connect(str(tmp_db))
             try:
@@ -690,34 +795,21 @@ def migrate_legacy_state(legacy_dir: pathlib.Path, app_support_dir: pathlib.Path
             finally:
                 dst_conn.close()
             os.chmod(tmp_db, 0o600)
+            src_profiles = legacy_dir / "profiles"
+            committed_profiles = _stage_and_commit_profiles(
+                src_profiles,
+                dst_profiles,
+                app_support_dir,
+            )
             os.replace(tmp_db, dst_db)
         except Exception:
-            if tmp_db.exists():
+            if tmp_db.exists() and not tmp_db.is_symlink():
                 tmp_db.unlink()
+            if committed_profiles and not dst_db.exists() and dst_profiles.exists() and not dst_profiles.is_symlink():
+                shutil.rmtree(dst_profiles, ignore_errors=True)
             raise
     finally:
         src_conn.close()
-
-    src_profiles = legacy_dir / "profiles"
-    dst_profiles = app_support_dir / "profiles"
-    if (
-        src_profiles.is_dir()
-        and not src_profiles.is_symlink()
-        and not dst_profiles.exists()
-        and not dst_profiles.is_symlink()
-    ):
-        tmp_profiles = app_support_dir / f".profiles.migrating.{os.getpid()}"
-        if tmp_profiles.is_symlink():
-            raise RuntimeError(f"Unexpected symlink at staging path {tmp_profiles}")
-        if tmp_profiles.exists():
-            shutil.rmtree(tmp_profiles)
-        try:
-            _copy_real_dir_tree(src_profiles, tmp_profiles)
-            os.replace(tmp_profiles, dst_profiles)
-        except Exception:
-            if tmp_profiles.exists():
-                shutil.rmtree(tmp_profiles, ignore_errors=True)
-            raise
 
     return "migrated"
 
@@ -741,18 +833,17 @@ def install_bundle(
     if dest_app.exists() and not dest_app.is_dir():
         raise RuntimeError(f"Refusing to overwrite non-directory at {dest_app}")
 
-    stage_app = apps_dir / f".Trogdor.app.new.{os.getpid()}"
-    if stage_app.is_symlink():
-        raise RuntimeError(f"Unexpected symlink at staging path {stage_app}")
-    if stage_app.exists():
-        shutil.rmtree(stage_app)
+    stage_root = _make_private_staging_dir(apps_dir, ".Trogdor.app.new.")
+    stage_app = stage_root / "Trogdor.app"
+    try:
+        reject_bundle_symlinks(built_bundle)
+        shutil.copytree(built_bundle, stage_app, symlinks=False)
+        if sign_identity:
+            sign_bundle(stage_app, sign_identity)
 
-    reject_bundle_symlinks(built_bundle)
-    shutil.copytree(built_bundle, stage_app, symlinks=False)
-    if sign_identity:
-        sign_bundle(stage_app, sign_identity)
-
-    _atomic_replace_dir(stage_app, dest_app)
+        _atomic_replace_dir(stage_app, dest_app)
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
     result: dict[str, str] = {"app": str(dest_app.resolve())}
 
@@ -764,11 +855,13 @@ def install_bundle(
         link_dst = local_bin / "trogdor"
         if link_dst.exists() and not link_dst.is_symlink() and link_dst.is_dir():
             raise RuntimeError(f"Refusing to overwrite directory at {link_dst}")
-        tmp_link = local_bin / f".trogdor.link.{os.getpid()}"
-        if tmp_link.exists() or tmp_link.is_symlink():
-            tmp_link.unlink()
-        os.symlink(str(bundled_cli.resolve()), tmp_link)
-        os.replace(tmp_link, link_dst)
+        tmp_link_dir = _make_private_staging_dir(local_bin, ".trogdor.link.")
+        try:
+            tmp_link = tmp_link_dir / "trogdor"
+            os.symlink(str(bundled_cli.resolve()), tmp_link)
+            os.replace(tmp_link, link_dst)
+        finally:
+            shutil.rmtree(tmp_link_dir, ignore_errors=True)
         result["cli_link"] = str(link_dst)
 
     app_support_dir = home / "Library" / "Application Support" / "dev.Trogdor.Trogdor"
@@ -810,12 +903,60 @@ def _prepare_distribution(args: argparse.Namespace) -> None:
 def _publish_distribution(args: argparse.Namespace, built: pathlib.Path, version: str) -> None:
     if args.notarize:
         notarize_app(built)
-    if args.archive:
-        write_release_archive(built, args.archive, version)
-    if args.dmg:
-        write_dmg(built, args.dmg)
-        if args.notarize:
-            notarize_dmg(args.dmg)
+
+    tar_stage_dir: pathlib.Path | None = None
+    dmg_stage_dir: pathlib.Path | None = None
+    tmp_tar: pathlib.Path | None = None
+    tmp_dmg: pathlib.Path | None = None
+    committed_tar = False
+    try:
+        if args.archive:
+            if not args.archive.name.endswith(".tar.gz"):
+                raise RuntimeError("Archive path must end in .tar.gz")
+            require_archive_basename(args.archive.name, version)
+            reject_symlink_chain(args.archive)
+            _reject_path_inside(args.archive, built, "archive")
+            if args.archive.is_symlink() or (args.archive.exists() and not args.archive.is_file()):
+                raise RuntimeError(f"Refusing to overwrite non-file at {args.archive}")
+            tar_stage_dir = _make_private_staging_dir(
+                args.archive.parent,
+                f".{args.archive.name}.publish.",
+            )
+            tmp_tar = tar_stage_dir / args.archive.name
+            write_release_archive(built, tmp_tar, version)
+
+        if args.dmg:
+            if args.dmg.suffix != ".dmg":
+                raise RuntimeError("Disk image path must end in .dmg")
+            require_asset_name(args.dmg.name, "Disk image")
+            reject_symlink_chain(args.dmg)
+            _reject_path_inside(args.dmg, built, "disk image")
+            if args.dmg.is_symlink() or (args.dmg.exists() and not args.dmg.is_file()):
+                raise RuntimeError(f"Refusing to overwrite non-file at {args.dmg}")
+            dmg_stage_dir = _make_private_staging_dir(
+                args.dmg.parent,
+                f".{args.dmg.name}.publish.",
+            )
+            tmp_dmg = dmg_stage_dir / args.dmg.name
+            write_dmg(built, tmp_dmg)
+            if args.notarize:
+                notarize_dmg(tmp_dmg)
+
+        if tmp_tar is not None and args.archive is not None:
+            os.replace(tmp_tar, args.archive)
+            committed_tar = True
+        if tmp_dmg is not None and args.dmg is not None:
+            os.replace(tmp_dmg, args.dmg)
+    except Exception:
+        if committed_tar and args.archive is not None and args.archive.is_file() and not args.archive.is_symlink():
+            args.archive.unlink()
+        raise
+    finally:
+        if tar_stage_dir is not None and tar_stage_dir.exists():
+            shutil.rmtree(tar_stage_dir, ignore_errors=True)
+        if dmg_stage_dir is not None and dmg_stage_dir.exists():
+            shutil.rmtree(dmg_stage_dir, ignore_errors=True)
+
     if args.checksums:
         artifacts: list[pathlib.Path] = []
         if args.archive:

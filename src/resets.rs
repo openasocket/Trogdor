@@ -328,8 +328,10 @@ fn parse_ts_ms(v: &Value) -> Option<i64> {
 }
 
 fn feed_client() -> Result<reqwest::Client> {
+    crate::credentials::ensure_tls_provider();
     Ok(reqwest::Client::builder()
         .https_only(true)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

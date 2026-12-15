@@ -86,6 +86,51 @@ strip_trailing_slashes() {
     printf '%s' "$sts_val"
 }
 
+link_owner_uid() {
+    lou_path="$1"
+    if lou_uid=$(stat -c '%u' "$lou_path" 2>/dev/null); then
+        printf '%s' "$lou_uid"
+        return 0
+    fi
+    if lou_uid=$(stat -f '%u' "$lou_path" 2>/dev/null); then
+        printf '%s' "$lou_uid"
+        return 0
+    fi
+    return 1
+}
+
+is_trusted_ostree_home_link() {
+    itohl_link="${1:-/home}"
+    itohl_expected_uid="${2:-0}"
+    if [ ! -L "$itohl_link" ]; then
+        return 1
+    fi
+    itohl_uid=$(link_owner_uid "$itohl_link") || return 1
+    if [ "$itohl_uid" != "$itohl_expected_uid" ]; then
+        return 1
+    fi
+    itohl_target=$(readlink "$itohl_link" 2>/dev/null) || return 1
+    itohl_target=$(strip_trailing_slashes "$itohl_target")
+    if [ "$itohl_target" != "/var/home" ] && [ "$itohl_target" != "var/home" ]; then
+        return 1
+    fi
+    case "$itohl_target" in
+        /*) itohl_resolved="$itohl_target" ;;
+        *)
+            itohl_parent=$(dirname -- "$itohl_link")
+            if [ "$itohl_parent" = "/" ]; then
+                itohl_resolved="/${itohl_target}"
+            else
+                itohl_resolved="${itohl_parent}/${itohl_target}"
+            fi
+            ;;
+    esac
+    if [ -L "$itohl_resolved" ] || [ ! -d "$itohl_resolved" ]; then
+        return 1
+    fi
+    return 0
+}
+
 reject_symlink_chain() {
     rsc_path="$1"
     case "$rsc_path" in
@@ -107,6 +152,11 @@ reject_symlink_chain() {
         rsc_cur="${rsc_cur}/${rsc_part}"
         case "$rsc_cur" in
             /tmp|/var|/etc) continue ;;
+            /home)
+                if is_trusted_ostree_home_link "/home" "0"; then
+                    continue
+                fi
+                ;;
         esac
         if [ -L "$rsc_cur" ]; then
             printf 'Error: refusing to follow symbolic link at %s\n' "$rsc_cur" >&2

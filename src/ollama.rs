@@ -60,6 +60,7 @@ fn clean_meta(s: &str, max: usize) -> String {
 }
 
 fn loopback_client() -> Result<reqwest::Client, reqwest::Error> {
+    crate::credentials::ensure_tls_provider();
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

@@ -1681,6 +1681,7 @@ async fn run_ollama_summary(model: &str, prompt: &str) -> Result<String> {
         crate::ollama::validate_model_id(model),
         "Invalid Ollama model ID."
     );
+    crate::credentials::ensure_tls_provider();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

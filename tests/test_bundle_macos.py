@@ -609,6 +609,133 @@ class BundleMacosTests(unittest.TestCase):
                 module.write_release_archive(app, archive, version)
             self.assertIn("symbolic link", str(raised.exception))
 
+    def test_publish_distribution_notarizes_staged_dmg_before_committing_outputs(self) -> None:
+        module = _load_bundler()
+        version = module.cargo_version(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            desktop = root / "trogdor-desktop"
+            cli = root / "trogdor"
+            _make_fake_binary(desktop, "desktop")
+            _make_fake_binary(cli, "cli")
+            app = module.build_bundle(REPO_ROOT, desktop, root / "Trogdor.app", cli, False)
+            dist = root / "dist"
+            dist.mkdir()
+            archive = dist / f"trogdor-{version}-macos-arm64.tar.gz"
+            dmg = dist / f"Trogdor-{version}-macos-arm64.dmg"
+
+            args = module.argparse.Namespace(
+                archive=archive,
+                dmg=dmg,
+                notarize=True,
+                checksums=None,
+            )
+
+            orig_notarize_app = module.notarize_app
+            orig_notarize_dmg = module.notarize_dmg
+            orig_write_dmg = module.write_dmg
+
+            def fake_write_dmg(_bundle: pathlib.Path, dest: pathlib.Path) -> None:
+                dest.write_bytes(b"staged-dmg-bytes")
+
+            observed_notary_targets: list[pathlib.Path] = []
+
+            def failing_notarize_dmg(target: pathlib.Path) -> None:
+                observed_notary_targets.append(target)
+                self.assertNotEqual(target.resolve(), dmg.resolve())
+                self.assertFalse(dmg.exists())
+                self.assertFalse(archive.exists())
+                raise RuntimeError("notarytool rejected DMG")
+
+            module.notarize_app = lambda _bundle: None
+            module.write_dmg = fake_write_dmg
+            module.notarize_dmg = failing_notarize_dmg
+            try:
+                with self.assertRaisesRegex(RuntimeError, "notarytool rejected DMG"):
+                    module._publish_distribution(args, app, version)
+                self.assertEqual(len(observed_notary_targets), 1)
+                self.assertFalse(dmg.exists())
+                self.assertFalse(archive.exists())
+                # Staging directories must be cleaned up on failure.
+                self.assertEqual(list(dist.iterdir()), [])
+
+                def passing_notarize_dmg(target: pathlib.Path) -> None:
+                    self.assertTrue(target.is_file())
+                    self.assertFalse(dmg.exists())
+                    self.assertFalse(archive.exists())
+
+                module.notarize_dmg = passing_notarize_dmg
+                module._publish_distribution(args, app, version)
+                self.assertTrue(archive.is_file())
+                self.assertTrue(dmg.is_file())
+            finally:
+                module.notarize_app = orig_notarize_app
+                module.notarize_dmg = orig_notarize_dmg
+                module.write_dmg = orig_write_dmg
+
+    def test_migrate_legacy_state_is_atomic_on_profile_failure_and_resumes_incomplete_profiles(self) -> None:
+        module = _load_bundler()
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            legacy = root / "legacy"
+            app_support = root / "app-support"
+            _create_wal_db(legacy / "state.sqlite3", demo_value=None, account_id="acct-atomic")
+            (legacy / "profiles" / "acct-atomic").mkdir(parents=True)
+            (legacy / "profiles" / "acct-atomic" / "auth.json").write_text("{}", encoding="utf-8")
+
+            # 1. If profile copying fails, dst_db must NOT be committed early (no stranded DB).
+            orig_copy = module._copy_real_dir_tree
+
+            def failing_copy(_src: pathlib.Path, _dst: pathlib.Path) -> None:
+                raise RuntimeError("simulated disk full during profiles copy")
+
+            module._copy_real_dir_tree = failing_copy
+            try:
+                with self.assertRaisesRegex(RuntimeError, "simulated disk full"):
+                    module.migrate_legacy_state(legacy, app_support)
+            finally:
+                module._copy_real_dir_tree = orig_copy
+
+            self.assertFalse((app_support / "state.sqlite3").exists())
+            self.assertFalse((app_support / "profiles").exists())
+
+            # Retry after transient failure completes both DB and profiles cleanly.
+            self.assertEqual(module.migrate_legacy_state(legacy, app_support), "migrated")
+            self.assertTrue((app_support / "state.sqlite3").is_file())
+            self.assertTrue((app_support / "profiles" / "acct-atomic" / "auth.json").is_file())
+
+            # 2. If a pre-fix installation already had dst_db without dst_profiles, resume copies profiles
+            # without clobbering dst_db.
+            app_support_resume = root / "app-support-resume"
+            _create_wal_db(app_support_resume / "state.sqlite3", demo_value=None, account_id="keep-existing-db")
+            self.assertEqual(module.migrate_legacy_state(legacy, app_support_resume), "migrated")
+            self.assertTrue((app_support_resume / "profiles" / "acct-atomic" / "auth.json").is_file())
+            conn = sqlite3.connect(str(app_support_resume / "state.sqlite3"))
+            ids = {row[0] for row in conn.execute("SELECT id FROM accounts").fetchall()}
+            conn.close()
+            self.assertEqual(ids, {"keep-existing-db", "keep-existing-db-wal"})
+
+            # Subsequent call sees both dst_db and dst_profiles and returns existing_dest_kept.
+            self.assertEqual(module.migrate_legacy_state(legacy, app_support_resume), "existing_dest_kept")
+
+    def test_macos_tomllib_cargo_version_rejects_missing_or_symlink(self) -> None:
+        module = _load_bundler()
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            with self.assertRaises(RuntimeError):
+                module.cargo_version(root)
+            (root / "Cargo.toml").write_text(
+                '[dependencies]\nfoo = { version = "9.9.9" }\n[package]\nname = "trogdor"\nversion = "0.3.1"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(module.cargo_version(root), "0.3.1")
+            real = root / "real.toml"
+            real.write_text('[package]\nname = "trogdor"\nversion = "0.3.1"\n', encoding="utf-8")
+            (root / "Cargo.toml").unlink()
+            os.symlink(real, root / "Cargo.toml")
+            with self.assertRaises(RuntimeError):
+                module.cargo_version(root)
+
 
 if __name__ == "__main__":
     unittest.main()

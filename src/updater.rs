@@ -20,6 +20,7 @@ use std::{
 
 pub const MAX_RELEASE_JSON_BYTES: usize = 256 * 1024;
 pub const MAX_SUMS_BYTES: usize = 256 * 1024;
+pub const MAX_SUMS_SIG_BYTES: usize = 16 * 1024;
 pub const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_NOTES_BYTES: usize = 8 * 1024;
 /// CFBundleIdentifier of the desktop app produced by `scripts/bundle-macos.py`.
@@ -27,6 +28,8 @@ pub const EXPECTED_BUNDLE_ID: &str = "dev.trogdor.desktop";
 pub const DEFAULT_GITHUB_OWNER: &str = "openasocket";
 pub const DEFAULT_GITHUB_REPO: &str = "Trogdor";
 pub const SUMS_NAME: &str = "SHA256SUMS";
+pub const SUMS_SIG_NAME: &str = "SHA256SUMS.sig";
+pub const DEFAULT_RELEASE_SIGNING_KID: &str = "trogdor-release-2026-01";
 pub const NO_PUBLISHED_RELEASE: &str = "No public release is available on this update channel. Draft releases and CI builds are not offered.";
 const MAX_RELEASES: usize = 100;
 const MAX_RELEASE_LIST_BYTES: usize = 4 * 1024 * 1024;
@@ -423,6 +426,7 @@ pub struct UpdateInfo {
     pub notes: String,
     pub asset: UpdateAsset,
     pub sums: UpdateAsset,
+    pub sums_sig: UpdateAsset,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -758,7 +762,12 @@ impl Sha256Sums {
 
 fn split_sums_line(line: &str) -> Result<(&str, &str)> {
     let bytes = line.as_bytes();
-    ensure!(bytes.len() > 66, "Checksum file is not valid text.");
+    ensure!(
+        bytes.len() > 66
+            && line.is_char_boundary(64)
+            && bytes[..64].iter().all(u8::is_ascii_hexdigit),
+        "Checksum file is not valid text."
+    );
     let hex = &line[..64];
     let rest = &line[64..];
     let name = rest
@@ -767,6 +776,191 @@ fn split_sums_line(line: &str) -> Result<(&str, &str)> {
         .context("Checksum file is not valid text.")?;
     ensure!(safe_asset_name(name), "Checksum file is not valid text.");
     Ok((hex, name))
+}
+
+/// Pinned Ed25519 release-manifest verifying key (`kid` -> 32-byte raw Ed25519 public key).
+///
+/// Key rotation table & procedure:
+/// 1. Generate a new offline Ed25519 signing key (`openssl genpkey -algorithm ED25519`).
+/// 2. Append the new `(kid, public_key)` entry to [`BUILTIN_RELEASE_VERIFYING_KEYS`] alongside the
+///    prior active key for one cutover release so existing installations verify the new release.
+/// 3. Update GitHub Actions secret `TROGDOR_RELEASE_SIGNING_KEY` (`<kid>:<base64-seed>`), and optionally
+///    `TROGDOR_RELEASE_SIGNING_PUBKEY` (`<kid>:<base64-pubkey>[,<old-kid>:<base64-pubkey>]`) for custom builds.
+/// 4. Remove retired or compromised `kid` entries in the following release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseVerifyingKey {
+    pub kid: String,
+    pub public_key: [u8; 32],
+}
+
+impl ReleaseVerifyingKey {
+    pub fn new(kid: &str, public_key: [u8; 32]) -> Result<Self> {
+        ensure!(safe_key_id(kid), "Release signing key ID is invalid.");
+        Ok(Self {
+            kid: kid.to_string(),
+            public_key,
+        })
+    }
+}
+
+const BUILTIN_RELEASE_VERIFYING_KEYS: &[(&str, [u8; 32])] = &[(
+    DEFAULT_RELEASE_SIGNING_KID,
+    [
+        0xc9, 0xa0, 0x28, 0xd6, 0xd0, 0xf5, 0xd5, 0xe9, 0x19, 0x51, 0xa6, 0x7b, 0x10, 0xeb, 0x77,
+        0xab, 0xfb, 0x28, 0xb5, 0x52, 0xdf, 0xd9, 0xfe, 0x09, 0xaf, 0xf9, 0xfa, 0x55, 0x7e, 0x9d,
+        0x0b, 0xdb,
+    ],
+)];
+
+fn safe_key_id(kid: &str) -> bool {
+    let bytes = kid.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !kid.starts_with('.')
+        && !kid.ends_with('.')
+}
+
+pub fn parse_release_verifying_keys(spec: &str) -> Result<Vec<ReleaseVerifyingKey>> {
+    use base64::Engine as _;
+    let trimmed = spec.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "Release verifying public key configuration is empty."
+    );
+    let mut keys = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        ensure!(
+            !entry.is_empty(),
+            "Release verifying public key entry is empty."
+        );
+        let (kid, raw_key) = match entry.split_once(':') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => (DEFAULT_RELEASE_SIGNING_KID, entry),
+        };
+        ensure!(safe_key_id(kid), "Release signing key ID is invalid.");
+        ensure!(
+            seen.insert(kid.to_string()),
+            "Duplicate release signing key ID."
+        );
+        let decoded = if raw_key.len() == 64 && raw_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            decode_hex32(raw_key)?.to_vec()
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(raw_key)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw_key))
+                .context("Release verifying public key is not valid Base64 or hex.")?
+        };
+        ensure!(
+            decoded.len() == 32,
+            "Release verifying Ed25519 public key must be 32 bytes."
+        );
+        let mut public_key = [0u8; 32];
+        public_key.copy_from_slice(&decoded);
+        keys.push(ReleaseVerifyingKey::new(kid, public_key)?);
+    }
+    Ok(keys)
+}
+
+pub fn configured_release_verifying_keys() -> Result<Vec<ReleaseVerifyingKey>> {
+    if let Some(raw) = option_env!("TROGDOR_RELEASE_SIGNING_PUBKEY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return parse_release_verifying_keys(trimmed);
+        }
+    }
+    BUILTIN_RELEASE_VERIFYING_KEYS
+        .iter()
+        .map(|(kid, pk)| ReleaseVerifyingKey::new(kid, *pk))
+        .collect()
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct SumsSignatureEnvelope {
+    v: u32,
+    alg: String,
+    kid: String,
+    sig: String,
+}
+
+pub fn verify_sums_signature(sums_bytes: &[u8], sig_envelope_bytes: &[u8]) -> Result<()> {
+    let keys = configured_release_verifying_keys()?;
+    verify_sums_signature_with_keys(sums_bytes, sig_envelope_bytes, &keys)
+}
+
+pub fn verify_sums_signature_with_keys(
+    sums_bytes: &[u8],
+    sig_envelope_bytes: &[u8],
+    keys: &[ReleaseVerifyingKey],
+) -> Result<()> {
+    use base64::Engine as _;
+    ensure!(!sums_bytes.is_empty(), "Checksum file is empty.");
+    ensure!(
+        sums_bytes.len() <= MAX_SUMS_BYTES,
+        "Checksum file is too large."
+    );
+    ensure!(
+        !sig_envelope_bytes.is_empty(),
+        "Checksum signature file is empty."
+    );
+    ensure!(
+        sig_envelope_bytes.len() <= MAX_SUMS_SIG_BYTES,
+        "Checksum signature file is too large."
+    );
+    ensure!(
+        !keys.is_empty(),
+        "No trusted release verifying keys are configured."
+    );
+    let mut seen_kids = std::collections::BTreeSet::new();
+    for key in keys {
+        ensure!(
+            safe_key_id(&key.kid) && seen_kids.insert(key.kid.as_str()),
+            "Release verifying key table is invalid."
+        );
+    }
+    let text = std::str::from_utf8(sig_envelope_bytes)
+        .context("Checksum signature file is not valid UTF-8.")?;
+    ensure!(
+        !text.contains('\0'),
+        "Checksum signature file is malformed."
+    );
+    let env: SumsSignatureEnvelope =
+        serde_json::from_str(text).context("Checksum signature envelope is invalid JSON.")?;
+    ensure!(
+        env.v == 1,
+        "Unsupported checksum signature envelope version."
+    );
+    ensure!(
+        env.alg == "Ed25519",
+        "Unsupported checksum signature algorithm."
+    );
+    ensure!(
+        safe_key_id(&env.kid),
+        "Checksum signature key ID is invalid."
+    );
+    let Some(verifying_key) = keys.iter().find(|k| k.kid == env.kid) else {
+        bail!("Checksum signature key ID is not trusted.");
+    };
+    let sig_raw = base64::engine::general_purpose::STANDARD
+        .decode(env.sig.trim())
+        .context("Checksum signature payload is not valid Base64.")?;
+    ensure!(
+        sig_raw.len() == 64,
+        "Checksum Ed25519 signature must be 64 bytes."
+    );
+    let public_key = ring::signature::UnparsedPublicKey::new(
+        &ring::signature::ED25519,
+        verifying_key.public_key,
+    );
+    public_key
+        .verify(sums_bytes, &sig_raw)
+        .map_err(|_| anyhow::anyhow!("Checksum manifest signature verification failed."))?;
+    Ok(())
 }
 
 fn digests_match(expected: &[u8; 32], actual: &[u8; 32]) -> bool {
@@ -908,8 +1102,19 @@ fn parse_release_doc(
         SUMS_NAME,
         "No checksum file is published for this release.",
     )?;
+    let sums_sig = find_asset(
+        &doc.assets,
+        SUMS_SIG_NAME,
+        "No checksum signature is published for this release.",
+    )?;
     let asset_url = validate_asset_url(&asset.browser_download_url, config, &version, &asset_name)?;
     let sums_url = validate_asset_url(&sums.browser_download_url, config, &version, SUMS_NAME)?;
+    let sums_sig_url = validate_asset_url(
+        &sums_sig.browser_download_url,
+        config,
+        &version,
+        SUMS_SIG_NAME,
+    )?;
     Ok(UpdateCheckState::Available(Box::new(UpdateInfo {
         version,
         tag: doc.tag_name,
@@ -924,6 +1129,11 @@ fn parse_release_doc(
             name: SUMS_NAME.to_string(),
             url: sums_url.to_string(),
             size: bounded_size(sums.size, MAX_SUMS_BYTES as u64)?,
+        },
+        sums_sig: UpdateAsset {
+            name: SUMS_SIG_NAME.to_string(),
+            url: sums_sig_url.to_string(),
+            size: bounded_size(sums_sig.size, MAX_SUMS_SIG_BYTES as u64)?,
         },
     })))
 }
@@ -1023,7 +1233,9 @@ pub async fn download_and_stage_update(
     );
     let asset_name = platform_asset_name(&info.version, &config.target);
     ensure!(
-        info.asset.name == asset_name && info.sums.name == SUMS_NAME,
+        info.asset.name == asset_name
+            && info.sums.name == SUMS_NAME
+            && info.sums_sig.name == SUMS_SIG_NAME,
         "Release archive name is not the expected platform asset."
     );
     ensure!(
@@ -1034,15 +1246,22 @@ pub async fn download_and_stage_update(
         info.sums.size > 0 && info.sums.size <= MAX_SUMS_BYTES as u64,
         "Checksum file is too large."
     );
+    ensure!(
+        info.sums_sig.size > 0 && info.sums_sig.size <= MAX_SUMS_SIG_BYTES as u64,
+        "Checksum signature file is too large."
+    );
     validate_asset_url(&info.asset.url, config, &info.version, &asset_name)?;
     validate_asset_url(&info.sums.url, config, &info.version, SUMS_NAME)?;
+    validate_asset_url(&info.sums_sig.url, config, &info.version, SUMS_SIG_NAME)?;
     let release_page = validate_release_page_url(&info.html_url, config)?;
     let stage = prepare_stage(data_dir)?;
     let sums_path = stage.path.join(SUMS_NAME);
+    let sums_sig_path = stage.path.join(SUMS_SIG_NAME);
     let archive_path = stage.path.join(&asset_name);
     download_to_file(&info.sums.url, &sums_path, MAX_SUMS_BYTES).await?;
+    download_to_file(&info.sums_sig.url, &sums_sig_path, MAX_SUMS_SIG_BYTES).await?;
     download_to_file(&info.asset.url, &archive_path, MAX_BUNDLE_BYTES).await?;
-    verify_staged_pair(&sums_path, &archive_path, &asset_name)?;
+    verify_staged_pair(&sums_path, &sums_sig_path, &archive_path, &asset_name)?;
     if try_in_place_install(&archive_path).await? {
         return Ok(InstallOutcome::ReadyToRelaunch);
     }
@@ -1053,9 +1272,27 @@ pub async fn download_and_stage_update(
     })
 }
 
-fn verify_staged_pair(sums_path: &Path, archive_path: &Path, asset_name: &str) -> Result<()> {
-    let bytes = read_limited_file(sums_path, MAX_SUMS_BYTES)?;
-    let text = std::str::from_utf8(&bytes).context("Checksum file is not valid text.")?;
+fn verify_staged_pair(
+    sums_path: &Path,
+    sums_sig_path: &Path,
+    archive_path: &Path,
+    asset_name: &str,
+) -> Result<()> {
+    let keys = configured_release_verifying_keys()?;
+    verify_staged_manifest_with_keys(sums_path, sums_sig_path, archive_path, asset_name, &keys)
+}
+
+pub fn verify_staged_manifest_with_keys(
+    sums_path: &Path,
+    sums_sig_path: &Path,
+    archive_path: &Path,
+    asset_name: &str,
+    keys: &[ReleaseVerifyingKey],
+) -> Result<()> {
+    let sums_bytes = read_limited_file(sums_path, MAX_SUMS_BYTES)?;
+    let sig_bytes = read_limited_file(sums_sig_path, MAX_SUMS_SIG_BYTES)?;
+    verify_sums_signature_with_keys(&sums_bytes, &sig_bytes, keys)?;
+    let text = std::str::from_utf8(&sums_bytes).context("Checksum file is not valid text.")?;
     let sums = Sha256Sums::parse(text)?;
     sums.verify_file(asset_name, archive_path)
 }
@@ -1226,6 +1463,172 @@ fn dir_writable(path: &Path) -> bool {
     unsafe { libc::access(bytes.as_ptr().cast(), libc::W_OK) == 0 }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodesignMetadata {
+    pub identifier: String,
+    pub team_identifier: Option<String>,
+    pub developer_id_authorities: Vec<String>,
+    pub is_adhoc: bool,
+}
+
+pub fn validate_apple_team_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        trimmed.len() == 10
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
+        "Apple Developer Team Identifier must be 10 uppercase ASCII alphanumeric characters."
+    );
+    Ok(trimmed.to_string())
+}
+
+pub fn designated_requirement_for_team(team_id: &str) -> Result<String> {
+    let team = validate_apple_team_id(team_id)?;
+    Ok(format!(
+        "anchor apple generic and identifier \"{EXPECTED_BUNDLE_ID}\" and certificate leaf[subject.OU] = \"{team}\""
+    ))
+}
+
+pub fn parse_codesign_metadata(stderr: &str) -> Result<CodesignMetadata> {
+    let mut identifier = None;
+    let mut team_identifier = None;
+    let mut saw_team_line = false;
+    let mut developer_id_authorities = Vec::new();
+    let mut is_adhoc = false;
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Signature=adhoc"
+            || (trimmed.starts_with("CodeDirectory ") && trimmed.contains("(adhoc)"))
+        {
+            is_adhoc = true;
+        } else if let Some(rest) = trimmed.strip_prefix("Identifier=") {
+            let id = rest.trim();
+            ensure!(identifier.is_none(), "Ambiguous code signature identifier.");
+            ensure!(
+                id == EXPECTED_BUNDLE_ID,
+                "Staged app bundle identifier is not allowed."
+            );
+            identifier = Some(id.to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("TeamIdentifier=") {
+            ensure!(!saw_team_line, "Ambiguous code signature TeamIdentifier.");
+            saw_team_line = true;
+            let team = rest.trim();
+            if !team.is_empty() && team != "not set" {
+                team_identifier = Some(validate_apple_team_id(team)?);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Authority=") {
+            let auth = rest.trim();
+            if auth.starts_with("Developer ID Application:") {
+                developer_id_authorities.push(auth.to_string());
+            }
+        }
+    }
+    let identifier = identifier.context("Code signature did not include a bundle identifier.")?;
+    Ok(CodesignMetadata {
+        identifier,
+        team_identifier,
+        developer_id_authorities,
+        is_adhoc,
+    })
+}
+
+pub fn enforce_codesign_team(meta: &CodesignMetadata, expected_team: &str) -> Result<()> {
+    let expected = validate_apple_team_id(expected_team)?;
+    ensure!(
+        meta.identifier == EXPECTED_BUNDLE_ID,
+        "Staged app bundle identifier is not allowed."
+    );
+    ensure!(
+        !meta.is_adhoc,
+        "Refusing to install an ad-hoc signed macOS application bundle."
+    );
+    ensure!(
+        !meta.developer_id_authorities.is_empty(),
+        "Staged app is not signed with a Developer ID Application certificate."
+    );
+    ensure!(
+        meta.team_identifier.as_deref() == Some(expected.as_str()),
+        "Staged app Apple Developer Team Identifier did not match."
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn compiled_apple_team_id() -> Result<Option<String>> {
+    if let Some(raw) = option_env!("TROGDOR_APPLE_TEAM_ID") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(validate_apple_team_id(trimmed)?));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+async fn extract_verified_app_team_id(app: &Path) -> Result<String> {
+    assert_app_layout(app)?;
+    run_codesign(&["--verify", "--deep", "--strict"], app).await?;
+    let output = run_codesign(&["-d", "--verbose=2"], app).await?;
+    let meta = parse_codesign_metadata(&String::from_utf8_lossy(&output.stderr))?;
+    ensure!(
+        !meta.is_adhoc && !meta.developer_id_authorities.is_empty(),
+        "Installed app is not signed with an Apple Developer ID certificate."
+    );
+    let team = meta
+        .team_identifier
+        .as_deref()
+        .context("Installed app does not carry an Apple Developer Team Identifier.")?
+        .to_string();
+    let req = designated_requirement_for_team(&team)?;
+    run_codesign(&["--verify", "--deep", "--strict", "-R", &req], app).await?;
+    Ok(team)
+}
+
+#[cfg(target_os = "macos")]
+async fn resolve_expected_team_id(dest_app: Option<&Path>) -> Result<String> {
+    if let Some(compiled) = compiled_apple_team_id()? {
+        return Ok(compiled);
+    }
+    if let Some(dest) = dest_app
+        && fs::symlink_metadata(dest).is_ok()
+    {
+        return extract_verified_app_team_id(dest).await;
+    }
+    bail!(
+        "Cannot verify macOS update code signature without a pinned Apple Developer Team Identifier."
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub async fn verify_codesign_for_team(app: &Path, expected_team: &str) -> Result<()> {
+    assert_app_layout(app)?;
+    let req = designated_requirement_for_team(expected_team)?;
+    run_codesign(&["--verify", "--deep", "--strict", "-R", &req], app).await?;
+    let output = run_codesign(&["-d", "--verbose=2"], app).await?;
+    let meta = parse_codesign_metadata(&String::from_utf8_lossy(&output.stderr))?;
+    enforce_codesign_team(&meta, expected_team)
+}
+
+#[cfg(target_os = "macos")]
+pub async fn verify_codesign(app: &Path, dest_app: Option<&Path>) -> Result<()> {
+    let expected_team = resolve_expected_team_id(dest_app).await?;
+    verify_codesign_for_team(app, &expected_team).await
+}
+
+#[cfg(all(test, target_os = "macos"))]
+async fn verify_codesign_allow_adhoc_for_test(app: &Path) -> Result<()> {
+    assert_app_layout(app)?;
+    run_codesign(&["--verify", "--deep", "--strict"], app).await?;
+    let output = run_codesign(&["-d", "--verbose=2"], app).await?;
+    let meta = parse_codesign_metadata(&String::from_utf8_lossy(&output.stderr))?;
+    ensure!(
+        meta.identifier == EXPECTED_BUNDLE_ID,
+        "Staged app bundle identifier is not allowed."
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 async fn install_into(archive: &Path, dest_app: &Path) -> Result<()> {
     let parent = archive
@@ -1235,38 +1638,13 @@ async fn install_into(archive: &Path, dest_app: &Path) -> Result<()> {
     let extract_dir = parent.join("extract");
     create_private_dir(&extract_dir)?;
     let staged_app = extract_release_app(archive, &extract_dir)?;
-    verify_codesign(&staged_app).await?;
+    verify_codesign(&staged_app, Some(dest_app)).await?;
     let mut swap = begin_swap(&staged_app, dest_app)?;
     if let Err(err) = refresh_managed_cli_symlink(dest_app) {
         drop(swap);
         return Err(err);
     }
     swap.commit();
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-async fn verify_codesign(app: &Path) -> Result<()> {
-    assert_app_layout(app)?;
-    run_codesign(&["--verify", "--deep", "--strict"], app).await?;
-    let output = run_codesign(&["-d", "--verbose=2"], app).await?;
-    let text = String::from_utf8_lossy(&output.stderr);
-    let mut found = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Identifier=") {
-            let id = rest.trim();
-            ensure!(found.is_none(), "Ambiguous code signature identifier.");
-            ensure!(
-                id == EXPECTED_BUNDLE_ID,
-                "Staged app bundle identifier is not allowed."
-            );
-            found = Some(id.to_string());
-        }
-    }
-    ensure!(
-        found.is_some(),
-        "Code signature did not include a bundle identifier."
-    );
     Ok(())
 }
 
@@ -1717,6 +2095,7 @@ fn download_client() -> Result<reqwest::Client> {
 }
 
 fn http_client(redirects: reqwest::redirect::Policy) -> Result<reqwest::Client, reqwest::Error> {
+    crate::credentials::ensure_tls_provider();
     reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
@@ -1909,8 +2288,14 @@ pub fn capture_available_fixture() -> UpdateInfo {
         config.owner(),
         config.repo()
     );
+    let sums_sig_url = format!(
+        "https://github.com/{}/{}/releases/download/{tag}/{SUMS_SIG_NAME}",
+        config.owner(),
+        config.repo()
+    );
     validate_asset_url(&asset_url, &config, &version, &asset_name).expect("fixture asset");
     validate_asset_url(&sums_url, &config, &version, SUMS_NAME).expect("fixture sums");
+    validate_asset_url(&sums_sig_url, &config, &version, SUMS_SIG_NAME).expect("fixture sums sig");
     UpdateInfo {
         version,
         tag,
@@ -1925,6 +2310,11 @@ pub fn capture_available_fixture() -> UpdateInfo {
             name: SUMS_NAME.into(),
             url: sums_url,
             size: 128,
+        },
+        sums_sig: UpdateAsset {
+            name: SUMS_SIG_NAME.into(),
+            url: sums_sig_url,
+            size: 256,
         },
     }
 }
@@ -2165,6 +2555,11 @@ mod tests {
                     "SHA256SUMS",
                     "https://github.com/openasocket/Trogdor/releases/download/v0.2.0/SHA256SUMS",
                     128,
+                ),
+                (
+                    "SHA256SUMS.sig",
+                    "https://github.com/openasocket/Trogdor/releases/download/v0.2.0/SHA256SUMS.sig",
+                    256,
                 ),
             ],
         );
@@ -2436,6 +2831,22 @@ mod tests {
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         let name = "trogdor-0.2.0-macos-arm64.tar.gz";
         let sums = format!("{hex}  {name}\n");
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut pubkey = [0u8; 32];
+        pubkey.copy_from_slice(kp.public_key().as_ref());
+        let keys = vec![ReleaseVerifyingKey::new("test-key-1", pubkey).unwrap()];
+        let sig = kp.sign(sums.as_bytes());
+        let sig_env = serde_json::json!({
+            "v": 1,
+            "alg": "Ed25519",
+            "kid": "test-key-1",
+            "sig": base64::engine::general_purpose::STANDARD.encode(sig.as_ref()),
+        })
+        .to_string();
         let config = config_at("0.1.0", "macos", "arm64");
         let info = UpdateInfo {
             version: SemVer::parse("0.2.0").unwrap(),
@@ -2455,11 +2866,26 @@ mod tests {
                     .into(),
                 size: sums.len() as u64,
             },
+            sums_sig: UpdateAsset {
+                name: SUMS_SIG_NAME.into(),
+                url:
+                    "https://github.com/openasocket/Trogdor/releases/download/v0.2.0/SHA256SUMS.sig"
+                        .into(),
+                size: sig_env.len() as u64,
+            },
         };
         let stage = prepare_stage(&data).unwrap();
-        fs::write(stage.path.join(SUMS_NAME), sums).unwrap();
+        fs::write(stage.path.join(SUMS_NAME), &sums).unwrap();
+        fs::write(stage.path.join(SUMS_SIG_NAME), &sig_env).unwrap();
         fs::write(stage.path.join(name), payload).unwrap();
-        verify_staged_pair(&stage.path.join(SUMS_NAME), &stage.path.join(name), name).unwrap();
+        verify_staged_manifest_with_keys(
+            &stage.path.join(SUMS_NAME),
+            &stage.path.join(SUMS_SIG_NAME),
+            &stage.path.join(name),
+            name,
+            &keys,
+        )
+        .unwrap();
         let published = publish_verified(&stage.path.join(name), &stage.updates, name).unwrap();
         assert_eq!(fs::read(&published).unwrap(), payload);
         assert_eq!(fs::read(&db).unwrap(), b"db-bytes");
@@ -2470,5 +2896,41 @@ mod tests {
         assert!(published.starts_with(data.join("updates")));
         assert_ne!(published, db);
         assert_ne!(published, defaults);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn production_verify_codesign_rejects_adhoc_bundle_while_test_helper_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().canonicalize().unwrap().join("Trogdor.app");
+        let macos = app.join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(
+            app.join("Contents/Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{EXPECTED_BUNDLE_ID}</string>
+<key>CFBundleExecutable</key><string>trogdor-desktop</string>
+<key>CFBundleName</key><string>Trogdor</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#
+            ),
+        )
+        .unwrap();
+        // Copy /usr/bin/true so codesign signs a valid Mach-O executable inside the temp fixture.
+        fs::copy("/usr/bin/true", macos.join("trogdor-desktop")).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier", EXPECTED_BUNDLE_ID])
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        verify_codesign_allow_adhoc_for_test(&app).await.unwrap();
+        assert!(verify_codesign(&app, None).await.is_err());
+        assert!(verify_codesign(&app, Some(&app)).await.is_err());
+        assert!(verify_codesign_for_team(&app, "ABCDE12345").await.is_err());
     }
 }

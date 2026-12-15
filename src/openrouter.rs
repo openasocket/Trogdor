@@ -396,8 +396,10 @@ pub async fn refresh_scheduled(
     if cred.fallback {
         out.notices.push("The shell Keychain reference was unavailable. Using Crew’s literal environment-file fallback; the credential source is shown in Details.".into());
     }
+    crate::credentials::ensure_tls_provider();
     let client = match reqwest::Client::builder()
         .https_only(true)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

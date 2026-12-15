@@ -63,6 +63,7 @@ jobs:
           APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
           APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          TROGDOR_RELEASE_SIGNING_KEY: ${{ secrets.TROGDOR_RELEASE_SIGNING_KEY }}
         run: |
           python3 - <<'PYTHON'
           import os, pathlib, sys
@@ -118,8 +119,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Linux window libraries
@@ -148,9 +150,28 @@ jobs:
           fi
 
       - name: Release build
+        env:
+          TROGDOR_RELEASE_SIGNING_PUBKEY: ${{ vars.TROGDOR_RELEASE_SIGNING_PUBKEY }}
+          TROGDOR_APPLE_TEAM_ID: ${{ vars.TROGDOR_APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           cargo build --locked --release --features desktop --bins
+
+      - name: Cross-build macOS Intel binaries before materializing signing credentials
+        if: matrix.kind == 'macos'
+        continue-on-error: true
+        env:
+          TROGDOR_RELEASE_SIGNING_PUBKEY: ${{ vars.TROGDOR_RELEASE_SIGNING_PUBKEY }}
+          TROGDOR_APPLE_TEAM_ID: ${{ vars.TROGDOR_APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$CARGO_TARGET" != "aarch64-apple-darwin" ] || [ "$INTEL_TARGET" != "x86_64-apple-darwin" ]; then
+            echo "::error::macos matrix must be aarch64-apple-darwin plus x86_64-apple-darwin"
+            exit 1
+          fi
+          rustup target add "$INTEL_TARGET"
+          cargo build --locked --release --features desktop --bins --target "$INTEL_TARGET"
+          echo "INTEL_BUILD_OK=true" >> "$GITHUB_ENV"
 
       - name: macOS bundle contract & end-to-end desktop smoke checks
         if: matrix.kind == 'macos'
@@ -174,12 +195,27 @@ jobs:
         run: |
           set -euo pipefail
           p12_path=""
-          key_path=""
+          key_path="$RUNNER_TEMP/AuthKey_trogdor.p8"
+          keychain="$RUNNER_TEMP/trogdor-signing.keychain-db"
           saved_umask=$(umask)
+          shred_file() {
+            local target="$1"
+            if [ -n "$target" ] && [ -f "$target" ] && [ ! -L "$target" ]; then
+              rm -P -f "$target" 2>/dev/null || rm -f "$target"
+            else
+              rm -f "$target" 2>/dev/null || true
+            fi
+          }
           cleanup() {
-            # Leave the .p8 in place. The Intel step reads that path.
-            if [ -n "$p12_path" ]; then
-              rm -f "$p12_path"
+            local rc=$?
+            shred_file "$p12_path"
+            if [ "$rc" -ne 0 ] || [ "${INTEL_BUILD_OK:-}" != "true" ]; then
+              shred_file "$key_path"
+              if [ -f "$keychain" ]; then
+                security lock-keychain "$keychain" 2>/dev/null || true
+                security delete-keychain "$keychain" 2>/dev/null || true
+                shred_file "$keychain"
+              fi
             fi
           }
           trap cleanup EXIT
@@ -224,23 +260,21 @@ jobs:
               fi
               umask 077
               p12_path="$RUNNER_TEMP/trogdor-developer-id.p12"
-              keychain="$RUNNER_TEMP/trogdor-signing.keychain-db"
               keychain_password=$(openssl rand -hex 16)
               printf '%s' "$APPLE_CERTIFICATE_P12" | base64 -D > "$p12_path"
               security create-keychain -p "$keychain_password" "$keychain"
               security default-keychain -s "$keychain"
               security unlock-keychain -p "$keychain_password" "$keychain"
-              security set-keychain-settings -lut 21600 "$keychain"
+              security set-keychain-settings -lut 3600 "$keychain"
               security import "$p12_path" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
               security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
-              rm -f "$p12_path"
+              shred_file "$p12_path"
               p12_path=""
             else
               echo "APPLE_CERTIFICATE_P12 is unset. codesign will use a certificate already in the runner keychain."
             fi
             if [ "$has_api" -eq 1 ]; then
               umask 077
-              key_path="$RUNNER_TEMP/AuthKey_trogdor.p8"
               printf '%s\n' "$APPLE_NOTARY_KEY" > "$key_path"
               export APPLE_NOTARY_KEY="$key_path"
               echo "APPLE_NOTARY_KEY=$key_path" >> "$GITHUB_ENV"
@@ -297,7 +331,7 @@ jobs:
           package_macos arm64 target/release
 
       - name: Package macOS Intel
-        if: matrix.kind == 'macos'
+        if: matrix.kind == 'macos' && env.INTEL_BUILD_OK == 'true'
         continue-on-error: true
         env:
           APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
@@ -318,9 +352,14 @@ jobs:
             sign_args=(--sign -)
           fi
           dist="$RUNNER_TEMP/trogdor-dist"
+          intel_dist="$RUNNER_TEMP/trogdor-dist-intel"
+          rm -rf "$intel_dist"
+          mkdir -p -m 0700 "$intel_dist"
           mkdir -p "$dist"
-          rustup target add "$INTEL_TARGET"
-          cargo build --locked --release --features desktop --bins --target "$INTEL_TARGET"
+          cleanup_intel() {
+            rm -rf "$intel_dist"
+          }
+          trap cleanup_intel EXIT
           app_parent="$RUNNER_TEMP/app-x86_64"
           bindir="target/${INTEL_TARGET}/release"
           mkdir -p "$app_parent"
@@ -330,13 +369,41 @@ jobs:
             echo "::error::Expected x86_64 binaries in $bindir. desktop: $desktop_info cli: $cli_info"
             exit 1
           fi
+          intel_tar="${intel_dist}/trogdor-${TROGDOR_VERSION}-macos-x86_64.tar.gz"
+          intel_dmg="${intel_dist}/Trogdor-${TROGDOR_VERSION}-macos-x86_64.dmg"
           "$PY" scripts/bundle-macos.py \
             --binary "${bindir}/trogdor-desktop" \
             --cli "${bindir}/trogdor" \
             --output "${app_parent}/Trogdor.app" \
-            --archive "${dist}/trogdor-${TROGDOR_VERSION}-macos-x86_64.tar.gz" \
-            --dmg "${dist}/Trogdor-${TROGDOR_VERSION}-macos-x86_64.dmg" \
+            --archive "$intel_tar" \
+            --dmg "$intel_dmg" \
             "${sign_args[@]}"
+          if [ ! -f "$intel_tar" ] || [ -L "$intel_tar" ] || [ ! -f "$intel_dmg" ] || [ -L "$intel_dmg" ]; then
+            echo "::error::Intel macOS packaging did not produce both expected regular files."
+            exit 1
+          fi
+          mv -f "$intel_tar" "${dist}/trogdor-${TROGDOR_VERSION}-macos-x86_64.tar.gz"
+          mv -f "$intel_dmg" "${dist}/Trogdor-${TROGDOR_VERSION}-macos-x86_64.dmg"
+
+      - name: Cleanup macOS signing keychain and notary key
+        if: always() && matrix.kind == 'macos'
+        run: |
+          set -euo pipefail
+          key_path="$RUNNER_TEMP/AuthKey_trogdor.p8"
+          p12_path="$RUNNER_TEMP/trogdor-developer-id.p12"
+          keychain="$RUNNER_TEMP/trogdor-signing.keychain-db"
+          for secret_file in "$p12_path" "$key_path"; do
+            if [ -f "$secret_file" ] && [ ! -L "$secret_file" ]; then
+              rm -P -f "$secret_file" 2>/dev/null || rm -f "$secret_file"
+            else
+              rm -f "$secret_file" 2>/dev/null || true
+            fi
+          done
+          if [ -f "$keychain" ] || [ -L "$keychain" ]; then
+            security lock-keychain "$keychain" 2>/dev/null || true
+            security delete-keychain "$keychain" 2>/dev/null || true
+            rm -P -f "$keychain" 2>/dev/null || rm -f "$keychain" 2>/dev/null || true
+          fi
 
       - name: Package Linux
         if: matrix.kind == 'linux'
@@ -409,10 +476,25 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Write and verify SHA256SUMS
+      - name: Write and verify SHA256SUMS and SHA256SUMS.sig
+        env:
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+          TROGDOR_RELEASE_SIGNING_KEY: ${{ secrets.TROGDOR_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          python3 -c 'import pathlib, sys; sys.path.insert(0, "scripts"); import release_common; release_common.write_publish_checksums(pathlib.Path("dist"), pathlib.Path("."))'
+          python3 - <<'PYTHON'
+          import os, pathlib, sys
+          sys.path.insert(0, "scripts")
+          import release_common
+          sums = release_common.write_publish_checksums(pathlib.Path("dist"), pathlib.Path("."))
+          key = os.environ.get("TROGDOR_RELEASE_SIGNING_KEY", "").strip()
+          if os.environ.get("DRY_RUN") == "false":
+              if not key:
+                  raise RuntimeError("Non-dry-run releases require TROGDOR_RELEASE_SIGNING_KEY to sign SHA256SUMS.sig.")
+          elif not key:
+              key, _ = release_common.generate_ephemeral_signing_key("dry-run-ephemeral")
+          release_common.sign_publish_checksums(sums, key)
+          PYTHON
           (cd dist && sha256sum -c SHA256SUMS)
 
       # Keep the release hidden until every archive and checksum is uploaded.

@@ -12,6 +12,64 @@ pub(crate) const KEYCHAIN_ACCESS_REQUIRED: &str = "Keychain access required";
 
 use zeroize::Zeroizing;
 
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    )
+)))]
+compile_error!(
+    "Trogdor requires an OS-backed credential store (macOS Keychain, Windows Credential Manager, or Unix Secret Service / Linux keyutils)."
+);
+
+/// Install the process-wide `aws-lc-rs` rustls `CryptoProvider` (advertising hybrid post-quantum
+/// `X25519MLKEM768` as the preferred TLS 1.3 key-exchange group) before building any HTTPS client.
+pub(crate) fn ensure_tls_provider() {
+    static TLS_PROVIDER: std::sync::Once = std::sync::Once::new();
+    TLS_PROVIDER.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
+/// Identifier of the compiled OS-backed credential store for the active target platform.
+pub(crate) const fn compiled_credential_backend() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macos-security-framework"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows-native-keyring-store"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux-secret-service-or-keyutils"
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "ios",
+            target_os = "android"
+        ))
+    ))]
+    {
+        "unix-zbus-secret-service"
+    }
+}
+
+pub(crate) fn is_real_os_store_vendor(vendor: &str, ephemeral: bool) -> bool {
+    let trimmed = vendor.trim();
+    if trimmed.is_empty() || ephemeral {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.contains("mock") && !lower.contains("sample") && !lower.contains("noop")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KeychainError {
     /// OS Keychain is locked or ACL denies Trogdor read access; report the failure without launching a tool.
@@ -54,6 +112,10 @@ pub(crate) fn keychain_with_access(
     account: &str,
     access: KeychainAccess,
 ) -> Result<Option<Zeroizing<String>>, KeychainError> {
+    debug_assert!(is_real_os_store_vendor(
+        compiled_credential_backend(),
+        false
+    ));
     with_keychain_interaction(access, || {
         use security_framework::passwords::get_generic_password;
         match get_generic_password(service, account) {
@@ -111,11 +173,83 @@ pub(crate) fn with_keychain_interaction<T>(
     read()
 }
 #[cfg(not(target_os = "macos"))]
+static OS_KEYRING_INIT: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+#[cfg(not(target_os = "macos"))]
+fn validate_os_credential_store(
+    store: &keyring_core::CredentialStore,
+) -> Result<(), KeychainError> {
+    let ephemeral = matches!(
+        store.persistence(),
+        keyring_core::CredentialPersistence::EntryOnly
+            | keyring_core::CredentialPersistence::ProcessOnly
+    );
+    if !is_real_os_store_vendor(&store.vendor(), ephemeral) {
+        return Err(KeychainError::Locked(
+            "OS-backed credential store is required; ephemeral or mock stores are not permitted."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn ensure_non_macos_os_store() -> Result<(), KeychainError> {
+    let mut ready = OS_KEYRING_INIT
+        .lock()
+        .map_err(|_| KeychainError::Invalid("Credential reader stopped.".into()))?;
+    if *ready {
+        if let Some(existing) = keyring_core::get_default_store() {
+            validate_os_credential_store(&*existing)?;
+            return Ok(());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let store: std::sync::Arc<keyring_core::CredentialStore> =
+        windows_native_keyring_store::Store::new().map_err(|_| {
+            KeychainError::Locked("Windows Credential Manager is unavailable.".into())
+        })?;
+
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    let store: std::sync::Arc<keyring_core::CredentialStore> = {
+        match zbus_secret_service_keyring_store::Store::new() {
+            Ok(secret_service) => secret_service,
+            Err(_) => {
+                #[cfg(target_os = "linux")]
+                {
+                    linux_keyutils_keyring_store::Store::new().map_err(|_| {
+                        KeychainError::Locked(
+                            "Linux Secret Service and kernel keyutils credential stores are unavailable."
+                                .into(),
+                        )
+                    })?
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Err(KeychainError::Locked(
+                        "Secret Service credential store is unavailable.".into(),
+                    ));
+                }
+            }
+        }
+    };
+
+    validate_os_credential_store(&*store)?;
+    keyring_core::set_default_store(store);
+    *ready = true;
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn keychain_with_access(
     service: &str,
     account: &str,
     _access: KeychainAccess,
 ) -> Result<Option<Zeroizing<String>>, KeychainError> {
+    ensure_non_macos_os_store()?;
     let entry = keyring::v1::Entry::new(service, account)
         .map_err(|_| KeychainError::Locked("Credential store is unavailable.".into()))?;
     match entry.get_password() {
@@ -127,6 +261,42 @@ pub(crate) fn keychain_with_access(
         Err(_) => Err(KeychainError::Locked(
             "Credential store could not be read. Unlock it, then refresh.".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn compiled_backend_is_os_backed_and_rejects_mock_or_ephemeral_stores() {
+        let backend = compiled_credential_backend();
+        assert!(!backend.is_empty());
+        assert!(is_real_os_store_vendor(backend, false));
+        assert!(!is_real_os_store_vendor("", false));
+        assert!(!is_real_os_store_vendor("keyring-core::mock", false));
+        assert!(!is_real_os_store_vendor("Sample store", false));
+        assert!(!is_real_os_store_vendor("windows-native", true));
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Verify non-macOS targets link real OS store constructors and never install a mock store.
+            let _ = ensure_non_macos_os_store();
+            if let Some(store) = keyring_core::get_default_store() {
+                assert!(validate_os_credential_store(&*store).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn tls_provider_installs_aws_lc_rs_with_hybrid_pqc_kx_first() {
+        ensure_tls_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("aws-lc-rs CryptoProvider must be installed");
+        let first_kx = provider
+            .kx_groups
+            .first()
+            .expect("CryptoProvider must expose key-exchange groups");
+        assert_eq!(first_kx.name(), rustls::NamedGroup::X25519MLKEM768);
     }
 }
 

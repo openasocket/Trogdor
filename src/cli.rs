@@ -1236,7 +1236,10 @@ fn present_update_check(
                 );
             }
             let expected = crate::updater::platform_asset_name(&info.version, config.target());
-            if info.asset.name != expected || info.sums.name != crate::updater::SUMS_NAME {
+            if info.asset.name != expected
+                || info.sums.name != crate::updater::SUMS_NAME
+                || info.sums_sig.name != crate::updater::SUMS_SIG_NAME
+            {
                 return rejected_update(
                     &current,
                     "Release archive name is not the expected platform asset.",
@@ -1861,6 +1864,11 @@ mod update_cli_tests {
             sums: crate::updater::UpdateAsset {
                 name: crate::updater::SUMS_NAME.into(),
                 url: "https://github.com/not-printed".into(),
+                size: 10,
+            },
+            sums_sig: crate::updater::UpdateAsset {
+                name: crate::updater::SUMS_SIG_NAME.into(),
+                url: "https://github.com/not-printed-sig".into(),
                 size: 10,
             },
         }

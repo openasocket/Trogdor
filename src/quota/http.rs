@@ -135,8 +135,10 @@ pub(super) fn token(value: &Value) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(value.to_string()))
 }
 fn client_builder() -> reqwest::ClientBuilder {
+    crate::credentials::ensure_tls_provider();
     reqwest::Client::builder()
         .https_only(true)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

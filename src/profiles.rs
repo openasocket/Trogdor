@@ -28,8 +28,40 @@ pub fn cli_command(binary: &Path, root: &Path, args: &[&str]) -> String {
         args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
     )
 }
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) fn is_trusted_ostree_home_link_with(
+    candidate: &Path,
+    expected_link: &Path,
+    expected_abs_target: &Path,
+    expected_uid: u32,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if candidate != expected_link {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if !is_link(&meta) || meta.uid() != expected_uid {
+        return false;
+    }
+    let Ok(target) = fs::read_link(candidate) else {
+        return false;
+    };
+    if target != expected_abs_target && target != Path::new("var/home") {
+        return false;
+    }
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        candidate.parent().unwrap_or(Path::new("/")).join(target)
+    };
+    fs::symlink_metadata(&resolved).is_ok_and(|m| m.is_dir() && !is_link(&m))
+}
+
 /// Reject symlinks in `path` or any non-system-alias ancestor component.
 /// On macOS, `/var`, `/tmp`, and `/etc` are OS-managed symlinks into `/private/*`; allow those exact top-level aliases.
+/// On ostree Linux distros (Fedora Silverblue / Kinoite / Bazzite), allow root-owned `/home -> /var/home`.
 pub(crate) fn reject_symlink_ancestors(path: &Path, label: &str) -> Result<()> {
     let mut acc = PathBuf::new();
     for comp in path.components() {
@@ -39,6 +71,10 @@ pub(crate) fn reject_symlink_ancestors(path: &Path, label: &str) -> Result<()> {
         }
         #[cfg(target_os = "macos")]
         if matches!(acc.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if is_trusted_ostree_home_link_with(&acc, Path::new("/home"), Path::new("/var/home"), 0) {
             continue;
         }
         if let Ok(meta) = fs::symlink_metadata(&acc) {
@@ -1546,5 +1582,62 @@ mod env_scrub_tests {
                 .any(|(k, v)| v.is_some() && is_scrubbed_env_var(&k.to_string_lossy())),
             "no scrubbed proxy/CA var may remain set on Command"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ostree_home_symlink_exemption_requires_expected_owner_target_and_real_dir() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let var_home = root.join("var/home");
+        fs::create_dir_all(&var_home).unwrap();
+        let home_rel = root.join("home");
+        symlink("var/home", &home_rel).unwrap();
+        let uid = fs::symlink_metadata(&home_rel).unwrap().uid();
+
+        // Relative "var/home" owned by expected uid with real target dir succeeds.
+        assert!(is_trusted_ostree_home_link_with(
+            &home_rel, &home_rel, &var_home, uid
+        ));
+        // Wrong owner uid (e.g. non-root user symlink when expecting uid 0) fails closed.
+        assert!(!is_trusted_ostree_home_link_with(
+            &home_rel,
+            &home_rel,
+            &var_home,
+            uid.wrapping_add(1)
+        ));
+        // Non-/home path fails closed even if symlink points to var/home.
+        assert!(!is_trusted_ostree_home_link_with(
+            &home_rel,
+            &root.join("other"),
+            &var_home,
+            uid
+        ));
+
+        // Absolute "/var/home"-equivalent target succeeds.
+        fs::remove_file(&home_rel).unwrap();
+        symlink(&var_home, &home_rel).unwrap();
+        assert!(is_trusted_ostree_home_link_with(
+            &home_rel, &home_rel, &var_home, uid
+        ));
+
+        // Arbitrary target fails closed.
+        let evil = root.join("evil");
+        fs::create_dir_all(&evil).unwrap();
+        fs::remove_file(&home_rel).unwrap();
+        symlink(&evil, &home_rel).unwrap();
+        assert!(!is_trusted_ostree_home_link_with(
+            &home_rel, &home_rel, &var_home, uid
+        ));
+
+        // If var/home itself is a symlink, fail closed.
+        fs::remove_dir_all(&var_home).unwrap();
+        symlink(&evil, &var_home).unwrap();
+        fs::remove_file(&home_rel).unwrap();
+        symlink("var/home", &home_rel).unwrap();
+        assert!(!is_trusted_ostree_home_link_with(
+            &home_rel, &home_rel, &var_home, uid
+        ));
     }
 }

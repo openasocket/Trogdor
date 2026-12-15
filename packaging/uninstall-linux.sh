@@ -84,6 +84,51 @@ strip_trailing_slashes() {
     printf '%s' "$sts_val"
 }
 
+link_owner_uid() {
+    lou_path="$1"
+    if lou_uid=$(stat -c '%u' "$lou_path" 2>/dev/null); then
+        printf '%s' "$lou_uid"
+        return 0
+    fi
+    if lou_uid=$(stat -f '%u' "$lou_path" 2>/dev/null); then
+        printf '%s' "$lou_uid"
+        return 0
+    fi
+    return 1
+}
+
+is_trusted_ostree_home_link() {
+    itohl_link="${1:-/home}"
+    itohl_expected_uid="${2:-0}"
+    if [ ! -L "$itohl_link" ]; then
+        return 1
+    fi
+    itohl_uid=$(link_owner_uid "$itohl_link") || return 1
+    if [ "$itohl_uid" != "$itohl_expected_uid" ]; then
+        return 1
+    fi
+    itohl_target=$(readlink "$itohl_link" 2>/dev/null) || return 1
+    itohl_target=$(strip_trailing_slashes "$itohl_target")
+    if [ "$itohl_target" != "/var/home" ] && [ "$itohl_target" != "var/home" ]; then
+        return 1
+    fi
+    case "$itohl_target" in
+        /*) itohl_resolved="$itohl_target" ;;
+        *)
+            itohl_parent=$(dirname -- "$itohl_link")
+            if [ "$itohl_parent" = "/" ]; then
+                itohl_resolved="/${itohl_target}"
+            else
+                itohl_resolved="${itohl_parent}/${itohl_target}"
+            fi
+            ;;
+    esac
+    if [ -L "$itohl_resolved" ] || [ ! -d "$itohl_resolved" ]; then
+        return 1
+    fi
+    return 0
+}
+
 reject_symlink_chain() {
     rsc_path="$1"
     case "$rsc_path" in
@@ -105,6 +150,11 @@ reject_symlink_chain() {
         rsc_cur="${rsc_cur}/${rsc_part}"
         case "$rsc_cur" in
             /tmp|/var|/etc) continue ;;
+            /home)
+                if is_trusted_ostree_home_link "/home" "0"; then
+                    continue
+                fi
+                ;;
         esac
         if [ -L "$rsc_cur" ]; then
             printf 'Error: refusing to follow symbolic link at %s\n' "$rsc_cur" >&2
@@ -280,19 +330,15 @@ APPS_DIR="${PREFIX}/share/applications"
 ICONS_ROOT="${PREFIX}/share/icons/hicolor"
 SHARE_TROGDOR="${PREFIX}/share/trogdor"
 
-# Step 1: Ask the installed trogdor CLI to cleanly revert shims, Maestro hooks, and monitor (non-fatal).
+# Step 1: Ask the installed trogdor binary strictly inside the validated --prefix to cleanly
+# revert shims, Maestro hooks, and monitor (non-fatal). Never fall back to ambient PATH.
 TROGDOR_CLI=""
 if [ -f "${BIN_DIR}/trogdor" ] && [ ! -L "${BIN_DIR}/trogdor" ] && [ -x "${BIN_DIR}/trogdor" ]; then
     reject_symlink_chain "${BIN_DIR}/trogdor"
     TROGDOR_CLI="${BIN_DIR}/trogdor"
-elif command -v trogdor >/dev/null 2>&1; then
-    CANDIDATE_CLI=$(command -v trogdor)
-    if ( validate_abs_path "$CANDIDATE_CLI" "trogdor CLI" && reject_symlink_chain "$CANDIDATE_CLI" ) >/dev/null 2>&1 \
-        && [ -f "$CANDIDATE_CLI" ] && [ ! -L "$CANDIDATE_CLI" ] && [ -x "$CANDIDATE_CLI" ]; then
-        TROGDOR_CLI="$CANDIDATE_CLI"
-    else
-        printf 'Warning: skipping untrusted or symlinked trogdor CLI at %s\n' "$CANDIDATE_CLI" >&2
-    fi
+elif [ -f "${BIN_DIR}/trogdor-desktop" ] && [ ! -L "${BIN_DIR}/trogdor-desktop" ] && [ -x "${BIN_DIR}/trogdor-desktop" ]; then
+    reject_symlink_chain "${BIN_DIR}/trogdor-desktop"
+    TROGDOR_CLI="${BIN_DIR}/trogdor-desktop"
 fi
 
 if [ -n "$TROGDOR_CLI" ]; then

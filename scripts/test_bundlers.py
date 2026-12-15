@@ -621,7 +621,9 @@ class LinuxReleaseTests(unittest.TestCase):
                 self.assertNotEqual(bad_home_res.returncode, 0)
                 self.assertIn("HOME", bad_home_res.stderr)
 
-            # Symlinked trogdor CLI on PATH must not be invoked by uninstall.sh.
+            # Untrusted trogdor binary on ambient PATH (both symlink and regular executable!) must
+            # NEVER be invoked by uninstall.sh; only ${BIN_DIR}/trogdor or ${BIN_DIR}/trogdor-desktop inside --prefix.
+            self.assertNotIn("command -v trogdor", LINUX_UNINSTALL_SCRIPT.read_text(encoding="utf-8"))
             evil_dir = root / "evil-bin"
             evil_dir.mkdir()
             real_evil = root / "real-evil"
@@ -631,10 +633,19 @@ class LinuxReleaseTests(unittest.TestCase):
                 encoding="utf-8",
             )
             os.chmod(real_evil, 0o755)
-            os.symlink(real_evil, evil_dir / "trogdor")
-            # Remove prefix trogdor so fallback PATH lookup is exercised.
+            # Test 1: regular executable named trogdor directly on ambient PATH, while prefix has only trogdor-desktop.
+            shutil.copy2(real_evil, evil_dir / "trogdor")
+            os.chmod(evil_dir / "trogdor", 0o755)
             if (prefix / "bin" / "trogdor").exists():
                 (prefix / "bin" / "trogdor").unlink()
+            desktop_uninstall_marker = root / "desktop-fallback-uninstall.txt"
+            (prefix / "bin" / "trogdor-desktop").write_text(
+                f"#!/bin/sh\n"
+                f"if [ \"$1\" = \"uninstall\" ] && [ \"$2\" = \"--help\" ]; then exit 0; fi\n"
+                f"printf '%s\\n' \"$*\" > '{desktop_uninstall_marker}'\n",
+                encoding="utf-8",
+            )
+            os.chmod(prefix / "bin" / "trogdor-desktop", 0o755)
             sym_cli_env = dict(env, PATH=f"{evil_dir}:/usr/bin:/bin")
             sym_cli_res = subprocess.run(
                 [str(extracted / "uninstall.sh"), "--no-path"],
@@ -645,6 +656,52 @@ class LinuxReleaseTests(unittest.TestCase):
             )
             self.assertEqual(sym_cli_res.returncode, 0, sym_cli_res.stderr)
             self.assertFalse(evil_marker.exists())
+            self.assertEqual(
+                desktop_uninstall_marker.read_text(encoding="utf-8").strip(),
+                "uninstall --yes",
+            )
+
+            # Test 2: neither prefix/bin/trogdor nor prefix/bin/trogdor-desktop exists; ambient PATH trogdor STILL untouched.
+            no_bin_res = subprocess.run(
+                [str(extracted / "uninstall.sh"), "--no-path"],
+                env=sym_cli_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(no_bin_res.returncode, 0, no_bin_res.stderr)
+            self.assertFalse(evil_marker.exists())
+
+            # Test 3: ostree /home -> /var/home symlink validation in install-linux.sh, uninstall-linux.sh, and release_common.py.
+            ostree_root = root / "ostree-sim"
+            (ostree_root / "var" / "home").mkdir(parents=True)
+            os.symlink("var/home", ostree_root / "home")
+            my_uid = str(os.lstat(ostree_root / "home").st_uid)
+            rel_common = _load(REPO_ROOT / "scripts" / "release_common.py", "release_common_ostree")
+            self.assertTrue(rel_common.is_trusted_ostree_home_symlink(ostree_root / "home", int(my_uid)))
+            self.assertFalse(rel_common.is_trusted_ostree_home_symlink(ostree_root / "home", int(my_uid) + 1))
+
+            for sh_script in (LINUX_INSTALL_SCRIPT, LINUX_UNINSTALL_SCRIPT):
+                # Extract functions before argument parsing and exercise is_trusted_ostree_home_link directly.
+                fn_body = sh_script.read_text(encoding="utf-8").split("\nPREFIX=\"\"", 1)[0]
+                probe = (
+                    fn_body
+                    + f'\nis_trusted_ostree_home_link "{ostree_root / "home"}" "{my_uid}"\n'
+                    + f'if is_trusted_ostree_home_link "{ostree_root / "home"}" "999999"; then exit 1; fi\n'
+                )
+                ok_probe = subprocess.run(["sh", "-c", probe], capture_output=True, text=True, check=False)
+                self.assertEqual(ok_probe.returncode, 0, f"{sh_script}: {ok_probe.stderr}")
+
+            # Pointing to anything other than /var/home or var/home must fail closed.
+            bad_link = ostree_root / "bad-home"
+            (ostree_root / "other").mkdir()
+            os.symlink(str(ostree_root / "other"), bad_link)
+            self.assertFalse(rel_common.is_trusted_ostree_home_symlink(bad_link, int(my_uid)))
+            for sh_script in (LINUX_INSTALL_SCRIPT, LINUX_UNINSTALL_SCRIPT):
+                fn_body = sh_script.read_text(encoding="utf-8").split("\nPREFIX=\"\"", 1)[0]
+                bad_probe = fn_body + f'\nif is_trusted_ostree_home_link "{bad_link}" "{my_uid}"; then exit 1; fi\n'
+                bad_res = subprocess.run(["sh", "-c", bad_probe], capture_output=True, text=True, check=False)
+                self.assertEqual(bad_res.returncode, 0, f"{sh_script}: {bad_res.stderr}")
 
             # bundle-linux.py rejects control chars in --exec-path and quotes spaces per Freedesktop spec.
             bad_exec = _run(
@@ -833,9 +890,19 @@ class WindowsReleaseTests(unittest.TestCase):
             self.assertIn("$ErrorActionPreference = 'Stop'", script_text)
             self.assertIn("Set-StrictMode -Version Latest", script_text)
             self.assertIn("ReparsePoint", script_text)
+            self.assertIn("FindFirstFileW", script_text)
+            self.assertIn("IO_REPARSE_TAG_SYMLINK", script_text)
+            self.assertIn("0xA000000C", script_text)
+            self.assertIn("IO_REPARSE_TAG_MOUNT_POINT", script_text)
+            self.assertIn("0xA0000003", script_text)
+            self.assertIn("IsDangerousLinkTag", script_text)
             self.assertNotIn("Invoke-Expression", script_text)
             self.assertIsNone(re.search(r"\biex\b", script_text, re.IGNORECASE))
-            self.assertIn("[Environment]::SetEnvironmentVariable('Path'", script_text)
+            self.assertNotIn("[Environment]::SetEnvironmentVariable('Path'", script_text)
+            self.assertNotIn("[Environment]::GetEnvironmentVariable('Path'", script_text)
+            self.assertIn("[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)", script_text)
+            self.assertIn("[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames", script_text)
+            self.assertIn("[Microsoft.Win32.RegistryValueKind]::ExpandString", script_text)
             self.assertIn(r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Trogdor", script_text)
             self.assertIn("Trogdor.lnk", script_text)
 
@@ -971,7 +1038,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         module = _load(REPO_ROOT / "scripts" / "release_common.py", "release_secrets_test")
         with self.assertRaisesRegex(RuntimeError, "APPLE_DEVELOPER_ID"):
             module.validate_release_secrets({})
-        base = {k: "fixture-secret-not-logged" for k in ("APPLE_DEVELOPER_ID", "APPLE_CERTIFICATE_P12", "APPLE_CERTIFICATE_PASSWORD")}
+        signing_spec, _pub = module.generate_ephemeral_signing_key("test-rel-key")
+        base = {
+            "APPLE_DEVELOPER_ID": "fixture-secret-not-logged",
+            "APPLE_CERTIFICATE_P12": "fixture-secret-not-logged",
+            "APPLE_CERTIFICATE_PASSWORD": "fixture-secret-not-logged",
+            "TROGDOR_RELEASE_SIGNING_KEY": signing_spec,
+        }
         for method in (("APPLE_NOTARY_KEY", "APPLE_NOTARY_KEY_ID", "APPLE_NOTARY_ISSUER"), ("APPLE_NOTARY_APPLE_ID", "APPLE_NOTARY_PASSWORD", "APPLE_NOTARY_TEAM_ID")):
             env = dict(base, **{k: "fixture-secret-not-logged" for k in method})
             module.validate_release_secrets(env)
@@ -979,6 +1052,100 @@ class ReleaseWorkflowTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as raised:
                 module.validate_release_secrets(env)
             self.assertNotIn("fixture-secret-not-logged", str(raised.exception))
+            self.assertNotIn(signing_spec, str(raised.exception))
+            env_missing_sig = dict(base, **{k: "fixture-secret-not-logged" for k in method})
+            del env_missing_sig["TROGDOR_RELEASE_SIGNING_KEY"]
+            with self.assertRaisesRegex(RuntimeError, "TROGDOR_RELEASE_SIGNING_KEY"):
+                module.validate_release_secrets(env_missing_sig)
+            env_bad_sig = dict(
+                base,
+                TROGDOR_RELEASE_SIGNING_KEY="bad-secret-value-not-logged",
+                **{k: "fixture-secret-not-logged" for k in method},
+            )
+            with self.assertRaises(RuntimeError) as bad_raised:
+                module.validate_release_secrets(env_bad_sig)
+            self.assertNotIn("bad-secret-value-not-logged", str(bad_raised.exception))
+
+    def test_tomllib_cargo_version_homebrew_sync_atomic_staging_and_ed25519_sig(self) -> None:
+        module = _load(REPO_ROOT / "scripts" / "release_common.py", "release_common_phase2")
+        # 1. Live repo Homebrew Cask syncs with Cargo.toml.
+        self.assertEqual(module.verify_homebrew_version_sync(REPO_ROOT), module.cargo_version(REPO_ROOT))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # Missing Cargo.toml raises RuntimeError (never falls back to "0.1.0").
+            with self.assertRaises(RuntimeError):
+                module.cargo_version(root)
+
+            # Section-aware tomllib parsing ignores [dependencies] or [workspace] version keys.
+            (root / "Cargo.toml").write_text(
+                '[workspace.package]\nversion = "9.9.9"\n\n[package]\nname = "trogdor"\nversion = "0.4.2"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(module.cargo_version(root), "0.4.2")
+
+            # Symlinked Cargo.toml rejected.
+            real_toml = root / "real-Cargo.toml"
+            real_toml.write_text('[package]\nname = "trogdor"\nversion = "0.4.2"\n', encoding="utf-8")
+            (root / "Cargo.toml").unlink()
+            os.symlink(real_toml, root / "Cargo.toml")
+            with self.assertRaises(RuntimeError):
+                module.cargo_version(root)
+            (root / "Cargo.toml").unlink()
+
+            # Missing [package].version rejected.
+            (root / "Cargo.toml").write_text('[package]\nname = "trogdor"\n', encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                module.cargo_version(root)
+
+            # Homebrew Cask drift rejected.
+            (root / "Cargo.toml").write_text('[package]\nname = "trogdor"\nversion = "0.1.11"\n', encoding="utf-8")
+            cask_dir = root / "packaging" / "homebrew"
+            cask_dir.mkdir(parents=True)
+            (cask_dir / "trogdor.rb").write_text('cask "trogdor" do\n  version "0.1.0"\nend\n', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "out of sync"):
+                module.verify_homebrew_version_sync(root)
+            (cask_dir / "trogdor.rb").write_text('cask "trogdor" do\n  version "0.1.11"\nend\n', encoding="utf-8")
+            self.assertEqual(module.verify_homebrew_version_sync(root), "0.1.11")
+
+            # 2. Unpredictable O_EXCL | O_NOFOLLOW 0o600 staging.
+            dest_file = root / "staged-out" / "artifact.tar.gz"
+            fd, staged_tmp = module._open_atomic_staging_file(dest_file)
+            os.close(fd)
+            self.assertFalse(staged_tmp.name.endswith(f".{os.getpid()}"))
+            self.assertEqual(stat.S_IMODE(staged_tmp.stat().st_mode), 0o600)
+            staged_tmp.unlink()
+
+            # 3. Deterministic Ed25519 SHA256SUMS.sig round-trip & tamper rejection.
+            dist = root / "dist"
+            dist.mkdir()
+            art = dist / "trogdor-0.1.11-linux-x86_64.tar.gz"
+            art.write_bytes(b"tarball-payload")
+            sums_path = dist / "SHA256SUMS"
+            module.write_checksums([art], sums_path)
+            key_spec, pubkey = module.generate_ephemeral_signing_key("trogdor-test-kid")
+            sig_path = module.sign_publish_checksums(sums_path, key_spec)
+            sig_path_repeat = dist / "SHA256SUMS.sig"
+            sig_bytes_1 = sig_path.read_bytes()
+            module.sign_publish_checksums(sums_path, key_spec)
+            self.assertEqual(sig_bytes_1, sig_path_repeat.read_bytes())
+            module.verify_publish_checksums_signature(
+                sums_path.read_bytes(),
+                sig_bytes_1,
+                {"trogdor-test-kid": pubkey},
+            )
+            with self.assertRaises(RuntimeError):
+                module.verify_publish_checksums_signature(
+                    b"0" * 64 + b"  trogdor-0.1.11-linux-x86_64.tar.gz\n",
+                    sig_bytes_1,
+                    {"trogdor-test-kid": pubkey},
+                )
+            with self.assertRaises(RuntimeError):
+                module.verify_publish_checksums_signature(
+                    sums_path.read_bytes(),
+                    sig_bytes_1,
+                    {"wrong-kid": pubkey},
+                )
 
     def test_release_workflow_and_cask_contract(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -1007,11 +1174,29 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("validate_release_secrets", workflow)
         self.assertIn("body_path: CHANGELOG.md", workflow)
         self.assertIn("write_publish_checksums", workflow)
+        self.assertIn("sign_publish_checksums", workflow)
         self.assertIn("sha256sum -c SHA256SUMS", workflow)
         self.assertIn("--sign -", workflow)
         self.assertIn("continue-on-error: true", workflow)
+        self.assertIn("trogdor-dist-intel", workflow)
+        self.assertIn("Cleanup macOS signing keychain and notary key", workflow)
+        self.assertIn("if: always() && matrix.kind == 'macos'", workflow)
         self.assertIn("APPLE_DEVELOPER_ID", workflow)
         self.assertIn("APPLE_NOTARY_KEY", workflow)
+        self.assertIn("TROGDOR_RELEASE_SIGNING_KEY", workflow)
+        # Every GitHub Action in release.yml and ci.yml must be pinned to an immutable 40-char commit SHA.
+        ci_workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for wf_name, wf_text in (("release.yml", workflow), ("ci.yml", ci_workflow)):
+            uses_refs = re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", wf_text, re.MULTILINE)
+            self.assertGreater(len(uses_refs), 0, wf_name)
+            for ref in uses_refs:
+                self.assertRegex(ref, r"^[^@]+@[0-9a-f]{40}$", f"Unpinned action in {wf_name}: {ref}")
+        # Intel cargo build must execute BEFORE signing keychain creation or AuthKey_trogdor.p8 write.
+        intel_build_pos = workflow.index('cargo build --locked --release --features desktop --bins --target "$INTEL_TARGET"')
+        keychain_create_pos = workflow.index('security create-keychain -p "$keychain_password" "$keychain"')
+        notary_write_pos = workflow.index('printf \'%s\\n\' "$APPLE_NOTARY_KEY" > "$key_path"')
+        self.assertLess(intel_build_pos, keychain_create_pos)
+        self.assertLess(intel_build_pos, notary_write_pos)
         self.assertIn(
             "softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3",
             workflow,
