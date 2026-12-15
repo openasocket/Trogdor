@@ -78,7 +78,7 @@ pub(crate) fn keychain_with_access(
 static KEYCHAIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(target_os = "macos")]
-fn with_keychain_interaction<T>(
+pub(crate) fn with_keychain_interaction<T>(
     access: KeychainAccess,
     read: impl FnOnce() -> Result<T, KeychainError>,
 ) -> Result<T, KeychainError> {

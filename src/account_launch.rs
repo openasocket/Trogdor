@@ -305,6 +305,10 @@ fn desktop_command(
         profiles::private_dir(&config)?;
         cmd.env("CLAUDE_CONFIG_DIR", config)
             .env_remove("CLAUDE_USER_DATA_DIR");
+    } else if tool == ShimTool::Codex {
+        let config = desktop_home.join(".codex");
+        profiles::private_dir(&config)?;
+        cmd.env("CODEX_HOME", config);
     } else if tool == ShimTool::Antigravity {
         shim::configure_profile_environment(
             &mut cmd,
@@ -419,8 +423,24 @@ mod tests {
                     env(&cmd, "CLAUDE_CONFIG_DIR"),
                     first.config_root.as_os_str()
                 );
+            } else if tool == ShimTool::Codex {
+                let desktop_home = PathBuf::from(env(&cmd, "HOME"));
+                let codex_home = PathBuf::from(env(&cmd, "CODEX_HOME"));
+                assert_eq!(codex_home, desktop_home.join(".codex"));
+                assert!(codex_home.is_dir());
+                assert_ne!(
+                    env(&cmd, "CODEX_HOME"),
+                    first.config_root.as_os_str(),
+                    "Codex Desktop must never share write access to the CLI profile's CODEX_HOME"
+                );
+                assert_ne!(env(&cmd, "CODEX_HOME"), env(&other, "CODEX_HOME"));
             }
             assert!(!shim::defaults_path(&store.root).exists());
+            #[cfg(target_os = "macos")]
+            {
+                profiles::delete_isolated_keychain_passphrase(&PathBuf::from(env(&cmd, "HOME")));
+                profiles::delete_isolated_keychain_passphrase(&PathBuf::from(env(&other, "HOME")));
+            }
         }
     }
 

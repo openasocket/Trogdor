@@ -306,14 +306,14 @@ pub fn inspect_profile_auth(
     }
 }
 
-/// Verify credentials for one private Trogdor account and mark it authenticated when valid.
+/// Verify credentials for one private Trogdor account and sync its persisted authenticated flag.
 pub fn verify_account(store: &Store, account_id: &str) -> Result<AuthVerification> {
     store.require_live()?;
     let account = store.account(account_id)?;
     let root = profiles::profile_dir(&store.root, &account)?;
     let result = inspect_profile_auth(&account.id, account.provider, &root, false, crate::now_ms());
-    if result.authenticated && !account.authenticated {
-        store.mark_authenticated(&account.id)?;
+    if result.authenticated != account.authenticated {
+        store.set_authenticated(&account.id, result.authenticated)?;
     }
     Ok(result)
 }
@@ -327,8 +327,8 @@ pub fn verify_all_accounts(store: &Store) -> Result<Vec<AuthVerification>> {
         let root = profiles::profile_dir(&store.root, &account)?;
         let res =
             inspect_profile_auth(&account.id, account.provider, &root, false, crate::now_ms());
-        if res.authenticated && !account.authenticated {
-            store.mark_authenticated(&account.id)?;
+        if res.authenticated != account.authenticated {
+            store.set_authenticated(&account.id, res.authenticated)?;
         }
         results.push(res);
     }
@@ -824,6 +824,55 @@ mod tests {
         assert!(!expired_no_refresh.authenticated);
         assert!(expired_no_refresh.expired);
         assert!(expired_no_refresh.detail.contains("Token expired"));
+
+        // verify_account compares against real wall-clock `crate::now_ms()`: write a wall-clock-expired
+        // token (without refresh_token) and verify SQLite `authenticated` clears from true back to false!
+        let wall_now = crate::now_ms();
+        let wall_past_iso = chrono::DateTime::from_timestamp_millis(wall_now - 300_000)
+            .unwrap()
+            .to_rfc3339();
+        let wall_future_iso = chrono::DateTime::from_timestamp_millis(wall_now + 3_420_000)
+            .unwrap()
+            .to_rfc3339();
+        fs::write(
+            agy_config.join("antigravity-oauth-token"),
+            format!(
+                r#"{{"token":{{"access_token":"ya29.expired-secret","expiry":"{wall_past_iso}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let cleared = verify_account(&store, "tokenburner000").unwrap();
+        assert!(!cleared.authenticated);
+        assert!(
+            !store.account("tokenburner000").unwrap().authenticated,
+            "verify_account must persist authenticated=false when credentials expire"
+        );
+
+        // Re-authenticate, delete credential file, and verify verify_all_accounts also clears authenticated=false!
+        fs::write(
+            agy_config.join("antigravity-oauth-token"),
+            format!(
+                r#"{{"token":{{"access_token":"ya29.valid-secret","refresh_token":"1//ref-secret","expiry":"{wall_future_iso}"}}}}"#
+            ),
+        )
+        .unwrap();
+        assert!(
+            verify_account(&store, "tokenburner000")
+                .unwrap()
+                .authenticated
+        );
+        assert!(store.account("tokenburner000").unwrap().authenticated);
+
+        fs::remove_file(agy_config.join("antigravity-oauth-token")).unwrap();
+        let bulk = verify_all_accounts(&store).unwrap();
+        assert_eq!(bulk.len(), 1);
+        assert!(!bulk[0].authenticated);
+        assert!(
+            !store.account("tokenburner000").unwrap().authenticated,
+            "verify_all_accounts must clear stale authenticated=true when credentials are deleted"
+        );
+        #[cfg(target_os = "macos")]
+        profiles::delete_isolated_keychain_passphrase(&profile_root);
     }
 
     #[test]

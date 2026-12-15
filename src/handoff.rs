@@ -1455,18 +1455,103 @@ pub fn build_summary_prompt(ctx: &HarvestedContext) -> String {
     )
 }
 
+fn is_allowed_summarizer_claude_root(env_home_canon: &Path) -> bool {
+    let valid_profile_dir_under = |base: &Path| -> bool {
+        let Ok(rel) = env_home_canon.strip_prefix(base) else {
+            return false;
+        };
+        let mut comps = rel.components();
+        let Some(std::path::Component::Normal(name)) = comps.next() else {
+            return false;
+        };
+        if comps.next().is_some() {
+            return false;
+        }
+        name.to_str()
+            .is_some_and(|id| crate::model::validate_id(id).is_ok())
+    };
+
+    if let Some(real_home_canon) = crate::shim::os_home_dir().and_then(|h| h.canonicalize().ok()) {
+        if env_home_canon == real_home_canon.join(".claude") {
+            return true;
+        }
+        if env_home_canon.parent() == Some(real_home_canon.as_path())
+            && env_home_canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".claude-") && n.len() > ".claude-".len())
+        {
+            return true;
+        }
+        let crew_homes = real_home_canon.join(".crew-homes");
+        let check_crew = |p: &Path| -> bool {
+            p.parent() == Some(crew_homes.as_path())
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.is_empty() && !n.starts_with('.'))
+        };
+        if check_crew(env_home_canon)
+            || (env_home_canon.file_name().and_then(|n| n.to_str()) == Some(".claude")
+                && env_home_canon.parent().is_some_and(check_crew))
+        {
+            return true;
+        }
+    }
+
+    if let Some(default_profiles) = crate::shim::default_data_dir_from_os_home()
+        .ok()
+        .and_then(|d| d.join("profiles").canonicalize().ok())
+        && valid_profile_dir_under(&default_profiles)
+    {
+        return true;
+    }
+
+    // Also permit an active custom `--data-dir <store>/profiles/<id>` root when `<store>/state.sqlite3`
+    // is a non-symlink regular file outside system configuration trees.
+    if let Some(profiles_dir) = env_home_canon.parent()
+        && profiles_dir.file_name().and_then(|n| n.to_str()) == Some("profiles")
+        && valid_profile_dir_under(profiles_dir)
+        && let Some(store_root) = profiles_dir.parent()
+    {
+        let db_path = store_root.join("state.sqlite3");
+        if profiles::reject_symlink_ancestors(&db_path, "Summarizer store database").is_ok()
+            && fs::symlink_metadata(&db_path).is_ok_and(|m| !profiles::is_link(&m) && m.is_file())
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn build_safe_summary_command(
     target: &SummarizerTarget,
     sandbox_dir: &Path,
     executable: &Path,
-) -> Command {
-    let mut cmd = Command::new(executable);
-    profiles::scrub_environment(&mut cmd);
+) -> Result<Command> {
+    ensure!(
+        target.env_home.is_absolute(),
+        "Summarizer profile path must be absolute."
+    );
+    profiles::reject_symlink_ancestors(&target.env_home, "Summarizer profile path")?;
+    let meta = fs::symlink_metadata(&target.env_home)
+        .context("Summarizer profile directory is unavailable.")?;
+    ensure!(
+        !profiles::is_link(&meta) && meta.is_dir(),
+        "Summarizer profile path must be a real directory, not a symbolic link."
+    );
     let env_home = target
         .env_home
         .canonicalize()
-        .unwrap_or_else(|_| target.env_home.clone());
+        .context("Summarizer profile directory could not be canonicalized.")?;
+
+    let mut cmd = Command::new(executable);
+    profiles::scrub_environment(&mut cmd);
     if target.harness == Harness::Claude {
+        ensure!(
+            is_allowed_summarizer_claude_root(&env_home),
+            "Summarizer Claude profile root is outside allowed profile directories."
+        );
         let native_claude =
             crate::shim::os_home_dir().and_then(|h| h.join(".claude").canonicalize().ok());
         if native_claude.as_deref() == Some(env_home.as_path()) {
@@ -1493,7 +1578,7 @@ fn build_safe_summary_command(
         cmd.process_group(0);
     }
     cmd.current_dir(sandbox_dir);
-    cmd
+    Ok(cmd)
 }
 
 async fn run_safe_cli_summary(target: &SummarizerTarget, prompt: &str) -> Result<String> {
@@ -1513,7 +1598,7 @@ async fn run_safe_cli_summary_with_timeout(
     timeout: std::time::Duration,
 ) -> Result<String> {
     let sandbox = tempfile::tempdir().context("Failed to create isolated summarizer sandbox.")?;
-    let std_cmd = build_safe_summary_command(target, sandbox.path(), executable);
+    let std_cmd = build_safe_summary_command(target, sandbox.path(), executable)?;
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
@@ -1861,10 +1946,13 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&fake_cli, perms).unwrap();
 
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let profile_root = store.root.join("profiles/work");
+        fs::create_dir_all(&profile_root).unwrap();
         let target = SummarizerTarget {
             harness: Harness::Claude,
             label: "work".into(),
-            env_home: dir.path().to_path_buf(),
+            env_home: profile_root,
             has_spare_quota: true,
         };
         let large_prompt = "P".repeat(48 * 1024);
@@ -1884,6 +1972,69 @@ mod tests {
             "took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_safe_summary_command_rejects_symlinks_missing_dirs_and_unallowed_roots() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = dir.path().join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        let exe = Path::new("/usr/bin/true");
+
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let valid_profile = store.root.join("profiles/claude-work");
+        fs::create_dir_all(&valid_profile).unwrap();
+
+        // 1. Valid Trogdor store profile succeeds and sets canonical CLAUDE_CONFIG_DIR.
+        let ok_target = SummarizerTarget {
+            harness: Harness::Claude,
+            label: "work".into(),
+            env_home: valid_profile.clone(),
+            has_spare_quota: true,
+        };
+        let cmd = build_safe_summary_command(&ok_target, &sandbox, exe).unwrap();
+        let cfg_env = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "CLAUDE_CONFIG_DIR")
+            .and_then(|(_, v)| v)
+            .expect("isolated Claude summarizer must set CLAUDE_CONFIG_DIR");
+        assert_eq!(
+            PathBuf::from(cfg_env),
+            valid_profile.canonicalize().unwrap()
+        );
+
+        // 2. Nonexistent path fails closed (never falls back to raw path).
+        let missing_target = SummarizerTarget {
+            harness: Harness::Claude,
+            label: "missing".into(),
+            env_home: store.root.join("profiles/does-not-exist"),
+            has_spare_quota: true,
+        };
+        assert!(build_safe_summary_command(&missing_target, &sandbox, exe).is_err());
+
+        // 3. Symlinked profile path or symlinked ancestor fails closed.
+        let sym_profile = store.root.join("profiles/claude-sym");
+        symlink(&valid_profile, &sym_profile).unwrap();
+        let sym_target = SummarizerTarget {
+            harness: Harness::Claude,
+            label: "sym".into(),
+            env_home: sym_profile,
+            has_spare_quota: true,
+        };
+        assert!(build_safe_summary_command(&sym_target, &sandbox, exe).is_err());
+
+        // 4. Arbitrary / repo-local .claude directory outside allowed profile roots fails closed.
+        let repo_claude = dir.path().join("untrusted-repo/.claude");
+        fs::create_dir_all(&repo_claude).unwrap();
+        let unallowed_target = SummarizerTarget {
+            harness: Harness::Claude,
+            label: "repo".into(),
+            env_home: repo_claude,
+            has_spare_quota: true,
+        };
+        assert!(build_safe_summary_command(&unallowed_target, &sandbox, exe).is_err());
     }
 
     fn cand(

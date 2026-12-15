@@ -238,52 +238,56 @@ pub fn seed_demo(store: &Store) -> Result<()> {
         "Demo mode requires a separate, empty data directory."
     );
     let now = now_ms();
-    store.mark_demo()?;
-    for (id, provider, pct, burn) in [
-        ("personal", Provider::Codex, 34.0, 12400.0),
-        ("work", Provider::Codex, 92.0, 850.0),
-        ("research", Provider::Claude, 62.0, 6800.0),
-    ] {
-        store.add(provider, id, Some(1_000_000))?;
-        store.observe(
-            id,
-            &Observation {
-                observed_at_ms: now,
-                source: "demonstration".into(),
-                windows: if provider == Provider::Claude {
-                    vec![QuotaWindow {
-                        key: "local-daily".into(),
-                        label: "Your rolling 24h token budget · sample".into(),
-                        used_pct: pct,
-                        resets_at_ms: None,
-                    }]
-                } else {
-                    vec![
-                        QuotaWindow {
-                            key: "five-hour".into(),
-                            label: "5-hour allowance · sample".into(),
+    let populate = || -> Result<()> {
+        for (id, provider, pct, burn) in [
+            ("personal", Provider::Codex, 34.0, 12400.0),
+            ("work", Provider::Codex, 92.0, 850.0),
+            ("research", Provider::Claude, 62.0, 6800.0),
+        ] {
+            store.add(provider, id, Some(1_000_000))?;
+            store.observe(
+                id,
+                &Observation {
+                    observed_at_ms: now,
+                    source: "demonstration".into(),
+                    windows: if provider == Provider::Claude {
+                        vec![QuotaWindow {
+                            key: "local-daily".into(),
+                            label: "Your rolling 24h token budget · sample".into(),
                             used_pct: pct,
-                            resets_at_ms: Some(now + 7_200_000),
-                        },
-                        QuotaWindow {
-                            key: "weekly".into(),
-                            label: "Weekly allowance · sample".into(),
-                            used_pct: pct * 0.6,
-                            resets_at_ms: Some(now + 172_800_000),
-                        },
-                    ]
+                            resets_at_ms: None,
+                        }]
+                    } else {
+                        vec![
+                            QuotaWindow {
+                                key: "five-hour".into(),
+                                label: "5-hour allowance · sample".into(),
+                                used_pct: pct,
+                                resets_at_ms: Some(now + 7_200_000),
+                            },
+                            QuotaWindow {
+                                key: "weekly".into(),
+                                label: "Weekly allowance · sample".into(),
+                                used_pct: pct * 0.6,
+                                resets_at_ms: Some(now + 172_800_000),
+                            },
+                        ]
+                    },
+                    tokens_24h: 428000,
+                    tokens_per_minute: burn,
+                    usage_complete: true,
+                    quota_complete: true,
+                    note: Some("Sample data. No provider is connected.".into()),
                 },
-                tokens_24h: 428000,
-                tokens_per_minute: burn,
-                usage_complete: true,
-                quota_complete: true,
-                note: Some("Sample data. No provider is connected.".into()),
-            },
-        )?;
-    }
-    store.add(Provider::Claude, "studio", None)?;
-    store.reconcile(now)?;
-    Ok(())
+            )?;
+        }
+        store.add(Provider::Claude, "studio", None)?;
+        store.reconcile(now)?;
+        Ok(())
+    };
+    let res = populate();
+    store.mark_demo()?;
+    res
 }
 
 /// Desktop-owned monitor. No sibling executable and no detached daemon.

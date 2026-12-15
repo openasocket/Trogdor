@@ -224,6 +224,33 @@ fn cli_shim_end_to_end_forwards_args_isolates_env_and_guards_depth() {
         .output()
         .unwrap();
     assert!(clear_out.status.success());
+
+    // 7. `trogdor shims status --json` ignores manipulated $HOME and $XDG_DATA_HOME and anchors
+    //    `shims_dir` strictly to the real OS home (`os_home/.trogdor/shims`).
+    let poisoned_status = Command::new(bin)
+        .env("HOME", &custom_home)
+        .env("XDG_DATA_HOME", root.join("poisoned-xdg"))
+        .env("PATH", &test_path)
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shims",
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(poisoned_status.status.success());
+    let poisoned_json: serde_json::Value = serde_json::from_slice(&poisoned_status.stdout).unwrap();
+    assert_eq!(
+        poisoned_json["shims_dir"].as_str(),
+        Some(
+            trogdor::shim::shims_dir(&os_home)
+                .to_string_lossy()
+                .as_ref()
+        ),
+        "Commands::Shims must resolve home via os_home_dir(), ignoring manipulated $HOME"
+    );
 }
 
 /// Maestro's non-interactive agy argv. The shim must exec the real binary with

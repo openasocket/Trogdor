@@ -353,15 +353,20 @@ impl Store {
         );
         Ok(())
     }
-    pub fn mark_authenticated(&self, id: &str) -> Result<()> {
+    pub fn set_authenticated(&self, id: &str, authenticated: bool) -> Result<()> {
+        self.require_live()?;
         validate_id(id)?;
         ensure!(
-            self.connect()?
-                .execute("UPDATE accounts SET authenticated=1 WHERE id=?1", [id])?
-                == 1,
+            self.connect()?.execute(
+                "UPDATE accounts SET authenticated=?1 WHERE id=?2",
+                params![authenticated, id]
+            )? == 1,
             "Account not found."
         );
         Ok(())
+    }
+    pub fn mark_authenticated(&self, id: &str) -> Result<()> {
+        self.set_authenticated(id, true)
     }
     pub fn account(&self, id: &str) -> Result<Account> {
         validate_id(id)?;
@@ -383,6 +388,7 @@ impl Store {
     /// Read and apply a field edit under the same lock so concurrent clients
     /// preserve each other's unrelated settings.
     pub fn update_policy(&self, edit: impl FnOnce(&mut Policy) -> Result<()>) -> Result<Policy> {
+        self.require_live()?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut policy = read_policy(&tx)?;
@@ -398,6 +404,7 @@ impl Store {
         Ok(policy)
     }
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        self.require_live()?;
         validate_id(id)?;
         ensure!(
             self.connect()?.execute(
@@ -409,6 +416,7 @@ impl Store {
         Ok(())
     }
     pub fn set_budget(&self, id: &str, limit: u64) -> Result<()> {
+        self.require_live()?;
         validate_id(id)?;
         ensure!(
             (1..=1_000_000_000_000).contains(&limit),
@@ -625,6 +633,9 @@ impl Store {
         now: i64,
         expected: Option<(Option<&str>, &Policy)>,
     ) -> Result<(Account, Option<String>)> {
+        if !preview {
+            self.require_live()?;
+        }
         if let Some(id) = explicit {
             validate_id(id)?;
         }
@@ -1006,5 +1017,90 @@ mod tests {
         assert!(err.contains("already uses that name"));
         assert!(fs::symlink_metadata(&sym).is_ok());
         assert!(sentinel.is_file());
+    }
+
+    #[test]
+    fn demo_store_rejects_policy_enable_budget_auth_and_mutating_select_while_allowing_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        crate::service::seed_demo(&store).unwrap();
+        assert!(store.is_demo().unwrap());
+
+        let now = crate::now_ms();
+        // Read-only preview remains allowed on a demo store.
+        let previewed = store
+            .preview(Provider::Codex, Some("personal"), now)
+            .unwrap();
+        assert_eq!(previewed.id, "personal");
+
+        // All mutating Store methods must fail closed on a demo store without altering state.
+        let before_policy = store.policy().unwrap();
+        let before_personal = store.account("personal").unwrap();
+
+        let err_pol = store
+            .update_policy(|p| {
+                p.paused = !p.paused;
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_pol.contains("demonstration store"), "{err_pol}");
+
+        let err_set_pol = store
+            .set_policy(&Policy {
+                paused: true,
+                ..before_policy.clone()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err_set_pol.contains("demonstration store"), "{err_set_pol}");
+
+        let err_en = store
+            .set_enabled("personal", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_en.contains("demonstration store"), "{err_en}");
+
+        let err_budget = store
+            .set_budget("personal", 500_000)
+            .unwrap_err()
+            .to_string();
+        assert!(err_budget.contains("demonstration store"), "{err_budget}");
+
+        let err_auth = store
+            .set_authenticated("personal", true)
+            .unwrap_err()
+            .to_string();
+        assert!(err_auth.contains("demonstration store"), "{err_auth}");
+
+        let err_sel = store
+            .select(Provider::Codex, Some("work"), false, now)
+            .unwrap_err()
+            .to_string();
+        assert!(err_sel.contains("demonstration store"), "{err_sel}");
+
+        let err_client_sel = store
+            .select_client(
+                Provider::Codex,
+                Some("work"),
+                ClientKind::NativeCli,
+                false,
+                now,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_client_sel.contains("demonstration store"),
+            "{err_client_sel}"
+        );
+
+        assert_eq!(store.policy().unwrap(), before_policy);
+        let after_personal = store.account("personal").unwrap();
+        assert_eq!(after_personal.enabled, before_personal.enabled);
+        assert_eq!(
+            after_personal.daily_token_limit,
+            before_personal.daily_token_limit
+        );
+        assert_eq!(after_personal.authenticated, before_personal.authenticated);
     }
 }

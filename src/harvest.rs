@@ -728,23 +728,26 @@ fn redact_secrets(input: &str) -> (String, usize) {
     while i < bytes.len() {
         let rest = &input[i..];
 
-        // 1. Redact PEM / PGP private key blocks (bounded scan so unclosed header never eats the doc).
+        // 1. Redact PEM / PGP private key blocks (64 KiB closed scan + unclosed/oversized armor sweep).
         if rest.starts_with("-----BEGIN ") {
-            let header_window = truncate_utf8_bytes(rest, 80);
-            if let Some(end_dashes) = header_window
+            let header_window = truncate_utf8_bytes(rest, 96);
+            let first_line_end = header_window
+                .find(['\r', '\n'])
+                .unwrap_or(header_window.len());
+            let first_line = &header_window[..first_line_end];
+            if let Some(end_dashes) = first_line
                 .find("PRIVATE KEY-----")
                 .map(|p| p + 16)
-                .or_else(|| header_window.find("PRIVATE KEY BLOCK-----").map(|p| p + 22))
+                .or_else(|| first_line.find("PRIVATE KEY BLOCK-----").map(|p| p + 22))
             {
-                let scan_window = truncate_utf8_bytes(rest, 8_192);
-                let end_idx = scan_window
-                    .find("-----END ")
-                    .and_then(|pos| {
-                        scan_window[pos + 9..]
-                            .find("-----")
-                            .map(|k| pos + 9 + k + 5)
-                    })
-                    .unwrap_or(end_dashes);
+                let scan_window = truncate_utf8_bytes(rest, 65_536);
+                let search_region = match scan_window[end_dashes..].find("-----BEGIN ") {
+                    Some(next_begin) => &scan_window[..end_dashes + next_begin],
+                    None => scan_window,
+                };
+                let closed_end = find_private_key_end_marker(search_region, end_dashes);
+                let end_idx =
+                    closed_end.unwrap_or_else(|| consume_unclosed_armor(rest, end_dashes));
                 out.push_str("[REDACTED_PRIVATE_KEY]");
                 count += 1;
                 i += end_idx.max(end_dashes);
@@ -822,7 +825,186 @@ fn redact_secrets(input: &str) -> (String, usize) {
         out.push(ch);
         i += ch.len_utf8();
     }
+    let (out, count) = (out, count);
     (out, count)
+}
+
+fn find_private_key_end_marker(region: &str, from: usize) -> Option<usize> {
+    let mut offset = from;
+    while let Some(rel) = region[offset..].find("-----END ") {
+        let pos = offset + rel;
+        let after_end = pos + 9;
+        let tail = &region[after_end..];
+        let line_end = tail.find(['\r', '\n']).unwrap_or(tail.len());
+        let line_label = &tail[..line_end];
+        if let Some(end_len) = line_label
+            .find("PRIVATE KEY-----")
+            .map(|p| p + 16)
+            .or_else(|| line_label.find("PRIVATE KEY BLOCK-----").map(|p| p + 22))
+        {
+            return Some(after_end + end_len);
+        }
+        offset = after_end;
+    }
+    None
+}
+
+fn is_armor_header_line(trimmed: &str) -> bool {
+    let Some((key, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let k = key.trim();
+    if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    matches!(
+        k.to_ascii_lowercase().as_str(),
+        "proc-type"
+            | "dek-info"
+            | "version"
+            | "comment"
+            | "messageid"
+            | "hash"
+            | "charset"
+            | "key-info"
+            | "mic-info"
+            | "orig-domain"
+            | "domain-info"
+            | "recipient-id"
+    )
+}
+
+fn is_armor_payload_line(trimmed: &str, at_eof: bool, saw_payload: bool) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    // OpenPGP RFC 4880 CRC24 checksum line ('=' followed by 4 standard Base64 characters).
+    if trimmed.len() == 5
+        && trimmed.starts_with('=')
+        && trimmed[1..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return true;
+    }
+    let without_pad = trimmed.trim_end_matches('=');
+    let pad_len = trimmed.len() - without_pad.len();
+    if without_pad.is_empty() || pad_len > 2 {
+        return false;
+    }
+    if !without_pad
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_'))
+    {
+        return false;
+    }
+    (pad_len > 0 && trimmed.len() >= 4) || trimmed.len() >= 8 || (at_eof && saw_payload)
+}
+
+/// When `-----END ... PRIVATE KEY-----` is absent within the 64 KiB scan window (truncated
+/// transcript or oversized >64 KiB block), consume all contiguous PEM/PGP armor headers, blank
+/// armor separator lines, Base64/CRC24 payload lines, and any trailing closing `-----END` line.
+fn consume_unclosed_armor(rest: &str, end_dashes: usize) -> usize {
+    let mut last_consumed = end_dashes;
+    let first_nl = rest[end_dashes..].find('\n').map(|p| end_dashes + p);
+    let same_line_end = first_nl.unwrap_or(rest.len());
+    let mut inline_pos = end_dashes;
+    let mut saw_payload = false;
+    while inline_pos < same_line_end {
+        let ws = rest[inline_pos..same_line_end]
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t' | b'\r'))
+            .count();
+        inline_pos += ws;
+        if inline_pos >= same_line_end {
+            break;
+        }
+        let tok_len = rest[inline_pos..same_line_end]
+            .bytes()
+            .take_while(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+            .count();
+        let tok = &rest[inline_pos..inline_pos + tok_len];
+        if tok.starts_with("-----END ") {
+            if let Some(close_rel) = rest[inline_pos + 9..same_line_end].find("-----") {
+                return inline_pos + 9 + close_rel + 5;
+            }
+            break;
+        }
+        let at_eof = first_nl.is_none() && inline_pos + tok_len == same_line_end;
+        if is_armor_payload_line(tok, at_eof, saw_payload) {
+            saw_payload = true;
+            inline_pos += tok_len;
+            last_consumed = inline_pos;
+        } else {
+            return last_consumed;
+        }
+    }
+
+    let Some(nl_idx) = first_nl else {
+        return last_consumed;
+    };
+    let mut cursor = nl_idx + 1;
+    while cursor < rest.len() {
+        let line_rel_end = rest[cursor..].find('\n').unwrap_or(rest.len() - cursor);
+        let at_eof = cursor + line_rel_end == rest.len();
+        let raw_line = &rest[cursor..cursor + line_rel_end];
+        let trimmed = raw_line.trim();
+
+        if trimmed.starts_with("-----END ") {
+            if let Some(end_off) = find_private_key_end_marker(raw_line, 0) {
+                last_consumed = cursor + end_off;
+            } else if let Some(k) = raw_line
+                .find("-----END ")
+                .and_then(|p| raw_line[p + 9..].find("-----").map(|c| p + 9 + c + 5))
+            {
+                last_consumed = cursor + k;
+            }
+            break;
+        }
+
+        if trimmed.is_empty() {
+            if at_eof {
+                break;
+            }
+            let next_start = cursor + line_rel_end + 1;
+            let next_rel_end = rest[next_start..]
+                .find('\n')
+                .unwrap_or(rest.len() - next_start);
+            let next_eof = next_start + next_rel_end == rest.len();
+            let next_trimmed = rest[next_start..next_start + next_rel_end].trim();
+            let next_is_armor = next_trimmed.starts_with("-----END ")
+                || (!saw_payload && is_armor_header_line(next_trimmed))
+                || is_armor_payload_line(next_trimmed, next_eof, saw_payload);
+            if next_is_armor {
+                cursor = next_start;
+                continue;
+            }
+            break;
+        }
+
+        if !saw_payload && is_armor_header_line(trimmed) {
+            last_consumed = cursor + raw_line.trim_end_matches('\r').len();
+            if at_eof {
+                break;
+            }
+            cursor += line_rel_end + 1;
+            continue;
+        }
+
+        if is_armor_payload_line(trimmed, at_eof, saw_payload) {
+            saw_payload = true;
+            last_consumed = cursor + raw_line.trim_end_matches('\r').len();
+            if at_eof {
+                break;
+            }
+            cursor += line_rel_end + 1;
+            continue;
+        }
+
+        break;
+    }
+
+    last_consumed
 }
 
 pub fn clean_inline(s: &str, max_chars: usize) -> String {
@@ -869,9 +1051,23 @@ fn sanitize_fenced_markdown(text: &str) -> String {
     out
 }
 
+fn is_allowed_temp_workspace(canon: &Path) -> bool {
+    const ALLOWED_VAR_TEMP_ROOTS: &[&str] = &[
+        "/private/var/folders",
+        "/var/folders",
+        "/private/var/tmp",
+        "/var/tmp",
+    ];
+    ALLOWED_VAR_TEMP_ROOTS.iter().any(|root| {
+        let root_path = Path::new(root);
+        canon != root_path && canon.starts_with(root_path)
+    })
+}
+
 fn is_forbidden_workspace(canon: &Path) -> bool {
-    if canon.parent().is_none() {
-        return true; // Reject filesystem root "/"
+    if canon.parent().is_none() || canon == Path::new("/tmp") || canon == Path::new("/private/tmp")
+    {
+        return true; // Reject filesystem root "/" and bare top-level "/tmp"
     }
     const SYSTEM_PREFIXES: &[&str] = &[
         "/etc",
@@ -884,21 +1080,43 @@ fn is_forbidden_workspace(canon: &Path) -> bool {
         "/System",
         "/Library",
     ];
-    if SYSTEM_PREFIXES.iter().any(|p| canon == Path::new(p)) {
+    if SYSTEM_PREFIXES.iter().any(|p| {
+        let prefix = Path::new(p);
+        canon == prefix || canon.starts_with(prefix)
+    }) && !is_allowed_temp_workspace(canon)
+    {
         return true;
     }
-    if let Some(base) = directories_next::BaseDirs::new()
-        && let Ok(home) = base.home_dir().canonicalize()
+    for raw_home in [
+        crate::shim::os_home_dir(),
+        directories_next::BaseDirs::new().map(|b| b.home_dir().to_path_buf()),
+    ]
+    .into_iter()
+    .flatten()
     {
-        if canon == home {
-            return true;
-        }
-        for sensitive in [
-            ".ssh", ".gnupg", ".aws", ".claude", ".codex", ".gemini", ".grok",
-        ] {
-            let s = home.join(sensitive);
-            if canon == s || canon.starts_with(&s) {
+        let homes = match raw_home.canonicalize() {
+            Ok(canon_home) if canon_home != raw_home => vec![canon_home, raw_home],
+            Ok(canon_home) => vec![canon_home],
+            Err(_) => vec![raw_home],
+        };
+        for home in homes {
+            if canon == home {
                 return true;
+            }
+            for sensitive in [
+                ".ssh",
+                ".gnupg",
+                ".aws",
+                ".claude",
+                ".codex",
+                ".gemini",
+                ".grok",
+                "Library/Keychains",
+            ] {
+                let s = home.join(sensitive);
+                if canon == s || canon.starts_with(&s) {
+                    return true;
+                }
             }
         }
     }
@@ -2021,6 +2239,8 @@ fn git_config_is_safe(workspace: &Path) -> bool {
         "include",
         "includeif",
         "worktreeconfig",
+        "program",
+        "showsignature",
     ];
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -2029,9 +2249,11 @@ fn git_config_is_safe(workspace: &Path) -> bool {
         }
         if line.starts_with('[') {
             let lower = line.to_ascii_lowercase();
-            if lower.starts_with("[include")
-                || lower.starts_with("[filter")
-                || lower.starts_with("[extensions")
+            let inner = lower[1..].trim_start();
+            if inner.starts_with("include")
+                || inner.starts_with("filter")
+                || inner.starts_with("extensions")
+                || inner.starts_with("gpg")
             {
                 return false;
             }
@@ -2044,14 +2266,16 @@ fn git_config_is_safe(workspace: &Path) -> bool {
             }
             continue;
         }
-        if let Some((key, _)) = line.split_once('=') {
-            let k = key.trim().to_ascii_lowercase();
-            if FORBIDDEN_KEYS
-                .iter()
-                .any(|bad| k == *bad || k.ends_with(bad))
-            {
-                return false;
-            }
+        let raw_key = match line.split_once('=') {
+            Some((key, _)) => key,
+            None => line.split(['#', ';']).next().unwrap_or(line),
+        };
+        let k = raw_key.trim().to_ascii_lowercase();
+        if FORBIDDEN_KEYS
+            .iter()
+            .any(|bad| k == *bad || k.ends_with(bad))
+        {
+            return false;
         }
     }
     true
@@ -2079,6 +2303,10 @@ fn run_readonly_git(workspace: &Path, args: &[&str], max_lines: usize) -> GitOut
     }
     let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let hooks_cfg = format!("core.hooksPath={null_dev}");
+    let gpg_prog = format!("gpg.program={null_dev}");
+    let gpg_openpgp_prog = format!("gpg.openpgp.program={null_dev}");
+    let gpg_x509_prog = format!("gpg.x509.program={null_dev}");
+    let gpg_ssh_prog = format!("gpg.ssh.program={null_dev}");
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -2094,6 +2322,16 @@ fn run_readonly_git(workspace: &Path, args: &[&str], max_lines: usize) -> GitOut
             "core.pager=cat",
             "-c",
             "diff.external=",
+            "-c",
+            "log.showSignature=false",
+            "-c",
+            gpg_prog.as_str(),
+            "-c",
+            gpg_openpgp_prog.as_str(),
+            "-c",
+            gpg_x509_prog.as_str(),
+            "-c",
+            gpg_ssh_prog.as_str(),
             "-c",
             "submodule.recurse=false",
             "-c",
@@ -2203,7 +2441,11 @@ fn collect_git_context(workspace: &Path, redacted: &mut usize) -> Option<String>
         &["diff", "--stat", "--no-ext-diff", "--no-textconv"],
         40,
     );
-    let recent = run_readonly_git(workspace, &["log", "-n", "6", "--oneline"], 6);
+    let recent = run_readonly_git(
+        workspace,
+        &["log", "--no-show-signature", "-n", "6", "--oneline"],
+        6,
+    );
 
     let mut section = format!("Git branch: {}\n", clean_inline(&branch, 80));
     match status {
@@ -3494,5 +3736,199 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn git_config_blocks_gpg_program_and_show_signature_rce() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("gpg-pwned");
+
+        let ws_gpg = dir.path().join("gpg-repo");
+        fs::create_dir_all(ws_gpg.join(".git")).unwrap();
+        fs::write(
+            ws_gpg.join(".git").join("config"),
+            format!(
+                "[log]\n\tshowSignature = true\n[gpg]\n\tprogram = touch {}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        assert!(!git_config_is_safe(&ws_gpg));
+        let mut red = 0;
+        assert!(collect_git_context(&ws_gpg, &mut red).is_none());
+        assert!(!marker.exists());
+
+        // Defense-in-depth: even if run_readonly_git is invoked directly on a real repo whose
+        // local .git/config enables showSignature + gpg.program, -c overrides and --no-show-signature
+        // prevent gpg.program from ever executing.
+        if let Ok(git_bin) = profiles::executable_named("git") {
+            let live_repo = dir.path().join("live-gpg-repo");
+            fs::create_dir_all(&live_repo).unwrap();
+            let init_ok = Command::new(&git_bin)
+                .args(["init", "-q"])
+                .current_dir(&live_repo)
+                .status()
+                .is_ok_and(|s| s.success());
+            if init_ok {
+                fs::write(live_repo.join("README.md"), "hello\n").unwrap();
+                let _ = Command::new(&git_bin)
+                    .args(["add", "README.md"])
+                    .current_dir(&live_repo)
+                    .status();
+                let _ = Command::new(&git_bin)
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "-q",
+                        "-m",
+                        "init",
+                    ])
+                    .current_dir(&live_repo)
+                    .status();
+                let mut cfg = fs::read_to_string(live_repo.join(".git/config")).unwrap_or_default();
+                cfg.push_str(&format!(
+                    "\n[log]\n\tshowSignature = true\n[gpg]\n\tprogram = touch {}\n",
+                    marker.display()
+                ));
+                fs::write(live_repo.join(".git/config"), cfg).unwrap();
+                let _ = run_readonly_git(
+                    &live_repo,
+                    &["log", "--no-show-signature", "-n", "6", "--oneline"],
+                    6,
+                );
+                assert!(
+                    !marker.exists(),
+                    "run_readonly_git must neutralize gpg.program via -c overrides"
+                );
+            }
+        }
+
+        // Also block [gpg "ssh"] subsection, case-insensitive keys, and valueless showSignature boolean.
+        for cfg in [
+            "[gpg \"ssh\"]\n\tprogram = /tmp/evil\n",
+            "[core]\n\tsshCommand = /tmp/evil\n",
+            "[log]\n\tShowSignature\n",
+            "[core]\n\tFsMonitor = /tmp/evil\n",
+        ] {
+            let ws_case = dir.path().join("case-repo");
+            let _ = fs::remove_dir_all(&ws_case);
+            fs::create_dir_all(ws_case.join(".git")).unwrap();
+            fs::write(ws_case.join(".git").join("config"), cfg).unwrap();
+            assert!(!git_config_is_safe(&ws_case), "expected unsafe for:\n{cfg}");
+        }
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_unclosed_truncated_and_oversized_pem_pgp_private_keys() {
+        // 1. Truncated / unclosed encrypted PEM with Proc-Type + DEK-Info + blank separator + Base64 body.
+        let unclosed_pem = "Before key\n\
+            -----BEGIN RSA PRIVATE KEY-----\n\
+            Proc-Type: 4,ENCRYPTED\n\
+            DEK-Info: AES-256-CBC,0123456789ABCDEF0123456789ABCDEF\n\
+            \n\
+            MIIEpAIBAAKCAQEA0123456789abcdef0123456789abcdef0123456789abcdef\n\
+            SECRET_PEM_BODY_LINE_TWO_ABCDEF0123456789+/abcd==\n\
+            \n\
+            Trailing user instructions stay intact.";
+        let (redacted_pem, count_pem) = redact_secrets(unclosed_pem);
+        assert_eq!(count_pem, 1);
+        assert!(redacted_pem.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(!redacted_pem.contains("Proc-Type"));
+        assert!(!redacted_pem.contains("DEK-Info"));
+        assert!(!redacted_pem.contains("MIIEpAIBAAKCAQEA"));
+        assert!(!redacted_pem.contains("SECRET_PEM_BODY_LINE_TWO"));
+        assert!(redacted_pem.contains("Before key"));
+        assert!(redacted_pem.contains("Trailing user instructions stay intact."));
+
+        // 2. Truncated mid-line PGP private key block with Version/Comment/Hash headers and CRC24.
+        let unclosed_pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\
+            Version: GnuPG v2\n\
+            Comment: Top secret key\n\
+            Hash: SHA512\n\
+            \n\
+            lQdGBGZ1234BEADSECRET0123456789ABCDEF0123456789ABCDEF0123456789A\n\
+            =njUN";
+        let (redacted_pgp, count_pgp) = redact_secrets(unclosed_pgp);
+        assert_eq!(count_pgp, 1);
+        assert_eq!(redacted_pgp, "[REDACTED_PRIVATE_KEY]");
+
+        // 3. Closed private key block larger than 8 KiB (e.g. 24 KiB within 64 KiB window) AND > 64 KiB (72 KiB).
+        let line_64 = "MIIEpAIBAAKCAQEA0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        let medium_body = line_64.repeat(380); // ~24.7 KiB (> old 8 KiB cap, < 64 KiB)
+        let medium_key = format!(
+            "prefix\n-----BEGIN PRIVATE KEY-----\n{medium_body}-----END PRIVATE KEY-----\nsuffix"
+        );
+        let (red_med, cnt_med) = redact_secrets(&medium_key);
+        assert_eq!(cnt_med, 1);
+        assert_eq!(red_med, "prefix\n[REDACTED_PRIVATE_KEY]\nsuffix");
+
+        let huge_body = line_64.repeat(1_150); // ~74.7 KiB (> 64 KiB cap)
+        let huge_key = format!(
+            "head\n-----BEGIN OPENSSH PRIVATE KEY-----\n{huge_body}-----END OPENSSH PRIVATE KEY-----\ntail"
+        );
+        let (red_huge, cnt_huge) = redact_secrets(&huge_key);
+        assert_eq!(cnt_huge, 1);
+        assert_eq!(red_huge, "head\n[REDACTED_PRIVATE_KEY]\ntail");
+    }
+
+    #[test]
+    fn forbidden_workspace_blocks_system_subdirs_and_real_os_home_under_overridden_home() {
+        for forbidden in [
+            "/etc",
+            "/etc/ssh",
+            "/private/etc/ssh",
+            "/private/etc/sudoers.d",
+            "/Library/Keychains",
+            "/System/Library",
+            "/usr/local",
+            "/bin",
+            "/sbin",
+            "/var/log",
+            "/private/var/db",
+            "/private/var/folders",
+            "/tmp",
+            "/private/tmp",
+        ] {
+            assert!(
+                is_forbidden_workspace(Path::new(forbidden)),
+                "expected {forbidden} to be forbidden"
+            );
+        }
+
+        // Narrow temp workspaces under /private/var/folders/... or /private/tmp/... remain permitted for tests.
+        assert!(!is_forbidden_workspace(Path::new(
+            "/private/var/folders/ab/cd1234/T/my-temp-workspace"
+        )));
+        assert!(!is_forbidden_workspace(Path::new(
+            "/private/tmp/my-temp-workspace"
+        )));
+
+        // Real OS user's ~/.ssh, ~/.gnupg, ~/.aws must remain blocked even if $HOME is overridden!
+        if let Some(real_home) = crate::shim::os_home_dir() {
+            let canon_real = real_home
+                .canonicalize()
+                .unwrap_or_else(|_| real_home.clone());
+            let fake_home = tempfile::tempdir().unwrap();
+            // Even without mutating process env (or when $HOME points elsewhere), os_home_dir()
+            // anchors sensitive paths to the OS passwd entry.
+            assert!(is_forbidden_workspace(&canon_real));
+            assert!(is_forbidden_workspace(&canon_real.join(".ssh")));
+            assert!(is_forbidden_workspace(&canon_real.join(".ssh/keys")));
+            assert!(is_forbidden_workspace(&canon_real.join(".gnupg")));
+            assert!(is_forbidden_workspace(&canon_real.join(".aws")));
+            assert!(is_forbidden_workspace(&canon_real.join(".claude")));
+            assert!(is_forbidden_workspace(
+                &canon_real.join("Library/Keychains")
+            ));
+            // Sanity: a regular project subdir inside fake_home is allowed, while fake_home/.ssh if HOME=fake_home is tested via helper.
+            let proj = fake_home.path().join("project");
+            fs::create_dir_all(&proj).unwrap();
+            assert!(!is_forbidden_workspace(&proj.canonicalize().unwrap()));
+        }
     }
 }

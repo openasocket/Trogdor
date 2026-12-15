@@ -230,15 +230,16 @@ pub struct UninstallReport {
     pub rc_skipped_symlinks: Vec<PathBuf>,
 }
 
-/// Resolve the real OS user home directory ignoring caller-overridden `$HOME` on Unix (`getpwuid_r`).
-pub fn os_home_dir() -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        use std::ffi::CStr;
-        use std::os::unix::ffi::OsStrExt;
-        let uid = unsafe { libc::geteuid() };
+#[cfg(unix)]
+fn unix_os_home_dir_with_buf(initial_cap: usize, max_cap: usize) -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let uid = unsafe { libc::geteuid() };
+    let mut cap = initial_cap.max(1);
+    while cap <= max_cap {
         let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-        let mut buf = vec![0u8; 4096];
+        let mut buf = vec![0u8; cap];
         let mut res: *mut libc::passwd = std::ptr::null_mut();
         let rc = unsafe {
             libc::getpwuid_r(
@@ -249,30 +250,81 @@ pub fn os_home_dir() -> Option<PathBuf> {
                 &mut res,
             )
         };
-        if rc == 0 && !res.is_null() {
-            let dir_ptr = unsafe { (*res).pw_dir };
-            if !dir_ptr.is_null() {
-                let bytes = unsafe { CStr::from_ptr(dir_ptr) }.to_bytes();
-                if !bytes.is_empty() {
-                    let p = PathBuf::from(OsStr::from_bytes(bytes));
-                    if p.is_absolute() {
-                        return Some(p);
-                    }
-                }
+        if rc == 0 {
+            if res.is_null() {
+                return None;
             }
+            let dir_ptr = unsafe { (*res).pw_dir };
+            if dir_ptr.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(dir_ptr) }.to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(OsStr::from_bytes(bytes));
+            return p.is_absolute().then_some(p);
         }
+        if rc == libc::ERANGE {
+            let next = cap.checked_mul(2)?;
+            if next > max_cap {
+                return None;
+            }
+            cap = next;
+            continue;
+        }
+        return None;
     }
-    directories_next::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+    None
+}
+
+/// Resolve the real OS user home directory ignoring caller-overridden `$HOME` on Unix (`getpwuid_r`).
+/// On Unix, grows the buffer exponentially on `ERANGE` up to `1 MiB` and returns `None` on failure
+/// rather than falling back to `$HOME`-trusting `BaseDirs::new()`.
+pub fn os_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        unix_os_home_dir_with_buf(4096, 1024 * 1024)
+    }
+    #[cfg(not(unix))]
+    {
+        directories_next::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+    }
+}
+
+/// Resolve Trogdor's platform data directory anchored strictly to `home` without reading
+/// ambient `$HOME` or `$XDG_DATA_HOME`.
+pub fn data_dir_for_os_home(home: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library/Application Support/dev.Trogdor.Trogdor")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        home.join(".local/share/trogdor")
+    }
+    #[cfg(not(unix))]
+    {
+        crate::maestro::trogdor_data_dir(home)
+    }
 }
 
 /// Resolve Trogdor's default data directory anchored to `os_home_dir()` so untrusted `$HOME`
-/// overrides cannot redirect `active-defaults.json`.
+/// or `$XDG_DATA_HOME` overrides cannot redirect `active-defaults.json` or Maestro route stores.
 pub fn default_data_dir_from_os_home() -> Result<PathBuf> {
-    #[cfg(target_os = "macos")]
-    if let Some(home) = os_home_dir() {
-        return Ok(home.join("Library/Application Support/dev.Trogdor.Trogdor"));
+    #[cfg(unix)]
+    {
+        let home = os_home_dir()
+            .context("Cannot find your OS home directory from passwd entry. Pass --data-dir.")?;
+        Ok(data_dir_for_os_home(&home))
     }
-    profiles::default_data_dir()
+    #[cfg(not(unix))]
+    {
+        if let Some(home) = os_home_dir() {
+            return Ok(data_dir_for_os_home(&home));
+        }
+        profiles::default_data_dir()
+    }
 }
 
 pub fn defaults_path(data_dir: &Path) -> PathBuf {
@@ -301,6 +353,10 @@ fn maestro_session_aliases_lock_path(data_dir: &Path) -> PathBuf {
 
 pub fn maestro_turns_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("maestro-turns")
+}
+
+fn maestro_turns_lock_path(turns_dir: &Path) -> PathBuf {
+    turns_dir.join(".turns.lock")
 }
 
 pub fn shims_dir(home: &Path) -> PathBuf {
@@ -1237,15 +1293,45 @@ pub fn read_maestro_turn_record(data_dir: &Path, agent_id: &str) -> Option<Maest
     (rec.agent_id == agent_id).then_some(rec)
 }
 
+fn acquire_maestro_turns_lock(turns_dir: &Path) -> Result<fs::File> {
+    let lock_path = maestro_turns_lock_path(turns_dir);
+    profiles::reject_symlink_ancestors(&lock_path, "Maestro turns lock")?;
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        ensure!(
+            !profiles::is_link(&meta) && meta.is_file(),
+            "maestro-turns/.turns.lock must not be a symbolic link."
+        );
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(&lock_path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "maestro-turns/.turns.lock must be a regular file."
+    );
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
 /// Atomically write `maestro-turns/<agent_id>.json` (mode `0600`), preserving & incrementing
-/// prior `turn_count` and rejecting symlinks or exceeding 512 turn files.
+/// prior `turn_count`, preventing stale out-of-order turn records from clobbering a newer live
+/// turn PID/timestamp, and rejecting symlinks or exceeding 512 turn files.
 pub fn record_maestro_turn(data_dir: &Path, record: &MaestroTurnRecord) -> Result<()> {
     validate_maestro_agent_id(&record.agent_id)?;
     ensure_private_dir(data_dir, "Trogdor data directory")?;
     let dir = maestro_turns_dir(data_dir);
     ensure_private_dir(&dir, "Maestro turns directory")?;
 
+    let _lock = acquire_maestro_turns_lock(&dir)?;
+
     let dst = dir.join(format!("{}.json", record.agent_id));
+    profiles::reject_symlink_ancestors(&dst, "Maestro turn record")?;
     let existed = match fs::symlink_metadata(&dst) {
         Ok(meta) => {
             ensure!(
@@ -1258,8 +1344,8 @@ pub fn record_maestro_turn(data_dir: &Path, record: &MaestroTurnRecord) -> Resul
         Err(e) => return Err(e.into()),
     };
 
-    let prior_count = if existed {
-        read_single_turn_record(&dst).map_or(0, |r| r.turn_count)
+    let prior = if existed {
+        read_single_turn_record(&dst)
     } else {
         let mut count = 0usize;
         for entry in fs::read_dir(&dir)? {
@@ -1279,18 +1365,33 @@ pub fn record_maestro_turn(data_dir: &Path, record: &MaestroTurnRecord) -> Resul
                 }
             }
         }
-        0
+        None
     };
 
-    let mut next = record.clone();
-    next.tab_id = sanitize_optional_meta(next.tab_id, 128);
-    next.query_source = sanitize_optional_meta(next.query_source, 64);
-    next.account_label = sanitize_optional_meta(next.account_label, 120);
-    next.account_key = sanitize_optional_meta(next.account_key, 160);
-    next.turn_count = if prior_count > 0 {
+    let prior_count = prior.as_ref().map_or(0, |r| r.turn_count);
+    let next_count = if prior_count > 0 {
         prior_count.saturating_add(1)
     } else {
         record.turn_count.max(1)
+    };
+
+    let next = if let Some(prev) = prior
+        && record.turn_started_at_ms < prev.turn_started_at_ms
+    {
+        // Stale out-of-order turn write: preserve the newer turn's PID, timestamp, and
+        // attribution while still recording the cumulative turn increment.
+        MaestroTurnRecord {
+            turn_count: next_count,
+            ..prev
+        }
+    } else {
+        let mut incoming = record.clone();
+        incoming.tab_id = sanitize_optional_meta(incoming.tab_id, 128);
+        incoming.query_source = sanitize_optional_meta(incoming.query_source, 64);
+        incoming.account_label = sanitize_optional_meta(incoming.account_label, 120);
+        incoming.account_key = sanitize_optional_meta(incoming.account_key, 160);
+        incoming.turn_count = next_count;
+        incoming
     };
 
     let bytes = serde_json::to_vec_pretty(&next)?;
@@ -1985,6 +2086,74 @@ fn path_differs_from_home(raw: Option<&OsStr>, real_home_canon: &Path) -> bool {
     }
 }
 
+pub const TROGDOR_MANAGED_HOME_ENV: &str = "TROGDOR_MANAGED_HOME";
+pub const TROGDOR_MANAGED_TOOL_ENV: &str = "TROGDOR_MANAGED_TOOL";
+
+fn paths_match_canonical_or_lexical(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_trogdor_managed_home<F>(get_env: &F) -> bool
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(cur_home) = get_env("HOME").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let Some(managed_home) = get_env(TROGDOR_MANAGED_HOME_ENV).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    paths_match_canonical_or_lexical(Path::new(&cur_home), Path::new(&managed_home))
+}
+
+fn is_trogdor_managed_home_for_other_tool<F>(tool: ShimTool, get_env: &F) -> bool
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if !is_trogdor_managed_home(get_env) {
+        return false;
+    }
+    let managed_tool = get_env(TROGDOR_MANAGED_TOOL_ENV).and_then(|v| v.into_string().ok());
+    let pinned_tool = get_env("TROGDOR_SHIM_PINNED_TOOL").and_then(|v| v.into_string().ok());
+    managed_tool.as_deref() != Some(tool.provider_key())
+        && pinned_tool.as_deref() != Some(tool.provider_key())
+}
+
+fn reset_cross_tool_managed_home<F>(
+    cmd: &mut Command,
+    tool: ShimTool,
+    real_home_canon: &Path,
+    get_env: &F,
+) where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if !is_trogdor_managed_home_for_other_tool(tool, get_env) {
+        return;
+    }
+    cmd.env("HOME", real_home_canon)
+        .env("USERPROFILE", real_home_canon)
+        .env_remove(TROGDOR_MANAGED_HOME_ENV)
+        .env_remove(TROGDOR_MANAGED_TOOL_ENV)
+        .env_remove("TROGDOR_SHIM_PINNED_TOOL")
+        .env_remove("TROGDOR_SHIM_ACCOUNT");
+    if tool != ShimTool::Antigravity
+        && get_env(TROGDOR_MANAGED_TOOL_ENV)
+            .and_then(|v| v.into_string().ok())
+            .as_deref()
+            == Some(ShimTool::Antigravity.provider_key())
+    {
+        cmd.env_remove("AGY_CONFIG_DIR")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+    }
+}
+
 fn caller_explicit_override<F>(tool: ShimTool, real_home_canon: &Path, get_env: &F) -> bool
 where
     F: Fn(&str) -> Option<OsString>,
@@ -1995,21 +2164,27 @@ where
     {
         return true;
     }
+    if is_trogdor_managed_home(get_env)
+        && get_env(TROGDOR_MANAGED_TOOL_ENV)
+            .and_then(|v| v.into_string().ok())
+            .as_deref()
+            == Some(tool.provider_key())
+    {
+        return true;
+    }
+    let user_overrode_home = !is_trogdor_managed_home_for_other_tool(tool, get_env)
+        && path_differs_from_home(get_env("HOME").as_deref(), real_home_canon);
     match tool {
         ShimTool::Claude => has_nonempty_env(get_env("CLAUDE_CONFIG_DIR").as_deref()),
         ShimTool::Codex => has_nonempty_env(get_env("CODEX_HOME").as_deref()),
         ShimTool::Antigravity => {
-            has_nonempty_env(get_env("AGY_CONFIG_DIR").as_deref())
-                || path_differs_from_home(get_env("HOME").as_deref(), real_home_canon)
+            has_nonempty_env(get_env("AGY_CONFIG_DIR").as_deref()) || user_overrode_home
         }
-        ShimTool::Grok => {
-            has_nonempty_env(get_env("GROK_HOME").as_deref())
-                || path_differs_from_home(get_env("HOME").as_deref(), real_home_canon)
-        }
+        ShimTool::Grok => has_nonempty_env(get_env("GROK_HOME").as_deref()) || user_overrode_home,
         ShimTool::Gemini => {
             has_nonempty_env(get_env("GEMINI_CLI_HOME").as_deref())
                 || has_nonempty_env(get_env("GEMINI_CONFIG_DIR").as_deref())
-                || path_differs_from_home(get_env("HOME").as_deref(), real_home_canon)
+                || user_overrode_home
         }
     }
 }
@@ -2261,9 +2436,12 @@ fn candidate_other_profile_roots(
     real_home_canon: &Path,
     dest_cfg_canon: &Path,
 ) -> Vec<PathBuf> {
+    const MAX_PROFILE_SCAN_DIR_ENTRIES: usize = 4_096;
+    const MAX_CANDIDATE_PROFILES: usize = 128;
+
     let mut out = Vec::new();
     let mut push_if_other = |p: PathBuf| {
-        if out.len() >= 32 {
+        if out.len() >= MAX_CANDIDATE_PROFILES {
             return;
         }
         let Ok(canon) = p.canonicalize() else {
@@ -2277,36 +2455,62 @@ fn candidate_other_profile_roots(
     // 1. Native profile root.
     push_if_other(real_home_canon.join(tool.native_rel()));
 
-    // 2. Sibling home profiles (e.g. ~/.claude-*, ~/.codex-*) and ~/.crew-homes/<provider>-*.
+    // 2. Sibling home profiles (e.g. ~/.claude-*, ~/.codex-*) and ~/.crew-homes/*.
+    //    Filter BEFORE capping and sort deterministically so developer home directories with
+    //    hundreds of dotfiles never drop sibling profiles due to unsorted read_dir order.
     let prefix_dot = format!(".{}-", tool.provider_key());
     let prefix_crew = format!("{}-", tool.provider_key());
     if matches!(tool, ShimTool::Claude | ShimTool::Codex)
         && let Ok(entries) = fs::read_dir(real_home_canon)
     {
-        for entry in entries.flatten().take(128) {
+        let mut matched_home: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.take(MAX_PROFILE_SCAN_DIR_ENTRIES).flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if name_str.starts_with(&prefix_dot)
+                && name_str.len() > prefix_dot.len()
                 && fs::symlink_metadata(entry.path())
                     .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
             {
-                push_if_other(entry.path());
+                matched_home.push((name_str.into_owned(), entry.path()));
             }
         }
+        matched_home.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, path) in matched_home {
+            push_if_other(path);
+        }
     }
+
     let crew_homes = real_home_canon.join(".crew-homes");
     if fs::symlink_metadata(&crew_homes).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
         && let Ok(entries) = fs::read_dir(&crew_homes)
     {
-        for entry in entries.flatten().take(128) {
+        let mut matched_crew: Vec<(bool, String, PathBuf)> = Vec::new();
+        for entry in entries.take(MAX_PROFILE_SCAN_DIR_ENTRIES).flatten() {
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with(&prefix_crew)
-                && fs::symlink_metadata(entry.path())
-                    .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
-            {
-                push_if_other(entry.path().join(tool.native_rel()));
+            let name_str = name.to_string_lossy().into_owned();
+            if name_str.is_empty() || name_str.starts_with('.') {
+                continue;
             }
+            let path = entry.path();
+            if !fs::symlink_metadata(&path).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir()) {
+                continue;
+            }
+            let has_prefix = name_str.starts_with(&prefix_crew);
+            let cfg_sub = path.join(tool.native_rel());
+            let has_cfg_sub =
+                fs::symlink_metadata(&cfg_sub).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir());
+            if has_prefix || has_cfg_sub {
+                matched_crew.push((!has_prefix, name_str.clone(), cfg_sub));
+            }
+            // For Claude/Codex, a crew home directory may also directly act as the config root.
+            if matches!(tool, ShimTool::Claude | ShimTool::Codex) && !has_cfg_sub && has_prefix {
+                matched_crew.push((!has_prefix, format!("{name_str}#direct"), path));
+            }
+        }
+        matched_crew.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (_, _, cfg_path) in matched_crew {
+            push_if_other(cfg_path);
         }
     }
 
@@ -2323,21 +2527,38 @@ fn candidate_other_profile_roots(
     if fs::symlink_metadata(&priv_root).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
         && let Ok(entries) = fs::read_dir(&priv_root)
     {
-        for entry in entries.flatten().take(64) {
-            let path = entry.path();
-            if !fs::symlink_metadata(&path).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir()) {
+        let mut top_entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.take(MAX_PROFILE_SCAN_DIR_ENTRIES).flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
                 continue;
             }
-            if entry.file_name().to_str() == Some(tool.provider_key())
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir()) {
+                top_entries.push((name, path));
+            }
+        }
+        top_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in top_entries {
+            if name == tool.provider_key()
                 && let Ok(nested) = fs::read_dir(&path)
             {
-                for child in nested.flatten().take(64) {
+                let mut nested_entries: Vec<(String, PathBuf)> = Vec::new();
+                for child in nested.take(MAX_PROFILE_SCAN_DIR_ENTRIES).flatten() {
+                    let child_name = child.file_name().to_string_lossy().into_owned();
+                    if child_name.starts_with('.') {
+                        continue;
+                    }
                     let child_path = child.path();
                     if fs::symlink_metadata(&child_path)
                         .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
                     {
-                        push_private_profile(child_path, &mut push_if_other);
+                        nested_entries.push((child_name, child_path));
                     }
+                }
+                nested_entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (_, child_path) in nested_entries {
+                    push_private_profile(child_path, &mut push_if_other);
                 }
             }
             push_private_profile(path, &mut push_if_other);
@@ -3981,12 +4202,14 @@ where
     };
 
     let native_rollover = maestro_agent_id.is_some() && maestro_supports_native_rollover(get_env);
+    let real_home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
 
     let rebuild_cmd_with_args = |effective_args: &[OsString]| -> Command {
         let mut c = Command::new(real_bin);
         c.args(effective_args);
         c.env("TROGDOR_SHIM_DEPTH", depth.saturating_add(1).to_string());
         scrub_dead_ephemeral_proxy_env(&mut c, get_env);
+        reset_cross_tool_managed_home(&mut c, tool, &real_home_canon, get_env);
         if let Some(agent_id) = maestro_agent_id.as_deref() {
             c.env("TROGDOR_MAESTRO_AGENT_ID", agent_id);
         } else {
@@ -4006,8 +4229,8 @@ where
     }
 
     scrub_dead_ephemeral_proxy_env(&mut cmd, get_env);
+    reset_cross_tool_managed_home(&mut cmd, tool, &real_home_canon, get_env);
 
-    let real_home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     if let Some(agent_id) = maestro_agent_id.as_deref() {
         cmd.env("TROGDOR_MAESTRO_AGENT_ID", agent_id);
     } else {
@@ -4319,16 +4542,26 @@ where
             } else {
                 cmd.env("CLAUDE_CONFIG_DIR", env_canon);
             }
+            cmd.env_remove(TROGDOR_MANAGED_HOME_ENV)
+                .env_remove(TROGDOR_MANAGED_TOOL_ENV);
         }
         ShimTool::Codex => {
             cmd.env("CODEX_HOME", env_canon);
+            cmd.env_remove(TROGDOR_MANAGED_HOME_ENV)
+                .env_remove(TROGDOR_MANAGED_TOOL_ENV);
         }
         ShimTool::Antigravity => {
             let is_isolated = env_canon != real_home_canon;
             if is_isolated {
                 profiles::ensure_isolated_keychain(env_canon, Some(real_home_canon))?;
-                cmd.env("HOME", env_canon).env("USERPROFILE", env_canon);
+                cmd.env("HOME", env_canon)
+                    .env("USERPROFILE", env_canon)
+                    .env(TROGDOR_MANAGED_HOME_ENV, env_canon)
+                    .env(TROGDOR_MANAGED_TOOL_ENV, tool.provider_key());
                 inherit_host_toolchain_env(cmd, real_home_canon, get_env);
+            } else {
+                cmd.env_remove(TROGDOR_MANAGED_HOME_ENV)
+                    .env_remove(TROGDOR_MANAGED_TOOL_ENV);
             }
             cmd.env("AGY_CONFIG_DIR", env_canon.join(".gemini/config"));
             cmd.env(
@@ -4344,8 +4577,14 @@ where
         ShimTool::Grok | ShimTool::Gemini => {
             if env_canon != real_home_canon {
                 profiles::ensure_isolated_keychain(env_canon, Some(real_home_canon))?;
-                cmd.env("HOME", env_canon).env("USERPROFILE", env_canon);
+                cmd.env("HOME", env_canon)
+                    .env("USERPROFILE", env_canon)
+                    .env(TROGDOR_MANAGED_HOME_ENV, env_canon)
+                    .env(TROGDOR_MANAGED_TOOL_ENV, tool.provider_key());
                 inherit_host_toolchain_env(cmd, real_home_canon, get_env);
+            } else {
+                cmd.env_remove(TROGDOR_MANAGED_HOME_ENV)
+                    .env_remove(TROGDOR_MANAGED_TOOL_ENV);
             }
         }
     }
@@ -7061,5 +7300,341 @@ mod session_and_launch_recovery_tests {
                 Some(format!("concurrent-real-{i:02}").as_str())
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_home_dir_recovers_from_erange_and_never_falls_back_to_ambient_home() {
+        let expected = os_home_dir().expect("real OS home from getpwuid_r");
+        // Tiny initial buffer (4 bytes) forces repeated ERANGE exponential growth before succeeding.
+        let grown = unix_os_home_dir_with_buf(4, 1024 * 1024).expect("must grow buffer on ERANGE");
+        assert_eq!(grown, expected);
+
+        // Capping max_cap below passwd buffer requirement returns None rather than falling back to $HOME.
+        assert_eq!(unix_os_home_dir_with_buf(2, 4), None);
+
+        // Platform data_dir_for_os_home anchors deterministically to OS home without reading XDG_DATA_HOME/HOME.
+        let fake_os_home = Path::new("/home/alice");
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            data_dir_for_os_home(fake_os_home),
+            PathBuf::from("/home/alice/Library/Application Support/dev.Trogdor.Trogdor")
+        );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(
+            data_dir_for_os_home(fake_os_home),
+            PathBuf::from("/home/alice/.local/share/trogdor")
+        );
+        assert_eq!(
+            default_data_dir_from_os_home().unwrap(),
+            data_dir_for_os_home(&expected)
+        );
+    }
+
+    #[test]
+    fn trogdor_managed_home_isolates_tool_a_without_leaking_or_blocking_tool_b() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let real_home = root.join("real-home");
+        let data = root.join("data");
+        let agy_profile = data.join("profiles/agy-1");
+        let grok_profile = data.join("profiles/grok-2");
+        let claude_profile = data.join("profiles/claude-3");
+        fs::create_dir_all(agy_profile.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(grok_profile.join(".grok")).unwrap();
+        fs::create_dir_all(&claude_profile).unwrap();
+        fs::create_dir_all(real_home.join(".claude")).unwrap();
+
+        let now = 1_700_000_000_000;
+        set_default(
+            &data,
+            &real_home,
+            ShimTool::Antigravity,
+            ToolDefault {
+                account_key: "private:antigravity:agy-1".into(),
+                label: "AGY 1".into(),
+                env_home: agy_profile.clone(),
+                config_root: agy_profile.join(".gemini/antigravity-cli"),
+                set_at_ms: now,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+        set_default(
+            &data,
+            &real_home,
+            ShimTool::Grok,
+            ToolDefault {
+                account_key: "private:grok:grok-2".into(),
+                label: "Grok 2".into(),
+                env_home: grok_profile.clone(),
+                config_root: grok_profile.join(".grok"),
+                set_at_ms: now,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+        set_default(
+            &data,
+            &real_home,
+            ShimTool::Claude,
+            ToolDefault {
+                account_key: "private:claude:claude-3".into(),
+                label: "Claude 3".into(),
+                env_home: claude_profile.clone(),
+                config_root: claude_profile.clone(),
+                set_at_ms: now,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+
+        // 1. Launching Antigravity tags TROGDOR_MANAGED_HOME and TROGDOR_MANAGED_TOOL=antigravity.
+        let (agy_cmd, agy_warn) = build_shim_command_with_env(
+            ShimTool::Antigravity,
+            &data,
+            &real_home,
+            Path::new("/usr/bin/true"),
+            &[],
+            0,
+            |k| match k {
+                "HOME" => Some(real_home.as_os_str().to_os_string()),
+                _ => None,
+            },
+        );
+        assert!(agy_warn.is_none());
+        let env_map = |c: &Command| -> std::collections::HashMap<String, Option<OsString>> {
+            c.get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(OsStr::to_os_string)))
+                .collect()
+        };
+        let agy_envs = env_map(&agy_cmd);
+        assert_eq!(
+            agy_envs
+                .get(TROGDOR_MANAGED_HOME_ENV)
+                .and_then(Clone::clone),
+            Some(agy_profile.as_os_str().to_os_string())
+        );
+        assert_eq!(
+            agy_envs
+                .get(TROGDOR_MANAGED_TOOL_ENV)
+                .and_then(Clone::clone),
+            Some(OsString::from("antigravity"))
+        );
+
+        // 2. From inside Antigravity's isolated HOME, invoking Grok routes Grok to grok_profile
+        //    (NOT misclassified as caller_explicit_override!) and strips Antigravity vars.
+        let child_env = |k: &str| -> Option<OsString> {
+            match k {
+                "HOME" => Some(agy_profile.as_os_str().to_os_string()),
+                "TROGDOR_MANAGED_HOME" => Some(agy_profile.as_os_str().to_os_string()),
+                "TROGDOR_MANAGED_TOOL" => Some(OsString::from("antigravity")),
+                "TROGDOR_SHIM_PINNED_TOOL" => Some(OsString::from("antigravity")),
+                "AGY_CONFIG_DIR" => Some(agy_profile.join(".gemini/config").into_os_string()),
+                _ => None,
+            }
+        };
+        let (grok_cmd, grok_warn) = build_shim_command_with_env(
+            ShimTool::Grok,
+            &data,
+            &real_home,
+            Path::new("/usr/bin/true"),
+            &[],
+            1,
+            child_env,
+        );
+        assert!(grok_warn.is_none());
+        let grok_envs = env_map(&grok_cmd);
+        assert_eq!(
+            grok_envs.get("HOME").and_then(Clone::clone),
+            Some(grok_profile.as_os_str().to_os_string()),
+            "Grok must route to its own isolated profile, not inherit Antigravity's HOME"
+        );
+        assert_eq!(
+            grok_envs
+                .get(TROGDOR_MANAGED_TOOL_ENV)
+                .and_then(Clone::clone),
+            Some(OsString::from("grok"))
+        );
+        assert_eq!(grok_envs.get("AGY_CONFIG_DIR"), Some(&None));
+
+        // 3. From inside Antigravity's isolated HOME, invoking Claude resets HOME back to real_home
+        //    and sets CLAUDE_CONFIG_DIR to claude_profile.
+        let (claude_cmd, claude_warn) = build_shim_command_with_env(
+            ShimTool::Claude,
+            &data,
+            &real_home,
+            Path::new("/usr/bin/true"),
+            &[],
+            1,
+            child_env,
+        );
+        assert!(claude_warn.is_none());
+        let claude_envs = env_map(&claude_cmd);
+        assert_eq!(
+            claude_envs.get("HOME").and_then(Clone::clone),
+            Some(real_home.as_os_str().to_os_string()),
+            "Claude must have HOME reset back to real_home_canon"
+        );
+        assert_eq!(
+            claude_envs.get("CLAUDE_CONFIG_DIR").and_then(Clone::clone),
+            Some(claude_profile.as_os_str().to_os_string())
+        );
+        assert_eq!(claude_envs.get(TROGDOR_MANAGED_HOME_ENV), Some(&None));
+
+        #[cfg(target_os = "macos")]
+        {
+            profiles::delete_isolated_keychain_passphrase(&agy_profile);
+            profiles::delete_isolated_keychain_passphrase(&grok_profile);
+        }
+    }
+
+    #[test]
+    fn candidate_other_profile_roots_discovers_sorted_profiles_past_150_home_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("crowded-home");
+        let data = root.join("data");
+        let dest = home.join(".claude");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        // Populate >180 unrelated dotfiles/directories in $HOME so unsorted read_dir().take(128) would miss profiles.
+        for idx in 0..185usize {
+            fs::create_dir_all(home.join(format!(".noise-entry-{idx:04}"))).unwrap();
+        }
+        let claude_z = home.join(".claude-zeta");
+        let claude_a = home.join(".claude-alpha");
+        fs::create_dir_all(&claude_z).unwrap();
+        fs::create_dir_all(&claude_a).unwrap();
+
+        // Also populate >150 unrelated directories inside ~/.crew-homes plus both prefixed and unprefixed valid crew homes.
+        let crew_homes = home.join(".crew-homes");
+        for idx in 0..155usize {
+            fs::create_dir_all(crew_homes.join(format!("unrelated-{idx:04}"))).unwrap();
+        }
+        let crew_prefixed = crew_homes.join("claude-team");
+        let crew_custom = crew_homes.join("work-bench");
+        fs::create_dir_all(crew_prefixed.join(".claude")).unwrap();
+        fs::create_dir_all(crew_custom.join(".claude")).unwrap();
+
+        let candidates = candidate_other_profile_roots(ShimTool::Claude, &data, &home, &dest);
+        let pos_a = candidates
+            .iter()
+            .position(|p| p == &claude_a)
+            .expect("must discover ~/.claude-alpha past 185 noise entries");
+        let pos_z = candidates
+            .iter()
+            .position(|p| p == &claude_z)
+            .expect("must discover ~/.claude-zeta past 185 noise entries");
+        assert!(
+            pos_a < pos_z,
+            "home candidates must be sorted deterministically"
+        );
+        assert!(candidates.contains(&crew_prefixed.join(".claude")));
+        assert!(candidates.contains(&crew_custom.join(".claude")));
+    }
+
+    #[test]
+    fn record_maestro_turn_serializes_concurrent_increments_and_blocks_stale_pid_clobber() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().canonicalize().unwrap().join("data");
+        let agent_id = "agent-concurrent-01";
+
+        // 1. 16 threads x 10 turns = 160 atomic increments with zero lost counts.
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for t in 0..16usize {
+                let data_ref = &data;
+                handles.push(s.spawn(move || {
+                    for step in 0..10usize {
+                        record_maestro_turn(
+                            data_ref,
+                            &MaestroTurnRecord {
+                                agent_id: agent_id.into(),
+                                tab_id: Some(format!("tab-{t}")),
+                                query_source: Some("user".into()),
+                                tool: ShimTool::Claude,
+                                account_key: Some("private:claude:work".into()),
+                                account_label: Some("Work".into()),
+                                config_root: None,
+                                pid: 10_000 + t as u32,
+                                turn_started_at_ms: 1_700_000_000_000
+                                    + (step as i64 * 10)
+                                    + t as i64,
+                                turn_count: 1,
+                            },
+                        )
+                        .unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        let after_burst = read_maestro_turn_record(&data, agent_id).expect("turn record exists");
+        assert_eq!(
+            after_burst.turn_count, 160,
+            "zero turn increments may be lost"
+        );
+        assert!(
+            maestro_turns_dir(&data).join(".turns.lock").is_file(),
+            ".turns.lock must guard maestro-turns mutations"
+        );
+
+        // 2. Write a newer live turn (ts = 2_000_000_000_000, pid = live_pid), then write a stale
+        //    older turn (ts = 1_999_999_000_000, pid = 999_999). The newer live PID/timestamp must
+        //    be preserved while turn_count still increments cleanly!
+        let live_pid = std::process::id();
+        record_maestro_turn(
+            &data,
+            &MaestroTurnRecord {
+                agent_id: agent_id.into(),
+                tab_id: Some("tab-live".into()),
+                query_source: Some("user".into()),
+                tool: ShimTool::Claude,
+                account_key: Some("private:claude:live".into()),
+                account_label: Some("Live".into()),
+                config_root: None,
+                pid: live_pid,
+                turn_started_at_ms: 2_000_000_000_000,
+                turn_count: 1,
+            },
+        )
+        .unwrap();
+        record_maestro_turn(
+            &data,
+            &MaestroTurnRecord {
+                agent_id: agent_id.into(),
+                tab_id: Some("tab-stale".into()),
+                query_source: Some("user".into()),
+                tool: ShimTool::Claude,
+                account_key: Some("private:claude:stale".into()),
+                account_label: Some("Stale".into()),
+                config_root: None,
+                pid: 999_999,
+                turn_started_at_ms: 1_999_999_000_000,
+                turn_count: 1,
+            },
+        )
+        .unwrap();
+
+        let final_rec = read_maestro_turn_record(&data, agent_id).unwrap();
+        assert_eq!(final_rec.turn_count, 162);
+        assert_eq!(
+            final_rec.pid, live_pid,
+            "stale turn write must not clobber newer live PID"
+        );
+        assert_eq!(final_rec.turn_started_at_ms, 2_000_000_000_000);
+        assert_eq!(final_rec.tab_id.as_deref(), Some("tab-live"));
+        assert_eq!(
+            final_rec.account_key.as_deref(),
+            Some("private:claude:live")
+        );
     }
 }

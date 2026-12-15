@@ -351,10 +351,8 @@ async fn execute(cli: Cli) -> Result<u8> {
             .data_dir
             .clone()
             .map(Ok)
-            .unwrap_or_else(profiles::default_data_dir)?;
-        let home = directories_next::BaseDirs::new()
-            .map(|d| d.home_dir().to_path_buf())
-            .context("Could not locate user home directory.")?;
+            .unwrap_or_else(crate::shim::default_data_dir_from_os_home)?;
+        let home = crate::shim::os_home_dir().context("Could not locate user home directory.")?;
         match action {
             ShimsAction::Install { shell_rc } => {
                 check_not_demo(&data_dir)?;

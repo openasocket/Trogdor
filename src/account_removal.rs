@@ -56,6 +56,7 @@ impl Store {
         Ok(keys)
     }
     pub fn remove_account(&self, key: &str) -> Result<()> {
+        self.require_live()?;
         let private = identity(key)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -86,6 +87,7 @@ impl Store {
     }
     /// Restoring a managed profile leaves it disabled until the user explicitly enables it.
     pub fn restore_account(&self, key: &str) -> Result<()> {
+        self.require_live()?;
         let private = identity(key)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -98,12 +100,23 @@ impl Store {
             return Ok(());
         }
         if let Some((provider, id)) = private {
-            tx.execute(
-                "UPDATE accounts SET enabled=0 WHERE id=?1 AND provider=?2",
+            let updated = tx.execute(
+                "UPDATE accounts SET enabled = 0 WHERE id = ?1 AND provider = ?2",
                 params![id, provider],
             )?;
+            ensure!(updated == 1, "Account no longer exists.");
+            let active_count: usize = tx.query_row(
+                "SELECT COUNT(*) FROM accounts
+                 WHERE enabled = 1
+                    OR NOT EXISTS (
+                        SELECT 1 FROM removed_accounts
+                        WHERE key = 'private:' || accounts.provider || ':' || accounts.id
+                    )",
+                [],
+                |r| r.get(0),
+            )?;
             ensure!(
-                self.accounts()?.len() < 20,
+                active_count < 20,
                 "Disable/removal history is retained; remove another account before restoring this one (20 active profiles maximum)."
             );
         }

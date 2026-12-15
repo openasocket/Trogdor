@@ -134,10 +134,62 @@ pub fn configure(cmd: &mut Command, data: &Path, account: &Account) -> Result<()
     Ok(())
 }
 
-/// On macOS, ensure an isolated, unlocked, non-expiring empty keychain exists at
-/// `<profile_home>/Library/Keychains/login.keychain-db` so child processes spawned
-/// under an overridden `HOME` never hit `errSecNoDefaultKeychain` (-25307) or pop
-/// a blocking SecurityAgent modal.
+#[cfg(target_os = "macos")]
+const ISOLATED_KEYCHAIN_SERVICE: &str = "dev.trogdor.isolated-keychain.v1";
+#[cfg(target_os = "macos")]
+static MACOS_KEYCHAIN_BOOTSTRAP_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
+fn acquire_user_securityd_bootstrap_lock()
+-> Result<(std::sync::MutexGuard<'static, ()>, Option<fs::File>)> {
+    use fs2::FileExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mem_guard = MACOS_KEYCHAIN_BOOTSTRAP_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let file_guard = if let Some(os_home) = crate::shim::os_home_dir()
+        && reject_symlink_ancestors(&os_home, "OS home directory").is_ok()
+        && let Ok(os_home_canon) = os_home.canonicalize()
+    {
+        let user_kc_dir = os_home_canon.join("Library/Keychains");
+        if fs::symlink_metadata(&user_kc_dir).is_ok_and(|m| !is_link(&m) && m.is_dir()) {
+            let lock_path = user_kc_dir.join(".trogdor-isolated-bootstrap.lock");
+            if reject_symlink_ancestors(&lock_path, "User keychain bootstrap lock").is_ok() {
+                if let Ok(f) = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&lock_path)
+                    && f.metadata().is_ok_and(|m| !is_link(&m) && m.is_file())
+                    && f.lock_exclusive().is_ok()
+                {
+                    Some(f)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((mem_guard, file_guard))
+}
+
+#[cfg(target_os = "macos")]
+const ISOLATED_KEYCHAIN_LOCK_TIMEOUT_SECS: u32 = 3600;
+
+/// On macOS, ensure an isolated, CSPRNG-protected keychain exists and is unlocked at
+/// `<profile_home>/Library/Keychains/login.keychain-db` with lock-on-sleep and a 1-hour
+/// idle lock timeout (`-l -u -t 3600`), storing the per-profile 32-byte passphrase in the
+/// user's real macOS login Keychain without ever exposing secrets in command-line arguments.
 ///
 /// Never symlinks to or modifies the user's real `~/Library/Keychains`, and fails
 /// closed if any ancestor or keychain path is a symlink or if `profile_home`
@@ -190,7 +242,7 @@ pub fn ensure_isolated_keychain(profile_home: &Path, native_home: Option<&Path>)
     }
 
     // Fast path: if already created as a regular file inside a 0700 non-symlink
-    // Keychains directory, unlocked, and configured with no lock-on-sleep/timeout,
+    // Keychains directory, unlocked, and configured with lock-on-sleep + <=1h timeout,
     // skip spawning `/usr/bin/security` entirely (keeps shim hot path sub-ms).
     if is_isolated_keychain_ready(&keychains_dir, &keychain_path) {
         let _ = fs::set_permissions(&keychain_path, fs::Permissions::from_mode(0o600));
@@ -204,6 +256,10 @@ pub fn ensure_isolated_keychain(profile_home: &Path, native_home: Option<&Path>)
         !is_link(&lib_meta) && lib_meta.is_dir(),
         "Isolated Library directory must not be a symbolic link."
     );
+
+    // Serialize concurrent launches across both threads and processes so per-UID macOS
+    // `securityd` domain keychain list updates never evict an in-flight profile unlock.
+    let (_securityd_mem_guard, _securityd_file_guard) = acquire_user_securityd_bootstrap_lock()?;
 
     // Serialize concurrent launches of the same profile via a non-symlink lock file.
     let lock_path = keychains_dir.join(".trogdor-keychain.lock");
@@ -238,27 +294,47 @@ pub fn ensure_isolated_keychain(profile_home: &Path, native_home: Option<&Path>)
         return Ok(());
     }
 
+    let stored_pass = load_isolated_keychain_passphrase(&home_canon)?;
     let kc_arg = keychain_path.as_os_str();
-    if fs::symlink_metadata(&keychain_path).is_err() {
-        let out = run_isolated_security(
-            &home_canon,
-            &[
-                OsStr::new("create-keychain"),
-                OsStr::new("-p"),
-                OsStr::new(""),
-                kc_arg,
-            ],
-        )?;
-        // Handle benign concurrent creation (errSecDuplicateKeychain = 48) only if the file
-        // now exists as a regular non-symlink file.
-        if !out.status.success() && fs::symlink_metadata(&keychain_path).is_err() {
-            bail!(
-                "Could not create isolated macOS keychain ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+    let mut needs_migration_if_unlock_fails = false;
+    let active_pass = if fs::symlink_metadata(&keychain_path).is_err() {
+        let pass = match stored_pass {
+            Some(existing) => existing,
+            None => {
+                let fresh = generate_isolated_keychain_passphrase()?;
+                store_isolated_keychain_passphrase(&home_canon, &fresh)?;
+                fresh
+            }
+        };
+        if let Err(err) = sec_keychain_create(&keychain_path, &pass)
+            && fs::symlink_metadata(&keychain_path).is_err()
+        {
+            return Err(err);
         }
-    }
+        pass
+    } else {
+        let kc_meta = fs::symlink_metadata(&keychain_path)?;
+        ensure!(
+            !is_link(&kc_meta) && kc_meta.is_file(),
+            "Isolated macOS keychain must be a regular file, not a symbolic link."
+        );
+        fs::set_permissions(&keychain_path, fs::Permissions::from_mode(0o600))?;
+
+        match stored_pass {
+            None => {
+                // Migrate legacy empty-passphrase isolated keychain in place without losing items.
+                let fresh = generate_isolated_keychain_passphrase()?;
+                let _ = sec_keychain_lock(&keychain_path);
+                migrate_legacy_empty_keychain(&keychains_dir, &keychain_path, &fresh)?;
+                store_isolated_keychain_passphrase(&home_canon, &fresh)?;
+                fresh
+            }
+            Some(pass) => {
+                needs_migration_if_unlock_fails = true;
+                pass
+            }
+        }
+    };
 
     let kc_meta = fs::symlink_metadata(&keychain_path)
         .context("Isolated macOS keychain file was not created.")?;
@@ -268,7 +344,8 @@ pub fn ensure_isolated_keychain(profile_home: &Path, native_home: Option<&Path>)
     );
     fs::set_permissions(&keychain_path, fs::Permissions::from_mode(0o600))?;
 
-    // Register in the isolated HOME's user domain search list & default keychain.
+    // Register in the isolated HOME's user domain search list & default keychain BEFORE unlocking
+    // so securityd binds and retains the current keychain file inode across CFRelease.
     let list_out = run_isolated_security(
         &home_canon,
         &[
@@ -303,31 +380,43 @@ pub fn ensure_isolated_keychain(profile_home: &Path, native_home: Option<&Path>)
         String::from_utf8_lossy(&default_out.stderr).trim()
     );
 
-    // Ensure unlocked. On macOS, `security unlock-keychain -p "" .../login.keychain-db`
-    // unlocks `login.keychain-db` itself even when returning exit code 51 (because securityd
-    // also tries to unlock the user's Local Items keychain with the empty passphrase).
-    // Verify the actual unlock state via Security.framework (`kSecUnlockStateStatus`).
-    if !isolated_keychain_unlocked(&keychain_path) {
-        let unlock_out = run_isolated_security(
-            &home_canon,
-            &[
-                OsStr::new("unlock-keychain"),
-                OsStr::new("-p"),
-                OsStr::new(""),
-                kc_arg,
-            ],
-        )?;
-        ensure!(
-            isolated_keychain_unlocked(&keychain_path),
-            "Could not unlock isolated macOS keychain ({}): {}",
-            unlock_out.status,
-            String::from_utf8_lossy(&unlock_out.stderr).trim()
-        );
+    if needs_migration_if_unlock_fails && isolated_keychain_unlocked(&keychain_path) {
+        let _ = sec_keychain_lock(&keychain_path);
     }
+    if !isolated_keychain_unlocked(&keychain_path) {
+        let _ = sec_keychain_unlock(&keychain_path, &active_pass);
+        if !isolated_keychain_unlocked(&keychain_path) && needs_migration_if_unlock_fails {
+            migrate_legacy_empty_keychain(&keychains_dir, &keychain_path, &active_pass)?;
+            let _ = run_isolated_security(
+                &home_canon,
+                &[
+                    OsStr::new("list-keychains"),
+                    OsStr::new("-d"),
+                    OsStr::new("user"),
+                    OsStr::new("-s"),
+                    kc_arg,
+                ],
+            )?;
+            let _ = sec_keychain_unlock(&keychain_path, &active_pass);
+        }
+    }
+    ensure!(
+        isolated_keychain_unlocked(&keychain_path),
+        "Could not unlock isolated macOS keychain with stored profile passphrase."
+    );
 
-    // Disable lock-on-sleep and auto-lock timeout so headless/background children never prompt.
-    let settings_out =
-        run_isolated_security(&home_canon, &[OsStr::new("set-keychain-settings"), kc_arg])?;
+    // Enforce lock-on-sleep (`-l`) and a 1-hour idle auto-lock timeout (`-u -t 3600`).
+    let settings_out = run_isolated_security(
+        &home_canon,
+        &[
+            OsStr::new("set-keychain-settings"),
+            OsStr::new("-l"),
+            OsStr::new("-u"),
+            OsStr::new("-t"),
+            OsStr::new("3600"),
+            kc_arg,
+        ],
+    )?;
     ensure!(
         settings_out.status.success(),
         "Could not configure isolated macOS keychain settings ({}): {}",
@@ -338,13 +427,337 @@ pub fn ensure_isolated_keychain(profile_home: &Path, native_home: Option<&Path>)
     fs::set_permissions(&keychain_path, fs::Permissions::from_mode(0o600))?;
     ensure!(
         is_isolated_keychain_ready(&keychains_dir, &keychain_path),
-        "Isolated macOS keychain is not unlocked and non-expiring after bootstrap."
+        "Isolated macOS keychain is not unlocked with hardened sleep/idle lock settings after bootstrap."
     );
     Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn ensure_isolated_keychain(_profile_home: &Path, _native_home: Option<&Path>) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn isolated_keychain_account_id(home_canon: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let digest = ring::digest::digest(&ring::digest::SHA256, home_canon.as_os_str().as_bytes());
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn generate_isolated_keychain_passphrase() -> Result<zeroize::Zeroizing<String>> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ring::rand::{SecureRandom, SystemRandom};
+    use zeroize::Zeroizing;
+
+    let rng = SystemRandom::new();
+    let mut raw = Zeroizing::new([0u8; 32]);
+    rng.fill(&mut *raw).map_err(|_| {
+        anyhow::anyhow!("OS CSPRNG failed while generating isolated keychain passphrase.")
+    })?;
+    Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(*raw)))
+}
+
+#[cfg(target_os = "macos")]
+fn open_real_login_keychain() -> Result<security_framework::os::macos::keychain::SecKeychain> {
+    use security_framework::os::macos::keychain::SecKeychain;
+
+    if let Some(os_home) = crate::shim::os_home_dir() {
+        reject_symlink_ancestors(&os_home, "OS home directory")?;
+        if let Ok(os_home_canon) = os_home.canonicalize() {
+            let login_db = os_home_canon.join("Library/Keychains/login.keychain-db");
+            if let Ok(meta) = fs::symlink_metadata(&login_db) {
+                reject_symlink_ancestors(&login_db, "User login keychain")?;
+                ensure!(
+                    !is_link(&meta) && meta.is_file(),
+                    "User login keychain must be a regular file, not a symbolic link."
+                );
+                return SecKeychain::open(&login_db).map_err(|e| {
+                    anyhow::anyhow!("Could not open user login Keychain ({}).", e.code())
+                });
+            }
+        }
+    }
+    SecKeychain::default()
+        .map_err(|e| anyhow::anyhow!("Could not open default user Keychain ({}).", e.code()))
+}
+
+#[cfg(target_os = "macos")]
+fn with_silent_os_keychain<T>(op: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut inner_err: Option<anyhow::Error> = None;
+    let res = crate::credentials::with_keychain_interaction(
+        crate::credentials::KeychainAccess::Silent,
+        || match op() {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                inner_err = Some(e);
+                Err(crate::credentials::KeychainError::Invalid(
+                    "Isolated keychain operation failed.".into(),
+                ))
+            }
+        },
+    );
+    match res {
+        Ok(v) => Ok(v),
+        Err(kc_err) => match inner_err {
+            Some(e) => Err(e),
+            None => bail!("{kc_err}"),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn load_isolated_keychain_passphrase(
+    home_canon: &Path,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
+    use zeroize::Zeroizing;
+
+    let account = isolated_keychain_account_id(home_canon);
+    with_silent_os_keychain(|| {
+        let kc = open_real_login_keychain()?;
+        match kc.find_generic_password(ISOLATED_KEYCHAIN_SERVICE, &account) {
+            Ok((bytes, _item)) => {
+                ensure!(
+                    (32..=256).contains(&bytes.len()),
+                    "Stored isolated keychain passphrase has invalid length."
+                );
+                let s = std::str::from_utf8(bytes.as_ref())
+                    .context("Stored isolated keychain passphrase is invalid UTF-8.")?;
+                Ok(Some(Zeroizing::new(s.to_string())))
+            }
+            Err(e) if e.code() == -25300 => Ok(None),
+            Err(e) => bail!(
+                "Could not read isolated profile secret from user login Keychain ({}).",
+                e.code()
+            ),
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn store_isolated_keychain_passphrase(home_canon: &Path, pass: &str) -> Result<()> {
+    let account = isolated_keychain_account_id(home_canon);
+    with_silent_os_keychain(|| {
+        let kc = open_real_login_keychain()?;
+        kc.set_generic_password(ISOLATED_KEYCHAIN_SERVICE, &account, pass.as_bytes())
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Could not persist isolated profile secret in user login Keychain ({}).",
+                    e.code()
+                )
+            })
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub(crate) fn delete_isolated_keychain_passphrase(profile_home: &Path) {
+    let home_canon = profile_home
+        .canonicalize()
+        .unwrap_or_else(|_| profile_home.to_path_buf());
+    let account = isolated_keychain_account_id(&home_canon);
+    let _ = with_silent_os_keychain(|| {
+        let kc = open_real_login_keychain()?;
+        if let Ok((_pw, item)) = kc.find_generic_password(ISOLATED_KEYCHAIN_SERVICE, &account) {
+            item.delete();
+        }
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn sec_keychain_create(keychain_path: &Path, pass: &str) -> Result<()> {
+    use std::ffi::{CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainCreate(
+            path_name: *const libc::c_char,
+            password_length: u32,
+            password: *const c_void,
+            prompt_user: u8,
+            initial_access: *const c_void,
+            keychain: *mut *mut c_void,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let c_path = CString::new(keychain_path.as_os_str().as_bytes())
+        .context("Isolated keychain path contains NUL byte.")?;
+    let pass_len = u32::try_from(pass.len()).context("Passphrase length overflow.")?;
+    with_silent_os_keychain(|| {
+        let mut raw_ref: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            SecKeychainCreate(
+                c_path.as_ptr(),
+                pass_len,
+                pass.as_ptr().cast::<c_void>(),
+                0,
+                std::ptr::null(),
+                &mut raw_ref,
+            )
+        };
+        if !raw_ref.is_null() {
+            unsafe { CFRelease(raw_ref) };
+        }
+        ensure!(
+            rc == 0,
+            "Could not create isolated macOS keychain (OSStatus {rc})."
+        );
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn sec_keychain_unlock(keychain_path: &Path, pass: &str) -> Result<()> {
+    use std::ffi::{CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainOpen(path_name: *const libc::c_char, keychain: *mut *mut c_void) -> i32;
+        fn SecKeychainUnlock(
+            keychain: *mut c_void,
+            password_length: u32,
+            password: *const c_void,
+            use_password: u8,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let c_path = CString::new(keychain_path.as_os_str().as_bytes())
+        .context("Isolated keychain path contains NUL byte.")?;
+    let pass_len = u32::try_from(pass.len()).context("Passphrase length overflow.")?;
+    with_silent_os_keychain(|| {
+        let mut raw_ref: *mut c_void = std::ptr::null_mut();
+        let open_rc = unsafe { SecKeychainOpen(c_path.as_ptr(), &mut raw_ref) };
+        ensure!(
+            open_rc == 0 && !raw_ref.is_null(),
+            "Could not open isolated macOS keychain (OSStatus {open_rc})."
+        );
+        let _ = unsafe { SecKeychainUnlock(raw_ref, pass_len, pass.as_ptr().cast::<c_void>(), 1) };
+        unsafe { CFRelease(raw_ref) };
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn sec_keychain_lock(keychain_path: &Path) -> Result<()> {
+    use std::ffi::{CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainOpen(path_name: *const libc::c_char, keychain: *mut *mut c_void) -> i32;
+        fn SecKeychainLock(keychain: *mut c_void) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let c_path = CString::new(keychain_path.as_os_str().as_bytes())
+        .context("Isolated keychain path contains NUL byte.")?;
+    with_silent_os_keychain(|| {
+        let mut raw_ref: *mut c_void = std::ptr::null_mut();
+        let open_rc = unsafe { SecKeychainOpen(c_path.as_ptr(), &mut raw_ref) };
+        ensure!(
+            open_rc == 0 && !raw_ref.is_null(),
+            "Could not open isolated macOS keychain (OSStatus {open_rc})."
+        );
+        let rc = unsafe { SecKeychainLock(raw_ref) };
+        unsafe { CFRelease(raw_ref) };
+        ensure!(
+            rc == 0,
+            "Could not lock isolated macOS keychain (OSStatus {rc})."
+        );
+        Ok(())
+    })
+}
+
+/// Migrate a legacy empty-passphrase isolated keychain to `new_pass` in place while preserving
+/// stored items. Temporarily renames `login.keychain-db` inside the locked `0700` directory so
+/// `securityd` does not intercept the `login.keychain-db` filename for Local Items.
+#[cfg(target_os = "macos")]
+fn migrate_legacy_empty_keychain(
+    keychains_dir: &Path,
+    keychain_path: &Path,
+    new_pass: &str,
+) -> Result<()> {
+    use std::ffi::{CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainOpen(path_name: *const libc::c_char, keychain: *mut *mut c_void) -> i32;
+        fn SecKeychainChangePassword(
+            keychain: *mut c_void,
+            old_password_length: u32,
+            old_password: *const c_void,
+            new_password_length: u32,
+            new_password: *const c_void,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let migrate_tmp = keychains_dir.join(format!(
+        ".trogdor-migrate-{}.keychain-db",
+        uuid::Uuid::new_v4()
+    ));
+    reject_symlink_ancestors(&migrate_tmp, "Isolated keychain migration staging")?;
+    let raw_kc = read_bounded(keychain_path, 16 * 1024 * 1024)
+        .context("Could not read legacy isolated keychain for passphrase migration.")?;
+    write_private_new(&migrate_tmp, &raw_kc)
+        .context("Could not stage legacy isolated keychain copy for passphrase migration.")?;
+
+    let change_res = (|| -> Result<()> {
+        let new_len = u32::try_from(new_pass.len()).context("Passphrase length overflow.")?;
+        let c_tmp = CString::new(migrate_tmp.as_os_str().as_bytes())
+            .context("Migration keychain path contains NUL byte.")?;
+        with_silent_os_keychain(|| {
+            let mut raw_ref: *mut c_void = std::ptr::null_mut();
+            let open_rc = unsafe { SecKeychainOpen(c_tmp.as_ptr(), &mut raw_ref) };
+            ensure!(
+                open_rc == 0 && !raw_ref.is_null(),
+                "Could not open staged isolated keychain (OSStatus {open_rc})."
+            );
+            let empty = b"";
+            let rc = unsafe {
+                SecKeychainChangePassword(
+                    raw_ref,
+                    0,
+                    empty.as_ptr().cast::<c_void>(),
+                    new_len,
+                    new_pass.as_ptr().cast::<c_void>(),
+                )
+            };
+            unsafe { CFRelease(raw_ref) };
+            ensure!(
+                rc == 0,
+                "Could not migrate isolated macOS keychain passphrase (OSStatus {rc})."
+            );
+            Ok(())
+        })
+    })();
+
+    if let Err(err) = change_res {
+        let _ = fs::remove_file(&migrate_tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&migrate_tmp, keychain_path) {
+        let _ = fs::remove_file(&migrate_tmp);
+        return Err(err).context("Could not commit migrated isolated keychain.");
+    }
     Ok(())
 }
 
@@ -368,8 +781,16 @@ fn run_isolated_security(
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacosKeychainInspection {
+    unlocked: bool,
+    lock_on_sleep: u8,
+    lock_interval: u32,
+}
+
+#[cfg(target_os = "macos")]
 fn isolated_keychain_unlocked(keychain_path: &Path) -> bool {
-    inspect_macos_keychain(keychain_path).is_some_and(|(unlocked, _)| unlocked)
+    inspect_macos_keychain(keychain_path).is_some_and(|st| st.unlocked)
 }
 
 #[cfg(target_os = "macos")]
@@ -388,12 +809,16 @@ fn is_isolated_keychain_ready(keychains_dir: &Path, keychain_path: &Path) -> boo
     if is_link(&kc_meta) || !kc_meta.is_file() || kc_meta.len() == 0 {
         return false;
     }
-    inspect_macos_keychain(keychain_path)
-        .is_some_and(|(unlocked, no_sleep_no_timeout)| unlocked && no_sleep_no_timeout)
+    inspect_macos_keychain(keychain_path).is_some_and(|st| {
+        st.unlocked
+            && st.lock_on_sleep != 0
+            && st.lock_interval > 0
+            && st.lock_interval <= ISOLATED_KEYCHAIN_LOCK_TIMEOUT_SECS
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_macos_keychain(keychain_path: &Path) -> Option<(bool, bool)> {
+fn inspect_macos_keychain(keychain_path: &Path) -> Option<MacosKeychainInspection> {
     use std::ffi::{CString, c_void};
     use std::os::unix::ffi::OsStrExt;
 
@@ -445,21 +870,27 @@ fn inspect_macos_keychain(keychain_path: &Path) -> Option<(bool, bool)> {
     }
     let unlocked = (status & K_SEC_UNLOCK_STATE_STATUS) != 0;
     if !unlocked {
-        return Some((false, false));
+        return Some(MacosKeychainInspection {
+            unlocked: false,
+            lock_on_sleep: 0,
+            lock_interval: 0,
+        });
     }
 
     let mut settings = SecKeychainSettings {
         version: SEC_KEYCHAIN_SETTINGS_VERS1,
-        lock_on_sleep: 1,
+        lock_on_sleep: 0,
         use_lock_interval: 0,
         lock_interval: 0,
     };
-    // Note: macOS SecKeychainCopySettings sets `lock_on_sleep` and `lock_interval`
-    // (using `INT_MAX` for no timeout) and does not overwrite `use_lock_interval`.
-    let settings_ok = unsafe { SecKeychainCopySettings(kc.0, &mut settings) } == 0
-        && settings.lock_on_sleep == 0
-        && settings.lock_interval == i32::MAX as u32;
-    Some((true, settings_ok))
+    if unsafe { SecKeychainCopySettings(kc.0, &mut settings) } != 0 {
+        return None;
+    }
+    Some(MacosKeychainInspection {
+        unlocked: true,
+        lock_on_sleep: settings.lock_on_sleep,
+        lock_interval: settings.lock_interval,
+    })
 }
 pub fn executable(provider: Provider) -> Result<PathBuf> {
     let name = if provider == Provider::Antigravity {
@@ -757,8 +1188,21 @@ mod macos_keychain_tests {
                 .contains(&kc_path.to_string_lossy().into_owned())
         );
 
-        // Keychain is unlocked and configured with no-sleep / no-timeout.
-        assert_eq!(inspect_macos_keychain(&kc_path), Some((true, true)));
+        // Keychain is unlocked, CSPRNG-passphrase protected, and configured with lock-on-sleep + 1h timeout.
+        let st = inspect_macos_keychain(&kc_path).expect("keychain must inspect cleanly");
+        assert!(st.unlocked);
+        assert_ne!(st.lock_on_sleep, 0, "lock_on_sleep must be enabled");
+        assert_eq!(
+            st.lock_interval, ISOLATED_KEYCHAIN_LOCK_TIMEOUT_SECS,
+            "lock_interval must be bounded to 3600s"
+        );
+        let stored_secret = load_isolated_keychain_passphrase(&profile_home)
+            .unwrap()
+            .expect("per-profile CSPRNG passphrase must be stored in real login Keychain");
+        assert!(
+            stored_secret.len() >= 43,
+            "32-byte base64url CSPRNG secret must be >=43 chars"
+        );
 
         // Child process can write & read a credential using the default keychain without prompting.
         let add = security_output(
@@ -791,13 +1235,24 @@ mod macos_keychain_tests {
         assert!(find.status.success(), "find failed: {:?}", find);
         assert_eq!(String::from_utf8_lossy(&find.stdout).trim(), "isolated-ok");
 
-        // Simulating a locked keychain (e.g. after reboot): re-bootstrapping unlocks it cleanly.
+        // Simulating a locked keychain (e.g. after sleep or timeout):
+        // 1) empty passphrase MUST NOT unlock it;
+        // 2) re-bootstrapping unlocks it cleanly via the login-Keychain CSPRNG secret.
         let lock = security_output(&profile_home, &["lock-keychain", kc_path.to_str().unwrap()]);
         assert!(lock.status.success(), "lock failed: {:?}", lock);
         assert!(!isolated_keychain_unlocked(&kc_path));
 
+        let _ = sec_keychain_unlock(&kc_path, "");
+        assert!(
+            !isolated_keychain_unlocked(&kc_path),
+            "empty passphrase must never unlock CSPRNG-protected isolated keychain"
+        );
+
         ensure_isolated_keychain(&profile_home, Some(&fake_native)).unwrap();
-        assert_eq!(inspect_macos_keychain(&kc_path), Some((true, true)));
+        let st_after = inspect_macos_keychain(&kc_path).unwrap();
+        assert!(st_after.unlocked);
+        assert_ne!(st_after.lock_on_sleep, 0);
+        assert_eq!(st_after.lock_interval, ISOLATED_KEYCHAIN_LOCK_TIMEOUT_SECS);
         let find_after = security_output(
             &profile_home,
             &[
@@ -818,6 +1273,100 @@ mod macos_keychain_tests {
             String::from_utf8_lossy(&find_after.stdout).trim(),
             "isolated-ok"
         );
+        delete_isolated_keychain_passphrase(&profile_home);
+    }
+
+    #[test]
+    fn isolated_keychain_migrates_legacy_empty_passphrase_keychain_preserving_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profile_home = root.join("legacy-empty-kc-home");
+        let keychains_dir = profile_home.join("Library/Keychains");
+        private_dir(&keychains_dir).unwrap();
+        let kc_path = keychains_dir.join("login.keychain-db");
+
+        // Guard synthetic legacy setup with the same securityd lock so parallel tests
+        // calling `list-keychains -d user -s` cannot race `add-generic-password` setup.
+        {
+            let (_g1, _g2) = acquire_user_securityd_bootstrap_lock().unwrap();
+            sec_keychain_create(&kc_path, "").unwrap();
+            let _ = security_output(
+                &profile_home,
+                &[
+                    "list-keychains",
+                    "-d",
+                    "user",
+                    "-s",
+                    kc_path.to_str().unwrap(),
+                ],
+            );
+            let _ = security_output(
+                &profile_home,
+                &[
+                    "default-keychain",
+                    "-d",
+                    "user",
+                    "-s",
+                    kc_path.to_str().unwrap(),
+                ],
+            );
+            let _ = security_output(
+                &profile_home,
+                &["set-keychain-settings", kc_path.to_str().unwrap()],
+            );
+            let add = security_output(
+                &profile_home,
+                &[
+                    "add-generic-password",
+                    "-s",
+                    "trogdor.legacy.item",
+                    "-a",
+                    "token",
+                    "-w",
+                    "legacy-secret-preserved",
+                ],
+            );
+            assert!(add.status.success(), "legacy add failed: {:?}", add);
+        }
+
+        // Upgrade via ensure_isolated_keychain: must re-key to CSPRNG secret, apply -l -u -t 3600,
+        // reject empty passphrase after locking, and preserve the stored credential item.
+        ensure_isolated_keychain(&profile_home, None).unwrap();
+        let st = inspect_macos_keychain(&kc_path).unwrap();
+        assert!(st.unlocked);
+        assert_ne!(st.lock_on_sleep, 0);
+        assert_eq!(st.lock_interval, ISOLATED_KEYCHAIN_LOCK_TIMEOUT_SECS);
+
+        sec_keychain_lock(&kc_path).unwrap();
+        assert!(!isolated_keychain_unlocked(&kc_path));
+        let _ = sec_keychain_unlock(&kc_path, "");
+        assert!(
+            !isolated_keychain_unlocked(&kc_path),
+            "migrated legacy keychain must reject empty passphrase"
+        );
+
+        ensure_isolated_keychain(&profile_home, None).unwrap();
+        let find = security_output(
+            &profile_home,
+            &[
+                "find-generic-password",
+                "-s",
+                "trogdor.legacy.item",
+                "-a",
+                "token",
+                "-w",
+            ],
+        );
+        assert!(
+            find.status.success(),
+            "find migrated item failed: {:?}",
+            find
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&find.stdout).trim(),
+            "legacy-secret-preserved"
+        );
+        delete_isolated_keychain_passphrase(&profile_home);
     }
 
     #[test]
@@ -896,7 +1445,11 @@ mod macos_keychain_tests {
             h.join().unwrap().unwrap();
         }
         let kc_path = profile_home.join("Library/Keychains/login.keychain-db");
-        assert_eq!(inspect_macos_keychain(&kc_path), Some((true, true)));
+        let st = inspect_macos_keychain(&kc_path).unwrap();
+        assert!(st.unlocked);
+        assert_ne!(st.lock_on_sleep, 0);
+        assert_eq!(st.lock_interval, ISOLATED_KEYCHAIN_LOCK_TIMEOUT_SECS);
+        delete_isolated_keychain_passphrase(&profile_home);
     }
 }
 
