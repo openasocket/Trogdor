@@ -120,6 +120,9 @@ struct Parsed {
     cold_dedup: BTreeMap<String, Tokens>,
     limits: Vec<Limit>,
     bad: bool,
+    partial_line: Vec<u8>,
+    partial_line_offset: u64,
+    skipping_oversized_line: bool,
     capacity: usize,
 }
 type Inventory = Vec<(PathBuf, (String, BTreeSet<String>, SystemTime))>;
@@ -715,6 +718,38 @@ fn interleave_by_owner(mut list: Inventory) -> Inventory {
     out
 }
 
+/// Apply per-provider `MAX_FILES_PER_PROVIDER` caps and fair max-min water-filling across
+/// providers before enforcing the global `MAX_FILES` ceiling so alphabetically earlier providers
+/// can never starve later providers (`gemini`, `grok`, etc.).
+fn cap_and_flatten_inventory(
+    by_provider: BTreeMap<String, Inventory>,
+    partial: &mut BTreeSet<String>,
+) -> Inventory {
+    let mut per_provider: BTreeMap<String, Inventory> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (h, list) in by_provider {
+        let mut list = interleave_by_owner(list);
+        if list.len() > MAX_FILES_PER_PROVIDER {
+            partial.insert(h.clone());
+            list.truncate(MAX_FILES_PER_PROVIDER);
+        }
+        counts.insert(h.clone(), list.len());
+        per_provider.insert(h, list);
+    }
+    let caps = water_fill_caps(&counts, MAX_FILES);
+    let total: usize = caps.values().sum();
+    let mut flat: Inventory = Vec::with_capacity(total);
+    for (h, mut list) in per_provider {
+        let cap = caps.get(&h).copied().unwrap_or(0);
+        if list.len() > cap {
+            partial.insert(h);
+            list.truncate(cap);
+        }
+        flat.extend(list);
+    }
+    flat
+}
+
 struct SliceCtx<'a> {
     now: i64,
     sample_cap: usize,
@@ -864,37 +899,76 @@ impl Scanner {
                     break;
                 }
                 *slice_budget = slice_budget.saturating_sub(n as u64);
-                out.bytes_read += n as u64;
-                if n > MAX_LINE {
-                    p.bad = true;
-                    let mut skipped = n as u64;
-                    while line_buf.last() != Some(&b'\n') {
-                        line_buf.clear();
-                        let n = reader
-                            .by_ref()
-                            .take((MAX_LINE + 1) as u64)
-                            .read_until(b'\n', line_buf)?;
-                        *slice_budget = slice_budget.saturating_sub(n as u64);
-                        out.bytes_read += n as u64;
-                        skipped += n as u64;
-                        if n == 0 {
+                out.bytes_read = out.bytes_read.saturating_add(n as u64);
+                let ended_with_newline = line_buf.last() == Some(&b'\n');
+
+                if p.skipping_oversized_line {
+                    p.offset = p.offset.saturating_add(n as u64);
+                    if ended_with_newline {
+                        p.skipping_oversized_line = false;
+                    } else {
+                        saw_unterminated = true;
+                        if *slice_budget == 0 {
                             break;
                         }
                     }
-                    if line_buf.last() == Some(&b'\n') {
-                        p.offset += skipped;
-                    } else {
+                    continue;
+                }
+
+                if !p.partial_line.is_empty() {
+                    if p.partial_line.len().saturating_add(n) > MAX_LINE {
+                        p.bad = true;
+                        p.partial_line = Vec::new();
+                        p.offset = p.offset.saturating_add(n as u64);
+                        if !ended_with_newline {
+                            p.skipping_oversized_line = true;
+                            saw_unterminated = true;
+                            if *slice_budget == 0 {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    p.partial_line.extend_from_slice(line_buf);
+                    p.offset = p.offset.saturating_add(n as u64);
+                    if !ended_with_newline {
                         saw_unterminated = true;
                         break;
                     }
+                    let full_line = std::mem::take(&mut p.partial_line);
+                    let key = p.partial_line_offset.to_string();
+                    if line_relevant_for_provider(h, &full_line) {
+                        match serde_json::from_slice::<Value>(&full_line) {
+                            Ok(v) => p.line(h, &v, key, now),
+                            Err(_) => p.bad = true,
+                        }
+                    }
                     continue;
                 }
-                if line_buf.last() != Some(&b'\n') {
+
+                if n > MAX_LINE {
+                    p.bad = true;
+                    p.offset = p.offset.saturating_add(n as u64);
+                    if !ended_with_newline {
+                        p.skipping_oversized_line = true;
+                        saw_unterminated = true;
+                        if *slice_budget == 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                if !ended_with_newline {
+                    p.partial_line_offset = p.offset;
+                    p.partial_line.extend_from_slice(line_buf);
+                    p.offset = p.offset.saturating_add(n as u64);
                     saw_unterminated = true;
                     break;
                 }
+
                 let key = p.offset.to_string();
-                p.offset += n as u64;
+                p.offset = p.offset.saturating_add(n as u64);
                 if line_relevant_for_provider(h, line_buf) {
                     match serde_json::from_slice::<Value>(line_buf) {
                         Ok(v) => p.line(h, &v, key, now),
@@ -904,12 +978,10 @@ impl Scanner {
             }
         }
         let advanced = p.offset.saturating_sub(start_offset);
-        let status = if p.offset >= len {
-            FileSlice::Done
-        } else if !budget_limited && saw_unterminated {
-            // Reached EOF on an in-progress trailing line: retain `p.offset` for the next
-            // scan without stalling sibling files behind this file.
+        let status = if !budget_limited && saw_unterminated && !p.bad {
             FileSlice::DeferredPartialLine
+        } else if p.offset >= len {
+            FileSlice::Done
         } else {
             FileSlice::BudgetExhausted
         };
@@ -1074,7 +1146,8 @@ impl Scanner {
                         && p.parent().is_some_and(|dir| grok_usage_dirs.contains(dir)))
                 });
             }
-            // Enforce per-provider file caps independently so giant providers never evict smaller ones.
+            // Enforce per-provider file caps and global `MAX_FILES` via max-min water-filling
+            // so alphabetically earlier providers never evict or starve later ones.
             let mut by_provider: BTreeMap<String, Inventory> = BTreeMap::new();
             for entry in files {
                 by_provider
@@ -1082,19 +1155,7 @@ impl Scanner {
                     .or_default()
                     .push(entry);
             }
-            let mut flat: Inventory = Vec::new();
-            for (h, list) in by_provider {
-                let mut list = interleave_by_owner(list);
-                if list.len() > MAX_FILES_PER_PROVIDER {
-                    out.partial.insert(h);
-                    list.truncate(MAX_FILES_PER_PROVIDER);
-                }
-                flat.extend(list);
-            }
-            for (_, (h, _, _)) in flat.iter().skip(MAX_FILES) {
-                out.partial.insert(h.clone());
-            }
-            flat.truncate(MAX_FILES);
+            let flat = cap_and_flatten_inventory(by_provider, &mut out.partial);
             self.inventory = flat;
             self.inventory_sources = sources.to_vec();
             self.inventory_partial = out.partial.clone();
@@ -1778,5 +1839,177 @@ mod tests {
             scan.partial.contains("gemini"),
             "Oversized >8 MiB Gemini file must still truthfully mark gemini partial"
         );
+    }
+
+    #[test]
+    fn five_providers_with_4096_files_each_retain_fair_quotas_under_global_max_files() {
+        let providers = ["antigravity", "claude", "codex", "gemini", "grok"];
+        let mut by_provider: BTreeMap<String, Inventory> = BTreeMap::new();
+        for h in providers {
+            let mut list = Vec::with_capacity(MAX_FILES_PER_PROVIDER);
+            let mut owners = BTreeSet::new();
+            owners.insert(format!("{h}:main"));
+            for i in 0..MAX_FILES_PER_PROVIDER {
+                let ts = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(i as u64 + 1);
+                list.push((
+                    PathBuf::from(format!("/logs/{h}/file-{i:04}.jsonl")),
+                    (h.to_string(), owners.clone(), ts),
+                ));
+            }
+            by_provider.insert(h.to_string(), list);
+        }
+
+        let mut partial = BTreeSet::new();
+        let flat = cap_and_flatten_inventory(by_provider, &mut partial);
+        assert_eq!(flat.len(), MAX_FILES);
+
+        let min_fair_share = MAX_FILES / providers.len(); // 12_288 / 5 = 2_457
+        for h in providers {
+            let retained = flat.iter().filter(|(_, (prov, _, _))| prov == h).count();
+            assert!(
+                retained >= min_fair_share && retained <= min_fair_share + 1,
+                "provider {h} must retain fair share ({min_fair_share}..={}), got {retained}",
+                min_fair_share + 1
+            );
+            assert!(
+                partial.contains(h),
+                "provider {h} truncated from 4096 -> {retained} must be marked partial"
+            );
+            // Retained entries must be the newest files (`file-4095.jsonl` first).
+            let first = flat
+                .iter()
+                .find(|(_, (prov, _, _))| prov == h)
+                .map(|(p, _)| p)
+                .unwrap();
+            assert!(
+                first.to_string_lossy().ends_with("file-4095.jsonl"),
+                "newest files must survive truncation for {h}, got {first:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_file_slice_advances_past_128kib_and_multi_mib_lines_under_64kib_slice_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let path = claude_dir.join("oversized-lines.jsonl");
+        let now = 1_800_000_000_000_i64;
+
+        // Line 1: 128 KiB valid JSONL record (exceeds 64 KiB slice_budget, <= MAX_LINE).
+        let pad_128k = "x".repeat(131_072);
+        let line1 = format!(
+            "{}\n",
+            serde_json::json!({
+                "timestamp": now - 30_000,
+                "sessionId": "s-oversized",
+                "blob": pad_128k,
+                "message": {
+                    "id": "m-128k",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 1_200,
+                        "output_tokens": 300,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0
+                    }
+                }
+            })
+        );
+        // Line 2: valid record immediately after the 128 KiB line.
+        let line2 = format!(
+            "{}\n",
+            serde_json::json!({
+                "timestamp": now - 20_000,
+                "sessionId": "s-oversized",
+                "message": {
+                    "id": "m-after-128k",
+                    "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "output_tokens": 500,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0
+                    }
+                }
+            })
+        );
+        // Line 3: > MAX_LINE (1.25 MiB) corrupted line followed by Line 4 valid record.
+        let line3 = format!(
+            "{{\"corrupt\":\"{}\"}}\n",
+            "z".repeat(MAX_LINE + 256 * 1024)
+        );
+        let line4 = format!(
+            "{}\n",
+            serde_json::json!({
+                "timestamp": now - 10_000,
+                "sessionId": "s-oversized",
+                "message": {
+                    "id": "m-after-megaline",
+                    "model": "claude-haiku-5-5",
+                    "usage": {
+                        "input_tokens": 700,
+                        "output_tokens": 100,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0
+                    }
+                }
+            })
+        );
+        let full_contents = format!("{line1}{line2}{line3}{line4}");
+        let expected_len = full_contents.len() as u64;
+        fs::write(&path, full_contents).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+
+        // Drive `scan_file_slice` directly with strict 64 KiB (`MIN_REDIST_CHUNK`) slice budgets
+        // until `FileSlice::Done`, proving `p.offset` never wedges and `bytes_read` is exact.
+        let mut scanner = Scanner::default();
+        let mut line_buf = Vec::with_capacity(4096);
+        let mut out = Scan {
+            refreshed_at: BTreeMap::new(),
+            samples: vec![],
+            daily_rollups: vec![],
+            session_account_uuids: BTreeMap::new(),
+            daily_rollups_by_account_uuid: vec![],
+            limits: BTreeMap::new(),
+            partial: BTreeSet::new(),
+            files: 0,
+            bytes_read: 0,
+        };
+        let mut slices = 0usize;
+        loop {
+            slices += 1;
+            assert!(slices <= 32, "scan_file_slice wedged on oversized line");
+            let mut slice_budget = 64 * 1024_u64;
+            let mut ctx = SliceCtx {
+                now,
+                sample_cap: MAX_SAMPLES,
+                line_buf: &mut line_buf,
+                out: &mut out,
+            };
+            let (status, advanced) = scanner
+                .scan_file_slice(&path, "claude", modified, &mut slice_budget, &mut ctx)
+                .unwrap();
+            assert!(
+                advanced > 0,
+                "every 64 KiB slice on unread bytes must advance p.offset"
+            );
+            if status == FileSlice::Done {
+                break;
+            }
+        }
+        assert_eq!(
+            out.bytes_read, expected_len,
+            "bytes_read must equal exact file length with zero re-read overhead"
+        );
+        let parsed = &scanner.files[&path];
+        assert_eq!(parsed.offset, expected_len);
+        assert!(!parsed.skipping_oversized_line);
+        assert!(parsed.bad, ">MAX_LINE line must flag bad=true");
+        assert!(parsed.samples.contains_key("m-128k"));
+        assert!(parsed.samples.contains_key("m-after-128k"));
+        assert!(parsed.samples.contains_key("m-after-megaline"));
+        let total_tokens: u64 = parsed.samples.values().map(|s| s.tokens.total()).sum();
+        assert_eq!(total_tokens, 1_500 + 2_500 + 800);
     }
 }

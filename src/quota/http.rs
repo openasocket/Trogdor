@@ -134,6 +134,11 @@ pub(super) fn token(value: &Value) -> Result<Zeroizing<String>> {
     );
     Ok(Zeroizing::new(value.to_string()))
 }
+static SHARED_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+#[cfg(test)]
+static SHARED_CLIENT_INIT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn client_builder() -> reqwest::ClientBuilder {
     crate::credentials::ensure_tls_provider();
     reqwest::Client::builder()
@@ -145,7 +150,19 @@ fn client_builder() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(6))
 }
 pub(super) fn client() -> Result<reqwest::Client> {
-    Ok(client_builder().build()?)
+    if let Some(existing) = SHARED_CLIENT.get() {
+        return Ok(existing.clone());
+    }
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = SHARED_CLIENT.get() {
+        return Ok(existing.clone());
+    }
+    let built = client_builder().build()?;
+    #[cfg(test)]
+    SHARED_CLIENT_INIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = SHARED_CLIENT.set(built.clone());
+    Ok(built)
 }
 pub(super) async fn response(request: reqwest::RequestBuilder) -> Result<Value> {
     let mut r = request
@@ -228,6 +245,57 @@ fn jwt_exp_ms(raw_token: &str) -> Option<i64> {
     parse_expiry_value(&json["exp"])
 }
 
+#[cfg(unix)]
+fn unix_pw_username_with_buf(initial_cap: usize, max_cap: usize) -> Option<String> {
+    let uid = unsafe { libc::geteuid() };
+    let mut cap = initial_cap.max(1);
+    while cap <= max_cap {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut buf = vec![0u8; cap];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == 0 {
+            if res.is_null() {
+                return None;
+            }
+            let name_ptr = unsafe { (*res).pw_name };
+            if name_ptr.is_null() {
+                return None;
+            }
+            let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_str() else {
+                return None;
+            };
+            return (!name.is_empty()).then(|| name.to_string());
+        }
+        if rc == libc::ERANGE {
+            let next = cap.checked_mul(2)?;
+            if next > max_cap {
+                return None;
+            }
+            cap = next;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(unix)]
+fn cached_unix_pw_username() -> Option<String> {
+    static PW_USERNAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PW_USERNAME
+        .get_or_init(|| unix_pw_username_with_buf(4096, 1024 * 1024))
+        .clone()
+}
+
 fn claude_keychain_user() -> String {
     let env_user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
@@ -239,17 +307,10 @@ fn claude_keychain_user() -> String {
     }
     #[cfg(unix)]
     {
-        // Match Claude CLI's `os.userInfo().username` fallback when GUI launches omit `USER`.
-        let uid = unsafe { libc::geteuid() };
-        let pw = unsafe { libc::getpwuid(uid) };
-        if !pw.is_null() {
-            let name_ptr = unsafe { (*pw).pw_name };
-            if !name_ptr.is_null()
-                && let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_str()
-                && !name.is_empty()
-            {
-                return name.to_string();
-            }
+        // Match Claude CLI's `os.userInfo().username` fallback when GUI launches omit `USER`,
+        // using thread-safe `getpwuid_r` memoized process-wide.
+        if let Some(name) = cached_unix_pw_username() {
+            return name;
         }
     }
     "claude-code-user".into()
@@ -1476,5 +1537,51 @@ mod tests {
             ),
             "unsigned empty Claude profile must fail fast without native CLI fallback"
         );
+    }
+
+    #[test]
+    fn shared_quota_http_client_is_memoized_across_concurrent_callers() {
+        let handles: Vec<_> = (0..16)
+            .map(|_| std::thread::spawn(|| client().expect("shared quota client must build")))
+            .collect();
+        for h in handles {
+            let c = h.join().unwrap();
+            let req = c.get("https://api.anthropic.com/api/oauth/usage").build();
+            assert!(req.is_ok());
+        }
+        assert_eq!(
+            SHARED_CLIENT_INIT_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "quota HTTP client must initialize at most once across concurrent probes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_safe_claude_keychain_user_handles_erange_and_concurrent_lookups() {
+        // Starting with a 1-byte buffer forces ERANGE expansion in getpwuid_r.
+        let small_buf_name = unix_pw_username_with_buf(1, 1024 * 1024);
+        let normal_buf_name = unix_pw_username_with_buf(4096, 1024 * 1024);
+        assert_eq!(small_buf_name, normal_buf_name);
+        assert!(
+            small_buf_name.as_deref().is_some_and(|s| !s.is_empty()),
+            "getpwuid_r must resolve current euid username even after ERANGE buffer growth"
+        );
+        // Tiny max_cap fails closed cleanly without UB or panic.
+        assert!(unix_pw_username_with_buf(1, 2).is_none());
+
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let cached = cached_unix_pw_username();
+                    let resolved = claude_keychain_user();
+                    assert!(!resolved.is_empty());
+                    cached
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), normal_buf_name);
+        }
     }
 }

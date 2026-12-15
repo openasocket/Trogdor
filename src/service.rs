@@ -28,6 +28,17 @@ fn lock_file(store: &Store, name: &str) -> Result<File> {
     file.try_lock_exclusive()?;
     Ok(file)
 }
+async fn blocking_store<T, F>(store: &Store, op: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Store) -> Result<T> + Send + 'static,
+{
+    let copy = store.clone();
+    tokio::task::spawn_blocking(move || op(copy))
+        .await
+        .context("Monitor storage worker stopped.")?
+}
+
 pub async fn refresh(store: &Store) -> Result<()> {
     for provider in Provider::ALL {
         refresh_provider(store, provider).await?;
@@ -35,10 +46,15 @@ pub async fn refresh(store: &Store) -> Result<()> {
     Ok(())
 }
 async fn refresh_provider(store: &Store, provider: Provider) -> Result<()> {
-    store.require_live()?;
-    let _owner = lock_file(store, &format!("quota-{provider}.lock"))
-        .context("A quota refresh for this provider is already running. Wait for it to finish.")?;
-    let accounts = store.accounts()?;
+    let (owner, accounts) = blocking_store(store, move |s| {
+        s.require_live()?;
+        let owner = lock_file(&s, &format!("quota-{provider}.lock")).context(
+            "A quota refresh for this provider is already running. Wait for it to finish.",
+        )?;
+        let accounts = s.accounts()?;
+        Ok((owner, accounts))
+    })
+    .await?;
     let mut jobs = tokio::task::JoinSet::new();
     for chunk in accounts
         .into_iter()
@@ -55,26 +71,41 @@ async fn refresh_provider(store: &Store, provider: Provider) -> Result<()> {
         }
         while let Some(result) = jobs.join_next().await {
             let (id, observation) = result?;
-            store.observe(&id, &observation)?;
-            if observation.quota_complete && observation.source == "provider_rate_limits" {
-                store.mark_authenticated(&id)?;
-            }
+            blocking_store(store, move |s| {
+                s.observe(&id, &observation)?;
+                if observation.quota_complete && observation.source == "provider_rate_limits" {
+                    s.mark_authenticated(&id)?;
+                }
+                Ok(())
+            })
+            .await?;
         }
     }
-    store.reconcile(now_ms())?;
+    blocking_store(store, move |s| {
+        let res = s.reconcile(now_ms());
+        drop(owner);
+        res
+    })
+    .await?;
     Ok(())
 }
 pub async fn monitor(store: Store, once: bool) -> Result<()> {
-    store.require_live()?;
-    let owner = lock(&store)?;
+    let owner = blocking_store(&store, |s| {
+        s.require_live()?;
+        lock(&s)
+    })
+    .await?;
     monitor_owned(store, once, owner).await
 }
 async fn monitor_owned(store: Store, once: bool, _owner: File) -> Result<()> {
-    store.request_monitor_stop(false)?;
-    store.heartbeat(now_ms())?;
+    blocking_store(&store, |s| {
+        s.request_monitor_stop(false)?;
+        s.heartbeat(now_ms())
+    })
+    .await?;
     if once {
         let result = refresh(&store).await;
-        store.heartbeat(0)?;
+        blocking_store(&store, |s| s.heartbeat(0)).await?;
         return result;
     }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -86,15 +117,23 @@ async fn monitor_owned(store: Store, once: bool, _owner: File) -> Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = tick.tick() => {
-                if store.monitor_stop_requested()? {break;}
-                store.heartbeat(now_ms())?;
+                let Some(settings) = blocking_store(&store, |s| {
+                    if s.monitor_stop_requested()? {
+                        return Ok(None);
+                    }
+                    s.heartbeat(now_ms())?;
+                    Ok(Some(s.desktop_preferences()?.refresh))
+                })
+                .await?
+                else {
+                    break;
+                };
                 while let Some(done) = tasks.try_join_next() {
                     let (provider, result) = done.context("Quota refresh worker stopped.")?;
                     active.remove(&provider);
                     checked.insert(provider, now_ms());
                     if result.is_err() { eprintln!("A refresh failed; cached observations retain their freshness deadline."); }
                 }
-                let settings = store.desktop_preferences()?.refresh;
                 for provider in Provider::ALL {
                     if !active.contains(&provider) && crate::refresh::due(checked.get(&provider).copied(), settings.get(provider.as_str()).quota_secs, now_ms()) {
                         active.insert(provider);
@@ -102,12 +141,12 @@ async fn monitor_owned(store: Store, once: bool, _owner: File) -> Result<()> {
                         tasks.spawn(async move { (provider, refresh_provider(&copy, provider).await) });
                     }
                 }
-                store.reconcile(now_ms())?;
+                blocking_store(&store, |s| s.reconcile(now_ms())).await?;
             }
         }
     }
     tasks.shutdown().await;
-    store.heartbeat(0)?;
+    blocking_store(&store, |s| s.heartbeat(0)).await?;
     Ok(())
 }
 pub fn start(store: &Store) -> Result<()> {
@@ -305,11 +344,25 @@ impl Embedded {
             .enable_all()
             .build()?;
         let (stop, done) = tokio::sync::oneshot::channel();
-        let thread=std::thread::Builder::new().name("trogdor-monitor".into()).spawn(move||{
-            let copy=store.clone();
-            runtime.block_on(async move {tokio::select!{_ = done=>{}, result=monitor_owned(copy,false,owner)=>{if result.is_err(){eprintln!("Integrated monitor stopped. Retry from Trogdor.");}}}});
-            let _=store.heartbeat(0);
-        })?;
+        let thread = std::thread::Builder::new()
+            .name("trogdor-monitor".into())
+            .spawn(move || {
+                let copy = store.clone();
+                runtime.block_on(async move {
+                    tokio::select! {
+                        _ = done => {},
+                        result = monitor_owned(copy, false, owner) => {
+                            if result.is_err() {
+                                eprintln!("Integrated monitor stopped. Retry from Trogdor.");
+                            }
+                        }
+                    }
+                });
+                // Shut down and drain all `spawn_blocking` tasks BEFORE clearing heartbeat to 0
+                // so an in-flight `heartbeat(now_ms())` task can never overwrite `heartbeat(0)`.
+                drop(runtime);
+                let _ = store.heartbeat(0);
+            })?;
         Ok(Self {
             stop: Some(stop),
             thread: Some(thread),
@@ -404,5 +457,110 @@ mod refresh_tests {
             "demo mode must never poison a store with removed real accounts"
         );
         assert!(!store.is_demo().unwrap());
+    }
+
+    #[test]
+    fn two_thread_monitor_runtime_stays_non_blocking_under_sqlite_write_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.add(Provider::Codex, "c1", Some(500_000)).unwrap();
+        store.add(Provider::Claude, "cl1", Some(500_000)).unwrap();
+        store
+            .add(Provider::Antigravity, "ag1", Some(500_000))
+            .unwrap();
+        // Seed local profile files so background observation stays strictly on-disk without querying host Keychain.
+        std::fs::write(store.root.join("profiles/c1/auth.json"), "{}").unwrap();
+        std::fs::write(store.root.join("profiles/cl1/.credentials.json"), "{}").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let db_path = dir.path().join("state.sqlite3");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(db_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let owner = lock(&store).unwrap();
+        let store_for_monitor = store.clone();
+        let store_for_refresh = store.clone();
+        let store_for_stop = store.clone();
+
+        runtime.block_on(async move {
+            // Spawn both `monitor_owned` and an explicit `refresh_provider` while SQLite holds an
+            // exclusive IMMEDIATE transaction; with 2 worker threads, synchronous rusqlite calls
+            // would block both Tokio workers inside `busy_timeout`.
+            let mon_handle =
+                tokio::spawn(async move { monitor_owned(store_for_monitor, false, owner).await });
+            let ref_handle =
+                tokio::spawn(
+                    async move { refresh_provider(&store_for_refresh, Provider::Codex).await },
+                );
+
+            // Give both spawned tasks time to enter SQLite `busy_timeout` inside `spawn_blocking`.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            // Canary async task on the same 2-worker runtime must wake promptly on every 15ms sleep.
+            let canary_start = std::time::Instant::now();
+            for _ in 0..8 {
+                let tick_start = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let elapsed = tick_start.elapsed();
+                assert!(
+                    elapsed < Duration::from_millis(250),
+                    "2-thread Tokio worker starved by synchronous SQLite wait: {elapsed:?}"
+                );
+            }
+            assert!(canary_start.elapsed() < Duration::from_millis(500));
+
+            // Release the SQLite write lock, wait for `monitor_owned` to complete its startup
+            // `request_monitor_stop(false)` + `heartbeat(now_ms())`, then request stop cleanly.
+            release_tx.send(()).unwrap();
+            let _ = ref_handle.await.unwrap();
+            for _ in 0..50 {
+                let running = {
+                    let s = store_for_stop.clone();
+                    tokio::task::spawn_blocking(move || {
+                        s.snapshot(now_ms()).map(|snap| snap.service_running())
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                };
+                if running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::task::spawn_blocking(move || store_for_stop.request_monitor_stop(true))
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(4), mon_handle)
+                .await
+                .expect("monitor must observe stop request promptly")
+                .unwrap()
+                .unwrap();
+        });
+        locker.join().unwrap();
+
+        // Rapid Embedded start -> immediate drop must drain `spawn_blocking` tasks before `heartbeat(0)`.
+        for _ in 0..10 {
+            let embedded = Embedded::start(store.clone()).unwrap();
+            drop(embedded);
+            assert!(
+                !store.snapshot(now_ms()).unwrap().service_running(),
+                "dropped Embedded monitor must never leave a stale running heartbeat"
+            );
+        }
     }
 }

@@ -1382,7 +1382,11 @@ fn aggregate(
     }
     result.metrics = Metrics::from_samples_and_rollups(
         scan.samples.iter().map(|(_, _, s)| s),
-        scan.daily_rollups.iter().map(|(_, _, d, r)| (*d, r)),
+        scan.daily_rollups.iter().map(|(_, _, d, r)| (*d, r)).chain(
+            scan.daily_rollups_by_account_uuid
+                .iter()
+                .map(|(_, _, _, d, r)| (*d, r)),
+        ),
         now,
     );
     result.metrics.observed_at = result
@@ -1780,5 +1784,115 @@ mod availability_tests {
         assert_eq!(fyc.coverage, "Profile directory missing");
         assert!(fyc.quota_status.contains("does not exist"));
         assert!(fyc.quota_status.contains("Launch CLI"));
+    }
+
+    #[test]
+    fn aggregate_includes_claude_uuid_cold_rollups_in_fleet_metrics_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let claude_root = home.join(".claude");
+        let codex_root = home.join(".codex");
+        fs::create_dir_all(claude_root.join("projects/p1")).unwrap();
+        fs::create_dir_all(codex_root.join("sessions/2026/11/20")).unwrap();
+        let now = 1_800_000_000_000_i64;
+        let cold_15d = chrono::DateTime::from_timestamp_millis(now - 15 * crate::analytics::DAY)
+            .unwrap()
+            .to_rfc3339();
+        let cold_45d = chrono::DateTime::from_timestamp_millis(now - 45 * crate::analytics::DAY)
+            .unwrap()
+            .to_rfc3339();
+        let cold_180d = chrono::DateTime::from_timestamp_millis(now - 180 * crate::analytics::DAY)
+            .unwrap()
+            .to_rfc3339();
+
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"uuid-fleet-claude"}}"#,
+        )
+        .unwrap();
+        // Claude cold JSONL lines tagged with accountUuid -> routed into `daily_rollups_by_account_uuid`.
+        fs::write(
+            claude_root.join("projects/p1/cold-claude.jsonl"),
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                serde_json::json!({"type":"system","sessionId":"s-c1","accountUuid":"uuid-fleet-claude"}),
+                serde_json::json!({"timestamp":cold_15d,"sessionId":"s-c1","message":{"id":"mc-15","model":"claude-sonnet-5-5","usage":{"input_tokens":3000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+                serde_json::json!({"timestamp":cold_45d,"sessionId":"s-c1","message":{"id":"mc-45","model":"claude-sonnet-5-5","usage":{"input_tokens":5000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+                serde_json::json!({"timestamp":cold_180d,"sessionId":"s-c1","message":{"id":"mc-180","model":"claude-sonnet-5-5","usage":{"input_tokens":8000,"output_tokens":2000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+            ),
+        )
+        .unwrap();
+        // Codex cold JSONL lines -> routed into ordinary `daily_rollups`.
+        fs::write(
+            codex_root.join("sessions/2026/11/20/rollout-cold.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"timestamp":cold_15d,"type":"turn_context","payload":{"model":"gpt-6-astra"}}),
+                serde_json::json!({"timestamp":cold_15d,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000,"output_tokens":500,"cached_input_tokens":0,"reasoning_output_tokens":0}}}}),
+            ),
+        )
+        .unwrap();
+
+        let cfg = home.join(".config/crew");
+        fs::create_dir_all(&cfg).unwrap();
+        let db = rusqlite::Connection::open(cfg.join("ledger.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE account_profiles(
+                profile_id TEXT, harness_type TEXT, slot_label TEXT, health_status TEXT,
+                routing_strategy TEXT, quota_used_pct REAL, reset_at_ms INTEGER,
+                total_tokens_consumed INTEGER, consumption_velocity_per_min REAL,
+                est_api_value_usd REAL, total_vv_produced REAL, updated_at_ms INTEGER
+            );",
+        )
+        .unwrap();
+        for (id, harness, label) in [
+            ("claude-local", "claude", "Claude Native"),
+            ("codex-local", "codex", "Codex Native"),
+        ] {
+            db.execute(
+                "INSERT INTO account_profiles VALUES (?1,?2,?3,'healthy','least_used',10.0,?4,0,0.0,0.0,0.0,?5)",
+                rusqlite::params![id, harness, label, now + 3_600_000, now],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let locations = Locations::new(home, cfg);
+        let snap = Observer::default().read(&locations, now).unwrap();
+
+        for tf in [
+            crate::analytics::Timeframe::Days30,
+            crate::analytics::Timeframe::Days90,
+            crate::analytics::Timeframe::Year1,
+        ] {
+            let provider_sum: u64 = snap
+                .providers
+                .iter()
+                .map(|p| p.metrics.window(tf).tokens)
+                .sum();
+            assert_eq!(
+                snap.metrics.window(tf).tokens,
+                provider_sum,
+                "fleet {tf} tokens must equal sum of provider {tf} tokens without omitting Claude UUID rollups or double-counting"
+            );
+        }
+        assert_eq!(
+            snap.metrics
+                .window(crate::analytics::Timeframe::Days30)
+                .tokens,
+            4_000 + 2_500
+        );
+        assert_eq!(
+            snap.metrics
+                .window(crate::analytics::Timeframe::Days90)
+                .tokens,
+            4_000 + 6_000 + 2_500
+        );
+        assert_eq!(
+            snap.metrics
+                .window(crate::analytics::Timeframe::Year1)
+                .tokens,
+            4_000 + 6_000 + 10_000 + 2_500
+        );
     }
 }

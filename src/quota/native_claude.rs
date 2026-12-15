@@ -153,7 +153,7 @@ async fn probe_with_bin(
     timeout: Duration,
 ) -> Result<Probe> {
     let probe_started_ms = crate::now_ms();
-    let cwd = ephemeral_cwd()?;
+    let cwd = tokio::task::spawn_blocking(ephemeral_cwd).await??;
     let mut cmd = prepare_command(bin, cwd.path());
     cmd.args([
         "-p",
@@ -288,17 +288,18 @@ async fn probe_with_bin(
     kill_process_tree(&mut child).await;
 
     match outcome {
-        Ok(res) => res.map(|mut probe| {
-            // Read after shutdown so the client's final cache write is visible.
-            attach_observed_time(
-                &mut probe,
-                concrete,
-                native,
-                probe_started_ms,
-                crate::now_ms(),
-            );
-            probe
-        }),
+        Ok(Ok(mut probe)) => {
+            // Read after shutdown off the async worker so the client's final cache write is visible.
+            let concrete_owned = concrete.to_path_buf();
+            let now = crate::now_ms();
+            let probe = tokio::task::spawn_blocking(move || {
+                attach_observed_time(&mut probe, &concrete_owned, native, probe_started_ms, now);
+                probe
+            })
+            .await?;
+            Ok(probe)
+        }
+        Ok(Err(err)) => Err(err),
         Err(_) => anyhow::bail!("Claude quota probe timed out."),
     }
 }
@@ -359,7 +360,7 @@ impl std::error::Error for NativeQuotaError {}
 
 pub(super) async fn probe(concrete: &Path, native: bool) -> Result<Probe> {
     let result = async {
-        let bin = profiles::executable(Provider::Claude)?;
+        let bin = tokio::task::spawn_blocking(|| profiles::executable(Provider::Claude)).await??;
         probe_with_bin(&bin, concrete, native, CLAUDE_TIMEOUT).await
     }
     .await;

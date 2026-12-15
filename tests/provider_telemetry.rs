@@ -1913,8 +1913,8 @@ async fn inactive_claude_accounts_attribute_hot_and_cold_stats_and_survive_zero_
     );
     assert_eq!(claude_prov.unassigned_tokens_24h, 9_000);
 
-    // Running quota Collector with allow_native_fallback recovers fyc's cached windows + reset_credits + extra_usage
-    // and marks missing iquint with SOURCE so desktop merge_quotas propagates it.
+    // Running quota Collector with only_key="claude:claude-iquint" strictly updates ONLY iquint
+    // (marking missing iquint with SOURCE so desktop merge_quotas propagates it without mutating fyc).
     let mut collector = Collector::default();
     collector
         .refresh_with_options(
@@ -1924,6 +1924,36 @@ async fn inactive_claude_accounts_attribute_hot_and_cold_stats_and_survive_zero_
             RefreshOptions {
                 allow_native_fallback: true,
                 only_key: Some("claude:claude-iquint"),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        find(&snap, "claude:claude-fyc").limits.is_empty(),
+        "targeted only_key refresh must not mutate unrelated accounts"
+    );
+    let iquint_after = find(&snap, "claude:claude-iquint");
+    assert!(trogdor::quota::is_trogdor_source(
+        &iquint_after.vendor_source
+    ));
+    assert!(
+        iquint_after
+            .quota_status
+            .contains("Profile folder does not exist")
+    );
+
+    // Refreshing fyc directly (with a local non-live credential stub so tests never touch live Keychain/CLI)
+    // recovers fyc's cached windows + reset_credits + extra_usage from its `.claude.json`.
+    fs::write(fyc_root.join(".credentials.json"), "invalid").unwrap();
+    collector
+        .refresh_with_options(
+            &mut snap,
+            &home,
+            &Default::default(),
+            RefreshOptions {
+                allow_native_fallback: true,
+                only_key: Some("claude:claude-fyc"),
                 force: true,
                 ..Default::default()
             },
@@ -1939,16 +1969,6 @@ async fn inactive_claude_accounts_attribute_hot_and_cold_stats_and_survive_zero_
         "native Claude cache fallback must preserve cedar_ember reset_credits"
     );
     assert!(fyc_after.extra_usage.as_ref().is_some_and(|e| e.is_enabled));
-
-    let iquint_after = find(&snap, "claude:claude-iquint");
-    assert!(trogdor::quota::is_trogdor_source(
-        &iquint_after.vendor_source
-    ));
-    assert!(
-        iquint_after
-            .quota_status
-            .contains("Profile folder does not exist")
-    );
 }
 
 #[cfg(unix)]

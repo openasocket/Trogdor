@@ -687,10 +687,12 @@ pub fn is_system_default_account(
 
 /// True when `active-defaults.json` has no override for `account`'s tool, so `trogdor shim`
 /// passes through to the user's native local profile (`home.join(tool.native_rel())`).
-pub fn is_implicit_native_default_account(
+fn is_implicit_native_default_account_with_canon(
     account: &crate::crew::Account,
     is_private: bool,
     home_canon: &Path,
+    account_root_canon: Option<&Path>,
+    native_root_canon: Option<&Path>,
     defaults: Option<&crate::shim::ActiveDefaults>,
 ) -> bool {
     if is_private {
@@ -709,10 +711,41 @@ pub fn is_implicit_native_default_account(
     if account.root == native {
         return true;
     }
-    match (account.root.canonicalize(), native.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
+    match (account_root_canon, native_root_canon) {
+        (Some(a), Some(b)) => a == b,
+        (Some(a), None) => a == native,
         _ => false,
     }
+}
+
+pub fn is_implicit_native_default_account(
+    account: &crate::crew::Account,
+    is_private: bool,
+    home_canon: &Path,
+    defaults: Option<&crate::shim::ActiveDefaults>,
+) -> bool {
+    if is_private {
+        return false;
+    }
+    let Some(tool) = crate::shim::ShimTool::parse(&account.harness) else {
+        return false;
+    };
+    let native = home_canon.join(tool.native_rel());
+    if account.root == native {
+        return is_implicit_native_default_account_with_canon(
+            account, is_private, home_canon, None, None, defaults,
+        );
+    }
+    let acct_canon = account.root.canonicalize().ok();
+    let nat_canon = native.canonicalize().ok();
+    is_implicit_native_default_account_with_canon(
+        account,
+        is_private,
+        home_canon,
+        acct_canon.as_deref(),
+        nat_canon.as_deref(),
+        defaults,
+    )
 }
 
 pub fn interval_secs_with_standby(
@@ -1228,6 +1261,12 @@ fn sanitize_error(err: &anyhow::Error) -> String {
     }
 }
 
+async fn canonicalize_async(path: PathBuf) -> std::io::Result<PathBuf> {
+    tokio::task::spawn_blocking(move || path.canonicalize())
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 async fn probe_http_checked(
     provider: Provider,
     config: &Path,
@@ -1236,7 +1275,7 @@ async fn probe_http_checked(
     access: KeychainAccess,
 ) -> Result<(Probe, &'static str)> {
     let _permit = PROBES.acquire().await?;
-    let concrete = config.canonicalize()?;
+    let concrete = canonicalize_async(config.to_path_buf()).await?;
     if let Some(expected) = expected_root {
         ensure!(
             concrete == expected,
@@ -1245,7 +1284,7 @@ async fn probe_http_checked(
     }
     let res = http::probe(provider, &concrete, native, access).await;
     ensure!(
-        config.canonicalize()? == concrete,
+        canonicalize_async(config.to_path_buf()).await? == concrete,
         "Account alias changed during quota read."
     );
     res.map(|p| {
@@ -1269,12 +1308,12 @@ async fn probe_native_checked(
     let _native = NATIVE_PROBES.acquire().await?;
     let _probe = PROBES.acquire().await?;
     ensure!(
-        config.canonicalize()? == expected_root,
+        canonicalize_async(config.to_path_buf()).await? == expected_root,
         "Account alias changed before native quota read."
     );
     let result = native_claude::probe(expected_root, native).await;
     ensure!(
-        config.canonicalize()? == expected_root,
+        canonicalize_async(config.to_path_buf()).await? == expected_root,
         "Account alias changed during native quota read."
     );
     result.map(|p| (p, SOURCE_NATIVE_CLAUDE))
@@ -1445,6 +1484,39 @@ impl Cached {
         }
     }
 
+    /// Construct a display-only local `.claude.json` projection without treating it as an executed
+    /// probe (`checked = None`, `native_attempted_at_ms = 0`, `checked_at_ms = observed`), preserving
+    /// `Cached::from_persisted` invariants and leaving `NATIVE_RETRY_SECS` unarmed.
+    fn from_local_native_projection(root: PathBuf, probe: Probe, observed: i64) -> Self {
+        let limits = probe
+            .windows
+            .into_iter()
+            .map(|w| crate::usage::Limit {
+                label: w.label,
+                used_pct: w.used_pct,
+                reset_at: w.resets_at_ms,
+                observed_at: observed,
+                local_budget: false,
+                unconfirmed: true,
+            })
+            .collect();
+        Self {
+            root,
+            checked: None,
+            checked_at_ms: observed,
+            limits,
+            plan: probe.plan,
+            confirmed: false,
+            error: None,
+            source: SOURCE_NATIVE_CLAUDE,
+            reset_credits: probe.reset_credits,
+            extra_usage: probe.extra_usage,
+            retry_at_ms: 0,
+            rate_limit_attempts: 0,
+            native_attempted_at_ms: 0,
+        }
+    }
+
     fn from_persisted(p: PersistedQuota) -> Option<Self> {
         if p.checked_at_ms <= 0
             || p.cli_attempted_at_ms < 0
@@ -1560,20 +1632,38 @@ fn is_strict_descendant(path: &Path, container: &Path) -> bool {
     path != container && path.starts_with(container)
 }
 
+fn native_subdir(harness: &str) -> Option<&'static str> {
+    match harness {
+        "codex" => Some(".codex"),
+        "claude" => Some(".claude"),
+        "antigravity" => Some(".gemini/antigravity-cli"),
+        "gemini" => Some(".gemini"),
+        "grok" => Some(".grok"),
+        "copilot" => Some(".copilot"),
+        _ => None,
+    }
+}
+
+fn is_native_account_root(
+    is_private: bool,
+    account_id: &str,
+    harness: &str,
+    home_canon: &Path,
+    canonical_root: &Path,
+) -> bool {
+    !is_private
+        && (account_id == "local" || account_id == format!("{harness}-local"))
+        && native_subdir(harness).is_some_and(|rel| canonical_root == home_canon.join(rel))
+}
+
 fn allowed_root(
     home_canon: &Path,
     store_profiles_canon: Option<&Path>,
     harness: &str,
     canonical_root: &Path,
 ) -> bool {
-    let relative = match harness {
-        "codex" => ".codex",
-        "claude" => ".claude",
-        "antigravity" => ".gemini/antigravity-cli",
-        "gemini" => ".gemini",
-        "grok" => ".grok",
-        "copilot" => ".copilot",
-        _ => return false,
+    let Some(relative) = native_subdir(harness) else {
+        return false;
     };
     let crew_homes = home_canon.join(".crew-homes");
     canonical_root == home_canon.join(relative)
@@ -1789,19 +1879,87 @@ impl Collector {
         opts: RefreshOptions<'_>,
     ) -> bool {
         let now = crate::now_ms();
-        let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
         let is_private = opts.store_root.is_some();
-        let store_profiles_canon = opts
-            .store_root
-            .map(|r| r.join("profiles"))
-            .and_then(|p| p.canonicalize().ok());
         let effective_filter = match opts.only_key {
             Some(key) => RefreshFilter::OnlyKey(key),
             None => opts.filter,
         };
+
+        // Pre-probe filesystem inspection runs in a single blocking batch so Tokio async workers
+        // never execute synchronous `canonicalize()` or `symlink_metadata()` calls.
+        let home_owned = home.to_path_buf();
+        let store_profiles_owned = opts.store_root.map(|r| r.join("profiles"));
+        let pre_inputs: Vec<(String, PathBuf, Option<i64>)> = snapshot
+            .accounts
+            .iter()
+            .take(200)
+            .map(|account| {
+                let ckey = cache_key(is_private, &account.key);
+                let reauth_since = self.cache.get(&ckey).and_then(|cached| {
+                    cached
+                        .error
+                        .as_deref()
+                        .is_some_and(needs_reauth)
+                        .then_some(cached.checked_at_ms)
+                });
+                (account.harness.clone(), account.root.clone(), reauth_since)
+            })
+            .collect();
+        let Ok((home_canon, store_profiles_canon, native_tools_canon, pre_fs)) =
+            tokio::task::spawn_blocking(move || {
+                let home_c = home_owned.canonicalize().unwrap_or(home_owned);
+                let store_c = store_profiles_owned.and_then(|p| p.canonicalize().ok());
+                let mut native_c: BTreeMap<&'static str, PathBuf> = BTreeMap::new();
+                for h in [
+                    "claude",
+                    "codex",
+                    "antigravity",
+                    "grok",
+                    "gemini",
+                    "copilot",
+                ] {
+                    if let Some(rel) = native_subdir(h)
+                        && let Ok(c) = home_c.join(rel).canonicalize()
+                    {
+                        native_c.insert(h, c);
+                    }
+                }
+                let fs_info: Vec<(Option<PathBuf>, bool)> = pre_inputs
+                    .into_iter()
+                    .map(|(harness, root_path, reauth_since)| {
+                        let canon = root_path.canonicalize().ok();
+                        let modified = match (&canon, reauth_since) {
+                            (Some(r), Some(since)) => {
+                                auth_file_modified_after(&harness, r, since, now)
+                            }
+                            _ => false,
+                        };
+                        (canon, modified)
+                    })
+                    .collect();
+                (home_c, store_c, native_c, fs_info)
+            })
+            .await
+        else {
+            return false;
+        };
+
         let mut http_jobs = tokio::task::JoinSet::new();
-        for account in snapshot.accounts.iter().take(200) {
+        for (account, (canon_opt, auth_modified)) in snapshot.accounts.iter().take(200).zip(pre_fs)
+        {
             let ckey = cache_key(is_private, &account.key);
+            let native_tool_canon = native_tools_canon
+                .get(account.harness.as_str())
+                .map(PathBuf::as_path);
+            let is_default = is_system_default_account(account, is_private, opts.active_defaults)
+                || is_implicit_native_default_account_with_canon(
+                    account,
+                    is_private,
+                    &home_canon,
+                    canon_opt.as_deref(),
+                    native_tool_canon,
+                    opts.active_defaults,
+                );
             match effective_filter {
                 RefreshFilter::All => {}
                 RefreshFilter::OnlyKey(target) => {
@@ -1810,14 +1968,7 @@ impl Collector {
                     }
                 }
                 RefreshFilter::StandbyOrUnconfirmed => {
-                    let active = is_active_account(account, now)
-                        || is_system_default_account(account, is_private, opts.active_defaults)
-                        || is_implicit_native_default_account(
-                            account,
-                            is_private,
-                            &home_canon,
-                            opts.active_defaults,
-                        );
+                    let active = is_active_account(account, now) || is_default;
                     let needs_check = !active
                         || self.cache.get(&ckey).is_none_or(|c| {
                             !c.confirmed || c.limits.is_empty() || has_elapsed_reset(&c.limits, now)
@@ -1827,37 +1978,20 @@ impl Collector {
                     }
                 }
                 RefreshFilter::ProviderStandby(harness_filter) => {
-                    if !account.harness.eq_ignore_ascii_case(harness_filter) {
-                        continue;
-                    }
-                    let is_default =
-                        is_system_default_account(account, is_private, opts.active_defaults)
-                            || is_implicit_native_default_account(
-                                account,
-                                is_private,
-                                &home_canon,
-                                opts.active_defaults,
-                            );
-                    if is_default {
+                    if !account.harness.eq_ignore_ascii_case(harness_filter) || is_default {
                         continue;
                     }
                 }
             }
             let harness = account.harness.as_str();
-            let Ok(root) = account.root.canonicalize() else {
+            let Some(root) = canon_opt else {
                 continue;
             };
             if !allowed_root(&home_canon, store_profiles_canon.as_deref(), harness, &root) {
                 continue;
             }
             let base_interval = settings.get(harness).quota_secs;
-            let interval = if is_system_default_account(account, is_private, opts.active_defaults)
-                || is_implicit_native_default_account(
-                    account,
-                    is_private,
-                    &home_canon,
-                    opts.active_defaults,
-                ) {
+            let interval = if is_default {
                 base_interval
             } else {
                 interval_secs_with_standby(account, settings, opts.standby_quota_secs, now)
@@ -1896,9 +2030,7 @@ impl Collector {
                     return false;
                 }
                 let is_reauth_error = cached.error.as_deref().is_some_and(needs_reauth);
-                if is_reauth_error
-                    && auth_file_modified_after(harness, &root, cached.checked_at_ms, now)
-                {
+                if is_reauth_error && auth_modified {
                     return false;
                 }
                 let deferred_auth_error =
@@ -1921,7 +2053,7 @@ impl Collector {
                 continue;
             }
             let native =
-                !is_private && (account.id == "local" || account.id == format!("{harness}-local"));
+                is_native_account_root(is_private, &account.id, harness, &home_canon, &root);
             let requested = account.root.clone();
             let access = opts.keychain_access(&account.key);
             let harness = harness.to_string();
@@ -1941,7 +2073,7 @@ impl Collector {
                     }
                 } else {
                     let res = other::probe(&harness, &root).await.map(|p| (p, SOURCE));
-                    if requested.canonicalize().ok().as_deref() != Some(root.as_path()) {
+                    if canonicalize_async(requested).await.ok().as_deref() != Some(root.as_path()) {
                         Err(anyhow::anyhow!("Account alias changed during quota read."))
                     } else {
                         res
@@ -1977,27 +2109,105 @@ impl Collector {
                 dirty = true;
             }
         }
+
+        // Post-probe filesystem verification and local `.claude.json` reads also execute inside a
+        // single `spawn_blocking` batch, strictly scoped to `effective_filter` so targeted
+        // `OnlyKey` / `ProviderStandby` refreshes never read or mutate unrelated accounts.
         let proj_now = crate::now_ms();
-        for a in &mut snapshot.accounts {
+        let mut post_inputs: Vec<(usize, String, String, PathBuf, bool)> = Vec::new();
+        for (idx, a) in snapshot.accounts.iter().enumerate() {
+            match effective_filter {
+                RefreshFilter::OnlyKey(target) if a.key != target => continue,
+                RefreshFilter::ProviderStandby(harness_filter)
+                    if !a.harness.eq_ignore_ascii_case(harness_filter) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
             let ckey = cache_key(is_private, &a.key);
-            if opts.allow_native_fallback
+            let want_native_claude = opts.allow_native_fallback
                 && a.harness == "claude"
-                && let Ok(root) = a.root.canonicalize()
-                && allowed_root(
+                && self.cache.get(&ckey).is_none_or(|c| !c.confirmed);
+            post_inputs.push((
+                idx,
+                a.id.clone(),
+                a.harness.clone(),
+                a.root.clone(),
+                want_native_claude,
+            ));
+        }
+
+        let home_for_post = home_canon.clone();
+        let store_for_post = store_profiles_canon.clone();
+        let Ok(post_fs) = tokio::task::spawn_blocking(move || {
+            post_inputs
+                .into_iter()
+                .map(|(idx, id, harness, root_path, want_native_claude)| {
+                    let canon = root_path.canonicalize().ok();
+                    let is_dir = root_path.is_dir();
+                    let allowed = canon.as_deref().is_some_and(|r| {
+                        allowed_root(&home_for_post, store_for_post.as_deref(), &harness, r)
+                    });
+                    let native_cached = if want_native_claude && allowed {
+                        let r = canon.as_ref().unwrap();
+                        let native_home_claude =
+                            is_native_account_root(is_private, &id, "claude", &home_for_post, r);
+                        native_claude::cached(r, native_home_claude, proj_now)
+                    } else {
+                        None
+                    };
+                    (idx, canon, is_dir, allowed, native_cached)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        else {
+            return dirty;
+        };
+
+        for (idx, canon_root, is_dir, allowed, native_cached) in post_fs {
+            let a = &mut snapshot.accounts[idx];
+            let native_tool_canon = native_tools_canon
+                .get(a.harness.as_str())
+                .map(PathBuf::as_path);
+            let is_default = is_system_default_account(a, is_private, opts.active_defaults)
+                || is_implicit_native_default_account_with_canon(
+                    a,
+                    is_private,
                     &home_canon,
-                    store_profiles_canon.as_deref(),
-                    "claude",
-                    &root,
-                )
+                    canon_root.as_deref(),
+                    native_tool_canon,
+                    opts.active_defaults,
+                );
+            if matches!(effective_filter, RefreshFilter::ProviderStandby(_)) && is_default {
+                continue;
+            }
+            let ckey = cache_key(is_private, &a.key);
+            let matches_native_projection_scope = match effective_filter {
+                RefreshFilter::All
+                | RefreshFilter::OnlyKey(_)
+                | RefreshFilter::ProviderStandby(_) => true,
+                RefreshFilter::StandbyOrUnconfirmed => {
+                    let active = is_active_account(a, proj_now) || is_default;
+                    !active
+                        || self.cache.get(&ckey).is_none_or(|c| {
+                            !c.confirmed
+                                || c.limits.is_empty()
+                                || has_elapsed_reset(&c.limits, proj_now)
+                        })
+                }
+            };
+            if matches_native_projection_scope
+                && opts.allow_native_fallback
+                && a.harness == "claude"
+                && allowed
+                && let Some(root) = canon_root.as_ref()
             {
-                let native_home_claude = !is_private
-                    && (a.id == "local" || a.id == "claude-local")
-                    && root == home_canon.join(".claude");
                 if let Some(cached) = self.cache.get_mut(&ckey) {
                     if !cached.confirmed
-                        && root == cached.root
-                        && let Some((probe, observed)) =
-                            native_claude::cached(&cached.root, native_home_claude, proj_now)
+                        && *root == cached.root
+                        && let Some((probe, observed)) = native_cached
                         && observed
                             > cached
                                 .limits
@@ -2010,51 +2220,40 @@ impl Collector {
                             || cached.limits.iter().all(|l| l.observed_at > 0)
                             || observed > cached.checked_at_ms)
                     {
-                        let snapshot = Cached::update(
+                        let projected = Cached::from_local_native_projection(
                             cached.root.clone(),
-                            None,
-                            Ok((probe, SOURCE_NATIVE_CLAUDE)),
-                            proj_now,
+                            probe,
+                            observed,
                         );
-                        cached.limits = snapshot.limits;
-                        for limit in &mut cached.limits {
-                            limit.observed_at = observed;
+                        cached.limits = projected.limits;
+                        if projected.reset_credits.is_some() {
+                            cached.reset_credits = projected.reset_credits;
                         }
-                        if snapshot.reset_credits.is_some() {
-                            cached.reset_credits = snapshot.reset_credits;
-                        }
-                        cached.extra_usage = snapshot.extra_usage;
+                        cached.extra_usage = projected.extra_usage;
                         cached.source = SOURCE_NATIVE_CLAUDE;
                         cached.checked_at_ms = cached.checked_at_ms.max(observed);
-                        // Preserve the failure, retry deadline and attempt counters. This read is local.
+                        if cached.retry_at_ms > 0 && cached.retry_at_ms < cached.checked_at_ms {
+                            cached.retry_at_ms = 0;
+                            cached.rate_limit_attempts = 0;
+                        }
+                        if cached.native_attempted_at_ms > cached.checked_at_ms {
+                            cached.native_attempted_at_ms = cached.checked_at_ms;
+                        }
+                        // Preserve the failure, unexpired retry deadline and attempt counters. This read is local.
                         cached.confirmed = false;
                         dirty = true;
                     }
-                } else if let Some((probe, observed)) =
-                    native_claude::cached(&root, native_home_claude, proj_now)
-                {
-                    let mut entry =
-                        Cached::update(root, None, Ok((probe, SOURCE_NATIVE_CLAUDE)), proj_now);
-                    for limit in &mut entry.limits {
-                        limit.observed_at = observed;
-                    }
-                    entry.checked_at_ms = observed;
-                    entry.confirmed = false;
+                } else if let Some((probe, observed)) = native_cached {
+                    let entry = Cached::from_local_native_projection(root.clone(), probe, observed);
                     self.cache.insert(ckey.clone(), entry);
                     dirty = true;
                 }
             }
-            if let Some(cached) = self.cache.get(&ckey).filter(|c| {
-                a.root.canonicalize().is_ok_and(|root| {
-                    root == c.root
-                        && allowed_root(
-                            &home_canon,
-                            store_profiles_canon.as_deref(),
-                            &a.harness,
-                            &root,
-                        )
-                })
-            }) {
+            if let Some(cached) = self
+                .cache
+                .get(&ckey)
+                .filter(|c| allowed && canon_root.as_deref() == Some(c.root.as_path()))
+            {
                 if let Some(error) = &cached.error {
                     let note = format!("{} direct quota: {error}", a.harness);
                     if snapshot.notices.len() < 32 && !snapshot.notices.contains(&note) {
@@ -2109,7 +2308,7 @@ impl Collector {
                         cached.error.as_deref().unwrap_or("Refresh failed")
                     )
                 };
-            } else if !a.root.is_dir() {
+            } else if !is_dir {
                 a.vendor_source = SOURCE.into();
                 a.quota_summary = None;
                 a.quota_status = "unavailable · Profile folder does not exist on disk. Click Launch CLI to recreate and sign in.".into();
@@ -4477,5 +4676,294 @@ Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
                 now
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn non_native_root_named_local_never_authorizes_personal_keychain_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let real_native_claude = home.join(".claude");
+        let real_native_agy = home.join(".gemini/antigravity-cli");
+        let spoofed_claude = home.join(".claude-spoof");
+        let spoofed_agy = home.join(".crew-homes/spoof/.gemini/antigravity-cli");
+        std::fs::create_dir_all(&real_native_claude).unwrap();
+        std::fs::create_dir_all(&real_native_agy).unwrap();
+        std::fs::create_dir_all(&spoofed_claude).unwrap();
+        std::fs::create_dir_all(&spoofed_agy).unwrap();
+        // Local invalid `.credentials.json` keeps the Claude HTTP probe offline (never touching
+        // the host macOS Keychain) while exercising `is_native_account_root` on post-probe recovery.
+        std::fs::write(spoofed_claude.join(".credentials.json"), "invalid").unwrap();
+
+        // Personal native $HOME/.claude.json holds personal native quota & UUID; spoofed dir has none.
+        let now = crate::now_ms();
+        std::fs::write(
+            home.join(".claude.json"),
+            json!({
+                "oauthAccount": { "accountUuid": "personal-native-uuid" },
+                "cachedUsageUtilization": {
+                    "accountUuid": "personal-native-uuid",
+                    "fetchedAtMs": now - 5_000,
+                    "utilization": { "seven_day": { "utilization": 7.0 } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(is_native_account_root(
+            false,
+            "local",
+            "claude",
+            &home,
+            &real_native_claude
+        ));
+        assert!(is_native_account_root(
+            false,
+            "antigravity-local",
+            "antigravity",
+            &home,
+            &real_native_agy
+        ));
+        assert!(!is_native_account_root(
+            false,
+            "local",
+            "claude",
+            &home,
+            &spoofed_claude
+        ));
+        assert!(!is_native_account_root(
+            false,
+            "claude-local",
+            "claude",
+            &home,
+            &spoofed_claude
+        ));
+        assert!(!is_native_account_root(
+            false,
+            "antigravity-local",
+            "antigravity",
+            &home,
+            &spoofed_agy
+        ));
+        assert!(!is_native_account_root(
+            true,
+            "local",
+            "claude",
+            &home,
+            &real_native_claude
+        ));
+
+        let mut snap = crate::crew::Snapshot {
+            accounts: vec![
+                crate::crew::Account {
+                    key: "antigravity:antigravity-local".into(),
+                    id: "antigravity-local".into(),
+                    harness: "antigravity".into(),
+                    root: spoofed_agy,
+                    ..Default::default()
+                },
+                crate::crew::Account {
+                    key: "claude:claude-local".into(),
+                    id: "claude-local".into(),
+                    harness: "claude".into(),
+                    root: spoofed_claude,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut collector = Collector::default();
+        collector
+            .refresh_with_options(
+                &mut snap,
+                &home,
+                &Default::default(),
+                RefreshOptions {
+                    force: true,
+                    allow_native_fallback: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        // Antigravity spoofed `antigravity-local` fails at `ensure!(native, ...)` before personal Keychain lookup.
+        assert!(
+            snap.accounts[0]
+                .quota_status
+                .contains("This Antigravity profile has no readable sign-in"),
+            "non-native antigravity-local must reject personal Keychain fallback: {}",
+            snap.accounts[0].quota_status
+        );
+        // Claude spoofed `claude-local` must never read $HOME/.claude.json or personal native Keychain.
+        assert!(snap.accounts[1].limits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncached_native_claude_projection_persists_round_trip_without_arming_native_retry_or_leaking_outside_filter()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let claude_a = home.join(".claude-a");
+        let claude_b = home.join(".claude-b");
+        let codex_target = home.join(".codex-target");
+        std::fs::create_dir_all(&claude_a).unwrap();
+        std::fs::create_dir_all(&claude_b).unwrap();
+        std::fs::create_dir_all(&codex_target).unwrap();
+        std::fs::write(codex_target.join("auth.json"), "invalid").unwrap();
+
+        let now = crate::now_ms();
+        let observed = now - 600_000; // 10 minutes ago (< now, and older than default 45s quota_secs)
+        for (root, uuid, pct) in [(&claude_a, "uuid-a", 31.0), (&claude_b, "uuid-b", 58.0)] {
+            std::fs::write(
+                root.join(".claude.json"),
+                json!({
+                    "oauthAccount": { "accountUuid": uuid },
+                    "cachedUsageUtilization": {
+                        "accountUuid": uuid,
+                        "fetchedAtMs": observed,
+                        "utilization": { "seven_day": { "utilization": pct } }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let mut snap = crate::crew::Snapshot {
+            accounts: vec![
+                crate::crew::Account {
+                    key: "codex:target".into(),
+                    id: "target".into(),
+                    harness: "codex".into(),
+                    root: codex_target,
+                    ..Default::default()
+                },
+                crate::crew::Account {
+                    key: "claude:a".into(),
+                    id: "a".into(),
+                    harness: "claude".into(),
+                    root: claude_a.clone(),
+                    quota_status: "untouched-a".into(),
+                    ..Default::default()
+                },
+                crate::crew::Account {
+                    key: "claude:b".into(),
+                    id: "b".into(),
+                    harness: "claude".into(),
+                    root: claude_b.clone(),
+                    quota_status: "untouched-b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Targeted `OnlyKey("codex:target")` refresh MUST NOT project or mutate `claude:a` or `claude:b`.
+        let mut collector = Collector::default();
+        collector
+            .refresh_with_options(
+                &mut snap,
+                &home,
+                &Default::default(),
+                RefreshOptions {
+                    only_key: Some("codex:target"),
+                    force: true,
+                    allow_native_fallback: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!collector.cache.contains_key("claude:a"));
+        assert!(!collector.cache.contains_key("claude:b"));
+        assert_eq!(snap.accounts[1].quota_status, "untouched-a");
+        assert_eq!(snap.accounts[2].quota_status, "untouched-b");
+
+        // 2. Targeted `ProviderStandby("codex")` refresh also MUST NOT mutate Claude accounts.
+        collector
+            .refresh_with_options(
+                &mut snap,
+                &home,
+                &Default::default(),
+                RefreshOptions {
+                    filter: RefreshFilter::ProviderStandby("codex"),
+                    allow_native_fallback: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!collector.cache.contains_key("claude:a"));
+        assert_eq!(snap.accounts[1].quota_status, "untouched-a");
+
+        // 3. Uncached `native_claude::cached` projection (when `claude:a` cannot be probed right now,
+        // e.g. probed earlier or projected into an empty cache) constructs `Cached` directly without
+        // arming `native_attempted_at_ms` or `checked = Some(Instant::now())`, and survives `from_persisted`.
+        let (probe_a, obs_a) =
+            native_claude::cached(&claude_a, false, crate::now_ms()).expect("local cache present");
+        let projected = Cached::from_local_native_projection(claude_a.clone(), probe_a, obs_a);
+        assert_eq!(projected.checked_at_ms, observed);
+        assert_eq!(projected.native_attempted_at_ms, 0);
+        assert!(projected.checked.is_none());
+        let persisted = projected.to_persisted();
+        let restored = Cached::from_persisted(persisted)
+            .expect("uncached native_claude projection must survive Cached::from_persisted");
+        assert_eq!(restored.checked_at_ms, observed);
+        assert_eq!(restored.native_attempted_at_ms, 0);
+        assert_eq!(restored.limits[0].used_pct, 31.0);
+
+        // 4. End-to-end: populate `claude:a` purely via `Collector::refresh_with_options` empty-cache
+        // projection (by making `claude:a` active + confirmed-exempt? No: make `claude:a` hit an invalid
+        // `.credentials.json` AFTER testing empty-cache projection via `StandbyOrUnconfirmed` or `OnlyKey`
+        // when `claude:a` has invalid `.credentials.json` -> direct probe fails without native CLI attempt ->
+        // `native_attempted_at_ms` MUST stay 0, NOT arm 15-min `NATIVE_RETRY_SECS`, and round-trip cleanly!).
+        let mut empty_proj_collector = Collector::default();
+        // Force skip of `http_jobs` for `claude:a`? Even better: test BOTH empty-cache projection
+        // (when `http_jobs` skipped `claude:a`? No, if `claude:a` has no cache entry and passes filter,
+        // `http_jobs` runs unless `StandbyOrUnconfirmed` skipped it — wait: if `claude:a` has invalid
+        // `.credentials.json`, direct HTTP probe fails with non-NativeQuotaError, then projection runs!).
+        // And what if `claude:a` WAS skipped by `http_jobs`? E.g., `StandbyOrUnconfirmed` never skips uncached,
+        // or if `http_jobs` JoinError occurred, or direct `export_persisted` -> `load_persisted`:
+        std::fs::write(claude_a.join(".credentials.json"), "invalid").unwrap();
+        assert!(
+            empty_proj_collector
+                .refresh_with_options(
+                    &mut snap,
+                    &home,
+                    &Default::default(),
+                    RefreshOptions {
+                        only_key: Some("claude:a"),
+                        allow_native_fallback: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+        );
+        assert_eq!(snap.accounts[2].quota_status, "untouched-b");
+        let exported = empty_proj_collector.export_persisted();
+        assert_eq!(exported["claude:a"].native_attempted_at_ms, 0);
+        let mut reloaded = Collector::default();
+        reloaded.load_persisted(exported);
+        assert_eq!(reloaded.cache["claude:a"].limits[0].used_pct, 31.0);
+        assert_eq!(reloaded.cache["claude:a"].native_attempted_at_ms, 0);
+
+        // Because `native_attempted_at_ms == 0`, once `base_interval` (45s) has elapsed, an unforced
+        // refresh is NOT blocked by the 15-minute `NATIVE_RETRY_SECS` (900s) cooldown!
+        reloaded.cache.get_mut("claude:a").unwrap().checked = None;
+        reloaded.cache.get_mut("claude:a").unwrap().checked_at_ms = now - 60_000;
+        assert!(
+            reloaded
+                .refresh_with_options(
+                    &mut snap,
+                    &home,
+                    &Default::default(),
+                    RefreshOptions {
+                        only_key: Some("claude:a"),
+                        force: false,
+                        allow_native_fallback: true,
+                        ..Default::default()
+                    },
+                )
+                .await,
+            "local projection without native CLI execution must not arm 15-minute NATIVE_RETRY_SECS"
+        );
     }
 }

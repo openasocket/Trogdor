@@ -87,6 +87,11 @@ impl Observation {
             "Unknown quota status"
         );
         ensure!(
+            self.quota_status != "fresh"
+                || (self.quota_observed_at_ms.is_some() && !self.vendor_limits.is_empty()),
+            "Fresh quota requires an observation timestamp and vendor limits"
+        );
+        ensure!(
             self.daily_burn_7d.len() == 7
                 && self.minute_burn_1h.len() == 60
                 && self.vendor_limits.len() <= 64
@@ -166,37 +171,24 @@ impl Observation {
                     .saturating_sub(days_ago.saturating_mul(crate::analytics::DAY))
             })
             .or(self.last_activity_at_ms);
+        // Populate each timeframe summary strictly from timeframe-accurate Crew fields:
+        // `five_hour_analysis` belongs solely to the 5h Metrics fields (never fabricated onto 1h,
+        // 24h, or 7d), and >7d horizons (`d30`, `d90`, `y1`) remain zeroed/unreported with
+        // `from_crew = true` + `max_horizon_days = 7` unless local >7d rollups are merged in `apply()`.
         let h1 = crate::analytics::WindowSummary {
             tokens: self.tokens_1h,
             previous_tokens: Some(self.tokens_prev_1h),
-            composition: comp.clone(),
-            estimated_api_usd: a.estimated_api_usd,
-            cache_savings_usd: a.cache_savings_usd,
-            turns: a.turns as u64,
-            sessions: a.sessions,
-            top_models: models.clone(),
             ..Default::default()
         };
         let h24 = crate::analytics::WindowSummary {
             tokens: self.tokens_24h,
             previous_tokens: Some(self.tokens_prev_24h),
-            composition: comp.clone(),
-            estimated_api_usd: a.estimated_api_usd,
-            cache_savings_usd: a.cache_savings_usd,
-            turns: a.turns as u64,
-            sessions: a.sessions,
-            top_models: models.clone(),
             ..Default::default()
         };
         let d7 = crate::analytics::WindowSummary {
             tokens: self.tokens_7d,
             previous_tokens: None,
-            composition: comp.clone(),
             estimated_api_usd: self.est_api_value_7d_usd,
-            cache_savings_usd: a.cache_savings_usd,
-            turns: a.turns as u64,
-            sessions: a.sessions,
-            top_models: models.clone(),
             ..Default::default()
         };
         Metrics {
@@ -229,10 +221,10 @@ impl Observation {
             windows: crate::analytics::TimeframeMetrics {
                 h1,
                 h24,
-                d7: d7.clone(),
-                d30: d7.clone(),
-                d90: d7.clone(),
-                y1: d7,
+                d7,
+                d30: crate::analytics::WindowSummary::default(),
+                d90: crate::analytics::WindowSummary::default(),
+                y1: crate::analytics::WindowSummary::default(),
             },
             ..Default::default()
         }
@@ -371,29 +363,63 @@ pub(super) fn apply(result: &mut Snapshot, cache: &mut BTreeMap<String, Observat
             }
         }
         // Never let empty Crew `auth_required` telemetry clobber Trogdor's missing-directory
-        // diagnostic when an inactive profile folder does not exist on disk.
+        // diagnostic when an inactive profile folder does not exist on disk, and never clobber
+        // fresher direct/local quota observations or wipe `local_budget` windows with older Crew rows.
         let missing_dir_without_vendor =
             !account.root.is_dir() && observation.vendor_limits.is_empty();
-        if !missing_dir_without_vendor {
-            account.plan_type = observation.plan_type.as_ref().map(|s| safe_text(s, 100));
+        let existing_non_local_observed = account
+            .limits
+            .iter()
+            .filter(|l| !l.local_budget)
+            .map(|l| l.observed_at)
+            .max();
+        let incoming_observed = observation.quota_observed_at_ms.unwrap_or(0);
+        let fresher_existing_quota = match existing_non_local_observed {
+            Some(existing_ts) => {
+                observation.quota_observed_at_ms.is_none()
+                    || observation.vendor_limits.is_empty()
+                    || incoming_observed < existing_ts
+                    || (incoming_observed == existing_ts
+                        && crate::quota::is_trogdor_source(&account.vendor_source))
+            }
+            None => {
+                crate::quota::is_trogdor_source(&account.vendor_source)
+                    && account.quota_checked_at > 0
+                    && incoming_observed < account.quota_checked_at
+            }
+        };
+        if !missing_dir_without_vendor && !fresher_existing_quota {
+            let local_budgets: Vec<Limit> = account
+                .limits
+                .iter()
+                .filter(|l| l.local_budget)
+                .cloned()
+                .collect();
+            if observation.plan_type.is_some() || account.plan_type.is_none() {
+                account.plan_type = observation.plan_type.as_ref().map(|s| safe_text(s, 100));
+            }
             account.quota_status = observation.quota_status.clone();
             account.quota_summary = observation
                 .vendor_unit_summary
                 .as_ref()
                 .map(|s| safe_text(s, 512));
             account.vendor_source = "Crew live collector".into();
-            account.limits = observation
+            let unconfirmed =
+                observation.quota_status != "fresh" || observation.quota_observed_at_ms.is_none();
+            let mut limits: Vec<Limit> = observation
                 .vendor_limits
                 .iter()
                 .map(|w| Limit {
                     label: safe_text(&format!("{} · {}", w.group, w.window_label), 160),
                     used_pct: w.used_pct,
                     reset_at: w.reset_at_ms.and_then(crate::quota::valid_timestamp_ms),
-                    observed_at: observation.quota_observed_at_ms.unwrap_or(0),
+                    observed_at: incoming_observed,
                     local_budget: false,
-                    unconfirmed: observation.quota_status != "fresh",
+                    unconfirmed,
                 })
                 .collect();
+            limits.extend(local_budgets);
+            account.limits = limits;
         }
     }
     for provider in &mut result.providers {
@@ -675,5 +701,179 @@ mod tests {
         // Crew quota limits still attach cleanly even when local usage metrics win.
         assert_eq!(result.accounts[0].limits.len(), 2);
         assert_eq!(result.accounts[1].limits.len(), 2);
+    }
+
+    #[test]
+    fn validate_rejects_fresh_quota_without_timestamp_or_vendor_limits() {
+        let mut cache = BTreeMap::new();
+
+        let mut missing_ts = observation("alpha");
+        missing_ts["quotaStatus"] = json!("fresh");
+        missing_ts["quotaObservedAtMs"] = json!(null);
+        let db1 = database();
+        put(&db1, "alpha", missing_ts);
+        assert!(
+            read(&db1, NOW, &mut cache).is_err(),
+            "quotaStatus=fresh without quotaObservedAtMs must be rejected"
+        );
+
+        let mut empty_limits = observation("alpha");
+        empty_limits["quotaStatus"] = json!("fresh");
+        empty_limits["vendorLimits"] = json!([]);
+        let db2 = database();
+        put(&db2, "alpha", empty_limits);
+        assert!(
+            read(&db2, NOW, &mut cache).is_err(),
+            "quotaStatus=fresh with empty vendorLimits must be rejected"
+        );
+    }
+
+    #[test]
+    fn apply_is_monotonic_against_fresher_limits_and_preserves_local_budget_windows() {
+        let db = database();
+        put(&db, "alpha", observation("alpha")); // quotaObservedAtMs = NOW - 90_000
+        put(&db, "beta", observation("beta")); // quotaObservedAtMs = NOW - 90_000
+        let mut cache = BTreeMap::new();
+        read(&db, NOW, &mut cache).unwrap();
+
+        let mut result = snapshot();
+        // `alpha` already has a FRESHER non-local limit (NOW - 5_000) + a `local_budget` window.
+        result.accounts[0].vendor_source = "Account-owned session log".into();
+        result.accounts[0].quota_status = "fresh".into();
+        result.accounts[0].plan_type = Some("team".into());
+        result.accounts[0].limits = vec![
+            Limit {
+                label: "Codex · 5h log".into(),
+                used_pct: 12.0,
+                reset_at: Some(NOW + 3_600_000),
+                observed_at: NOW - 5_000,
+                local_budget: false,
+                unconfirmed: false,
+            },
+            Limit {
+                label: "Rolling 24h local budget".into(),
+                used_pct: 40.0,
+                reset_at: None,
+                observed_at: NOW - 1_000,
+                local_budget: true,
+                unconfirmed: false,
+            },
+        ];
+
+        // `beta` has an OLDER non-local limit (NOW - 300_000) + a `local_budget` window.
+        result.accounts[1].vendor_source = "Account-owned session log".into();
+        result.accounts[1].limits = vec![
+            Limit {
+                label: "Codex · old log".into(),
+                used_pct: 90.0,
+                reset_at: Some(NOW + 3_600_000),
+                observed_at: NOW - 300_000,
+                local_budget: false,
+                unconfirmed: false,
+            },
+            Limit {
+                label: "Rolling 24h local budget".into(),
+                used_pct: 55.0,
+                reset_at: None,
+                observed_at: NOW - 1_000,
+                local_budget: true,
+                unconfirmed: false,
+            },
+        ];
+
+        apply(&mut result, &mut cache);
+
+        // `alpha`: older Crew observation (NOW - 90_000) MUST NOT clobber fresher limit (NOW - 5_000)!
+        assert_eq!(
+            result.accounts[0].vendor_source,
+            "Account-owned session log"
+        );
+        assert_eq!(result.accounts[0].plan_type.as_deref(), Some("team"));
+        assert_eq!(result.accounts[0].limits.len(), 2);
+        assert_eq!(result.accounts[0].limits[0].used_pct, 12.0);
+        assert_eq!(result.accounts[0].limits[0].observed_at, NOW - 5_000);
+        assert!(result.accounts[0].limits[1].local_budget);
+        assert_eq!(result.accounts[0].limits[1].used_pct, 40.0);
+
+        // `beta`: newer Crew observation (NOW - 90_000 > NOW - 300_000) updates vendor limits
+        // while preserving the `local_budget` window!
+        assert_eq!(result.accounts[1].vendor_source, "Crew live collector");
+        assert_eq!(result.accounts[1].limits.len(), 3);
+        assert_eq!(result.accounts[1].limits[0].used_pct, 25.0);
+        assert_eq!(result.accounts[1].limits[0].observed_at, NOW - 90_000);
+        assert!(!result.accounts[1].limits[0].unconfirmed);
+        assert!(result.accounts[1].limits[2].local_budget);
+        assert_eq!(result.accounts[1].limits[2].used_pct, 55.0);
+
+        // Direct in-memory defensive guard: if an Observation with `quota_observed_at_ms = None`
+        // reaches `apply()`, any emitted limit MUST be marked `unconfirmed = true`.
+        let mut unconf = cache["codex:beta"].clone();
+        unconf.quota_observed_at_ms = None;
+        cache.insert("codex:beta".into(), unconf);
+        let mut blank = snapshot();
+        let tmp = tempfile::tempdir().unwrap();
+        blank.accounts[1].root = tmp.path().to_path_buf();
+        apply(&mut blank, &mut cache);
+        assert!(blank.accounts[1].limits.iter().all(|l| l.unconfirmed));
+    }
+
+    #[test]
+    fn observation_metrics_do_not_fabricate_non_5h_breakdowns_or_clone_7d_into_longer_horizons() {
+        let obs: Observation = serde_json::from_value(observation("alpha")).unwrap();
+        let m = obs.metrics();
+
+        assert!(m.from_crew);
+        assert_eq!(m.max_horizon_days, 7);
+        assert_eq!(m.effective_horizon_days(), 7);
+
+        // 5-hour fields remain populated on explicit `*_5h` Metrics slots.
+        assert_eq!(m.tokens_5h, 100);
+        assert_eq!(m.composition_5h.total(), 100);
+        assert_eq!(m.estimated_api_5h, 0.4);
+        assert_eq!(m.cache_savings_5h, 0.2);
+        assert_eq!(m.turns_5h, 2);
+        assert_eq!(m.sessions_5h, 1);
+        assert_eq!(m.top_models.len(), 1);
+
+        // 1h and 24h windows carry ONLY timeframe-accurate tokens/previous_tokens — zero fabricated 5h USD/composition/turns/models.
+        assert_eq!(m.windows.h1.tokens, 30);
+        assert_eq!(m.windows.h1.previous_tokens, Some(20));
+        assert_eq!(m.windows.h1.estimated_api_usd, 0.0);
+        assert_eq!(m.windows.h1.cache_savings_usd, 0.0);
+        assert_eq!(m.windows.h1.composition.total(), 0);
+        assert_eq!(m.windows.h1.turns, 0);
+        assert_eq!(m.windows.h1.sessions, 0);
+        assert!(m.windows.h1.top_models.is_empty());
+
+        assert_eq!(m.windows.h24.tokens, 200);
+        assert_eq!(m.windows.h24.previous_tokens, Some(300));
+        assert_eq!(m.windows.h24.estimated_api_usd, 0.0);
+        assert_eq!(m.windows.h24.cache_savings_usd, 0.0);
+        assert_eq!(m.windows.h24.composition.total(), 0);
+        assert_eq!(m.windows.h24.turns, 0);
+        assert_eq!(m.windows.h24.sessions, 0);
+        assert!(m.windows.h24.top_models.is_empty());
+
+        // 7d window carries ONLY 7d tokens and 7d USD — zero fabricated 5h composition/cache_savings/turns/models.
+        assert_eq!(m.windows.d7.tokens, 700);
+        assert_eq!(m.windows.d7.previous_tokens, None);
+        assert_eq!(m.windows.d7.estimated_api_usd, 2.0);
+        assert_eq!(m.windows.d7.cache_savings_usd, 0.0);
+        assert_eq!(m.windows.d7.composition.total(), 0);
+        assert_eq!(m.windows.d7.turns, 0);
+        assert_eq!(m.windows.d7.sessions, 0);
+        assert!(m.windows.d7.top_models.is_empty());
+
+        // Unsupported >7d horizons (`d30`, `d90`, `y1`) stay zeroed/unreported instead of cloning `d7`.
+        for w in [&m.windows.d30, &m.windows.d90, &m.windows.y1] {
+            assert_eq!(w.tokens, 0);
+            assert_eq!(w.previous_tokens, None);
+            assert_eq!(w.estimated_api_usd, 0.0);
+            assert_eq!(w.cache_savings_usd, 0.0);
+            assert_eq!(w.composition.total(), 0);
+            assert_eq!(w.turns, 0);
+            assert_eq!(w.sessions, 0);
+            assert!(w.top_models.is_empty());
+        }
     }
 }

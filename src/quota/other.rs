@@ -22,7 +22,9 @@ impl Drop for Credential {
 }
 async fn gemini(config: &Path) -> Result<Probe> {
     let cred_path = config.join("oauth_creds.json");
-    let raw = match profiles::read_bounded(&cred_path, 256 * 1024) {
+    let read_res =
+        tokio::task::spawn_blocking(move || profiles::read_bounded(&cred_path, 256 * 1024)).await?;
+    let raw = match read_res {
         Ok(b) => b,
         Err(err)
             if err
