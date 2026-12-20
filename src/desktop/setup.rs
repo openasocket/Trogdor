@@ -2042,6 +2042,7 @@ mod tests {
     #[test]
     fn setup_step2_clears_waiting_auth_when_authenticated_with_refresh_token_and_renders_details() {
         let dir = tempfile::tempdir().unwrap();
+        let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
         let store = Store::open(dir.path()).unwrap();
         store
             .add(Provider::Antigravity, "tokenburner000", None)

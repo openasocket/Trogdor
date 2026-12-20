@@ -15,6 +15,7 @@ fn make_exec(path: &Path, body: &str) {
 #[test]
 fn cli_shim_end_to_end_forwards_args_isolates_env_and_guards_depth() {
     let dir = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
     let root = dir.path().canonicalize().unwrap();
     let data = root.join("data");
     let real_bin = root.join("real-bin");
@@ -261,6 +262,7 @@ fn cli_shim_end_to_end_forwards_args_isolates_env_and_guards_depth() {
 #[test]
 fn maestro_agy_stream_json_stdout_is_child_bytes_and_app_data_is_overridden() {
     let dir = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
     let root = dir.path().canonicalize().unwrap();
     let data = root.join("data");
     let real_bin = root.join("real-bin");

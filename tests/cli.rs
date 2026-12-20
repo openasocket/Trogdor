@@ -248,6 +248,7 @@ fn launch_preserves_stdout_arguments_and_exit_without_retry() {
 fn monitor_and_refresh_never_start_installed_provider_tools() {
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(d.path());
     let store = trogdor::store::Store::open(d.path()).unwrap();
     let bin = d.path().join("bin");
     std::fs::create_dir(&bin).unwrap();

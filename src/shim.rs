@@ -1347,7 +1347,7 @@ pub fn record_maestro_turn(data_dir: &Path, record: &MaestroTurnRecord) -> Resul
     let prior = if existed {
         read_single_turn_record(&dst)
     } else {
-        let mut count = 0usize;
+        let mut json_files: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(&dir)? {
             let Ok(entry) = entry else {
                 continue;
@@ -1357,12 +1357,41 @@ pub fn record_maestro_turn(data_dir: &Path, record: &MaestroTurnRecord) -> Resul
                 .to_str()
                 .is_some_and(|n| !n.starts_with('.') && n.ends_with(".json"))
             {
-                count += 1;
-                if count >= MAX_MAESTRO_AGENT_ROUTES {
-                    bail!(
-                        "Maestro turns directory reached limit of {MAX_MAESTRO_AGENT_ROUTES} files."
-                    );
+                json_files.push(entry.path());
+            }
+        }
+        if json_files.len() >= MAX_MAESTRO_AGENT_ROUTES {
+            // LRU-evict stale (non-live-PID) turn records so new Maestro agents never get
+            // permanently blinded once historical turn records accumulate past 512.
+            let mut evictable: Vec<(i64, PathBuf)> = Vec::new();
+            for path in &json_files {
+                let Ok(meta) = fs::symlink_metadata(path) else {
+                    continue;
+                };
+                if profiles::is_link(&meta) || !meta.is_file() {
+                    continue;
                 }
+                match read_single_turn_record(path) {
+                    Some(rec) if is_turn_pid_alive(&rec) => {}
+                    Some(rec) => evictable.push((rec.turn_started_at_ms, path.clone())),
+                    None => evictable.push((i64::MIN, path.clone())),
+                }
+            }
+            evictable.sort_by_key(|(ts, _)| *ts);
+            let need_free = json_files
+                .len()
+                .saturating_sub(MAX_MAESTRO_AGENT_ROUTES)
+                .saturating_add(1);
+            let mut evicted = 0usize;
+            for (_, victim) in evictable.into_iter().take(need_free) {
+                if fs::remove_file(&victim).is_ok() {
+                    evicted += 1;
+                }
+            }
+            if json_files.len().saturating_sub(evicted) >= MAX_MAESTRO_AGENT_ROUTES {
+                bail!(
+                    "Maestro turns directory reached limit of {MAX_MAESTRO_AGENT_ROUTES} live files."
+                );
             }
         }
         None
@@ -7636,5 +7665,61 @@ mod session_and_launch_recovery_tests {
             final_rec.account_key.as_deref(),
             Some("private:claude:live")
         );
+    }
+
+    #[test]
+    fn record_maestro_turn_evicts_oldest_dead_pid_when_cap_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let turns_dir = maestro_turns_dir(&data);
+        fs::create_dir_all(&turns_dir).unwrap();
+
+        let live_pid = std::process::id();
+        let now = crate::now_ms();
+        for i in 0..MAX_MAESTRO_AGENT_ROUTES {
+            let (pid, ts) = if i == 0 {
+                (live_pid, now)
+            } else {
+                (999_900 + i as u32, now - 100_000 + i as i64)
+            };
+            let rec = MaestroTurnRecord {
+                agent_id: format!("agent-cap-{i:04}"),
+                tab_id: None,
+                query_source: Some("user".into()),
+                tool: ShimTool::Antigravity,
+                account_key: None,
+                account_label: None,
+                config_root: None,
+                pid,
+                turn_started_at_ms: ts,
+                turn_count: 1,
+            };
+            fs::write(
+                turns_dir.join(format!("{}.json", rec.agent_id)),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .unwrap();
+        }
+
+        record_maestro_turn(
+            &data,
+            &MaestroTurnRecord {
+                agent_id: "vibes-antigravity-new".into(),
+                tab_id: None,
+                query_source: Some("user".into()),
+                tool: ShimTool::Antigravity,
+                account_key: Some("crew:antigravity:antigravity-local".into()),
+                account_label: Some("Local CLI".into()),
+                config_root: None,
+                pid: live_pid,
+                turn_started_at_ms: 2_000_000_000_000,
+                turn_count: 1,
+            },
+        )
+        .unwrap();
+
+        assert!(read_maestro_turn_record(&data, "agent-cap-0000").is_some());
+        assert!(read_maestro_turn_record(&data, "agent-cap-0001").is_none());
+        assert!(read_maestro_turn_record(&data, "vibes-antigravity-new").is_some());
     }
 }

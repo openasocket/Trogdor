@@ -327,6 +327,7 @@ fn recursion_prevention_skips_shims_symlinks_and_copied_wrappers() {
 #[test]
 fn env_isolation_keychain_rule_bypass_and_corrupt_passthrough_work() {
     let dir = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
     let root = dir.path().canonicalize().unwrap();
     let home = root.join("home");
     let data = root.join("data");

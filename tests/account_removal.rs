@@ -23,6 +23,7 @@ fn ready(s: &Store, id: &str) {
 #[test]
 fn removal_survives_refresh_restart_and_preserves_live_lease_credentials_and_history() {
     let d = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(d.path());
     let root = d.path().canonicalize().unwrap();
     let s = Store::open(&root).unwrap();
     s.add(Provider::Antigravity, "work", None).unwrap();

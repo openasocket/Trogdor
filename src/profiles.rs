@@ -170,7 +170,7 @@ pub fn configure(cmd: &mut Command, data: &Path, account: &Account) -> Result<()
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 const ISOLATED_KEYCHAIN_SERVICE: &str = "dev.trogdor.isolated-keychain.v1";
 #[cfg(target_os = "macos")]
 static MACOS_KEYCHAIN_BOOTSTRAP_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -494,7 +494,7 @@ fn generate_isolated_keychain_passphrase() -> Result<zeroize::Zeroizing<String>>
     Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(*raw)))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn open_real_login_keychain() -> Result<security_framework::os::macos::keychain::SecKeychain> {
     use security_framework::os::macos::keychain::SecKeychain;
 
@@ -542,7 +542,12 @@ fn with_silent_os_keychain<T>(op: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
+static TEST_ISOLATED_KEYCHAIN_PASSPHRASES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, zeroize::Zeroizing<String>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(all(target_os = "macos", not(test)))]
 fn load_isolated_keychain_passphrase(
     home_canon: &Path,
 ) -> Result<Option<zeroize::Zeroizing<String>>> {
@@ -570,7 +575,18 @@ fn load_isolated_keychain_passphrase(
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
+fn load_isolated_keychain_passphrase(
+    home_canon: &Path,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
+    let account = isolated_keychain_account_id(home_canon);
+    let guard = TEST_ISOLATED_KEYCHAIN_PASSPHRASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Ok(guard.get(&account).cloned())
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
 fn store_isolated_keychain_passphrase(home_canon: &Path, pass: &str) -> Result<()> {
     let account = isolated_keychain_account_id(home_canon);
     with_silent_os_keychain(|| {
@@ -585,26 +601,181 @@ fn store_isolated_keychain_passphrase(home_canon: &Path, pass: &str) -> Result<(
     })
 }
 
-#[cfg(target_os = "macos")]
-#[allow(dead_code)]
-pub(crate) fn delete_isolated_keychain_passphrase(profile_home: &Path) {
+#[cfg(all(target_os = "macos", test))]
+fn store_isolated_keychain_passphrase(home_canon: &Path, pass: &str) -> Result<()> {
+    let account = isolated_keychain_account_id(home_canon);
+    let mut guard = TEST_ISOLATED_KEYCHAIN_PASSPHRASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(account, zeroize::Zeroizing::new(pass.to_string()));
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn delete_isolated_keychain_passphrase(profile_home: &Path) {
+    use std::ffi::{CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainOpen(path_name: *const libc::c_char, keychain: *mut *mut c_void) -> i32;
+        fn SecKeychainFindGenericPassword(
+            keychain_or_array: *const c_void,
+            service_name_length: u32,
+            service_name: *const libc::c_char,
+            account_name_length: u32,
+            account_name: *const libc::c_char,
+            password_length: *mut u32,
+            password_data: *mut *mut c_void,
+            item_ref: *mut *mut c_void,
+        ) -> i32;
+        fn SecKeychainItemDelete(item_ref: *mut c_void) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
     let home_canon = profile_home
         .canonicalize()
         .unwrap_or_else(|_| profile_home.to_path_buf());
     let account = isolated_keychain_account_id(&home_canon);
+    let Ok(svc_len) = u32::try_from(ISOLATED_KEYCHAIN_SERVICE.len()) else {
+        return;
+    };
+    let Ok(acct_len) = u32::try_from(account.len()) else {
+        return;
+    };
     let _ = with_silent_os_keychain(|| {
-        let kc = open_real_login_keychain()?;
-        if let Ok((_pw, item)) = kc.find_generic_password(ISOLATED_KEYCHAIN_SERVICE, &account) {
-            item.delete();
+        let mut kc_ref: *mut c_void = std::ptr::null_mut();
+        if let Some(os_home) = crate::shim::os_home_dir()
+            && reject_symlink_ancestors(&os_home, "OS home directory").is_ok()
+            && let Ok(os_home_canon) = os_home.canonicalize()
+        {
+            let login_db = os_home_canon.join("Library/Keychains/login.keychain-db");
+            if let Ok(meta) = fs::symlink_metadata(&login_db)
+                && reject_symlink_ancestors(&login_db, "User login keychain").is_ok()
+                && !is_link(&meta)
+                && meta.is_file()
+                && let Ok(c_login) = CString::new(login_db.as_os_str().as_bytes())
+            {
+                let open_rc = unsafe { SecKeychainOpen(c_login.as_ptr(), &mut kc_ref) };
+                if open_rc != 0 {
+                    kc_ref = std::ptr::null_mut();
+                }
+            }
+        }
+        let mut item_ref: *mut c_void = std::ptr::null_mut();
+        // Pass NULL for passwordLength/passwordData so deletion looks up the item by
+        // service+account attributes without decrypting the secret or tripping per-binary ACLs
+        // (e.g. trogdor-desktop deleting an item created by the trogdor CLI binary).
+        let rc = unsafe {
+            SecKeychainFindGenericPassword(
+                kc_ref.cast_const(),
+                svc_len,
+                ISOLATED_KEYCHAIN_SERVICE.as_ptr().cast::<libc::c_char>(),
+                acct_len,
+                account.as_ptr().cast::<libc::c_char>(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut item_ref,
+            )
+        };
+        if rc == 0 && !item_ref.is_null() {
+            unsafe {
+                let _ = SecKeychainItemDelete(item_ref);
+                CFRelease(item_ref);
+            }
+        }
+        if !kc_ref.is_null() {
+            unsafe { CFRelease(kc_ref) };
         }
         Ok(())
     });
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub fn delete_isolated_keychain_passphrase(profile_home: &Path) {
+    let home_canon = profile_home
+        .canonicalize()
+        .unwrap_or_else(|_| profile_home.to_path_buf());
+    let account = isolated_keychain_account_id(&home_canon);
+    let mut guard = TEST_ISOLATED_KEYCHAIN_PASSPHRASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(&account);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn delete_isolated_keychain_passphrase(_profile_home: &Path) {}
+
+/// Best-effort cleanup of per-profile isolated macOS Keychain passphrases for every
+/// `<profile_home>/Library/Keychains/login.keychain-db` found beneath `root`
+/// (bounded traversal, never follows symlinks).
+pub fn cleanup_isolated_keychain_passphrases_under(root: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        fn walk(dir: &Path, depth: usize) {
+            if depth > 6 {
+                return;
+            }
+            let Ok(meta) = fs::symlink_metadata(dir) else {
+                return;
+            };
+            if is_link(&meta) || !meta.is_dir() {
+                return;
+            }
+            let kc_file = dir.join("Library/Keychains/login.keychain-db");
+            if fs::symlink_metadata(&kc_file).is_ok_and(|m| !is_link(&m) && m.is_file()) {
+                delete_isolated_keychain_passphrase(dir);
+            }
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "Library" || n == ".git")
+                {
+                    continue;
+                }
+                if fs::symlink_metadata(&path).is_ok_and(|m| !is_link(&m) && m.is_dir()) {
+                    walk(&path, depth + 1);
+                }
+            }
+        }
+        walk(root, 0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = root;
+    }
+}
+
+/// RAII drop guard that removes any isolated macOS Keychain passphrases created beneath `root`
+/// before the directory is removed (e.g. when a `TempDir` drops in integration tests).
+pub struct IsolatedKeychainGuard(PathBuf);
+
+impl IsolatedKeychainGuard {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self(root.into())
+    }
+}
+
+impl Drop for IsolatedKeychainGuard {
+    fn drop(&mut self) {
+        cleanup_isolated_keychain_passphrases_under(&self.0);
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn sec_keychain_create(keychain_path: &Path, pass: &str) -> Result<()> {
     use std::ffi::{CString, c_void};
     use std::os::unix::ffi::OsStrExt;
+
+    const K_SEC_PREFERENCES_DOMAIN_USER: u32 = 0;
 
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
@@ -616,16 +787,44 @@ fn sec_keychain_create(keychain_path: &Path, pass: &str) -> Result<()> {
             initial_access: *const c_void,
             keychain: *mut *mut c_void,
         ) -> i32;
+        fn SecKeychainCopyDomainSearchList(domain: u32, search_list: *mut *const c_void) -> i32;
+        fn SecKeychainSetDomainSearchList(domain: u32, search_list: *const c_void) -> i32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
     }
 
+    /// `SecKeychainCreate` unconditionally appends the newly created keychain path to the
+    /// calling process's user-domain search list (`~/Library/Preferences/com.apple.security.plist`).
+    /// Snapshot and restore the caller's user-domain search list so creating an isolated
+    /// profile keychain never leaks into the real user's Keychain search list.
+    struct SearchListRestoreGuard(*const c_void);
+    impl Drop for SearchListRestoreGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = SecKeychainSetDomainSearchList(K_SEC_PREFERENCES_DOMAIN_USER, self.0);
+                    CFRelease(self.0);
+                }
+            }
+        }
+    }
+
     let c_path = CString::new(keychain_path.as_os_str().as_bytes())
         .context("Isolated keychain path contains NUL byte.")?;
     let pass_len = u32::try_from(pass.len()).context("Passphrase length overflow.")?;
     with_silent_os_keychain(|| {
+        let mut prev_search_list: *const c_void = std::ptr::null();
+        let copy_rc = unsafe {
+            SecKeychainCopyDomainSearchList(K_SEC_PREFERENCES_DOMAIN_USER, &mut prev_search_list)
+        };
+        let _restore_guard = if copy_rc == 0 && !prev_search_list.is_null() {
+            SearchListRestoreGuard(prev_search_list)
+        } else {
+            SearchListRestoreGuard(std::ptr::null())
+        };
+
         let mut raw_ref: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
             SecKeychainCreate(
@@ -1485,6 +1684,41 @@ mod macos_keychain_tests {
         assert!(st.unlocked);
         assert_ne!(st.lock_on_sleep, 0);
         assert_eq!(st.lock_interval, ISOLATED_KEYCHAIN_LOCK_TIMEOUT_SECS);
+        delete_isolated_keychain_passphrase(&profile_home);
+    }
+
+    #[test]
+    fn isolated_keychain_does_not_pollute_caller_search_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile_home = dir.path().canonicalize().unwrap().join("no-pollute-home");
+        fs::create_dir_all(&profile_home).unwrap();
+        let kc_path = profile_home.join("Library/Keychains/login.keychain-db");
+        let kc_needle = kc_path.to_string_lossy().into_owned();
+
+        let caller_home = std::env::var_os("HOME").map(PathBuf::from);
+        let os_home = crate::shim::os_home_dir();
+
+        ensure_isolated_keychain(&profile_home, None).unwrap();
+
+        for check_home in [caller_home, os_home].into_iter().flatten() {
+            let out = security_output(&check_home, &["list-keychains", "-d", "user"]);
+            assert!(out.status.success(), "{:?}", out);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !stdout.contains(&kc_needle),
+                "isolated keychain {kc_needle} leaked into {} search list: {stdout}",
+                check_home.display()
+            );
+        }
+
+        // Isolated profile's own search list MUST still contain its isolated keychain.
+        let iso_out = security_output(&profile_home, &["list-keychains", "-d", "user"]);
+        assert!(iso_out.status.success(), "{:?}", iso_out);
+        assert!(
+            String::from_utf8_lossy(&iso_out.stdout).contains(&kc_needle),
+            "isolated profile search list must contain {kc_needle}"
+        );
+
         delete_isolated_keychain_passphrase(&profile_home);
     }
 }

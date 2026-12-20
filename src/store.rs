@@ -179,6 +179,8 @@ impl Store {
             if fs::symlink_metadata(&profile_root)
                 .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
             {
+                #[cfg(target_os = "macos")]
+                profiles::delete_isolated_keychain_passphrase(&profile_root);
                 let _ = fs::remove_dir_all(&profile_root);
             }
             return Err(err);

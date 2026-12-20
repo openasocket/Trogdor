@@ -76,6 +76,7 @@ fn run(store: &Store, binaries: &Path, token: &str) -> Command {
 #[test]
 fn explicit_launches_scrub_inherited_accounts_for_every_cli_without_changing_defaults() {
     let temp = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(temp.path());
     // Hostile characters exercise argument and environment boundaries, never shell expansion.
     let data = temp.path().join("store ' $(touch should-not-exist) ;");
     let store = Store::open(&data).unwrap();
@@ -134,6 +135,7 @@ fn explicit_launches_scrub_inherited_accounts_for_every_cli_without_changing_def
 #[test]
 fn two_live_account_instances_stay_pinned_when_future_terminal_default_changes() {
     let temp = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(temp.path());
     let store = Store::open(temp.path().join("data")).unwrap();
     let binaries = temp.path().join("binaries");
     fs::create_dir(&binaries).unwrap();

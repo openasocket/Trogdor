@@ -12403,6 +12403,7 @@ mod ux_tests {
     #[test]
     fn waiting_auth_auto_polls_updates_auth_forces_private_quota_and_reloads_in_crew_mode() {
         let dir = tempfile::tempdir().unwrap();
+        let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
         let store = Store::open(dir.path()).unwrap();
         store
             .add(Provider::Antigravity, "tokenburner000", None)
@@ -12542,6 +12543,7 @@ mod ux_tests {
     #[test]
     fn private_accounts_loaded_syncs_external_auth_and_forces_private_quota_refresh() {
         let dir = tempfile::tempdir().unwrap();
+        let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
         let store = Store::open(dir.path()).unwrap();
         store
             .add(Provider::Antigravity, "tokenburner000", None)
@@ -12589,6 +12591,7 @@ mod ux_tests {
     #[test]
     fn private_accounts_loaded_ignores_stale_generation_and_preserves_state_on_error() {
         let dir = tempfile::tempdir().unwrap();
+        let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
         let store = Store::open(dir.path()).unwrap();
         store
             .add(Provider::Antigravity, "tokenburner000", None)
@@ -12656,6 +12659,7 @@ mod ux_tests {
     #[test]
     fn setup_verified_batch_triggers_single_private_quota_refresh() {
         let dir = tempfile::tempdir().unwrap();
+        let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
         let store = Store::open(dir.path()).unwrap();
         store.add(Provider::Antigravity, "agy-a", None).unwrap();
         store.add(Provider::Antigravity, "agy-b", None).unwrap();

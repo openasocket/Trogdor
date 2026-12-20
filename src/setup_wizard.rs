@@ -1326,6 +1326,7 @@ fn execute_uninstall_at_data_dir_with_home_inner(
     }
 
     if opts.purge_data {
+        profiles::cleanup_isolated_keychain_passphrases_under(data_dir);
         let removed_count = purge_owned_store_data_at_dir(data_dir, home, allow_active_desktop)?;
         if removed_count > 0 {
             reverted.push(format!(
@@ -2096,6 +2097,7 @@ pub fn execute_reset_system_at_data_dir_with_home(
             let res = if profiles::is_link(&meta) {
                 fs::remove_file(&target.path).map_err(anyhow::Error::from)
             } else {
+                profiles::delete_isolated_keychain_passphrase(&target.path);
                 let mut budget = MAX_PURGE_ENTRIES * 4;
                 remove_dir_nofollow(&target.path, 0, &mut budget)
             };

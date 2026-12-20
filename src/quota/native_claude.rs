@@ -1211,7 +1211,7 @@ done
                         "seven_day": {"utilization": 20},
                         "cedar_ember": {
                             "eligible": true,
-                            "grants": [{"resets_left": 3, "paused": false, "type": "session", "ends_at": "2026-12-20T00:00:00Z"}]
+                            "grants": [{"resets_left": 3, "paused": false, "type": "session", "ends_at": "2099-12-31T00:00:00Z"}]
                         }
                     }
                 }

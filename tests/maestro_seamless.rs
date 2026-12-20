@@ -761,12 +761,20 @@ fn maestro_between_turns_switch_defers_while_busy_and_applies_same_and_cross_pro
     assert_eq!(
         logged_argv,
         vec![
+            "auto-run-status",
+            "-a",
+            agent_id,
+            "--json",
             "update-agent",
             agent_id,
             "--provider",
             "codex",
             "--convert",
             "--accept-translation-limitations",
+            "--json",
+            "auto-run-status",
+            "-a",
+            agent_id,
             "--json",
         ]
     );
@@ -1417,7 +1425,10 @@ fn same_provider_switch_rolls_over_active_maestro_tab_and_skips_dormant_auto_swi
         .collect();
     assert_eq!(
         lines,
-        vec!["tab compact tab-active-123 --background --json"]
+        vec![
+            "tab compact tab-active-123 --background --json".to_string(),
+            format!("auto-run-status -a {agent_id} --json"),
+        ]
     );
 
     // 2. Auto-switch on a dormant agent (stale turn >15m ago) updates route WITHOUT spamming `tab compact`.
@@ -1491,9 +1502,10 @@ fn same_provider_switch_rolls_over_active_maestro_tab_and_skips_dormant_auto_swi
         .collect();
     assert_eq!(
         manual_lines,
-        vec![format!(
-            "tab compact active --agent {dormant_id} --background --json"
-        )]
+        vec![
+            format!("tab compact active --agent {dormant_id} --background --json"),
+            format!("auto-run-status -a {dormant_id} --json"),
+        ]
     );
 }
 
@@ -1501,6 +1513,7 @@ fn same_provider_switch_rolls_over_active_maestro_tab_and_skips_dormant_auto_swi
 fn shim_exec_seamlessly_rolls_over_maestro_antigravity_cross_account_resume_and_guards_symlinks_and_nested_turns()
  {
     let dir = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
     let root = dir.path().canonicalize().unwrap();
     let data = root.join("data");
     let real_bin = root.join("real-bin");
@@ -1731,6 +1744,7 @@ fn clean_shim_cmd(bin: &str, os_home: &Path, test_path: &str) -> Command {
 fn option1_native_rollover_emits_control_frame_for_agy_codex_gemini_claude_and_upgrades_obsolete_alias()
  {
     let dir = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
     let root = dir.path().canonicalize().unwrap();
     let data = root.join("data");
     let real_bin = root.join("real-bin");
@@ -2203,6 +2217,7 @@ printf '{{"type":"system","session_id":"claude-fresh-001"}}\n'
 fn option2_aliased_streaming_proxy_handles_ab_turn2_chain_bc_bounce_ba_field_scope_nonjson_and_exit_code()
  {
     let dir = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
     let root = dir.path().canonicalize().unwrap();
     let data = root.join("data");
     let real_bin = root.join("real-bin");
@@ -2505,6 +2520,7 @@ exit "${{FAKE_EXIT_CODE:-0}}"
 #[test]
 fn option2_proxy_forwards_sigterm_and_keeps_grok_interactive_and_non_maestro_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
     let root = dir.path().canonicalize().unwrap();
     let data = root.join("data");
     let real_bin = root.join("real-bin");
@@ -2734,6 +2750,7 @@ fn option2_codex_flags_after_resume_deleted_alias_fail_closed_and_broken_pipe_te
     use std::io::{BufRead, BufReader};
 
     let dir = tempfile::tempdir().unwrap();
+    let _kc_guard = trogdor::profiles::IsolatedKeychainGuard::new(dir.path());
     let root = dir.path().canonicalize().unwrap();
     let data = root.join("data");
     let real_bin = root.join("real-bin");

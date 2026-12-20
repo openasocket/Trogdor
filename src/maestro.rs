@@ -1621,9 +1621,21 @@ fn is_trusted_maestro_path_dir(dir: &Path) -> bool {
         if uid != 0 && uid != euid {
             return false;
         }
-        // Reject group-writable and world-writable directories (including /tmp, /var/tmp).
-        if meta.permissions().mode() & 0o022 != 0 {
+        let mode = meta.permissions().mode();
+        // Always reject world-writable directories (including /tmp, /var/tmp).
+        if mode & 0o002 != 0 {
             return false;
+        }
+        // Reject group-writable directories except macOS system/Homebrew admin-owned
+        // bin dirs (e.g. `/opt/homebrew/bin` is `0775` with group `admin` gid 80 / `wheel` gid 0).
+        if mode & 0o020 != 0 {
+            #[cfg(target_os = "macos")]
+            let allowed_admin_group = matches!(meta.gid(), 0 | 80);
+            #[cfg(not(target_os = "macos"))]
+            let allowed_admin_group = false;
+            if !allowed_admin_group {
+                return false;
+            }
         }
         // Reject directories nested beneath any world-writable ancestor (e.g. /tmp/subdir).
         for ancestor in dir.ancestors().skip(1) {
@@ -2843,6 +2855,99 @@ pub fn execute_maestro_agent_switch(
 }
 
 /// Testable between-turns Maestro agent switch accepting an explicit `maestro-cli` path.
+/// Match Maestro's quota/rate/usage-limit pause messages strictly so Trogdor never
+/// automatically resumes an Auto Run paused on an auth error, permission denial, or crash.
+fn is_limit_pause_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    [
+        "usage limit",
+        "rate limit",
+        "rate_limited",
+        "quota",
+        "credit limit",
+        "credits exhausted",
+        "token limit",
+        "limit reached",
+        "hit your limit",
+        "weekly limit",
+        "five hour limit",
+        "5-hour limit",
+        "too many requests",
+        "429",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+/// If `agent_id` has an active Maestro Auto Run currently paused on a quota/usage limit,
+/// unpark it via `maestro-cli resume-auto-run` so the paused playbook immediately transitions
+/// onto the newly routed healthy account. Non-limit errors are never auto-resumed.
+fn try_resume_limit_paused_auto_run(cli_path: &Path, agent_id: &str) -> bool {
+    let Ok(status_cmd) =
+        build_maestro_cli_command(cli_path, &["auto-run-status", "-a", agent_id, "--json"])
+    else {
+        return false;
+    };
+    let Ok(status_out) = run_command_bounded(
+        status_cmd,
+        MAESTRO_FLEET_CLI_TIMEOUT,
+        MAX_MAESTRO_UPDATE_OUTPUT_BYTES,
+    ) else {
+        return false;
+    };
+    if !status_out.success {
+        return false;
+    }
+    let Ok(json_val) = serde_json::from_slice::<Value>(&status_out.stdout) else {
+        return false;
+    };
+    if json_val.get("success").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    let Some(state) = json_val.get("state").and_then(Value::as_object) else {
+        return false;
+    };
+    let is_running = state
+        .get("isRunning")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_stopping = state
+        .get("isStopping")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let error_paused = state
+        .get("errorPaused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let error_msg = state
+        .get("errorMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !is_running || is_stopping || !error_paused || !is_limit_pause_error(error_msg) {
+        return false;
+    }
+
+    let Ok(resume_cmd) =
+        build_maestro_cli_command(cli_path, &["resume-auto-run", "-a", agent_id, "--json"])
+    else {
+        return false;
+    };
+    let Ok(resume_out) = run_command_bounded(
+        resume_cmd,
+        MAESTRO_UPDATE_CLI_TIMEOUT,
+        MAX_MAESTRO_UPDATE_OUTPUT_BYTES,
+    ) else {
+        return false;
+    };
+    if !resume_out.success {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&resume_out.stdout)
+        .ok()
+        .and_then(|v| v.get("success").and_then(Value::as_bool))
+        .unwrap_or(true)
+}
+
 pub fn execute_maestro_agent_switch_with_cli(
     home: &Path,
     data_dir: &Path,
@@ -2888,9 +2993,15 @@ pub fn execute_maestro_agent_switch_with_cli(
     match &switch.kind {
         PendingMaestroSwitchKind::SameProviderAccount { target } => {
             let recent_turn = shim::read_maestro_turn_record(data_dir, &switch.agent_id);
+            let turn_is_recent = recent_turn.as_ref().is_some_and(|rec| {
+                now_ms.saturating_sub(rec.turn_started_at_ms) <= 15 * 60 * 1_000
+            });
+            let turn_is_auto_run = recent_turn
+                .as_ref()
+                .and_then(|rec| rec.query_source.as_deref())
+                .is_some_and(|src| src.eq_ignore_ascii_case("auto"));
             let recent_tab_id = recent_turn.as_ref().and_then(|rec| {
-                let fresh = now_ms.saturating_sub(rec.turn_started_at_ms) <= 15 * 60 * 1_000;
-                if !fresh {
+                if !turn_is_recent {
                     return None;
                 }
                 rec.tab_id
@@ -2950,16 +3061,28 @@ pub fn execute_maestro_agent_switch_with_cli(
                 });
             }
 
+            let should_check_auto_run =
+                !switch.auto_triggered || turn_is_recent || turn_is_auto_run;
+            let resumed_auto_run = should_check_auto_run
+                && cli_path
+                    .filter(|p| p.is_file())
+                    .is_some_and(|cli| try_resume_limit_paused_auto_run(cli, &switch.agent_id));
+            let auto_run_suffix = if resumed_auto_run {
+                " and resumed limit-paused Auto Run"
+            } else {
+                ""
+            };
+
             let summary = match rollover_note {
                 Some(note) => format!(
-                    "Switched {} ({}) from {} to {} {note}.",
+                    "Switched {} ({}) from {} to {} {note}{auto_run_suffix}.",
                     clean_name,
                     switch.from_tool.display_name(),
                     clean_from,
                     sanitize_single_line(&target.label, 80),
                 ),
                 None => format!(
-                    "Switched {} ({}) from {} to {} for next turn.",
+                    "Switched {} ({}) from {} to {} for next turn{auto_run_suffix}.",
                     clean_name,
                     switch.from_tool.display_name(),
                     clean_from,
@@ -3160,8 +3283,25 @@ pub fn execute_maestro_agent_switch_with_cli(
                 bail!("{detail}");
             }
 
+            let recent_turn = shim::read_maestro_turn_record(data_dir, &switch.agent_id);
+            let should_check_auto_run = !switch.auto_triggered
+                || recent_turn.as_ref().is_some_and(|rec| {
+                    now_ms.saturating_sub(rec.turn_started_at_ms) <= 15 * 60 * 1_000
+                        || rec
+                            .query_source
+                            .as_deref()
+                            .is_some_and(|src| src.eq_ignore_ascii_case("auto"))
+                });
+            let resumed_auto_run =
+                should_check_auto_run && try_resume_limit_paused_auto_run(cli, &switch.agent_id);
+            let auto_run_suffix = if resumed_auto_run {
+                " and resumed limit-paused Auto Run"
+            } else {
+                ""
+            };
+
             let summary = format!(
-                "Converted {} from {} ({}) to {} ({}) for next turn.",
+                "Converted {} from {} ({}) to {} ({}) for next turn{auto_run_suffix}.",
                 clean_name,
                 switch.from_tool.display_name(),
                 clean_from,
@@ -3625,5 +3765,88 @@ else:
                 libc::kill(gpid, libc::SIGKILL);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limit_paused_auto_run_resumes_only_on_quota_limit_errors_and_homebrew_admin_dir_is_trusted()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(is_limit_pause_error(
+            "Usage limit reached. Please wait or check your plan quota."
+        ));
+        assert!(is_limit_pause_error("HTTP 429 Too Many Requests"));
+        assert!(!is_limit_pause_error(
+            "Authentication failed: please run /login"
+        ));
+        assert!(!is_limit_pause_error("Process exited with code 1"));
+
+        #[cfg(target_os = "macos")]
+        {
+            let hb = Path::new("/opt/homebrew/bin");
+            if hb.is_dir() {
+                assert!(
+                    is_trusted_maestro_path_dir(hb),
+                    "standard macOS Homebrew /opt/homebrew/bin (0775 admin) must be trusted"
+                );
+            }
+        }
+
+        let local_tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/tmp");
+        fs::create_dir_all(&local_tmp).unwrap();
+        let dir = tempfile::tempdir_in(&local_tmp).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log_file = root.join("calls.log");
+        let status_file = root.join("status.json");
+        let fake_cli = root.join("maestro-cli");
+        fs::write(
+            &fake_cli,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  auto-run-status) cat '{}' ;;\n  resume-auto-run) printf '{{\"success\":true}}\\n' ;;\n  *) printf '{{\"success\":true}}\\n' ;;\nesac\n",
+                log_file.display(),
+                status_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Quota-paused Auto Run -> MUST resume.
+        fs::write(
+            &status_file,
+            r#"{"success":true,"running":true,"state":{"isRunning":true,"isStopping":false,"errorPaused":true,"errorMessage":"Usage limit reached. Please wait or check your plan quota."}}"#,
+        )
+        .unwrap();
+        assert!(try_resume_limit_paused_auto_run(&fake_cli, "agent-codex-1"));
+        let log1 = fs::read_to_string(&log_file).unwrap();
+        assert!(log1.contains("resume-auto-run -a agent-codex-1 --json"));
+
+        // 2. Auth-error paused Auto Run -> MUST NOT auto-resume.
+        fs::write(&log_file, "").unwrap();
+        fs::write(
+            &status_file,
+            r#"{"success":true,"running":true,"state":{"isRunning":true,"isStopping":false,"errorPaused":true,"errorMessage":"Not logged in · Please run /login"}}"#,
+        )
+        .unwrap();
+        assert!(!try_resume_limit_paused_auto_run(
+            &fake_cli,
+            "agent-codex-2"
+        ));
+        let log2 = fs::read_to_string(&log_file).unwrap();
+        assert!(!log2.contains("resume-auto-run"));
+
+        // 3. Running without error pause -> MUST NOT auto-resume.
+        fs::write(&log_file, "").unwrap();
+        fs::write(
+            &status_file,
+            r#"{"success":true,"running":true,"state":{"isRunning":true,"isStopping":false,"errorPaused":false}}"#,
+        )
+        .unwrap();
+        assert!(!try_resume_limit_paused_auto_run(
+            &fake_cli,
+            "agent-codex-3"
+        ));
+        let log3 = fs::read_to_string(&log_file).unwrap();
+        assert!(!log3.contains("resume-auto-run"));
     }
 }

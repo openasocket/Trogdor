@@ -89,6 +89,7 @@ mod process {
     };
     use trogdor::{now_ms, store::Store};
     struct Fixture {
+        _kc_guard: trogdor::profiles::IsolatedKeychainGuard,
         _temp: tempfile::TempDir,
         root: PathBuf,
         bin: PathBuf,
@@ -131,6 +132,7 @@ fi
                 observe(&store, id, pct);
             }
             Self {
+                _kc_guard: trogdor::profiles::IsolatedKeychainGuard::new(&root),
                 _temp: temp,
                 root,
                 bin,
