@@ -552,6 +552,7 @@ impl App {
                     .label("Also clear saved default accounts")
                     .size(15)
                     .text_size(11)
+                    .style(appearance::checkbox_style)
                     .on_toggle_maybe((!locked).then_some(Message::UninstallTogglePurgeDefaults)),
                 row![
                     button(
@@ -777,11 +778,13 @@ impl App {
                     .label("Remove extra multi-account profile folders (~/.claude-*, ~/.codex-*, ~/.crew-homes/*)")
                     .size(15)
                     .text_size(11)
+                    .style(appearance::checkbox_style)
                     .on_toggle_maybe((!locked).then_some(Message::ResetSystemToggleExtraProfiles)),
                 checkbox(self.reset_remove_extra_keychain)
                     .label("Clear non-default hashed Claude Keychain items (keeps default native Keychain)")
                     .size(15)
                     .text_size(11)
+                    .style(appearance::checkbox_style)
                     .on_toggle_maybe(
                         (!locked && self.reset_remove_extra_profiles)
                             .then_some(Message::ResetSystemToggleExtraKeychain)
@@ -1475,9 +1478,11 @@ impl App {
             header,
             checkbox(self.auto_check_updates)
                 .label("Check automatically on launch")
+                .style(appearance::checkbox_style)
                 .on_toggle(Message::AutoCheckUpdates),
             checkbox(self.update_channel == trogdor::updater::UpdateChannel::Rc)
                 .label("Include release candidates (RC)")
+                .style(appearance::checkbox_style)
                 .on_toggle_maybe(
                     (!matches!(
                         self.update_state,
@@ -1734,6 +1739,7 @@ impl App {
                 column![
                     checkbox(self.music.enabled)
                         .label("Enable background music")
+                        .style(appearance::checkbox_style)
                         .on_toggle(Message::MusicEnabled),
                     appearance::kicker("Track", c),
                     pick_list(MusicTrack::ALL, Some(self.music.track), Message::MusicTrack)
@@ -1837,6 +1843,7 @@ impl App {
                     appearance::kicker("Motion & celebrations", c),
                     checkbox(self.motion)
                         .label("Animate token burn")
+                        .style(appearance::checkbox_style)
                         .on_toggle(Message::Motion),
                     row![
                         column![
@@ -1867,6 +1874,7 @@ impl App {
                     row![
                         checkbox(self.burnination_splash)
                             .label("Celebrate 1M+ tok/min burnination")
+                            .style(appearance::checkbox_style)
                             .on_toggle(Message::BurninationSplash)
                             .width(Fill),
                         {
@@ -1895,11 +1903,13 @@ impl App {
                     column![
                         checkbox(self.milestone_records.dragon_breath_hearth)
                             .label("Dragon Breath hearth (twin plumes)")
+                            .style(appearance::checkbox_style)
                             .on_toggle(Message::DragonBreathHearth),
                         text(streak_caption).size(11).color(c.muted),
                     ]
                     .spacing(2),
                     checkbox(self.menu_bar_enabled)
+                        .style(appearance::checkbox_style)
                         .label(if cfg!(target_os = "macos") {
                             "Show menu-bar status"
                         } else if cfg!(target_os = "windows") {

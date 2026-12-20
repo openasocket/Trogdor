@@ -2494,6 +2494,7 @@ impl App {
                                     "Also set as system-wide default for new {} launches",
                                     tool.binary_name()
                                 ))
+                                .style(appearance::checkbox_style)
                                 .on_toggle(Message::ToggleHandoffSetDefault)
                                 .size(15)
                                 .text_size(12),
@@ -2584,29 +2585,22 @@ impl App {
                 } else {
                     "Preparing chat context…"
                 };
-                right_col = right_col
-                    .push(text(reason).size(11).color(c.muted))
-                    .push(
-                        button(text(copy_label).width(Fill).align_x(Alignment::Center))
-                            .padding([10, 14])
+                right_col = right_col.push(text(reason).size(11).color(c.muted)).push(
+                    button(
+                        text(copy_label)
+                            .size(13)
+                            .font(appearance::font_semibold())
                             .width(Fill)
-                            .style(primary)
-                            .on_press_maybe(
-                                (!self.handoff_busy && !self.handoff_summarizing)
-                                    .then_some(Message::CopyHandoff),
-                            ),
+                            .align_x(Alignment::Center),
                     )
-                    .push(
-                        button(
-                            text("Manage accounts")
-                                .width(Fill)
-                                .align_x(Alignment::Center),
-                        )
-                        .padding([8, 14])
-                        .width(Fill)
-                        .style(secondary)
-                        .on_press(Message::Navigate(Page::Accounts)),
-                    );
+                    .padding([10, 14])
+                    .width(Fill)
+                    .style(primary)
+                    .on_press_maybe(
+                        (!self.handoff_busy && !self.handoff_summarizing)
+                            .then_some(Message::CopyHandoff),
+                    ),
+                );
             }
 
             let show_maestro_copy = self.maestro_status.as_ref().is_some_and(|s| {
@@ -2615,21 +2609,40 @@ impl App {
                     trogdor::maestro::MaestroConnection::NotInstalled
                 )
             });
-            if show_maestro_copy {
-                right_col = right_col.push(
+            let mut secondary_actions = row![].spacing(8).width(Fill);
+            if !can_launch {
+                secondary_actions = secondary_actions.push(
                     button(
-                        text("Copy for Maestro tab")
+                        text("Manage accounts")
+                            .size(12)
                             .width(Fill)
                             .align_x(Alignment::Center),
                     )
-                    .padding([8, 14])
-                    .width(Fill)
+                    .padding([8, 12])
+                    .width(Length::FillPortion(1))
+                    .style(secondary)
+                    .on_press(Message::Navigate(Page::Accounts)),
+                );
+            }
+            if show_maestro_copy {
+                secondary_actions = secondary_actions.push(
+                    button(
+                        text("Copy for Maestro tab")
+                            .size(12)
+                            .width(Fill)
+                            .align_x(Alignment::Center),
+                    )
+                    .padding([8, 12])
+                    .width(Length::FillPortion(1))
                     .style(secondary)
                     .on_press_maybe(
                         (!self.handoff_busy && !self.handoff_summarizing)
                             .then_some(Message::CopyHandoffForMaestro),
                     ),
                 );
+            }
+            if !can_launch || show_maestro_copy {
+                right_col = right_col.push(secondary_actions);
             }
 
             if !self.handoff_preview_expanded {

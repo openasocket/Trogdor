@@ -204,8 +204,10 @@ impl App {
             appearance::status_pill(status, status_color, c),
             self.crew_mode_toggle(),
             pick_list(DesktopTheme::ALL, Some(self.theme), Message::Appearance)
-                .width(120)
-                .padding([8, 10]),
+                .style(appearance::pick_list_style)
+                .menu_style(appearance::pick_list_menu_style)
+                .width(114)
+                .padding([7, 10]),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
@@ -354,11 +356,10 @@ impl App {
             } else {
                 None
             };
-        let mut root_col = column![
-            container(header).id("app-header"),
-            container(nav).id("app-nav"),
-        ]
-        .spacing(10);
+        let mut root_col = column![container(header).id("app-header")].spacing(10);
+        if self.setup.is_none() {
+            root_col = root_col.push(container(nav).id("app-nav"));
+        }
         if let Some(banner) = self.limit_banner(c).or_else(|| self.reauth_banner(c)) {
             root_col = root_col.push(banner);
         }

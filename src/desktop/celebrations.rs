@@ -28,11 +28,15 @@ use trogdor::model::{CelebrationLevel, DesktopTheme};
 pub const STARTUP_SETTLE: Duration = Duration::from_secs(3);
 pub const SPECTACLE_COOLDOWN: Duration = Duration::from_secs(300);
 pub const FLOURISH_COOLDOWN: Duration = Duration::from_secs(45);
+pub const PENDING_CELEBRATION_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub const TOKEN_MILESTONES: [u64; 3] = [100_000_000, 1_000_000_000, 10_000_000_000];
 pub const PERSONAL_BEST_LADDER: [f64; 5] =
     [250_000.0, 500_000.0, 1_000_000.0, 2_500_000.0, 5_000_000.0];
 pub const PLASMA_OVERDRIVE_TPM: f64 = 5_000_000.0;
+pub const PLASMA_OVERDRIVE_REARM_TPM: f64 = 4_000_000.0;
+pub const THERMAL_CONVECTION_TPM: f64 = 100_000.0;
+pub const THERMAL_CONVECTION_REARM_TPM: f64 = 75_000.0;
 pub const MAX_PERSONAL_BEST_TPM: f64 = 1_000_000_000_000.0;
 pub const STREAK_MILESTONES: [u32; 3] = [7, 30, 100];
 
@@ -197,6 +201,23 @@ impl CelebrationKind {
                 | Self::PlasmaOverdrive
                 | Self::PhoenixRebirth
         )
+    }
+
+    /// Relative priority when deciding which queued celebration wins a single pending slot
+    /// while unfocused or when multiple milestones land on the same tick (higher wins).
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::ThatchedRoofCottages => 100,
+            Self::PlasmaOverdrive => 90,
+            Self::PersonalBest => 85,
+            Self::PhoenixRebirth => 80,
+            Self::StreakUpgrade => 70,
+            Self::IgnitionRelay => 60,
+            Self::RunwayIgnition => 55,
+            Self::ForgeGlint => 50,
+            Self::CooldownSteam => 45,
+            Self::ThermalConvection => 35,
+        }
     }
 
     pub fn duration(self, reduced_motion: bool) -> Duration {

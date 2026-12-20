@@ -400,6 +400,7 @@ impl App {
             providers = providers.push(wrap_lock(
                 checkbox(s.policy.permits(provider))
                     .label(appearance::provider_name(provider.as_str()))
+                    .style(appearance::checkbox_style)
                     .on_toggle_maybe(
                         can_mutate.then_some(move |v| Message::ProviderIncluded(provider, v)),
                     )
@@ -433,6 +434,7 @@ impl App {
                             " · globally excluded"
                         }
                     ))
+                    .style(appearance::checkbox_style)
                     .on_toggle_maybe(
                         can_mutate.then_some(move |v| Message::RuleTarget(provider, v)),
                     )
@@ -442,6 +444,7 @@ impl App {
         rules = rules.push(wrap_lock(
             checkbox(rule.confirm)
                 .label("Review same-provider account changes")
+                .style(appearance::checkbox_style)
                 .on_toggle_maybe(can_mutate.then_some(Message::RuleConfirm))
                 .into(),
         ));
@@ -1524,6 +1527,7 @@ impl App {
                                 .label("Git branch & diff")
                                 .size(14)
                                 .text_size(11)
+                                .style(appearance::checkbox_style)
                                 .on_toggle_maybe(can_mutate.then_some(|v| {
                                     Message::HandoffPolicy(HandoffPolicyAction::IncludeGit(v))
                                 }))
@@ -1535,6 +1539,7 @@ impl App {
                                 .label("Project rules (AGENTS/CLAUDE)")
                                 .size(14)
                                 .text_size(11)
+                                .style(appearance::checkbox_style)
                                 .on_toggle_maybe(can_mutate.then_some(|v| {
                                     Message::HandoffPolicy(HandoffPolicyAction::IncludeDocs(v))
                                 }))
@@ -1551,6 +1556,7 @@ impl App {
                                 .label("Saved plans & artifacts")
                                 .size(14)
                                 .text_size(11)
+                                .style(appearance::checkbox_style)
                                 .on_toggle_maybe(can_mutate.then_some(|v| {
                                     Message::HandoffPolicy(HandoffPolicyAction::IncludeArtifacts(v))
                                 }))
@@ -1562,6 +1568,7 @@ impl App {
                                 .label("Checkpoints & touched files")
                                 .size(14)
                                 .text_size(11)
+                                .style(appearance::checkbox_style)
                                 .on_toggle_maybe(can_mutate.then_some(|v| {
                                     Message::HandoffPolicy(HandoffPolicyAction::IncludeTrail(v))
                                 }))
@@ -1673,6 +1680,7 @@ impl App {
                         .label("Also switch system default CLI account on launch")
                         .size(14)
                         .text_size(11)
+                        .style(appearance::checkbox_style)
                         .on_toggle_maybe(can_mutate.then_some(|v| {
                             Message::HandoffPolicy(HandoffPolicyAction::UpdateSystemDefault(v))
                         }))
@@ -1686,6 +1694,7 @@ impl App {
                         .label("Always open context preview before switching")
                         .size(14)
                         .text_size(11)
+                        .style(appearance::checkbox_style)
                         .on_toggle_maybe(can_mutate.then_some(|v| {
                             Message::HandoffPolicy(HandoffPolicyAction::ExpandPreview(v))
                         }))
@@ -1696,6 +1705,7 @@ impl App {
                         .label("Show limit-reached alert banner")
                         .size(14)
                         .text_size(11)
+                        .style(appearance::checkbox_style)
                         .on_toggle_maybe(can_mutate.then_some(|v| {
                             Message::HandoffPolicy(HandoffPolicyAction::ShowLimitBanner(v))
                         }))
@@ -1961,34 +1971,76 @@ impl App {
                     .into()
                 });
 
+                let threshold_ratio = (summary.threshold_pct / 100.0).clamp(0.0, 1.0) as f32;
+                let threshold_gauge = appearance::quota_gauge(
+                    "Switch trigger",
+                    format!("≥ {:.0}% used", summary.threshold_pct),
+                    Some(threshold_ratio),
+                    pc.accent,
+                    pc.accent,
+                    c,
+                );
+                let mut pool_row = row![].spacing(6).align_y(Alignment::Center);
+                if items.is_empty() {
+                    pool_row = pool_row.push(
+                        text("No accounts connected yet · add on Accounts")
+                            .size(11)
+                            .color(c.muted),
+                    );
+                } else {
+                    for acct in items.iter().take(3) {
+                        let dot_col = if acct.exhausted {
+                            c.negative
+                        } else if acct.ready {
+                            c.positive
+                        } else {
+                            c.warning
+                        };
+                        pool_row = pool_row.push(status_pill(compact(&acct.label, 16), dot_col, c));
+                    }
+                    if items.len() > 3 {
+                        pool_row = pool_row.push(appearance::pill(
+                            format!("+{}", items.len() - 3),
+                            c.muted,
+                            c.well,
+                            c.border_subtle,
+                        ));
+                    }
+                }
+
                 let mut card_body = column![
                     row![
                         text(provider.display_name())
-                            .size(14)
+                            .size(16)
                             .font(appearance::font_semibold())
                             .color(pc.accent)
                             .width(Fill),
                         status_pill(readiness_label, readiness_col, c),
-                        appearance::pill(
-                            format!("≥ {:.0}%", summary.threshold_pct),
-                            c.ink,
-                            c.surface,
-                            c.line,
-                        ),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
-                    appearance::tip_styled(
-                        text(compact(&order_full, 58)).size(12).color(c.ink),
-                        order_full,
-                        tooltip::Position::Top,
-                        c.line,
-                        380.0,
+                    threshold_gauge,
+                    appearance::well_box(
+                        column![
+                            appearance::tip_styled(
+                                text(compact(&order_full, 58))
+                                    .size(12)
+                                    .font(appearance::font_semibold())
+                                    .color(c.ink),
+                                order_full,
+                                tooltip::Position::Top,
+                                c.line,
+                                380.0,
+                                c,
+                            ),
+                            pool_row,
+                        ]
+                        .spacing(6),
                         c,
                     ),
                     handoff_badge,
                 ]
-                .spacing(8);
+                .spacing(9);
                 if let Some(banner) = excluded_banner {
                     card_body = card_body.push(banner);
                 }
@@ -2703,6 +2755,7 @@ impl App {
                 .label("Expand context preview before cross-provider handoff")
                 .size(15)
                 .text_size(11)
+                .style(appearance::checkbox_style)
                 .on_toggle(|v| Message::RoutingModal(RoutingModalAction::ChainConfirm(v))),
             appearance::kicker("Provider failover order & exhaustion limit", c),
             stage_rows,

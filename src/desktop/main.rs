@@ -606,6 +606,13 @@ struct App {
     burnination: burnination::Burnination,
     celebrations: celebrations::CelebrationState,
     milestones_seeded: bool,
+    convection_armed: bool,
+    plasma_armed: bool,
+    pending_celebration: Option<(
+        celebrations::CelebrationKind,
+        celebrations::CelebrationPayload,
+        Instant,
+    )>,
     prior_exhausted_accounts: std::collections::BTreeSet<String>,
     prior_unhealthy_reauth_count: Option<usize>,
     prior_reset_credit_counts: BTreeMap<String, u32>,
@@ -1306,6 +1313,9 @@ impl App {
             burnination: burnination::Burnination::new(Instant::now()),
             celebrations: celebrations::CelebrationState::new(Instant::now()),
             milestones_seeded: false,
+            convection_armed: false,
+            plasma_armed: false,
+            pending_celebration: None,
             prior_exhausted_accounts: Default::default(),
             prior_unhealthy_reauth_count: None,
             prior_reset_credit_counts: BTreeMap::new(),
@@ -2757,6 +2767,7 @@ impl App {
                 self.celebration_level = level;
                 if level == trogdor::model::CelebrationLevel::Off {
                     self.celebrations.dismiss(Instant::now());
+                    self.pending_celebration = None;
                     self.tray_pulse_until = None;
                     self.tray_pulse_step = None;
                     self.dock_heat = None;
@@ -2790,7 +2801,10 @@ impl App {
                 self.celebrations.dismiss(Instant::now());
             }
             Message::CelebrationExpired(generation) => {
-                self.celebrations.expire(generation, Instant::now());
+                let now = Instant::now();
+                if self.celebrations.expire(generation, now) {
+                    return self.flush_pending_celebration(now);
+                }
             }
             Message::MusicEnabled(enabled) => {
                 self.music.enabled = enabled;
@@ -3579,6 +3593,9 @@ impl App {
                         );
                         self.handoff_status = Some((true, msg.clone()));
                         self.notice = Some(msg);
+                        let relay_detail =
+                            format!("Context scrolls carried cleanly to {dest_display}.");
+                        tasks.push(self.trigger_ignition_relay(&relay_detail));
                         tasks.push(iced::clipboard::write(handoff.clipboard_text));
                         return Task::batch(tasks);
                     }
@@ -5798,9 +5815,11 @@ impl App {
             }
             Message::Event(id, iced::Event::Window(iced::window::Event::Focused)) => {
                 if id == self.main_window {
+                    let now = Instant::now();
                     self.focused = true;
-                    self.burnination.on_focus_changed(true, Instant::now());
-                    self.celebrations.on_focus_changed(true, Instant::now());
+                    self.burnination.on_focus_changed(true, now);
+                    self.celebrations.on_focus_changed(true, now);
+                    return self.flush_pending_celebration(now);
                 }
             }
             Message::Event(_, _) => {}
@@ -8510,6 +8529,59 @@ impl App {
             .max(daily_sum)
             .max(snap.metrics.tokens_7d)
     }
+    fn queue_or_trigger_celebration(
+        &mut self,
+        kind: celebrations::CelebrationKind,
+        payload: celebrations::CelebrationPayload,
+        ctx: celebrations::CelebrationCtx,
+        now: Instant,
+    ) -> Option<Task<Message>> {
+        if let Some(deadline) = self.celebrations.trigger(kind, payload.clone(), ctx, now) {
+            return Some(Self::celebration_deadline(deadline));
+        }
+        // When celebrations are enabled and settled, do not silently drop real milestones just
+        // because the user was focused in Terminal/Maestro or another celebration is on screen.
+        if ctx.level != trogdor::model::CelebrationLevel::Off
+            && !ctx.demo
+            && !ctx.capture
+            && !ctx.setup_open
+            && self.celebrations.is_settled()
+            && (!ctx.focused || self.celebrations.is_active())
+        {
+            let replace = match &self.pending_celebration {
+                None => true,
+                Some((prev_kind, _, queued_at)) => {
+                    now.saturating_duration_since(*queued_at)
+                        > celebrations::PENDING_CELEBRATION_TTL
+                        || kind.priority() >= prev_kind.priority()
+                }
+            };
+            if replace {
+                self.pending_celebration = Some((kind, payload, now));
+            }
+        }
+        None
+    }
+    fn flush_pending_celebration(&mut self, now: Instant) -> Task<Message> {
+        let Some((kind, payload, queued_at)) = self.pending_celebration.take() else {
+            return Task::none();
+        };
+        if now.saturating_duration_since(queued_at) > celebrations::PENDING_CELEBRATION_TTL {
+            return Task::none();
+        }
+        let ctx = self.celebration_ctx();
+        self.celebrations.settle(now, ctx.initial_polls_pending);
+        if ctx.level == trogdor::model::CelebrationLevel::Off || ctx.demo || ctx.capture {
+            return Task::none();
+        }
+        if let Some(deadline) = self.celebrations.trigger(kind, payload.clone(), ctx, now) {
+            return Self::celebration_deadline(deadline);
+        }
+        if ctx.setup_open || !ctx.focused || self.celebrations.is_active() {
+            self.pending_celebration = Some((kind, payload, queued_at));
+        }
+        Task::none()
+    }
     fn trigger_ignition_relay(&mut self, detail: &str) -> Task<Message> {
         let now = Instant::now();
         let ctx = self.celebration_ctx();
@@ -8522,15 +8594,13 @@ impl App {
         }
         let payload =
             celebrations::CelebrationPayload::new("DRAGON TORCH RELAY", detail, "Rollover");
-        if let Some(deadline) = self.celebrations.trigger(
+        self.queue_or_trigger_celebration(
             celebrations::CelebrationKind::IgnitionRelay,
             payload,
             ctx,
             now,
-        ) {
-            return Self::celebration_deadline(deadline);
-        }
-        Task::none()
+        )
+        .unwrap_or_else(Task::none)
     }
     fn evaluate_celebrations(&mut self) -> Task<Message> {
         let now = Instant::now();
@@ -8620,11 +8690,20 @@ impl App {
             && (!self.quota_refresh_pending[1] || self.private_inventory.is_none())
             && !self.quota_polling;
 
+        let live_burn = self.cached_live_burn.unwrap_or(0.0);
+        let was_seeded = self.milestones_seeded;
+
         if total_local > 0 && (self.milestones_seeded || initial_quotas_ready) {
             self.prior_exhausted_accounts = next_exhausted;
             self.prior_unhealthy_reauth_count = Some(unhealthy_count);
             self.prior_reset_credit_counts = next_reset_credits;
             self.prior_cooldown_accounts = next_cooldowns;
+            if !was_seeded {
+                self.convection_armed =
+                    !live_burn.is_finite() || live_burn < celebrations::THERMAL_CONVECTION_TPM;
+                self.plasma_armed =
+                    !live_burn.is_finite() || live_burn < celebrations::PLASMA_OVERDRIVE_TPM;
+            }
             self.milestones_seeded = true;
         }
 
@@ -8636,9 +8715,18 @@ impl App {
             return Task::none();
         }
 
+        // Re-arm rising-edge burn celebrations when burn drops below hysteresis floors.
+        if live_burn.is_finite() {
+            if live_burn < celebrations::THERMAL_CONVECTION_REARM_TPM {
+                self.convection_armed = true;
+            }
+            if live_burn < celebrations::PLASMA_OVERDRIVE_REARM_TPM {
+                self.plasma_armed = true;
+            }
+        }
+
         let mut tasks = Vec::new();
         let mut records_changed = false;
-        let live_burn = self.cached_live_burn.unwrap_or(0.0);
 
         // 1. Thatched-Roof Cottages (cumulative tokens: 100M / 1B / 10B)
         let total_tokens = self.cumulative_observed_tokens();
@@ -8654,30 +8742,34 @@ impl App {
                 "Thatched-roof token cottages never stood a chance.",
                 format!("{label} Milestone"),
             );
-            if let Some(d) = self.celebrations.trigger(
+            if let Some(t) = self.queue_or_trigger_celebration(
                 celebrations::CelebrationKind::ThatchedRoofCottages,
                 payload,
                 ctx,
                 now,
             ) {
-                tasks.push(Self::celebration_deadline(d));
+                tasks.push(t);
             }
         }
 
-        // 2. Dragon Inferno (5M+ sustained tok/min volcanic dragon firestorm)
-        if live_burn.is_finite() && live_burn >= celebrations::PLASMA_OVERDRIVE_TPM {
+        // 2. Dragon Inferno (5M+ sustained tok/min volcanic dragon firestorm, rising-edge armed)
+        if live_burn.is_finite()
+            && live_burn >= celebrations::PLASMA_OVERDRIVE_TPM
+            && (self.plasma_armed || !was_seeded && total_local == 0)
+        {
+            self.plasma_armed = false;
             let payload = celebrations::CelebrationPayload::new(
                 "DRAGON INFERNO",
                 "Five million tokens a minute — ancient dragon firestorm unleashed.",
                 format!("{} tok/min", monitoring::rate(live_burn)),
             );
-            if let Some(d) = self.celebrations.trigger(
+            if let Some(t) = self.queue_or_trigger_celebration(
                 celebrations::CelebrationKind::PlasmaOverdrive,
                 payload,
                 ctx,
                 now,
             ) {
-                tasks.push(Self::celebration_deadline(d));
+                tasks.push(t);
             }
         }
 
@@ -8694,13 +8786,13 @@ impl App {
                 "Overhead PR locked out — three white lights, good lift!",
                 format!("{} tok/min", monitoring::rate(new_best)),
             );
-            if let Some(d) = self.celebrations.trigger(
+            if let Some(t) = self.queue_or_trigger_celebration(
                 celebrations::CelebrationKind::PersonalBest,
                 payload,
                 ctx,
                 now,
             ) {
-                tasks.push(Self::celebration_deadline(d));
+                tasks.push(t);
             }
         }
 
@@ -8717,13 +8809,13 @@ impl App {
                 ),
                 "100% Ready",
             );
-            if let Some(d) = self.celebrations.trigger(
+            if let Some(t) = self.queue_or_trigger_celebration(
                 celebrations::CelebrationKind::PhoenixRebirth,
                 payload,
                 ctx,
                 now,
             ) {
-                tasks.push(Self::celebration_deadline(d));
+                tasks.push(t);
             }
         }
 
@@ -8758,13 +8850,13 @@ impl App {
                 )
             };
             let payload = celebrations::CelebrationPayload::new(headline, detail, badge);
-            if let Some(d) = self.celebrations.trigger(
+            if let Some(t) = self.queue_or_trigger_celebration(
                 celebrations::CelebrationKind::StreakUpgrade,
                 payload,
                 ctx,
                 now,
             ) {
-                tasks.push(Self::celebration_deadline(d));
+                tasks.push(t);
             }
         }
 
@@ -8775,13 +8867,13 @@ impl App {
                 "Every configured account verified online along the ramparts.",
                 format!("{total_local} / {total_local} Lit"),
             );
-            if let Some(d) = self.celebrations.trigger(
+            if let Some(t) = self.queue_or_trigger_celebration(
                 celebrations::CelebrationKind::RunwayIgnition,
                 payload,
                 ctx,
                 now,
             ) {
-                tasks.push(Self::celebration_deadline(d));
+                tasks.push(t);
             }
         }
 
@@ -8795,13 +8887,13 @@ impl App {
                 ),
                 format!("+{added} {}", if added == 1 { "Reset" } else { "Resets" }),
             );
-            if let Some(d) = self.celebrations.trigger(
+            if let Some(t) = self.queue_or_trigger_celebration(
                 celebrations::CelebrationKind::ForgeGlint,
                 payload,
                 ctx,
                 now,
             ) {
-                tasks.push(Self::celebration_deadline(d));
+                tasks.push(t);
             }
         }
 
@@ -8818,13 +8910,35 @@ impl App {
                 ),
                 "Ready",
             );
-            if let Some(d) = self.celebrations.trigger(
+            if let Some(t) = self.queue_or_trigger_celebration(
                 celebrations::CelebrationKind::CooldownSteam,
                 payload,
                 ctx,
                 now,
             ) {
-                tasks.push(Self::celebration_deadline(d));
+                tasks.push(t);
+            }
+        }
+
+        // 9. Burninator's Hearth Draft (live burn surges above 100k tok/min, rising-edge armed)
+        if self.convection_armed
+            && live_burn.is_finite()
+            && (celebrations::THERMAL_CONVECTION_TPM..celebrations::PLASMA_OVERDRIVE_TPM)
+                .contains(&live_burn)
+        {
+            self.convection_armed = false;
+            let payload = celebrations::CelebrationPayload::new(
+                "HEARTH DRAFT STOKED",
+                "Live token burn roaring above 100k tok/min on the grate.",
+                format!("{} tok/min", monitoring::rate(live_burn)),
+            );
+            if let Some(t) = self.queue_or_trigger_celebration(
+                celebrations::CelebrationKind::ThermalConvection,
+                payload,
+                ctx,
+                now,
+            ) {
+                tasks.push(t);
             }
         }
 
@@ -13204,6 +13318,129 @@ mod ux_tests {
         assert_eq!(
             app.celebrations.active().map(|a| a.kind),
             Some(celebrations::CelebrationKind::ForgeGlint)
+        );
+    }
+
+    #[test]
+    fn thermal_convection_handoff_relay_and_unfocused_milestone_queue_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let args = Args::try_parse_from(["trogdor-desktop", "--standalone"]).unwrap();
+        let (mut app, _) = App::new(store, args);
+        app.setup = None;
+        app.page = Page::Usage;
+        app.mode = RoutingMode::Crew;
+        app.focused = true;
+        app.motion = true;
+        app.polling = false;
+        app.inventory_polling = false;
+        app.usage_polling = false;
+        app.quota_polling = false;
+        app.quota_refresh_pending = [false; 2];
+        app.celebrations =
+            celebrations::CelebrationState::new(Instant::now() - Duration::from_secs(10));
+        let now = now_ms();
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![trogdor::crew::Account {
+                key: "codex:alpha".into(),
+                id: "alpha".into(),
+                label: "Codex Alpha".into(),
+                harness: "codex".into(),
+                quota_status: "fresh".into(),
+                quota_checked_at: now,
+                limits: vec![trogdor::usage::Limit {
+                    label: "5h".into(),
+                    used_pct: 20.0,
+                    reset_at: Some(now + 3_600_000),
+                    observed_at: now,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        // 1. Seed at idle (0 tok/min) -> arms ThermalConvection & PlasmaOverdrive without firing.
+        app.cached_live_burn = Some(0.0);
+        let _ = app.evaluate_celebrations();
+        assert!(app.milestones_seeded);
+        assert!(app.convection_armed);
+        assert!(app.plasma_armed);
+        assert!(!app.celebrations.is_active());
+
+        // 2. Burn surges to 140k tok/min -> fires ThermalConvection and disarms rising edge.
+        app.cached_live_burn = Some(140_000.0);
+        let _ = app.evaluate_celebrations();
+        assert_eq!(
+            app.celebrations.active().map(|a| a.kind),
+            Some(celebrations::CelebrationKind::ThermalConvection)
+        );
+        assert!(!app.convection_armed);
+        app.celebrations.dismiss(Instant::now());
+
+        // Sustained 150k does NOT re-arm; dropping to 50k re-arms ThermalConvection.
+        app.cached_live_burn = Some(150_000.0);
+        let _ = app.evaluate_celebrations();
+        assert!(!app.convection_armed);
+        assert!(!app.celebrations.is_active());
+        app.cached_live_burn = Some(50_000.0);
+        let _ = app.evaluate_celebrations();
+        assert!(app.convection_armed);
+
+        // 3. Unfocused milestone queues in pending_celebration (higher priority wins) and flushes on Focus!
+        app.focused = false;
+        let _ = app.trigger_ignition_relay("Switched Codex Alpha -> Codex Beta");
+        assert!(!app.celebrations.is_active());
+        assert_eq!(
+            app.pending_celebration.as_ref().map(|(k, _, _)| *k),
+            Some(celebrations::CelebrationKind::IgnitionRelay)
+        );
+        app.cached_live_burn = Some(300_000.0);
+        let _ = app.evaluate_celebrations();
+        // PersonalBest (priority 85) outranks IgnitionRelay (priority 60) and ThermalConvection (35).
+        assert_eq!(app.milestone_records.best_tpm, 300_000.0);
+        assert_eq!(
+            app.pending_celebration.as_ref().map(|(k, _, _)| *k),
+            Some(celebrations::CelebrationKind::PersonalBest)
+        );
+        let win_id = app.main_window;
+        let _ = app.update(Message::Event(
+            win_id,
+            iced::Event::Window(iced::window::Event::Focused),
+        ));
+        assert!(app.pending_celebration.is_none());
+        assert_eq!(
+            app.celebrations.active().map(|a| a.kind),
+            Some(celebrations::CelebrationKind::PersonalBest)
+        );
+        app.celebrations.dismiss(Instant::now());
+
+        // 4. One-Click Continue HandoffLaunched(TerminalLaunched) triggers IgnitionRelay!
+        let handoff = trogdor::handoff::PreparedHandoff {
+            token: "tok-test".into(),
+            context_path: dir.path().join("context.md"),
+            manifest_path: dir.path().join("manifest.json"),
+            clipboard_text: "continue".into(),
+            destination_harness: trogdor::harvest::Harness::Codex,
+            destination_account_key: "codex:beta".into(),
+            destination_label: "Codex Beta".into(),
+            workspace: dir.path().to_path_buf(),
+            created_at_ms: now,
+        };
+        let epoch = app.mode_epoch;
+        let _ = app.update(Message::HandoffLaunched(
+            epoch,
+            Ok(trogdor::handoff::LaunchOutcome::TerminalLaunched {
+                terminal: "Terminal".into(),
+                handoff,
+            }),
+            None,
+        ));
+        assert_eq!(
+            app.celebrations.active().map(|a| a.kind),
+            Some(celebrations::CelebrationKind::IgnitionRelay)
         );
     }
 

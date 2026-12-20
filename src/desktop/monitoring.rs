@@ -1014,8 +1014,10 @@ impl App {
             Space::new().width(Fill),
             self.crew_mode_toggle(),
             pick_list(DesktopTheme::ALL, Some(self.theme), Message::Appearance)
-                .width(120)
-                .padding([8, 10]),
+                .style(appearance::pick_list_style)
+                .menu_style(appearance::pick_list_menu_style)
+                .width(114)
+                .padding([7, 10]),
             button(text("Refresh").size(13).font(appearance::font_semibold()))
                 .padding([9, 14])
                 .style(secondary)
@@ -1814,25 +1816,33 @@ impl App {
             } else {
                 0.0
             };
-            let line = format!(
-                "Usage observed {}{}",
-                age(newest, now),
-                if !any_fresh {
-                    " · stale"
-                } else if some_stale {
-                    " · mixed cadence"
-                } else {
-                    ""
-                }
-            );
+            let line = if newest <= 0 {
+                "Awaiting first local session".to_string()
+            } else {
+                format!(
+                    "Updated {}{}",
+                    age(newest, now),
+                    if !any_fresh {
+                        " · stale"
+                    } else if some_stale {
+                        " · mixed cadence"
+                    } else {
+                        ""
+                    }
+                )
+            };
             (any_fresh, s.burn(now), fresh_tps, line)
         } else {
             let fresh = s.fresh(now) && m.fresh(now);
-            let line = format!(
-                "Usage observed {}{}",
-                age(m.observed_at, now),
-                if fresh { "" } else { " · stale" }
-            );
+            let line = if m.observed_at <= 0 {
+                "Awaiting first local session".to_string()
+            } else {
+                format!(
+                    "Updated {}{}",
+                    age(m.observed_at, now),
+                    if fresh { "" } else { " · stale" }
+                )
+            };
             (
                 fresh,
                 finite_non_neg(m.velocity),
@@ -1847,10 +1857,14 @@ impl App {
         let tf = self.usage_timeframe;
         let models_proj = (self.usage_detail == Detail::Routing)
             .then(|| projections::models_value_for_timeframe(m, tf));
-        let coverage_line = if m.last_activity.is_none() {
-            "No usage observed for this selection. Check account source coverage.".to_string()
+        let (coverage_short, coverage_line) = if m.last_activity.is_none() {
+            (
+                "No activity yet".to_string(),
+                "No usage observed for this selection yet. Start any AI CLI session to see live token burn.".to_string(),
+            )
         } else {
-            s.accounts
+            let full = s
+                .accounts
                 .iter()
                 .find(|a| a.key == selected_account)
                 .map(|a| a.coverage.clone())
@@ -1862,28 +1876,36 @@ impl App {
                 })
                 .unwrap_or_else(|| {
                     "Local session usage · account ownership verified where available".into()
-                })
+                });
+            (compact(&full, 40), full)
         };
         let header_bar = row![
             column![
-                text(compact(&title, 24)).size(20),
+                text(compact(&title, 24))
+                    .size(20)
+                    .font(appearance::font_semibold()),
                 text(observed_line).size(11).color(c.muted)
-            ],
+            ]
+            .spacing(2),
             Space::new().width(Fill),
             pick_list(
                 providers,
                 Some(selected_provider.to_string()),
                 Message::UsageProvider
             )
+            .style(appearance::pick_list_style)
+            .menu_style(appearance::pick_list_menu_style)
             .width(134)
-            .padding([8, 9]),
+            .padding([7, 10]),
             pick_list(
                 accounts,
                 Some(selected_account.to_string()),
                 Message::UsageAccount
             )
+            .style(appearance::pick_list_style)
+            .menu_style(appearance::pick_list_menu_style)
             .width(176)
-            .padding([8, 9])
+            .padding([7, 10])
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -1907,7 +1929,7 @@ impl App {
         tf_row = tf_row
             .push(Space::new().width(Fill))
             .push(appearance::hint_colored(
-                compact(&coverage_line, 40),
+                coverage_short,
                 c.muted,
                 coverage_line.clone(),
                 c,
@@ -1997,13 +2019,34 @@ impl App {
                 }
             };
 
-            let chart_content: Element<'_, Message> =
-                if tf == trogdor::analytics::Timeframe::Hours24
-                    && series.iter().all(|&v| v == 0)
-                    && m.tokens_24h > 0
-                {
-                    container(
+            let chart_content: Element<'_, Message> = if total_raw_series == 0
+                && m.last_activity.is_none()
+            {
+                container(
                         column![
+                            appearance::status_pill("Ready to burn", c.accent, c),
+                            text("No token activity in this window yet")
+                                .size(14)
+                                .font(appearance::font_semibold())
+                                .color(c.ink),
+                            text("Start any Claude, Codex, Antigravity, Gemini, or Grok session to watch live burn here.")
+                                .size(11)
+                                .color(c.muted),
+                        ]
+                        .align_x(Alignment::Center)
+                        .spacing(6),
+                    )
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill)
+                    .into()
+            } else if tf == trogdor::analytics::Timeframe::Hours24
+                && series.iter().all(|&v| v == 0)
+                && m.tokens_24h > 0
+            {
+                container(
+                    column![
                         text(
                             "24h per-minute series is not included in this Crew telemetry snapshot."
                         )
@@ -2013,45 +2056,47 @@ impl App {
                             .size(11)
                             .color(c.muted),
                     ]
-                        .align_x(Alignment::Center)
-                        .spacing(4),
-                    )
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .center_y(Fill)
-                    .into()
+                    .align_x(Alignment::Center)
+                    .spacing(4),
+                )
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .into()
+            } else {
+                let convection_enabled =
+                    self.motion && self.celebration_level != trogdor::model::CelebrationLevel::Off;
+                let convection = if self.args.capture.is_some()
+                    && self
+                        .celebrations
+                        .active()
+                        .is_some_and(|a| a.kind == celebrations::CelebrationKind::ThermalConvection)
+                {
+                    0.85
                 } else {
-                    let convection_enabled = self.motion
-                        && self.celebration_level != trogdor::model::CelebrationLevel::Off;
-                    let convection = if self.args.capture.is_some()
-                        && self.celebrations.active().is_some_and(|a| {
-                            a.kind == celebrations::CelebrationKind::ThermalConvection
-                        }) {
-                        0.85
-                    } else {
-                        charts::convection_for_burn_rate(self.live_burn(), convection_enabled)
-                    };
-                    let convection_time = if self.args.capture.is_some() {
-                        self.celebrations.elapsed_secs(Instant::now()).max(0.95)
-                    } else if convection_enabled {
-                        self.elapsed
-                    } else {
-                        0.0
-                    };
-                    charts::time_series_chart_with_convection(
-                        self.charts.usage_burn,
-                        &series,
-                        bucket_labels,
-                        unobs_prefix,
-                        unit_short,
-                        Fill,
-                        self.theme,
-                        c,
-                        convection,
-                        convection_time,
-                    )
+                    charts::convection_for_burn_rate(self.live_burn(), convection_enabled)
                 };
+                let convection_time = if self.args.capture.is_some() {
+                    self.celebrations.elapsed_secs(Instant::now()).max(0.95)
+                } else if convection_enabled {
+                    self.elapsed
+                } else {
+                    0.0
+                };
+                charts::time_series_chart_with_convection(
+                    self.charts.usage_burn,
+                    &series,
+                    bucket_labels,
+                    unobs_prefix,
+                    unit_short,
+                    Fill,
+                    self.theme,
+                    c,
+                    convection,
+                    convection_time,
+                )
+            };
             let area_well = container(chart_content)
                 .padding([8, 10])
                 .height(Fill)
@@ -2731,14 +2776,23 @@ impl App {
             } else {
                 c.well
             };
+            // Render a calm static warm ember glow at idle (frozen = true, 0 extra idle CPU ticks)
+            // so the Burninator hearth feels alive even before the first token burns.
+            let display_intensity = if fire_intensity > 0.01 {
+                fire_intensity
+            } else {
+                0.24
+            };
+            let display_frozen =
+                fire_intensity <= 0.01 || !self.motion || self.args.capture.is_some();
             let pace_card = container(
                 stack![
                     shader(
                         flame::Flame::hearth(
                             fire_time,
-                            fire_intensity,
+                            display_intensity,
                             self.theme,
-                            !self.motion || self.args.capture.is_some(),
+                            display_frozen,
                         )
                         .with_wind(self.flame_wind)
                         .with_capture_stick(self.args.capture_stick)

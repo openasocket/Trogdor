@@ -1,7 +1,9 @@
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Shadow, Theme, Vector,
     font::Weight,
-    widget::{Space, button, column, container, row, text, tooltip},
+    widget::{
+        Space, button, checkbox, column, container, pick_list, row, text, text_input, tooltip,
+    },
 };
 use trogdor::model::DesktopTheme;
 
@@ -364,20 +366,20 @@ pub fn panel<'a, M: 'a>(
     c: Colors,
 ) -> iced::widget::Container<'a, M> {
     container(content)
-        .padding(16)
+        .padding(18)
         .width(Fill)
         .style(move |_| container::Style {
             background: Some(c.surface.into()),
             text_color: Some(c.ink),
             border: Border {
-                radius: 12.into(),
+                radius: 14.into(),
                 width: 1.0,
                 color: c.border_subtle,
             },
             shadow: Shadow {
                 color: c.shadow,
-                offset: Vector::new(0.0, 2.0),
-                blur_radius: 10.0,
+                offset: Vector::new(0.0, 3.0),
+                blur_radius: 14.0,
             },
             ..Default::default()
         })
@@ -388,10 +390,92 @@ pub fn sub_card<'a, M: 'a>(
     c: Colors,
 ) -> iced::widget::Container<'a, M> {
     container(content)
-        .padding([10, 12])
+        .padding([12, 14])
         .width(Fill)
         .style(move |_| container::Style {
             background: Some(c.raised.into()),
+            text_color: Some(c.ink),
+            border: Border {
+                radius: 11.into(),
+                width: 1.0,
+                color: c.border_subtle,
+            },
+            ..Default::default()
+        })
+}
+
+/// Subtle accent-tinted highlight card for hero onboarding/summary callouts.
+/// Preserves >= 4.5:1 WCAG AA contrast for `c.ink` and `c.muted` across all 5 themes.
+pub fn hero_card_bg(c: Colors, accent: Color) -> Color {
+    mix(c.surface, accent, 0.06)
+}
+
+pub fn hero_card<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    accent: Color,
+    c: Colors,
+) -> iced::widget::Container<'a, M> {
+    let bg = hero_card_bg(c, accent);
+    let border_col = mix(c.border_subtle, accent, 0.36);
+    container(content)
+        .padding([14, 16])
+        .width(Fill)
+        .style(move |_| container::Style {
+            background: Some(bg.into()),
+            text_color: Some(c.ink),
+            border: Border {
+                radius: 13.into(),
+                width: 1.0,
+                color: border_col,
+            },
+            shadow: Shadow {
+                color: c.shadow,
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 10.0,
+            },
+            ..Default::default()
+        })
+}
+
+/// Welcoming, balanced empty-state card (never a hollow void or dead-end one-liner).
+pub fn empty_state_card<'a, M: 'a>(
+    badge: impl Into<String>,
+    title: impl Into<String>,
+    body: impl Into<String>,
+    c: Colors,
+) -> Element<'a, M> {
+    hero_card(
+        column![
+            status_pill(badge, c.accent, c),
+            text(title.into())
+                .size(16)
+                .font(font_semibold())
+                .color(c.ink),
+            text(body.into())
+                .size(12)
+                .color(c.muted)
+                .align_x(Alignment::Center),
+        ]
+        .spacing(8)
+        .max_width(420)
+        .align_x(Alignment::Center),
+        c.accent,
+        c,
+    )
+    .padding([24, 24])
+    .center_x(Fill)
+    .into()
+}
+
+pub fn well_box<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    c: Colors,
+) -> iced::widget::Container<'a, M> {
+    container(content)
+        .padding([9, 12])
+        .width(Fill)
+        .style(move |_| container::Style {
+            background: Some(c.well.into()),
             text_color: Some(c.ink),
             border: Border {
                 radius: 9.into(),
@@ -402,32 +486,13 @@ pub fn sub_card<'a, M: 'a>(
         })
 }
 
-pub fn well_box<'a, M: 'a>(
-    content: impl Into<Element<'a, M>>,
-    c: Colors,
-) -> iced::widget::Container<'a, M> {
-    container(content)
-        .padding([8, 10])
-        .width(Fill)
-        .style(move |_| container::Style {
-            background: Some(c.well.into()),
-            text_color: Some(c.ink),
-            border: Border {
-                radius: 8.into(),
-                width: 1.0,
-                color: c.border_subtle,
-            },
-            ..Default::default()
-        })
-}
-
-/// Editorial card with a crisp 3px colored left rail and subtle surface tint.
+/// Editorial card with a crisp 3.5px colored left rail and subtle surface tint.
 pub fn rail_card<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     rail_color: Color,
     c: Colors,
 ) -> iced::widget::Container<'a, M> {
-    let rail = container(Space::new().width(3).height(Fill)).style(move |_| container::Style {
+    let rail = container(Space::new().width(3.5).height(Fill)).style(move |_| container::Style {
         background: Some(rail_color.into()),
         ..Default::default()
     });
@@ -435,7 +500,7 @@ pub fn rail_card<'a, M: 'a>(
         row![
             rail,
             container(content)
-                .padding([10, 12])
+                .padding([12, 14])
                 .width(Fill)
                 .height(Fill)
         ]
@@ -448,14 +513,50 @@ pub fn rail_card<'a, M: 'a>(
         background: Some(c.surface.into()),
         text_color: Some(c.ink),
         border: Border {
-            radius: 10.into(),
+            radius: 12.into(),
             width: 1.0,
             color: c.border_subtle,
         },
         shadow: Shadow {
             color: c.shadow,
-            offset: Vector::new(0.0, 1.5),
-            blur_radius: 6.0,
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 8.0,
+        },
+        ..Default::default()
+    })
+}
+
+/// Scroll-safe list-row card with a rounded vertical provider accent bar (never collapses inside `scrollable`).
+pub fn rail_row<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    rail_color: Color,
+    bar_height: f32,
+    c: Colors,
+) -> iced::widget::Container<'a, M> {
+    let bar =
+        container(Space::new().width(3.5).height(bar_height)).style(move |_| container::Style {
+            background: Some(rail_color.into()),
+            border: Border {
+                radius: 2.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    container(
+        row![bar, container(content).width(Fill)]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Fill),
+    )
+    .padding([10, 14])
+    .width(Fill)
+    .style(move |_| container::Style {
+        background: Some(c.raised.into()),
+        text_color: Some(c.ink),
+        border: Border {
+            radius: 11.into(),
+            width: 1.0,
+            color: c.border_subtle,
         },
         ..Default::default()
     })
@@ -472,11 +573,11 @@ pub fn segmented_track<'a, M: 'a>(
     c: Colors,
 ) -> iced::widget::Container<'a, M> {
     container(content)
-        .padding(3)
+        .padding(4)
         .style(move |_| container::Style {
             background: Some(c.well.into()),
             border: Border {
-                radius: 10.into(),
+                radius: 12.into(),
                 width: 1.0,
                 color: c.border_subtle,
             },
@@ -625,19 +726,17 @@ pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::St
         if active {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
-                background: Some(
-                    if hovered {
-                        mix(c.raised, c.accent, 0.12)
-                    } else {
-                        c.raised
-                    }
-                    .into(),
-                ),
+                background: Some(mix(c.raised, c.accent, if hovered { 0.20 } else { 0.13 }).into()),
                 text_color: c.ink,
                 border: Border {
-                    radius: 7.into(),
+                    radius: 8.into(),
                     width: 1.0,
-                    color: mix(c.border_subtle, c.accent, if hovered { 0.80 } else { 0.55 }),
+                    color: mix(c.border_subtle, c.accent, if hovered { 0.85 } else { 0.62 }),
+                },
+                shadow: Shadow {
+                    color: c.shadow,
+                    offset: Vector::new(0.0, 1.0),
+                    blur_radius: 4.0,
                 },
                 ..Default::default()
             }
@@ -645,13 +744,13 @@ pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::St
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
                 background: if hovered {
-                    Some(mix(c.well, c.raised, 0.65).into())
+                    Some(mix(c.well, c.raised, 0.72).into())
                 } else {
                     None
                 },
                 text_color: if hovered { c.ink } else { c.muted },
                 border: Border {
-                    radius: 7.into(),
+                    radius: 8.into(),
                     width: 0.0,
                     color: Color::TRANSPARENT,
                 },
@@ -669,9 +768,9 @@ pub fn segment_button(active: bool) -> impl Fn(&Theme, button::Status) -> button
                 background: Some(c.raised.into()),
                 text_color: c.ink,
                 border: Border {
-                    radius: 7.into(),
+                    radius: 8.into(),
                     width: 1.0,
-                    color: c.line,
+                    color: mix(c.line, c.accent, 0.30),
                 },
                 ..Default::default()
             }
@@ -679,13 +778,13 @@ pub fn segment_button(active: bool) -> impl Fn(&Theme, button::Status) -> button
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
                 background: if hovered {
-                    Some(mix(c.well, c.raised, 0.55).into())
+                    Some(mix(c.well, c.raised, 0.60).into())
                 } else {
                     None
                 },
                 text_color: if hovered { c.ink } else { c.muted },
                 border: Border {
-                    radius: 7.into(),
+                    radius: 8.into(),
                     width: 0.0,
                     color: Color::TRANSPARENT,
                 },
@@ -698,18 +797,31 @@ pub fn segment_button(active: bool) -> impl Fn(&Theme, button::Status) -> button
 pub fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     let c = themed_colors(theme);
     let disabled = matches!(status, button::Status::Disabled);
+    let hovered = matches!(status, button::Status::Hovered);
+    let pressed = matches!(status, button::Status::Pressed);
     button::Style {
-        background: Some(if disabled { c.surface } else { c.raised }.into()),
+        background: Some(
+            if disabled {
+                c.surface
+            } else if pressed {
+                mix(c.raised, c.well, 0.35)
+            } else if hovered {
+                mix(c.raised, c.accent, 0.08)
+            } else {
+                c.raised
+            }
+            .into(),
+        ),
         text_color: if disabled { c.muted } else { c.ink },
         border: Border {
-            radius: 7.into(),
+            radius: 8.into(),
             width: 1.0,
             color: if disabled {
                 c.border_subtle
-            } else if matches!(status, button::Status::Hovered) {
+            } else if hovered || pressed {
                 c.accent
             } else {
-                c.line
+                mix(c.border_subtle, c.line, 0.75)
             },
         },
         ..Default::default()
@@ -737,16 +849,132 @@ pub fn primary(theme: &Theme, status: button::Status) -> button::Style {
     } else {
         let c = themed_colors(theme);
         let bg = primary_state_bg(c, status);
+        let hovered = matches!(status, button::Status::Hovered);
         button::Style {
             background: Some(bg.into()),
             text_color: c.on_accent,
             border: Border {
-                radius: 7.into(),
+                radius: 8.into(),
                 width: 0.0,
                 color: Color::TRANSPARENT,
             },
+            shadow: Shadow {
+                color: c.shadow,
+                offset: Vector::new(0.0, if hovered { 3.0 } else { 1.5 }),
+                blur_radius: if hovered { 10.0 } else { 5.0 },
+            },
             ..Default::default()
         }
+    }
+}
+
+/// High-contrast checkbox style holding >= 3.0:1 WCAG UI component border contrast when unchecked
+/// and >= 4.5:1 checkmark contrast when checked across all 5 desktop themes.
+pub fn checkbox_style(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let c = themed_colors(theme);
+    let (is_checked, hovered, disabled) = match status {
+        checkbox::Status::Active { is_checked } => (is_checked, false, false),
+        checkbox::Status::Hovered { is_checked } => (is_checked, true, false),
+        checkbox::Status::Disabled { is_checked } => (is_checked, false, true),
+    };
+    let unchecked_border = if disabled {
+        c.line
+    } else if hovered {
+        c.accent
+    } else {
+        c.muted
+    };
+    checkbox::Style {
+        background: if is_checked {
+            if disabled {
+                mix(c.primary_bg, c.surface, 0.45)
+            } else if hovered {
+                primary_state_bg(c, button::Status::Hovered)
+            } else {
+                c.primary_bg
+            }
+        } else if hovered {
+            mix(c.well, c.accent, 0.10)
+        } else {
+            c.well
+        }
+        .into(),
+        icon_color: c.on_accent,
+        border: Border {
+            radius: 5.into(),
+            width: if is_checked { 1.0 } else { 1.5 },
+            color: if is_checked {
+                if disabled {
+                    mix(c.primary_bg, c.surface, 0.45)
+                } else {
+                    c.primary_bg
+                }
+            } else {
+                unchecked_border
+            },
+        },
+        text_color: Some(if disabled { c.muted } else { c.ink }),
+    }
+}
+
+/// Crisp recessed text-input style with clear focus ring across all 5 desktop themes.
+pub fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let c = themed_colors(theme);
+    let (border_color, bg) = match status {
+        text_input::Status::Focused { .. } => (c.accent, c.well),
+        text_input::Status::Hovered => (mix(c.line, c.accent, 0.55), c.well),
+        text_input::Status::Disabled => (c.border_subtle, c.surface),
+        text_input::Status::Active => (c.line, c.well),
+    };
+    text_input::Style {
+        background: bg.into(),
+        border: Border {
+            radius: 8.into(),
+            width: 1.0,
+            color: border_color,
+        },
+        icon: c.muted,
+        placeholder: c.muted,
+        value: c.ink,
+        selection: mix(c.accent, c.well, 0.55),
+    }
+}
+
+/// Refined dropdown trigger style matching `secondary` button elevation.
+pub fn pick_list_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let c = themed_colors(theme);
+    let border_color = match status {
+        pick_list::Status::Opened { .. } | pick_list::Status::Hovered => c.accent,
+        pick_list::Status::Active => mix(c.border_subtle, c.line, 0.75),
+    };
+    pick_list::Style {
+        text_color: c.ink,
+        placeholder_color: c.muted,
+        handle_color: c.muted,
+        background: c.raised.into(),
+        border: Border {
+            radius: 8.into(),
+            width: 1.0,
+            color: border_color,
+        },
+    }
+}
+
+/// Opaque elevated dropdown menu style with crisp border and shadow across all 5 themes.
+pub fn pick_list_menu_style(theme: &Theme) -> iced::widget::overlay::menu::Style {
+    let c = themed_colors(theme);
+    let surface = tooltip_surface(c, c.line);
+    iced::widget::overlay::menu::Style {
+        background: surface.background.unwrap_or_else(|| c.raised.into()),
+        border: Border {
+            radius: 9.into(),
+            width: 1.0,
+            color: c.line,
+        },
+        text_color: c.ink,
+        selected_text_color: c.on_accent,
+        selected_background: c.primary_bg.into(),
+        shadow: surface.shadow,
     }
 }
 
@@ -1101,6 +1329,79 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "Found raw unstyled tooltip(...) calls outside appearance.rs (use appearance::tip / appearance::tip_styled / appearance::hint): {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn checkbox_and_hero_surfaces_meet_wcag_contrast_across_all_themes() {
+        for choice in DesktopTheme::ALL {
+            let c = colors(choice);
+            let iced_theme = theme(choice);
+            let unchecked =
+                checkbox_style(&iced_theme, checkbox::Status::Active { is_checked: false });
+            for bg in [c.background, c.well, c.surface, c.raised] {
+                assert!(
+                    contrast(unchecked.border.color, bg) >= 3.0,
+                    "{choice}: unchecked checkbox border contrast {:.2} below WCAG 3.0:1 UI minimum on {bg:?}",
+                    contrast(unchecked.border.color, bg)
+                );
+            }
+            let checked =
+                checkbox_style(&iced_theme, checkbox::Status::Active { is_checked: true });
+            let iced::Background::Color(checked_bg) = checked.background else {
+                panic!("{choice}: checked checkbox must use solid background");
+            };
+            assert!(
+                contrast(checked.icon_color, checked_bg) >= 4.5,
+                "{choice}: checked checkbox icon contrast {:.2} below WCAG AA 4.5:1",
+                contrast(checked.icon_color, checked_bg)
+            );
+            let hero_bg = hero_card_bg(c, c.accent);
+            assert!(
+                contrast(c.ink, hero_bg) >= 4.5 && contrast(c.muted, hero_bg) >= 4.5,
+                "{choice}: hero_card_bg must keep >= 4.5:1 ink and muted text contrast"
+            );
+        }
+    }
+
+    #[test]
+    fn all_desktop_checkboxes_use_high_contrast_checkbox_style() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/desktop");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("read src/desktop") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            if path.file_name().and_then(|s| s.to_str()) == Some("appearance.rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read desktop source");
+            let lines: Vec<&str> = src.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if let Some(pos) = line.find("checkbox(") {
+                    let prev = pos.checked_sub(1).map(|i| line.as_bytes()[i]);
+                    let is_call = !matches!(
+                        prev,
+                        Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':')
+                    );
+                    if is_call {
+                        let window_end = (idx + 14).min(lines.len());
+                        let snippet = lines[idx..window_end].join("\n");
+                        if !snippet.contains("checkbox_style") {
+                            offenders.push(format!("{}:{}", path.display(), idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "Found unstyled checkbox(...) calls (missing .style(appearance::checkbox_style) for >= 3.0:1 unchecked contrast): {offenders:?}"
         );
     }
 }

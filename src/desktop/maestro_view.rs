@@ -581,6 +581,7 @@ impl App {
         let auto_cb = checkbox(self.maestro_auto_switch_enabled)
             .label("Auto-switch")
             .text_size(12)
+            .style(appearance::checkbox_style)
             .on_toggle_maybe(
                 switch_lock_reason
                     .is_none()
@@ -1044,6 +1045,7 @@ impl App {
             let auto_cb = checkbox(agent.auto_switch)
                 .label("Auto")
                 .text_size(11)
+                .style(appearance::checkbox_style)
                 .on_toggle_maybe(item_reason.is_none().then_some(move |v| {
                     Message::Maestro(MaestroAction::ToggleAgentAutoSwitch(
                         agent_id_auto.clone(),
@@ -1152,9 +1154,16 @@ impl App {
             .into()
         } else {
             container(
-                text("Quota: Unverified (no matching Trogdor account)")
-                    .size(11)
-                    .color(c.muted),
+                row![
+                    Space::new().width(Fill),
+                    appearance::tip(
+                        status_pill("Unlinked account", c.muted, c),
+                        "No matching Trogdor account is linked to this Maestro agent yet. Click Switch… or connect it on Accounts.",
+                        tooltip::Position::Top,
+                        c,
+                    ),
+                ]
+                .align_y(Alignment::Center),
             )
             .width(Length::FillPortion(2))
             .into()

@@ -170,7 +170,7 @@ pub fn configure(cmd: &mut Command, data: &Path, account: &Account) -> Result<()
     Ok(())
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 const ISOLATED_KEYCHAIN_SERVICE: &str = "dev.trogdor.isolated-keychain.v1";
 #[cfg(target_os = "macos")]
 static MACOS_KEYCHAIN_BOOTSTRAP_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -519,26 +519,56 @@ fn open_real_login_keychain() -> Result<security_framework::os::macos::keychain:
 }
 
 #[cfg(target_os = "macos")]
-fn with_silent_os_keychain<T>(op: impl FnOnce() -> Result<T>) -> Result<T> {
+fn with_os_keychain<T>(
+    access: crate::credentials::KeychainAccess,
+    op: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let mut inner_err: Option<anyhow::Error> = None;
-    let res = crate::credentials::with_keychain_interaction(
-        crate::credentials::KeychainAccess::Silent,
-        || match op() {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                inner_err = Some(e);
-                Err(crate::credentials::KeychainError::Invalid(
-                    "Isolated keychain operation failed.".into(),
-                ))
-            }
-        },
-    );
+    let res = crate::credentials::with_keychain_interaction(access, || match op() {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            inner_err = Some(e);
+            Err(crate::credentials::KeychainError::Invalid(
+                "Isolated keychain operation failed.".into(),
+            ))
+        }
+    });
     match res {
         Ok(v) => Ok(v),
         Err(kc_err) => match inner_err {
             Some(e) => Err(e),
             None => bail!("{kc_err}"),
         },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn with_silent_os_keychain<T>(op: impl FnOnce() -> Result<T>) -> Result<T> {
+    with_os_keychain(crate::credentials::KeychainAccess::Silent, op)
+}
+
+#[cfg(target_os = "macos")]
+fn is_keychain_acl_denial(code: i32) -> bool {
+    // -25293 = errSecAuthFailed (binary CDHash/ACL mismatch under silent mode)
+    // -25308 = errSecInteractionNotAllowed (locked keychain or ACL prompt blocked by silent mode)
+    matches!(code, -25293 | -25308)
+}
+
+#[cfg(target_os = "macos")]
+fn should_retry_keychain_interactively(code: i32, stdin_is_tty: bool) -> bool {
+    stdin_is_tty && is_keychain_acl_denial(code)
+}
+
+#[cfg(target_os = "macos")]
+fn format_isolated_keychain_read_error(code: i32) -> String {
+    if is_keychain_acl_denial(code) {
+        format!(
+            "macOS Keychain blocked reading the isolated profile secret (OSStatus {code}) — \
+             usually because Trogdor.app was rebuilt with a new ad-hoc signature or another Trogdor binary created the entry. \
+             Launch from Terminal and click 'Always Allow' when prompted, or delete the stale '{ISOLATED_KEYCHAIN_SERVICE}' item in Keychain Access and retry."
+        )
+    } else {
+        format!("Could not read isolated profile secret from user login Keychain ({code}).")
     }
 }
 
@@ -554,25 +584,38 @@ fn load_isolated_keychain_passphrase(
     use zeroize::Zeroizing;
 
     let account = isolated_keychain_account_id(home_canon);
-    with_silent_os_keychain(|| {
-        let kc = open_real_login_keychain()?;
-        match kc.find_generic_password(ISOLATED_KEYCHAIN_SERVICE, &account) {
-            Ok((bytes, _item)) => {
-                ensure!(
-                    (32..=256).contains(&bytes.len()),
-                    "Stored isolated keychain passphrase has invalid length."
-                );
-                let s = std::str::from_utf8(bytes.as_ref())
-                    .context("Stored isolated keychain passphrase is invalid UTF-8.")?;
-                Ok(Some(Zeroizing::new(s.to_string())))
+    let read_once = |access: crate::credentials::KeychainAccess| -> Result<Result<Option<Zeroizing<String>>, i32>> {
+        with_os_keychain(access, || {
+            let kc = open_real_login_keychain()?;
+            match kc.find_generic_password(ISOLATED_KEYCHAIN_SERVICE, &account) {
+                Ok((bytes, _item)) => {
+                    ensure!(
+                        (32..=256).contains(&bytes.len()),
+                        "Stored isolated keychain passphrase has invalid length."
+                    );
+                    let s = std::str::from_utf8(bytes.as_ref())
+                        .context("Stored isolated keychain passphrase is invalid UTF-8.")?;
+                    Ok(Ok(Some(Zeroizing::new(s.to_string()))))
+                }
+                Err(e) if e.code() == -25300 => Ok(Ok(None)),
+                Err(e) => Ok(Err(e.code())),
             }
-            Err(e) if e.code() == -25300 => Ok(None),
-            Err(e) => bail!(
-                "Could not read isolated profile secret from user login Keychain ({}).",
-                e.code()
-            ),
+        })
+    };
+
+    match read_once(crate::credentials::KeychainAccess::Silent)? {
+        Ok(found) => Ok(found),
+        Err(code) => {
+            let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+            if should_retry_keychain_interactively(code, stdin_is_tty) {
+                match read_once(crate::credentials::KeychainAccess::UserInitiated)? {
+                    Ok(found) => return Ok(found),
+                    Err(retry_code) => bail!("{}", format_isolated_keychain_read_error(retry_code)),
+                }
+            }
+            bail!("{}", format_isolated_keychain_read_error(code))
         }
-    })
+    }
 }
 
 #[cfg(all(target_os = "macos", test))]
@@ -586,10 +629,215 @@ fn load_isolated_keychain_passphrase(
     Ok(guard.get(&account).cloned())
 }
 
+/// Collect canonical paths for the current executable and its sibling (`trogdor` <-> `trogdor-desktop`)
+/// inside the same directory so newly created Keychain items trust both binaries in `Trogdor.app`.
+#[cfg(all(target_os = "macos", not(test)))]
+fn trusted_sibling_app_paths() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
+        return Vec::new();
+    };
+    let mut paths = vec![exe.clone()];
+    if let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) {
+        let sibling_name = match name {
+            "trogdor" => Some("trogdor-desktop"),
+            "trogdor-desktop" => Some("trogdor"),
+            _ => None,
+        };
+        if let Some(sib) = sibling_name {
+            let sib_path = dir.join(sib);
+            if fs::symlink_metadata(&sib_path).is_ok_and(|m| !is_link(&m) && m.is_file())
+                && let Ok(canon) = sib_path.canonicalize()
+            {
+                paths.push(canon);
+            }
+        }
+    }
+    paths
+}
+
 #[cfg(all(target_os = "macos", not(test)))]
 fn store_isolated_keychain_passphrase(home_canon: &Path, pass: &str) -> Result<()> {
+    use std::ffi::{CString, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainOpen(path_name: *const libc::c_char, keychain: *mut *mut c_void) -> i32;
+        fn SecTrustedApplicationCreateFromPath(
+            path: *const libc::c_char,
+            app: *mut *mut c_void,
+        ) -> i32;
+        fn SecAccessCreate(
+            descriptor: *const c_void,
+            trusted_list: *const c_void,
+            access_ref: *mut *mut c_void,
+        ) -> i32;
+        fn SecKeychainItemCreateFromContent(
+            item_class: u32,
+            attr_list: *const c_void,
+            length: u32,
+            data: *const c_void,
+            keychain_ref: *mut c_void,
+            initial_access: *mut c_void,
+            item_ref: *mut *mut c_void,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFArrayCreate(
+            allocator: *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const libc::c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[repr(C)]
+    struct SecKeychainAttribute {
+        tag: u32,
+        length: u32,
+        data: *mut c_void,
+    }
+    #[repr(C)]
+    struct SecKeychainAttributeList {
+        count: u32,
+        attr: *mut SecKeychainAttribute,
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_SEC_GENERIC_PASSWORD_ITEM_CLASS: u32 = u32::from_be_bytes(*b"genp");
+    const K_SEC_SERVICE_ITEM_ATTR: u32 = u32::from_be_bytes(*b"svce");
+    const K_SEC_ACCOUNT_ITEM_ATTR: u32 = u32::from_be_bytes(*b"acct");
+    const K_SEC_LABEL_ITEM_ATTR: u32 = u32::from_be_bytes(*b"labl");
+
     let account = isolated_keychain_account_id(home_canon);
+    // Remove any stale prior entry first (metadata-only delete, no ACL prompt) so we can create
+    // a fresh item whose initial SecAccess trusts both `trogdor` and `trogdor-desktop`.
+    delete_isolated_keychain_passphrase(home_canon);
+
     with_silent_os_keychain(|| {
+        let mut created_with_shared_acl = false;
+        let trusted_paths = trusted_sibling_app_paths();
+        if !trusted_paths.is_empty()
+            && let Some(os_home) = crate::shim::os_home_dir()
+            && reject_symlink_ancestors(&os_home, "OS home directory").is_ok()
+            && let Ok(os_home_canon) = os_home.canonicalize()
+        {
+            let login_db = os_home_canon.join("Library/Keychains/login.keychain-db");
+            if let Ok(meta) = fs::symlink_metadata(&login_db)
+                && reject_symlink_ancestors(&login_db, "User login keychain").is_ok()
+                && !is_link(&meta)
+                && meta.is_file()
+                && let Ok(c_login) = CString::new(login_db.as_os_str().as_bytes())
+                && let Ok(c_desc) = CString::new(ISOLATED_KEYCHAIN_SERVICE)
+            {
+                let mut kc_ref: *mut c_void = std::ptr::null_mut();
+                if unsafe { SecKeychainOpen(c_login.as_ptr(), &mut kc_ref) } == 0
+                    && !kc_ref.is_null()
+                {
+                    let mut apps: Vec<*const c_void> = Vec::new();
+                    for p in &trusted_paths {
+                        if let Ok(c_p) = CString::new(p.as_os_str().as_bytes()) {
+                            let mut app_ref: *mut c_void = std::ptr::null_mut();
+                            if unsafe {
+                                SecTrustedApplicationCreateFromPath(c_p.as_ptr(), &mut app_ref)
+                            } == 0
+                                && !app_ref.is_null()
+                            {
+                                apps.push(app_ref.cast_const());
+                            }
+                        }
+                    }
+                    if !apps.is_empty() {
+                        let cf_desc = unsafe {
+                            CFStringCreateWithCString(
+                                std::ptr::null(),
+                                c_desc.as_ptr(),
+                                K_CF_STRING_ENCODING_UTF8,
+                            )
+                        };
+                        let cf_arr = unsafe {
+                            CFArrayCreate(
+                                std::ptr::null(),
+                                apps.as_ptr(),
+                                apps.len() as isize,
+                                &raw const kCFTypeArrayCallBacks,
+                            )
+                        };
+                        let mut access_ref: *mut c_void = std::ptr::null_mut();
+                        if !cf_desc.is_null()
+                            && !cf_arr.is_null()
+                            && unsafe { SecAccessCreate(cf_desc, cf_arr, &mut access_ref) } == 0
+                            && !access_ref.is_null()
+                        {
+                            let mut svc_bytes = ISOLATED_KEYCHAIN_SERVICE.as_bytes().to_vec();
+                            let mut acct_bytes = account.as_bytes().to_vec();
+                            let mut label_bytes = ISOLATED_KEYCHAIN_SERVICE.as_bytes().to_vec();
+                            let mut attrs = [
+                                SecKeychainAttribute {
+                                    tag: K_SEC_SERVICE_ITEM_ATTR,
+                                    length: svc_bytes.len() as u32,
+                                    data: svc_bytes.as_mut_ptr().cast::<c_void>(),
+                                },
+                                SecKeychainAttribute {
+                                    tag: K_SEC_ACCOUNT_ITEM_ATTR,
+                                    length: acct_bytes.len() as u32,
+                                    data: acct_bytes.as_mut_ptr().cast::<c_void>(),
+                                },
+                                SecKeychainAttribute {
+                                    tag: K_SEC_LABEL_ITEM_ATTR,
+                                    length: label_bytes.len() as u32,
+                                    data: label_bytes.as_mut_ptr().cast::<c_void>(),
+                                },
+                            ];
+                            let attr_list = SecKeychainAttributeList {
+                                count: attrs.len() as u32,
+                                attr: attrs.as_mut_ptr(),
+                            };
+                            let mut item_ref: *mut c_void = std::ptr::null_mut();
+                            let rc = unsafe {
+                                SecKeychainItemCreateFromContent(
+                                    K_SEC_GENERIC_PASSWORD_ITEM_CLASS,
+                                    (&raw const attr_list).cast::<c_void>(),
+                                    pass.len() as u32,
+                                    pass.as_ptr().cast::<c_void>(),
+                                    kc_ref,
+                                    access_ref,
+                                    &mut item_ref,
+                                )
+                            };
+                            if !item_ref.is_null() {
+                                unsafe { CFRelease(item_ref) };
+                            }
+                            if rc == 0 {
+                                created_with_shared_acl = true;
+                            }
+                            unsafe { CFRelease(access_ref) };
+                        }
+                        if !cf_arr.is_null() {
+                            unsafe { CFRelease(cf_arr) };
+                        }
+                        if !cf_desc.is_null() {
+                            unsafe { CFRelease(cf_desc) };
+                        }
+                    }
+                    for a in apps {
+                        unsafe { CFRelease(a) };
+                    }
+                    unsafe { CFRelease(kc_ref) };
+                }
+            }
+        }
+        if created_with_shared_acl {
+            return Ok(());
+        }
         let kc = open_real_login_keychain()?;
         kc.set_generic_password(ISOLATED_KEYCHAIN_SERVICE, &account, pass.as_bytes())
             .map_err(|e| {
@@ -1720,6 +1968,20 @@ mod macos_keychain_tests {
         );
 
         delete_isolated_keychain_passphrase(&profile_home);
+    }
+
+    #[test]
+    fn keychain_acl_denial_retries_only_on_interactive_tty_and_explains_recovery() {
+        assert!(should_retry_keychain_interactively(-25293, true));
+        assert!(should_retry_keychain_interactively(-25308, true));
+        assert!(!should_retry_keychain_interactively(-25293, false));
+        assert!(!should_retry_keychain_interactively(-25308, false));
+        assert!(!should_retry_keychain_interactively(-25300, true));
+
+        let msg = format_isolated_keychain_read_error(-25293);
+        assert!(msg.contains("-25293"));
+        assert!(msg.contains("Always Allow"));
+        assert!(msg.contains(ISOLATED_KEYCHAIN_SERVICE));
     }
 }
 

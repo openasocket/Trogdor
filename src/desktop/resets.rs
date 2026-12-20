@@ -53,6 +53,21 @@ fn format_day_only(ts_ms: i64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+fn short_window_label(label: &str) -> String {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("5-hour") || lower.contains("5h") || lower.contains("session") {
+        "5h window".into()
+    } else if lower.contains("weekly") || lower.contains("7-day") || lower.contains("7d") {
+        "Weekly".into()
+    } else if lower.contains("daily") || lower.contains("24h") {
+        "Daily".into()
+    } else if lower.contains("monthly") || lower.contains("30d") {
+        "Monthly".into()
+    } else {
+        compact(label, 24)
+    }
+}
+
 fn accent_card<'a>(
     content: impl Into<Element<'a, Message>>,
     accent_color: iced::Color,
@@ -417,6 +432,7 @@ impl App {
                 checkbox(self.policy.reset_predictor_harvest)
                     .label("Auto-harvest expiring quota")
                     .text_size(12)
+                    .style(appearance::checkbox_style)
                     .on_toggle_maybe(
                         (!self.busy && !self.args.demo)
                             .then_some(Message::ToggleResetPredictorHarvest)
@@ -545,6 +561,7 @@ impl App {
                     .reduce(f64::max)
                     .unwrap_or(0.0);
                 let mut reset_parts = Vec::new();
+                let mut reset_parts_full = Vec::new();
                 for w in windows.iter().take(3) {
                     let cd = w
                         .reset_at
@@ -553,16 +570,19 @@ impl App {
                             format!("{} ({})", format_countdown(r - now), format_date_short(r))
                         })
                         .unwrap_or_else(|| "reset date not reported".into());
-                    reset_parts.push(format!(
-                        "{}: {:.0}% · {cd}",
-                        compact(&w.label, 24),
-                        w.used_pct
-                    ));
+                    let short_lbl = short_window_label(&w.label);
+                    reset_parts.push(format!("{short_lbl}: {:.0}% · {cd}", w.used_pct));
+                    reset_parts_full.push(format!("{}: {:.0}% · {cd}", w.label, w.used_pct));
                 }
                 let reset_summary = if reset_parts.is_empty() {
                     "Quota not checked yet — refresh on Accounts to read reset windows.".into()
                 } else {
-                    reset_parts.join("   |   ")
+                    reset_parts.join("   ·   ")
+                };
+                let reset_summary_full = if reset_parts_full.is_empty() {
+                    reset_summary.clone()
+                } else {
+                    reset_parts_full.join("  |  ")
                 };
 
                 let mut badges = row![].spacing(6).align_y(Alignment::Center);
@@ -595,23 +615,56 @@ impl App {
                     badges = badges.push(status_pill(format!("{peak:.0}% used"), pct_col, c));
                 }
 
-                account_rows = account_rows.push(accent_card(
-                    column![
-                        row![
-                            text(compact(&acc.label, 38))
-                                .size(13)
-                                .font(appearance::font_semibold())
-                                .width(Fill),
-                            badges,
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        text(reset_summary).size(11).color(c.muted),
+                let mut card_col = column![
+                    row![
+                        appearance::status_dot(pcol, 7.0),
+                        text(compact(&acc.label, 38))
+                            .size(13)
+                            .font(appearance::font_semibold())
+                            .width(Fill),
+                        badges,
                     ]
-                    .spacing(3),
-                    pcol,
-                    c,
-                ));
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    appearance::hint_colored(reset_summary, c.muted, reset_summary_full, c),
+                ]
+                .spacing(5);
+                if !windows.is_empty() {
+                    let bar_col = appearance::semantic_quota_color(peak as f32, pcol, c);
+                    let remaining_frac = ((100.0 - peak) / 100.0).clamp(0.0, 1.0) as f32;
+                    let filled = ((remaining_frac * 1000.0).round() as u16).clamp(0, 1000);
+                    let empty = 1000u16.saturating_sub(filled);
+                    let mut bar = row![].width(Fill).height(4);
+                    if filled > 0 {
+                        bar = bar.push(
+                            container(Space::new().width(Fill).height(4))
+                                .width(Length::FillPortion(filled))
+                                .style(move |_| container::Style {
+                                    background: Some(bar_col.into()),
+                                    border: Border {
+                                        radius: 2.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                        );
+                    }
+                    if empty > 0 {
+                        bar = bar.push(Space::new().width(Length::FillPortion(empty)));
+                    }
+                    card_col =
+                        card_col.push(container(bar).width(Fill).height(4).clip(true).style(
+                            move |_| container::Style {
+                                background: Some(c.well.into()),
+                                border: Border {
+                                    radius: 2.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        ));
+                }
+                account_rows = account_rows.push(accent_card(card_col, pcol, c));
             }
         }
         let personal_section = sub_card(

@@ -1965,31 +1965,52 @@ impl App {
                 .on_press(Message::ShowRemoved(true)),
             text_input("Find any account…", &self.account_filter)
                 .on_input(Message::Filter)
-                .padding(9),
+                .style(appearance::input_style)
+                .padding([8, 11]),
             pick_list(
                 providers,
                 Some(self.usage_provider.clone()),
                 Message::UsageProvider
             )
-            .width(130)
-            .padding(9),
-            button(if self.quota_polling {
-                "Checking…"
-            } else {
-                "Refresh quotas"
-            })
-            .padding([9, 10])
-            .style(secondary)
-            .on_press_maybe((!self.quota_polling).then_some(Message::RefreshQuotas)),
-            button(if self.openrouter_polling || self.inventory_polling {
-                "Reading…"
-            } else {
-                "Refresh"
-            })
-            .padding([9, 10])
-            .style(secondary)
-            .on_press_maybe(
-                (!self.inventory_polling && !self.openrouter_polling).then_some(Message::Refresh)
+            .style(appearance::pick_list_style)
+            .menu_style(appearance::pick_list_menu_style)
+            .width(126)
+            .padding([8, 10]),
+            appearance::tip(
+                button(
+                    text(if self.quota_polling {
+                        "Checking…"
+                    } else {
+                        "Check quotas"
+                    })
+                    .size(12)
+                    .font(appearance::font_semibold()),
+                )
+                .padding([8, 11])
+                .style(secondary)
+                .on_press_maybe((!self.quota_polling).then_some(Message::RefreshQuotas)),
+                "Re-probe live quota windows for connected accounts.",
+                tooltip::Position::Bottom,
+                c,
+            ),
+            appearance::tip(
+                button(
+                    text(if self.openrouter_polling || self.inventory_polling {
+                        "Reloading…"
+                    } else {
+                        "Reload"
+                    })
+                    .size(12),
+                )
+                .padding([8, 10])
+                .style(secondary)
+                .on_press_maybe(
+                    (!self.inventory_polling && !self.openrouter_polling)
+                        .then_some(Message::Refresh)
+                ),
+                "Rescan local logs, Crew inventory, and OpenRouter balance.",
+                tooltip::Position::Bottom,
+                c,
             ),
         ]
         .spacing(8)
