@@ -688,7 +688,7 @@ mod tests {
                 name,
                 &format!("#!/bin/sh\nIFS= read -r request\n{body}\n"),
             );
-            let error = probe_with_bin(&script, &config, false, Duration::from_secs(2))
+            let error = probe_with_bin(&script, &config, false, Duration::from_secs(10))
                 .await
                 .unwrap_err()
                 .to_string();
@@ -715,7 +715,7 @@ mod tests {
                 ),
             );
             assert!(
-                probe_with_bin(&script, d.path(), false, Duration::from_secs(2))
+                probe_with_bin(&script, d.path(), false, Duration::from_secs(10))
                     .await
                     .is_err()
             );

@@ -10,6 +10,23 @@ The release workflow attaches this file as the GitHub Release body
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-20
+
+### Fixed
+
+- **Maestro seamless switching, Homebrew PATH discovery, turns LRU & AutoRun resume:**
+  - Allowed Apple Silicon Homebrew `0775` group-writable bin directories (owned by `root` or the current user) in `is_trusted_maestro_path_dir` so `node` / `maestro-cli` discovery succeeds instead of failing closed with all agents marked busy.
+  - Evicted stale inactive entries in `record_maestro_turn` when `maestro-turns/` hits its 512-file ceiling so new Maestro agents retain turn liveness and AutoRun tracking.
+  - Added post-switch `auto-run-status` check and automatic resume strictly for verified quota/rate/usage-limit paused Maestro AutoRun playbooks after switching to a healthy account.
+- **macOS isolated Keychain hygiene:** Restored the user Keychain search list after isolated profile keychain creation, switched passphrase deletion to metadata-only `SecItemDelete` without decrypt prompts, cleaned up passphrases on profile removal/uninstall/reset, and added `IsolatedKeychainGuard` across tests.
+- **Desktop performance, UI/UX, WCAG contrast, shaders & tray/AppKit safety:**
+  - Eliminated UI-thread syscalls, memoized snapshots and burn charts, enforced fail-closed routing, and supported 20-account scale without frame stalls.
+  - Fixed Setup Step 4 cross-provider fallback for 2-provider setups, aligned status-bar gauge polarity across Resets/Maestro/Accounts, fixed probability bar fills, enforced `>= 4.5:1` / `>= 7.0:1` WCAG contrast across all 5 themes, guarded `reset_at == Some(0)` against 1970 dates, hardened D-Bus/Win32/AppKit tray liveness and cleanup, and stabilized WGSL fluid shaders with fixed-timestep clamping and `tanh` overflow guards.
+- **Runtime, telemetry & supply-chain hardening:**
+  - Hardened Antigravity ACP multiplexing, Maestro CLI boundaries, safe uninstall/reset, quota probes, non-blocking monitor, Crew telemetry integrity, and usage scanner bounds.
+  - Hardened updater Ed25519 signature verification, PQC TLS (`aws-lc-rs`), OS keyring handling, CI signing, and platform installers.
+  - Hardened harvest git/redaction guards, isolated profile keychains with CSPRNG passphrases, shim `HOME` isolation, and SQLite transactional `Store` boundaries.
+
 ## [0.1.11] - 2026-12-10
 
 ### Added
@@ -266,7 +283,8 @@ command-line accounts built in Rust/Iced + wgpu.
   rejects archive path escapes, and validates macOS bundle identifier
   `dev.trogdor.desktop`.
 
-[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.11...HEAD
+[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/openasocket/Trogdor/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/openasocket/Trogdor/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/openasocket/Trogdor/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/openasocket/Trogdor/compare/v0.1.8...v0.1.9
