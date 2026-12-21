@@ -359,10 +359,29 @@ pub fn ensure_isolated_keychain(profile_home: &Path, native_home: Option<&Path>)
         match stored_pass {
             None => {
                 // Migrate legacy empty-passphrase isolated keychain in place without losing items.
+                // If migration fails specifically with errSecAuthFailed (-25293), the existing
+                // isolated keychain was encrypted with a CSPRNG passphrase that is no longer
+                // present in the user's login Keychain (cryptographically unrecoverable).
+                // Persist a fresh secret first (fail closed if login Keychain is unavailable),
+                // then quarantine the orphaned file and initialize a fresh isolated keychain.
                 let fresh = generate_isolated_keychain_passphrase()?;
                 let _ = sec_keychain_lock(&keychain_path);
-                migrate_legacy_empty_keychain(&keychains_dir, &keychain_path, &fresh)?;
-                store_isolated_keychain_passphrase(&home_canon, &fresh)?;
+                match migrate_legacy_empty_keychain(&keychains_dir, &keychain_path, &fresh)? {
+                    LegacyMigrationOutcome::Migrated => {
+                        store_isolated_keychain_passphrase(&home_canon, &fresh)?;
+                    }
+                    LegacyMigrationOutcome::WrongPassphrase => {
+                        store_isolated_keychain_passphrase(&home_canon, &fresh)?;
+                        if let Err(err) = recreate_orphaned_isolated_keychain(
+                            &keychains_dir,
+                            &keychain_path,
+                            &fresh,
+                        ) {
+                            delete_isolated_keychain_passphrase(&home_canon);
+                            return Err(err);
+                        }
+                    }
+                }
                 fresh
             }
             Some(pass) => {
@@ -420,9 +439,24 @@ pub fn ensure_isolated_keychain(profile_home: &Path, native_home: Option<&Path>)
         let _ = sec_keychain_lock(&keychain_path);
     }
     if !isolated_keychain_unlocked(&keychain_path) {
-        let _ = sec_keychain_unlock(&keychain_path, &active_pass);
+        let unlock_rc = sec_keychain_unlock(&keychain_path, &active_pass)?;
         if !isolated_keychain_unlocked(&keychain_path) && needs_migration_if_unlock_fails {
-            migrate_legacy_empty_keychain(&keychains_dir, &keychain_path, &active_pass)?;
+            match migrate_legacy_empty_keychain(&keychains_dir, &keychain_path, &active_pass)? {
+                LegacyMigrationOutcome::Migrated => {}
+                LegacyMigrationOutcome::WrongPassphrase if unlock_rc == -25293 => {
+                    // Neither the stored passphrase nor an empty legacy passphrase unlocks
+                    // this isolated keychain (both returned errSecAuthFailed -25293).
+                    // Quarantine the unrecoverable file and recreate with the stored passphrase.
+                    recreate_orphaned_isolated_keychain(
+                        &keychains_dir,
+                        &keychain_path,
+                        &active_pass,
+                    )?;
+                }
+                LegacyMigrationOutcome::WrongPassphrase => {
+                    bail!("Could not unlock isolated macOS keychain (OSStatus {unlock_rc}).");
+                }
+            }
             let _ = run_isolated_security(
                 &home_canon,
                 &[
@@ -433,7 +467,17 @@ pub fn ensure_isolated_keychain(profile_home: &Path, native_home: Option<&Path>)
                     kc_arg,
                 ],
             )?;
-            let _ = sec_keychain_unlock(&keychain_path, &active_pass);
+            let _ = run_isolated_security(
+                &home_canon,
+                &[
+                    OsStr::new("default-keychain"),
+                    OsStr::new("-d"),
+                    OsStr::new("user"),
+                    OsStr::new("-s"),
+                    kc_arg,
+                ],
+            )?;
+            let _ = sec_keychain_unlock(&keychain_path, &active_pass)?;
         }
     }
     ensure!(
@@ -1096,7 +1140,7 @@ fn sec_keychain_create(keychain_path: &Path, pass: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn sec_keychain_unlock(keychain_path: &Path, pass: &str) -> Result<()> {
+fn sec_keychain_unlock(keychain_path: &Path, pass: &str) -> Result<i32> {
     use std::ffi::{CString, c_void};
     use std::os::unix::ffi::OsStrExt;
 
@@ -1125,9 +1169,9 @@ fn sec_keychain_unlock(keychain_path: &Path, pass: &str) -> Result<()> {
             open_rc == 0 && !raw_ref.is_null(),
             "Could not open isolated macOS keychain (OSStatus {open_rc})."
         );
-        let _ = unsafe { SecKeychainUnlock(raw_ref, pass_len, pass.as_ptr().cast::<c_void>(), 1) };
+        let rc = unsafe { SecKeychainUnlock(raw_ref, pass_len, pass.as_ptr().cast::<c_void>(), 1) };
         unsafe { CFRelease(raw_ref) };
-        Ok(())
+        Ok(rc)
     })
 }
 
@@ -1165,15 +1209,26 @@ fn sec_keychain_lock(keychain_path: &Path) -> Result<()> {
     })
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyMigrationOutcome {
+    Migrated,
+    WrongPassphrase,
+}
+
 /// Migrate a legacy empty-passphrase isolated keychain to `new_pass` in place while preserving
 /// stored items. Temporarily renames `login.keychain-db` inside the locked `0700` directory so
 /// `securityd` does not intercept the `login.keychain-db` filename for Local Items.
+///
+/// Returns `Ok(LegacyMigrationOutcome::WrongPassphrase)` only when `SecKeychainChangePassword`
+/// specifically returns `errSecAuthFailed` (`-25293`), proving the file is encrypted with a
+/// non-empty passphrase rather than an empty legacy passphrase.
 #[cfg(target_os = "macos")]
 fn migrate_legacy_empty_keychain(
     keychains_dir: &Path,
     keychain_path: &Path,
     new_pass: &str,
-) -> Result<()> {
+) -> Result<LegacyMigrationOutcome> {
     use std::ffi::{CString, c_void};
     use std::os::unix::ffi::OsStrExt;
 
@@ -1203,7 +1258,7 @@ fn migrate_legacy_empty_keychain(
     write_private_new(&migrate_tmp, &raw_kc)
         .context("Could not stage legacy isolated keychain copy for passphrase migration.")?;
 
-    let change_res = (|| -> Result<()> {
+    let change_res = (|| -> Result<LegacyMigrationOutcome> {
         let new_len = u32::try_from(new_pass.len()).context("Passphrase length overflow.")?;
         let c_tmp = CString::new(migrate_tmp.as_os_str().as_bytes())
             .context("Migration keychain path contains NUL byte.")?;
@@ -1225,22 +1280,73 @@ fn migrate_legacy_empty_keychain(
                 )
             };
             unsafe { CFRelease(raw_ref) };
+            if rc == -25293 {
+                return Ok(LegacyMigrationOutcome::WrongPassphrase);
+            }
             ensure!(
                 rc == 0,
                 "Could not migrate isolated macOS keychain passphrase (OSStatus {rc})."
             );
-            Ok(())
+            Ok(LegacyMigrationOutcome::Migrated)
         })
     })();
 
-    if let Err(err) = change_res {
-        let _ = fs::remove_file(&migrate_tmp);
-        return Err(err);
+    match change_res {
+        Err(err) => {
+            let _ = fs::remove_file(&migrate_tmp);
+            Err(err)
+        }
+        Ok(LegacyMigrationOutcome::WrongPassphrase) => {
+            let _ = fs::remove_file(&migrate_tmp);
+            Ok(LegacyMigrationOutcome::WrongPassphrase)
+        }
+        Ok(LegacyMigrationOutcome::Migrated) => {
+            if let Err(err) = fs::rename(&migrate_tmp, keychain_path) {
+                let _ = fs::remove_file(&migrate_tmp);
+                return Err(err).context("Could not commit migrated isolated keychain.");
+            }
+            Ok(LegacyMigrationOutcome::Migrated)
+        }
     }
-    if let Err(err) = fs::rename(&migrate_tmp, keychain_path) {
-        let _ = fs::remove_file(&migrate_tmp);
-        return Err(err).context("Could not commit migrated isolated keychain.");
+}
+
+/// Quarantine an unrecoverable isolated keychain whose random passphrase was lost or
+/// mismatched, keeping at most one bounded `0600` backup (`login.keychain-db.orphaned`),
+/// and initialize a fresh isolated keychain encrypted with `fresh_pass`.
+#[cfg(target_os = "macos")]
+fn recreate_orphaned_isolated_keychain(
+    keychains_dir: &Path,
+    keychain_path: &Path,
+    fresh_pass: &str,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    reject_symlink_ancestors(keychain_path, "Isolated keychain")?;
+    let kc_meta = fs::symlink_metadata(keychain_path)?;
+    ensure!(
+        !is_link(&kc_meta) && kc_meta.is_file(),
+        "Isolated macOS keychain must be a regular file, not a symbolic link."
+    );
+
+    let backup_path = keychains_dir.join("login.keychain-db.orphaned");
+    reject_symlink_ancestors(&backup_path, "Isolated keychain backup")?;
+    if let Ok(backup_meta) = fs::symlink_metadata(&backup_path) {
+        ensure!(
+            !is_link(&backup_meta) && backup_meta.is_file(),
+            "Isolated macOS keychain backup path must not be a symbolic link or directory."
+        );
+        fs::remove_file(&backup_path)
+            .context("Could not replace prior orphaned isolated keychain backup.")?;
     }
+
+    fs::rename(keychain_path, &backup_path)
+        .context("Could not quarantine unrecoverable isolated macOS keychain.")?;
+    let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
+
+    sec_keychain_create(keychain_path, fresh_pass)?;
+    eprintln!(
+        "Trogdor: Isolated profile keychain secret was missing or mismatched; initialized a fresh isolated keychain (previous file archived as login.keychain-db.orphaned). Sign in if prompted."
+    );
     Ok(())
 }
 
@@ -1982,6 +2088,74 @@ mod macos_keychain_tests {
         assert!(msg.contains("-25293"));
         assert!(msg.contains("Always Allow"));
         assert!(msg.contains(ISOLATED_KEYCHAIN_SERVICE));
+    }
+
+    #[test]
+    fn orphaned_isolated_keychain_recovers_on_missing_or_mismatched_passphrase_and_rejects_backup_symlink()
+     {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profile_home = root.join("orphaned-home");
+        fs::create_dir_all(&profile_home).unwrap();
+
+        // 1. Bootstrap a normal CSPRNG-encrypted isolated keychain.
+        ensure_isolated_keychain(&profile_home, None).unwrap();
+        let keychains_dir = profile_home.join("Library/Keychains");
+        let kc_path = keychains_dir.join("login.keychain-db");
+        let backup_path = keychains_dir.join("login.keychain-db.orphaned");
+        assert!(!backup_path.exists());
+
+        // 2. Simulate missing passphrase in user login Keychain (e.g., deleted/cleaned Keychain item).
+        sec_keychain_lock(&kc_path).unwrap();
+        delete_isolated_keychain_passphrase(&profile_home);
+
+        // 3. Symlink planted at backup path must fail closed and leave login Keychain clean.
+        let decoy = root.join("decoy");
+        fs::write(&decoy, b"keep").unwrap();
+        symlink(&decoy, &backup_path).unwrap();
+        assert!(ensure_isolated_keychain(&profile_home, None).is_err());
+        assert_eq!(fs::read(&decoy).unwrap(), b"keep");
+        assert!(
+            load_isolated_keychain_passphrase(&profile_home)
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_file(&backup_path).unwrap();
+
+        // 4. Case 1 recovery (stored_pass == None): archives orphaned file (0600) and creates fresh keychain.
+        ensure_isolated_keychain(&profile_home, None).unwrap();
+        assert!(backup_path.is_file());
+        assert_eq!(
+            fs::symlink_metadata(&backup_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let st = inspect_macos_keychain(&kc_path).unwrap();
+        assert!(st.unlocked);
+        assert_ne!(st.lock_on_sleep, 0);
+        assert_eq!(st.lock_interval, ISOLATED_KEYCHAIN_LOCK_TIMEOUT_SECS);
+
+        // 5. Simulate mismatched stored passphrase (login Keychain has pass2, disk has pass1).
+        sec_keychain_lock(&kc_path).unwrap();
+        let wrong_pass = generate_isolated_keychain_passphrase().unwrap();
+        store_isolated_keychain_passphrase(&profile_home, &wrong_pass).unwrap();
+        ensure_isolated_keychain(&profile_home, None).unwrap();
+        let st2 = inspect_macos_keychain(&kc_path).unwrap();
+        assert!(st2.unlocked);
+        assert_eq!(
+            load_isolated_keychain_passphrase(&profile_home)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            wrong_pass.as_str()
+        );
+
+        delete_isolated_keychain_passphrase(&profile_home);
     }
 }
 
