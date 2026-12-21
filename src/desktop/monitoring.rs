@@ -1036,7 +1036,7 @@ impl App {
             };
             nav_items = nav_items.push(
                 button(self.nav_button_content(page, label, active))
-                    .padding([7, 10])
+                    .padding([7, 9])
                     .style(appearance::nav_button(active))
                     .on_press(target),
             );
@@ -1072,6 +1072,8 @@ impl App {
                 },
                 |usage| self.usage_view(&usage, c),
             )
+        } else if self.page == Page::Stats {
+            self.stats_view(c)
         } else if self.page == Page::Accounts {
             self.account_tiles(c)
         } else if self.page == Page::Providers {
@@ -1087,6 +1089,7 @@ impl App {
                 Some(s) => match self.page {
                     Page::Settings => self.settings_view(),
                     Page::Usage => self.usage_view(s, c),
+                    Page::Stats => self.stats_view(c),
                     Page::Accounts => self.account_tiles(c),
                     Page::Providers => self.providers_view(c),
                     Page::Resets => self.resets_view(c),

@@ -20,6 +20,7 @@ mod resets;
 mod routing;
 mod settings;
 mod setup;
+mod stats;
 mod status_window;
 mod views;
 use clap::Parser;
@@ -177,6 +178,9 @@ enum CaptureView {
     SettingsAbout,
     Usage,
     UsageModels,
+    Stats,
+    StatsCelebrations,
+    StatsLog,
     Dashboard,
     Inspector,
     BudgetEditor,
@@ -229,6 +233,7 @@ enum Page {
     Providers,
     Settings,
     Usage,
+    Stats,
     Accounts,
     Resets,
     Maestro,
@@ -321,6 +326,7 @@ enum Message {
     CelebrationLevelChanged(trogdor::model::CelebrationLevel),
     DragonBreathHearth(bool),
     PreviewCelebration(celebrations::CelebrationKind),
+    StatsTab(stats::StatsTab),
     DismissCelebration,
     CelebrationExpired(u64),
     MusicTrack(MusicTrack),
@@ -596,6 +602,7 @@ struct App {
     burnination_splash: bool,
     celebration_level: trogdor::model::CelebrationLevel,
     milestone_records: trogdor::model::MilestoneRecords,
+    stats_tab: stats::StatsTab,
     auto_check_updates: bool,
     update_channel: trogdor::updater::UpdateChannel,
     update_state: trogdor::updater::UpdateCheckState,
@@ -1303,6 +1310,7 @@ impl App {
             burnination_splash: preferences.burnination_splash,
             celebration_level: preferences.celebration_level,
             milestone_records: preferences.milestone_records,
+            stats_tab: stats::StatsTab::Overview,
             auto_check_updates: preferences.auto_check_updates,
             update_channel: preferences.update_channel,
             update_state: trogdor::updater::UpdateCheckState::Idle,
@@ -2806,6 +2814,9 @@ impl App {
                     return self.flush_pending_celebration(now);
                 }
             }
+            Message::StatsTab(tab) => {
+                self.stats_tab = tab;
+            }
             Message::MusicEnabled(enabled) => {
                 self.music.enabled = enabled;
                 self.music_scrub_ms = None;
@@ -2944,6 +2955,18 @@ impl App {
                         if let Some(preview) = self.args.capture_view.take() {
                             self.page = match preview {
                                 CaptureView::Providers => Page::Providers,
+                                CaptureView::Stats => {
+                                    self.stats_tab = stats::StatsTab::Overview;
+                                    Page::Stats
+                                }
+                                CaptureView::StatsCelebrations => {
+                                    self.stats_tab = stats::StatsTab::Celebrations;
+                                    Page::Stats
+                                }
+                                CaptureView::StatsLog => {
+                                    self.stats_tab = stats::StatsTab::History;
+                                    Page::Stats
+                                }
                                 CaptureView::Resets => Page::Resets,
                                 CaptureView::Policy | CaptureView::Routing => {
                                     self.policies_tab = routing::PoliciesTab::Rules;
@@ -4741,6 +4764,18 @@ impl App {
                         if let Some(preview) = preview {
                             match preview {
                                 CaptureView::Providers => self.page = Page::Providers,
+                                CaptureView::Stats => {
+                                    self.page = Page::Stats;
+                                    self.stats_tab = stats::StatsTab::Overview;
+                                }
+                                CaptureView::StatsCelebrations => {
+                                    self.page = Page::Stats;
+                                    self.stats_tab = stats::StatsTab::Celebrations;
+                                }
+                                CaptureView::StatsLog => {
+                                    self.page = Page::Stats;
+                                    self.stats_tab = stats::StatsTab::History;
+                                }
                                 CaptureView::Resets => self.page = Page::Resets,
                                 CaptureView::Dashboard | CaptureView::Accounts => {
                                     self.page = Page::Accounts
@@ -8287,7 +8322,14 @@ impl App {
             self.burnination
                 .on_observation(self.cached_live_burn, ctx, Instant::now())
         {
-            return Self::burnination_deadline(cmd);
+            let burn_tpm = self.cached_live_burn.unwrap_or(0.0);
+            let persist = self.record_live_celebration(
+                stats::BURNINATION_SLUG,
+                "1M+ BURNINATION",
+                &format!("{} tok/min", monitoring::rate(burn_tpm)),
+                "Live fleet burn surged past one million tokens a minute.",
+            );
+            return Task::batch([Self::burnination_deadline(cmd), persist]);
         }
         Task::none()
     }
@@ -8529,6 +8571,147 @@ impl App {
             .max(daily_sum)
             .max(snap.metrics.tokens_7d)
     }
+    pub(crate) fn fleet_stats_snapshot(&self) -> (u16, u16, u16, u16, u16) {
+        let now = now_ms();
+        let mut accounts_total = 0u16;
+        let mut accounts_ready = 0u16;
+        let mut providers = std::collections::BTreeSet::new();
+        for account in self.all_accounts() {
+            if let accounts::Account::Local(_, acc) = account {
+                accounts_total = accounts_total.saturating_add(1);
+                providers.insert(acc.harness.as_str());
+                if matches!(
+                    accounts::classify_quota(acc, now),
+                    accounts::QuotaDisplayState::Fresh(p) | accounts::QuotaDisplayState::Standby(p)
+                        if p < 95.0
+                ) {
+                    accounts_ready = accounts_ready.saturating_add(1);
+                }
+            }
+        }
+        if accounts_total == 0
+            && let Some(snap) = &self.snapshot
+        {
+            for v in &snap.accounts {
+                accounts_total = accounts_total.saturating_add(1);
+                providers.insert(v.account.provider.as_str());
+                if v.readiness == Readiness::Ready {
+                    accounts_ready = accounts_ready.saturating_add(1);
+                }
+            }
+        }
+        let (maestro_total, maestro_running) = self.maestro_fleet.as_ref().map_or((0, 0), |f| {
+            let total = f.agents.len().min(u16::MAX as usize) as u16;
+            let running = f
+                .agents
+                .iter()
+                .filter(|a| a.busy)
+                .count()
+                .min(u16::MAX as usize) as u16;
+            (total, running)
+        });
+        (
+            accounts_total,
+            accounts_ready,
+            providers.len().min(u16::MAX as usize) as u16,
+            maestro_total,
+            maestro_running,
+        )
+    }
+    fn record_live_celebration(
+        &mut self,
+        slug: &str,
+        headline: &str,
+        badge: &str,
+        detail: &str,
+    ) -> Task<Message> {
+        if self.args.demo || self.args.capture.is_some() {
+            return Task::none();
+        }
+        let (accounts_monitored, accounts_ready, providers_active, maestro_total, maestro_running) =
+            self.fleet_stats_snapshot();
+        self.milestone_records
+            .record_celebration_event(trogdor::model::CelebrationEventRecord {
+                slug: slug.into(),
+                headline: headline.into(),
+                badge: badge.into(),
+                detail: detail.into(),
+                triggered_at_ms: now_ms(),
+                live_burn_tpm: self.cached_live_burn.unwrap_or(0.0),
+                cumulative_tokens: self.cumulative_observed_tokens(),
+                accounts_monitored,
+                accounts_ready,
+                providers_active,
+                maestro_agents_total: maestro_total,
+                maestro_agents_running: maestro_running,
+                streak_days: self.current_streak_days(),
+            });
+        self.persist_preferences()
+    }
+    fn sync_burn_peak_records(&mut self) -> bool {
+        if self.args.demo || self.args.capture.is_some() {
+            return false;
+        }
+        let Some(snap) = self.usage_snapshot_arc() else {
+            return false;
+        };
+        let now = now_ms();
+        let obs = snap.metrics.observed_burn_peaks(now);
+        let (accts, _ready, provs, m_total, m_running) = self.fleet_stats_snapshot();
+        let mut changed = false;
+        let live_min = self
+            .cached_live_burn
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0, |v| v.round() as u64)
+            .max(obs.peak_minute.0);
+        let min_ts = if live_min > obs.peak_minute.0 {
+            now
+        } else {
+            obs.peak_minute.1
+        };
+        changed |= self
+            .milestone_records
+            .peak_minute
+            .update_if_higher(live_min, min_ts, accts, provs, m_running, m_total);
+        changed |= self.milestone_records.peak_hour.update_if_higher(
+            obs.peak_hour.0,
+            obs.peak_hour.1,
+            accts,
+            provs,
+            m_running,
+            m_total,
+        );
+        changed |= self.milestone_records.peak_day.update_if_higher(
+            obs.peak_day.0,
+            obs.peak_day.1,
+            accts,
+            provs,
+            m_running,
+            m_total,
+        );
+        changed |= self.milestone_records.peak_week.update_if_higher(
+            obs.peak_week.0,
+            obs.peak_week.1,
+            accts,
+            provs,
+            m_running,
+            m_total,
+        );
+        changed |= self.milestone_records.peak_month.update_if_higher(
+            obs.peak_month.0,
+            obs.peak_month.1,
+            accts,
+            provs,
+            m_running,
+            m_total,
+        );
+        let longest = obs.longest_streak_days.max(self.current_streak_days());
+        if longest > self.milestone_records.best_streak_days {
+            self.milestone_records.best_streak_days = longest;
+            changed = true;
+        }
+        changed
+    }
     fn queue_or_trigger_celebration(
         &mut self,
         kind: celebrations::CelebrationKind,
@@ -8537,7 +8720,13 @@ impl App {
         now: Instant,
     ) -> Option<Task<Message>> {
         if let Some(deadline) = self.celebrations.trigger(kind, payload.clone(), ctx, now) {
-            return Some(Self::celebration_deadline(deadline));
+            let persist = self.record_live_celebration(
+                kind.slug(),
+                &payload.headline,
+                &payload.badge,
+                &payload.detail,
+            );
+            return Some(Task::batch([Self::celebration_deadline(deadline), persist]));
         }
         // When celebrations are enabled and settled, do not silently drop real milestones just
         // because the user was focused in Terminal/Maestro or another celebration is on screen.
@@ -8546,8 +8735,15 @@ impl App {
             && !ctx.capture
             && !ctx.setup_open
             && self.celebrations.is_settled()
+            && !self.celebrations.is_on_cooldown(kind, now)
             && (!ctx.focused || self.celebrations.is_active())
         {
+            let persist = self.record_live_celebration(
+                kind.slug(),
+                &payload.headline,
+                &payload.badge,
+                &payload.detail,
+            );
             let replace = match &self.pending_celebration {
                 None => true,
                 Some((prev_kind, _, queued_at)) => {
@@ -8559,6 +8755,7 @@ impl App {
             if replace {
                 self.pending_celebration = Some((kind, payload, now));
             }
+            return Some(persist);
         }
         None
     }
@@ -8726,7 +8923,7 @@ impl App {
         }
 
         let mut tasks = Vec::new();
-        let mut records_changed = false;
+        let mut records_changed = self.sync_burn_peak_records();
 
         // 1. Thatched-Roof Cottages (cumulative tokens: 100M / 1B / 10B)
         let total_tokens = self.cumulative_observed_tokens();
@@ -13442,6 +13639,56 @@ mod ux_tests {
             app.celebrations.active().map(|a| a.kind),
             Some(celebrations::CelebrationKind::IgnitionRelay)
         );
+        // Live celebrations automatically log into milestone_records stats & history!
+        assert!(app.milestone_records.total_celebrations_triggered >= 3);
+        assert!(
+            app.milestone_records
+                .celebration_stats
+                .get("convection")
+                .is_some_and(|s| s.count == 1)
+        );
+        assert!(
+            app.milestone_records
+                .celebration_stats
+                .get("personal-best")
+                .is_some_and(|s| s.count == 1)
+        );
+        assert!(
+            app.milestone_records
+                .celebration_stats
+                .get("relay")
+                .is_some_and(|s| s.count >= 1)
+        );
+        assert!(
+            app.milestone_records
+                .celebration_history
+                .iter()
+                .any(|e| e.slug == "relay" && e.accounts_monitored == 1)
+        );
+
+        // Sync burn peaks from observed history & render all 3 Stats tabs without panic.
+        if let Some(inv) = &mut app.crew_inventory {
+            inv.metrics.tokens_1m = 410_000;
+            inv.metrics.tokens_1h = 12_000_000;
+            inv.metrics.daily_burn_365d = vec![50_000_000; 35];
+        }
+        assert!(app.sync_burn_peak_records());
+        assert_eq!(app.milestone_records.peak_minute.tokens, 410_000);
+        assert_eq!(app.milestone_records.peak_hour.tokens, 12_000_000);
+        assert_eq!(app.milestone_records.peak_day.tokens, 50_000_000);
+        assert_eq!(app.milestone_records.peak_week.tokens, 350_000_000);
+        assert_eq!(app.milestone_records.peak_month.tokens, 1_500_000_000);
+        assert_eq!(app.milestone_records.best_streak_days, 35);
+
+        let c = appearance::colors(DesktopTheme::Graphite);
+        for tab in [
+            stats::StatsTab::Overview,
+            stats::StatsTab::Celebrations,
+            stats::StatsTab::History,
+        ] {
+            app.stats_tab = tab;
+            let _ = app.stats_view(c);
+        }
     }
 
     #[test]

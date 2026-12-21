@@ -248,6 +248,243 @@ const MAX_MILESTONE_TPM: f64 = 1_000_000_000_000.0;
 const MAX_MILESTONE_TOKEN_TIER: u64 = 1_000_000_000_000_000;
 const MAX_MILESTONE_STREAK_TIER: u32 = 36_500;
 
+pub const MAX_CELEBRATION_STATS: usize = 16;
+pub const MAX_CELEBRATION_HISTORY: usize = 100;
+const MAX_EVENT_SLUG_CHARS: usize = 32;
+const MAX_EVENT_HEADLINE_CHARS: usize = 64;
+const MAX_EVENT_BADGE_CHARS: usize = 36;
+const MAX_EVENT_DETAIL_CHARS: usize = 140;
+
+fn sanitize_record_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ <params/intermediates> <final byte 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-byte ESC sequence
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+            )
+        {
+            continue;
+        }
+        out.push(c);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Persisted all-time token burn high-water mark for a single horizon (minute/hour/day/week/month).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeakRecord {
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub recorded_at_ms: i64,
+    #[serde(default)]
+    pub active_accounts: u16,
+    #[serde(default)]
+    pub active_providers: u16,
+    #[serde(default)]
+    pub maestro_agents_running: u16,
+    #[serde(default)]
+    pub maestro_agents_total: u16,
+}
+
+impl PeakRecord {
+    pub fn is_default(&self) -> bool {
+        self.tokens == 0
+            && self.recorded_at_ms == 0
+            && self.active_accounts == 0
+            && self.active_providers == 0
+            && self.maestro_agents_running == 0
+            && self.maestro_agents_total == 0
+    }
+
+    pub fn validate(&self, label: &str) -> Result<()> {
+        ensure!(
+            self.tokens <= MAX_MILESTONE_TOKEN_TIER,
+            "{label} peak token record exceeds the maximum allowed value."
+        );
+        ensure!(
+            self.recorded_at_ms >= 0,
+            "{label} peak timestamp must be non-negative."
+        );
+        Ok(())
+    }
+
+    /// Update the high-water mark strictly when `tokens` beats the stored peak (capped to valid bounds).
+    pub fn update_if_higher(
+        &mut self,
+        tokens: u64,
+        recorded_at_ms: i64,
+        active_accounts: u16,
+        active_providers: u16,
+        maestro_agents_running: u16,
+        maestro_agents_total: u16,
+    ) -> bool {
+        let clamped = tokens.min(MAX_MILESTONE_TOKEN_TIER);
+        if clamped == 0 || clamped <= self.tokens {
+            return false;
+        }
+        self.tokens = clamped;
+        self.recorded_at_ms = recorded_at_ms.max(0);
+        self.active_accounts = active_accounts;
+        self.active_providers = active_providers;
+        self.maestro_agents_running = maestro_agents_running;
+        self.maestro_agents_total = maestro_agents_total;
+        true
+    }
+}
+
+/// Lifetime summary statistics for a single celebration kind (keyed by celebration slug).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CelebrationStat {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub first_hit_ms: i64,
+    #[serde(default)]
+    pub last_hit_ms: i64,
+    #[serde(default)]
+    pub peak_burn_tpm: f64,
+    #[serde(default)]
+    pub max_accounts: u16,
+    #[serde(default)]
+    pub max_maestro_running: u16,
+}
+
+impl CelebrationStat {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.first_hit_ms >= 0 && self.last_hit_ms >= 0,
+            "Celebration hit timestamps must be non-negative."
+        );
+        ensure!(
+            self.peak_burn_tpm.is_finite()
+                && (0.0..=MAX_MILESTONE_TPM).contains(&self.peak_burn_tpm),
+            "Celebration peak burn rate must be finite and within bounds."
+        );
+        Ok(())
+    }
+}
+
+/// Snapshot of what was happening in Trogdor and Maestro at the exact moment a celebration fired.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CelebrationEventRecord {
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub headline: String,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub triggered_at_ms: i64,
+    #[serde(default)]
+    pub live_burn_tpm: f64,
+    #[serde(default)]
+    pub cumulative_tokens: u64,
+    #[serde(default)]
+    pub accounts_monitored: u16,
+    #[serde(default)]
+    pub accounts_ready: u16,
+    #[serde(default)]
+    pub providers_active: u16,
+    #[serde(default)]
+    pub maestro_agents_total: u16,
+    #[serde(default)]
+    pub maestro_agents_running: u16,
+    #[serde(default)]
+    pub streak_days: u32,
+}
+
+impl CelebrationEventRecord {
+    pub fn sanitized(mut self) -> Self {
+        self.slug = sanitize_record_text(&self.slug, MAX_EVENT_SLUG_CHARS);
+        self.headline = sanitize_record_text(&self.headline, MAX_EVENT_HEADLINE_CHARS);
+        self.badge = sanitize_record_text(&self.badge, MAX_EVENT_BADGE_CHARS);
+        self.detail = sanitize_record_text(&self.detail, MAX_EVENT_DETAIL_CHARS);
+        self.triggered_at_ms = self.triggered_at_ms.max(0);
+        self.live_burn_tpm = if self.live_burn_tpm.is_finite() {
+            self.live_burn_tpm.clamp(0.0, MAX_MILESTONE_TPM)
+        } else {
+            0.0
+        };
+        self.cumulative_tokens = self.cumulative_tokens.min(MAX_MILESTONE_TOKEN_TIER);
+        self.streak_days = self.streak_days.min(MAX_MILESTONE_STREAK_TIER);
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.slug.is_empty() && self.slug.chars().count() <= MAX_EVENT_SLUG_CHARS,
+            "Celebration event slug must be 1..=32 characters."
+        );
+        ensure!(
+            self.headline.chars().count() <= MAX_EVENT_HEADLINE_CHARS
+                && self.badge.chars().count() <= MAX_EVENT_BADGE_CHARS
+                && self.detail.chars().count() <= MAX_EVENT_DETAIL_CHARS,
+            "Celebration event text exceeds maximum allowed length."
+        );
+        ensure!(
+            self.triggered_at_ms >= 0,
+            "Celebration event timestamp must be non-negative."
+        );
+        ensure!(
+            self.live_burn_tpm.is_finite()
+                && (0.0..=MAX_MILESTONE_TPM).contains(&self.live_burn_tpm),
+            "Celebration event burn rate must be finite and within bounds."
+        );
+        ensure!(
+            self.cumulative_tokens <= MAX_MILESTONE_TOKEN_TIER,
+            "Celebration event cumulative token count exceeds bounds."
+        );
+        ensure!(
+            self.streak_days <= MAX_MILESTONE_STREAK_TIER,
+            "Celebration event streak exceeds bounds."
+        );
+        Ok(())
+    }
+}
+
 /// Persisted personal milestone records across sessions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -260,6 +497,32 @@ pub struct MilestoneRecords {
     pub highest_streak_tier: u32,
     #[serde(default)]
     pub dragon_breath_hearth: bool,
+    #[serde(default, skip_serializing_if = "PeakRecord::is_default")]
+    pub peak_minute: PeakRecord,
+    #[serde(default, skip_serializing_if = "PeakRecord::is_default")]
+    pub peak_hour: PeakRecord,
+    #[serde(default, skip_serializing_if = "PeakRecord::is_default")]
+    pub peak_day: PeakRecord,
+    #[serde(default, skip_serializing_if = "PeakRecord::is_default")]
+    pub peak_week: PeakRecord,
+    #[serde(default, skip_serializing_if = "PeakRecord::is_default")]
+    pub peak_month: PeakRecord,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub best_streak_days: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_celebrations_triggered: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub celebration_stats: BTreeMap<String, CelebrationStat>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub celebration_history: Vec<CelebrationEventRecord>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Default for MilestoneRecords {
@@ -269,6 +532,15 @@ impl Default for MilestoneRecords {
             highest_token_tier: 0,
             highest_streak_tier: 0,
             dragon_breath_hearth: false,
+            peak_minute: PeakRecord::default(),
+            peak_hour: PeakRecord::default(),
+            peak_day: PeakRecord::default(),
+            peak_week: PeakRecord::default(),
+            peak_month: PeakRecord::default(),
+            best_streak_days: 0,
+            total_celebrations_triggered: 0,
+            celebration_stats: BTreeMap::new(),
+            celebration_history: Vec::new(),
         }
     }
 }
@@ -279,6 +551,15 @@ impl MilestoneRecords {
             && self.highest_token_tier == 0
             && self.highest_streak_tier == 0
             && !self.dragon_breath_hearth
+            && self.peak_minute.is_default()
+            && self.peak_hour.is_default()
+            && self.peak_day.is_default()
+            && self.peak_week.is_default()
+            && self.peak_month.is_default()
+            && self.best_streak_days == 0
+            && self.total_celebrations_triggered == 0
+            && self.celebration_stats.is_empty()
+            && self.celebration_history.is_empty()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -294,7 +575,66 @@ impl MilestoneRecords {
             self.highest_streak_tier <= MAX_MILESTONE_STREAK_TIER,
             "Highest streak tier record must be at most 36,500 days."
         );
+        ensure!(
+            self.best_streak_days <= MAX_MILESTONE_STREAK_TIER,
+            "Best streak days record must be at most 36,500 days."
+        );
+        self.peak_minute.validate("Minute")?;
+        self.peak_hour.validate("Hour")?;
+        self.peak_day.validate("Day")?;
+        self.peak_week.validate("Week")?;
+        self.peak_month.validate("Month")?;
+        ensure!(
+            self.celebration_stats.len() <= MAX_CELEBRATION_STATS,
+            "Celebration stats exceed the maximum allowed entry count."
+        );
+        for (slug, stat) in &self.celebration_stats {
+            ensure!(
+                !slug.is_empty() && slug.chars().count() <= MAX_EVENT_SLUG_CHARS,
+                "Celebration stat key must be 1..=32 characters."
+            );
+            stat.validate()?;
+        }
+        ensure!(
+            self.celebration_history.len() <= MAX_CELEBRATION_HISTORY,
+            "Celebration history exceeds the maximum allowed entry count."
+        );
+        for event in &self.celebration_history {
+            event.validate()?;
+        }
         Ok(())
+    }
+
+    /// Record a live celebration hit in bounded lifetime stats and newest-first history.
+    pub fn record_celebration_event(&mut self, event: CelebrationEventRecord) {
+        let ev = event.sanitized();
+        if ev.slug.is_empty() {
+            return;
+        }
+        self.total_celebrations_triggered = self.total_celebrations_triggered.saturating_add(1);
+        if self.celebration_stats.contains_key(&ev.slug)
+            || self.celebration_stats.len() < MAX_CELEBRATION_STATS
+        {
+            let entry = self.celebration_stats.entry(ev.slug.clone()).or_default();
+            entry.count = entry.count.saturating_add(1);
+            if entry.first_hit_ms == 0
+                || (ev.triggered_at_ms > 0 && ev.triggered_at_ms < entry.first_hit_ms)
+            {
+                entry.first_hit_ms = ev.triggered_at_ms;
+            }
+            if ev.triggered_at_ms >= entry.last_hit_ms {
+                entry.last_hit_ms = ev.triggered_at_ms;
+            }
+            if ev.live_burn_tpm > entry.peak_burn_tpm {
+                entry.peak_burn_tpm = ev.live_burn_tpm;
+            }
+            entry.max_accounts = entry.max_accounts.max(ev.accounts_monitored);
+            entry.max_maestro_running = entry.max_maestro_running.max(ev.maestro_agents_running);
+        }
+        self.celebration_history.insert(0, ev);
+        if self.celebration_history.len() > MAX_CELEBRATION_HISTORY {
+            self.celebration_history.truncate(MAX_CELEBRATION_HISTORY);
+        }
     }
 
     pub fn streak_hearth_tier(streak_days: u32, dragon_breath_hearth: bool) -> u8 {
@@ -1851,9 +2191,41 @@ mod tests {
             highest_token_tier: 1_000_000_000_000_000,
             highest_streak_tier: 36_500,
             dragon_breath_hearth: true,
+            ..Default::default()
         };
         assert!(!max_valid.is_default());
         max_valid.validate().unwrap();
+
+        // Celebration history caps cleanly at MAX_CELEBRATION_HISTORY and preserves newest-first order.
+        let mut hist_rec = MilestoneRecords::default();
+        for i in 0..(MAX_CELEBRATION_HISTORY + 15) {
+            hist_rec.record_celebration_event(CelebrationEventRecord {
+                slug: "personal-best".into(),
+                headline: format!("PB #{i}\x1b[31m"),
+                badge: "500k tok/min".into(),
+                detail: "Overhead PR locked out".into(),
+                triggered_at_ms: 1_700_000_000_000 + (i as i64) * 1_000,
+                live_burn_tpm: 500_000.0 + i as f64,
+                cumulative_tokens: 1_000_000,
+                accounts_monitored: 6,
+                accounts_ready: 5,
+                providers_active: 3,
+                maestro_agents_total: 12,
+                maestro_agents_running: 4,
+                streak_days: 9,
+            });
+        }
+        assert_eq!(hist_rec.celebration_history.len(), MAX_CELEBRATION_HISTORY);
+        assert_eq!(
+            hist_rec.total_celebrations_triggered,
+            (MAX_CELEBRATION_HISTORY + 15) as u64
+        );
+        assert_eq!(
+            hist_rec.celebration_history[0].headline,
+            format!("PB #{}", MAX_CELEBRATION_HISTORY + 14)
+        );
+        assert_eq!(hist_rec.celebration_stats["personal-best"].count, 115);
+        hist_rec.validate().unwrap();
 
         let bad_records = [
             MilestoneRecords {

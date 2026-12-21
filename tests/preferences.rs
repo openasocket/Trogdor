@@ -588,6 +588,7 @@ fn celebrations_and_milestone_records_migrate_round_trip_and_reject_hostile_valu
         highest_token_tier: 100_000_000,
         highest_streak_tier: 100,
         dragon_breath_hearth: true,
+        ..Default::default()
     };
     prefs.milestone_records = populated.clone();
     for level in CelebrationLevel::ALL {

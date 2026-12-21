@@ -446,6 +446,10 @@ impl CelebrationState {
         self.settled
     }
 
+    pub fn is_on_cooldown(&self, kind: CelebrationKind, now: Instant) -> bool {
+        self.cooldowns[kind.index()].is_some_and(|until| now < until)
+    }
+
     pub fn is_active(&self) -> bool {
         self.active.is_some()
     }

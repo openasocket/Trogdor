@@ -511,7 +511,116 @@ pub struct Metrics {
     pub windows: TimeframeMetrics,
 }
 
+/// Observed historical peak token burns across all tracked horizons derived from local rollups.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedBurnPeaks {
+    pub peak_minute: (u64, i64),
+    pub peak_hour: (u64, i64),
+    pub peak_day: (u64, i64),
+    pub peak_week: (u64, i64),
+    pub peak_month: (u64, i64),
+    pub longest_streak_days: u32,
+    pub active_days: u32,
+}
+
+fn best_window_sum(series: &[u64], window: usize, step_ms: i64, anchor_ms: i64) -> (u64, i64) {
+    if series.is_empty() || window == 0 {
+        return (0, 0);
+    }
+    let w = window.min(series.len());
+    let mut sum: u64 = series[..w].iter().copied().fold(0u64, u64::saturating_add);
+    let mut best_sum = sum;
+    let mut best_end_idx = w - 1;
+    for end in w..series.len() {
+        sum = sum
+            .saturating_sub(series[end - w])
+            .saturating_add(series[end]);
+        if sum > best_sum {
+            best_sum = sum;
+            best_end_idx = end;
+        }
+    }
+    if best_sum == 0 {
+        return (0, 0);
+    }
+    let steps_ago = (series.len() - 1 - best_end_idx) as i64;
+    let ts = anchor_ms
+        .saturating_sub(steps_ago.saturating_mul(step_ms))
+        .max(0);
+    (best_sum, ts)
+}
+
 impl Metrics {
+    /// Compute observed historical peak burns per minute, hour, day, 7-day week, and 30-day month
+    /// plus longest consecutive active coding streak directly from observed local bucket arrays.
+    pub fn observed_burn_peaks(&self, now: i64) -> ObservedBurnPeaks {
+        let anchor = if self.observed_at > 0 {
+            self.observed_at
+        } else {
+            now.max(0)
+        };
+        let min_series = if !self.minute_burn_24h.is_empty() {
+            &self.minute_burn_24h
+        } else {
+            &self.minute_burn
+        };
+        let mut peak_minute = best_window_sum(min_series, 1, MINUTE, anchor);
+        if self.tokens_1m > peak_minute.0 {
+            peak_minute = (self.tokens_1m, anchor);
+        }
+
+        let hour_series = if !self.burn_1h_30d.is_empty() {
+            &self.burn_1h_30d
+        } else {
+            &self.hourly_burn_24h
+        };
+        let mut peak_hour = best_window_sum(hour_series, 1, HOUR, anchor);
+        if self.tokens_1h > peak_hour.0 {
+            peak_hour = (self.tokens_1h, anchor);
+        }
+
+        let day_series = if !self.daily_burn_365d.is_empty() {
+            &self.daily_burn_365d
+        } else {
+            &self.daily_burn
+        };
+        let mut peak_day = best_window_sum(day_series, 1, DAY, anchor);
+        if self.tokens_24h > peak_day.0 {
+            peak_day = (self.tokens_24h, anchor);
+        }
+        let mut peak_week = best_window_sum(day_series, 7, DAY, anchor);
+        if self.tokens_7d > peak_week.0 {
+            peak_week = (self.tokens_7d, anchor);
+        }
+        let mut peak_month = best_window_sum(day_series, 30, DAY, anchor);
+        if self.windows.d30.tokens > peak_month.0 {
+            peak_month = (self.windows.d30.tokens, anchor);
+        }
+
+        let mut longest_streak = 0u32;
+        let mut current_run = 0u32;
+        let mut active_days = 0u32;
+        for &tok in day_series {
+            if tok > 0 {
+                active_days = active_days.saturating_add(1);
+                current_run = current_run.saturating_add(1);
+                longest_streak = longest_streak.max(current_run);
+            } else {
+                current_run = 0;
+            }
+        }
+
+        ObservedBurnPeaks {
+            peak_minute,
+            peak_hour,
+            peak_day,
+            peak_week,
+            peak_month,
+            longest_streak_days: longest_streak,
+            active_days,
+        }
+    }
+
     pub fn from_samples<'a>(samples: impl Iterator<Item = &'a Sample>, now: i64) -> Self {
         Self::from_samples_and_rollups(samples, std::iter::empty(), now)
     }

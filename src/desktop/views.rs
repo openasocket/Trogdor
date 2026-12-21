@@ -9,8 +9,9 @@ use iced::{
 };
 
 /// Single shared top-level navigation definition across Trogdor mode and Crew mode.
-pub(super) const NAV_TABS: [(Page, &str); 8] = [
+pub(super) const NAV_TABS: [(Page, &str); 9] = [
     (Page::Usage, "Usage"),
+    (Page::Stats, "Stats"),
     (Page::Accounts, "Accounts"),
     (Page::Providers, "Providers"),
     (Page::Resets, "Resets"),
@@ -242,7 +243,7 @@ impl App {
             };
             nav_items = nav_items.push(
                 button(self.nav_button_content(page, label, active))
-                    .padding([7, 10])
+                    .padding([7, 9])
                     .on_press_maybe((!locked).then_some(target))
                     .style(appearance::nav_button(active)),
             );
@@ -272,6 +273,8 @@ impl App {
                 || panel(text("Reading local usage…"), c).height(Fill).into(),
                 |usage| self.usage_view(&usage, c),
             )
+        } else if self.page == Page::Stats {
+            self.stats_view(c)
         } else if self.page == Page::Accounts {
             self.account_tiles(c)
         } else if self.page == Page::Providers {
@@ -289,6 +292,7 @@ impl App {
                     || panel(text("Reading local usage…"), c).height(Fill).into(),
                     |usage| self.usage_view(&usage, c),
                 ),
+                Page::Stats => self.stats_view(c),
                 Page::Accounts => self.account_tiles(c),
                 Page::Providers => self.providers_view(c),
                 Page::Resets => self.resets_view(c),
