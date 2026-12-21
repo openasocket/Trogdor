@@ -10,6 +10,27 @@ The release workflow attaches this file as the GitHub Release body
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-21
+
+### Added
+
+- **Stats & Records page (`src/desktop/stats.rs`):**
+  - Added a dedicated **Stats** navigation tab with three views: **Overview**, **Celebrations (Hall of Fame)**, and **Event Log**.
+  - Persists all-time observed token burn records across five horizons (**peak/min, peak/hour, peak/day, peak/week 7d, and peak/month 30d**), plus all-time totals, API equivalent value, cache savings, active days, and best coding streak in `MilestoneRecords`.
+  - Renders a 16-week thermal Burninator heatmap, 12-month burn trajectory bar chart, GPU provider-share `DonutChart`, static frozen Burninator streak hearth (`0` idle CPU ticks), and `Fleet & Efficiency` KPI well.
+  - Tracks lifetime stats for all 11 celebrations (`1M+ Burnination Splash` + all 10 `CelebrationKind`s) with unlocked status, hit counts, first/last hit timestamps, peak burn, max accounts/Maestro agents, 1-click Replay/Preview, and a chronological Event Log capturing live burn pace, accounts ready/monitored, providers active, Maestro agents running/total, and coding streak at trigger time.
+
+### Changed
+
+- **Desktop GUI, onboarding & celebration wiring polish:**
+  - Elevated the 4-step Setup Wizard (`Tools -> Import -> Accounts -> Routing`) with a focused full-canvas layout, clickable pill stepper, scroll-safe rail cards, tactile `80/85/90/95%` threshold presets, welcoming empty states, and WCAG-verified high-contrast checkbox/input/pick-list primitives across all 5 themes.
+  - Wired all 10 milestone celebrations cleanly during live usage (`ThermalConvection` 100k+ rising edge, `PlasmaOverdrive` 5M+ rising edge, `IgnitionRelay` on One-Click Continue handoffs, and a bounded 1-slot priority `pending_celebration` focus-return queue with per-kind cooldown guards).
+
+### Fixed
+
+- **macOS Keychain `-25293` ACL recovery on rebuilds:** Added interactive TTY fallback retry on `-25293`/`-25308` and shared `trogdor`/`trogdor-desktop` `SecAccess` ACLs when reading/storing isolated profile keychain secrets.
+- **Record text sanitization & stats accuracy:** Stripped full ANSI CSI/OSC escape sequences and bidi overrides in `sanitize_record_text`, fixed `WindowSummary::cache_hit()` percentage formatting in `Fleet & Efficiency`, and added compact `B`/`T` token formatting across Stats cards and charts.
+
 ## [0.1.12] - 2026-12-20
 
 ### Fixed
@@ -283,7 +304,8 @@ command-line accounts built in Rust/Iced + wgpu.
   rejects archive path escapes, and validates macOS bundle identifier
   `dev.trogdor.desktop`.
 
-[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.12...HEAD
+[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.13...HEAD
+[0.1.13]: https://github.com/openasocket/Trogdor/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/openasocket/Trogdor/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/openasocket/Trogdor/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/openasocket/Trogdor/compare/v0.1.9...v0.1.10
