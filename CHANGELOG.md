@@ -10,6 +10,14 @@ The release workflow attaches this file as the GitHub Release body
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-21
+
+### Fixed
+
+- **Orphaned isolated macOS Keychain self-healing (`src/profiles.rs`):**
+  - Distinguished `errSecAuthFailed` (`OSStatus -25293`) during legacy empty-passphrase migration and unlock from transient I/O or user login Keychain ACL errors.
+  - When an isolated profile `login.keychain-db` is encrypted with a lost or mismatched CSPRNG passphrase (either missing from user login Keychain with `-25300` or failing both stored-secret unlock and empty-passphrase migration with `-25293`), Trogdor now persists a fresh secret first (failing closed if login Keychain is unavailable), quarantines the unrecoverable file to a single `0600` `login.keychain-db.orphaned` backup (rejecting symlinks), and initializes a fresh unlocked isolated keychain with shared `trogdor`/`trogdor-desktop` ACLs so sign-in recovers cleanly instead of dead-ending.
+
 ## [0.1.13] - 2026-12-21
 
 ### Added
@@ -304,7 +312,8 @@ command-line accounts built in Rust/Iced + wgpu.
   rejects archive path escapes, and validates macOS bundle identifier
   `dev.trogdor.desktop`.
 
-[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.13...HEAD
+[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.14...HEAD
+[0.1.14]: https://github.com/openasocket/Trogdor/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/openasocket/Trogdor/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/openasocket/Trogdor/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/openasocket/Trogdor/compare/v0.1.10...v0.1.11

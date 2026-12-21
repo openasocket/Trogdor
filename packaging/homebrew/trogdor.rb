@@ -16,7 +16,7 @@
 # trogdor-<version>-macos-arm64.tar.gz from the same release, not this DMG.
 
 cask "trogdor" do
-  version "0.1.13"
+  version "0.1.14"
   # Replace with the SHA256SUMS digest before tap publish. This is not a real digest.
   sha256 "PLACEHOLDER_SHA256_FROM_SHA256SUMS"
 
