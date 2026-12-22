@@ -10,6 +10,14 @@ The release workflow attaches this file as the GitHub Release body
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-21
+
+### Added
+
+- **Opt-in Background session keep-alive (`Settings → Refresh rates`):**
+  - Added `DesktopPreferences::auto_refresh_sessions` (off by default; strictly disabled in `--demo` and `--capture`) with a WCAG-verified checkbox and `Manual` / `Auto (~55m)` status pill under **Settings → Refresh rates**.
+  - Added sandboxed headless Antigravity session refresh (`src/quota/native_antigravity.rs`) that invokes the real non-shim `agy --no-server usage --json` ~5 minutes before a 60-minute OAuth token expires (or on a pending refresh token) with closed stdio, `BROWSER=/usr/bin/false`, `NO_BROWSER=1`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` when file storage is present, ephemeral `0700` cwd, 15s deadline, Unix process-group reaping, Windows `CREATE_NO_WINDOW`, 15-minute per-account cooldown, and strict HTTP 429 precedence — zero terminal windows, browser popups, Keychain prompts, or LLM spend — then immediately re-verifies quota via Trogdor's read-only HTTPS reader.
+
 ## [0.1.14] - 2026-12-21
 
 ### Fixed
@@ -312,7 +320,8 @@ command-line accounts built in Rust/Iced + wgpu.
   rejects archive path escapes, and validates macOS bundle identifier
   `dev.trogdor.desktop`.
 
-[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.14...HEAD
+[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.15...HEAD
+[0.1.15]: https://github.com/openasocket/Trogdor/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/openasocket/Trogdor/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/openasocket/Trogdor/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/openasocket/Trogdor/compare/v0.1.11...v0.1.12
