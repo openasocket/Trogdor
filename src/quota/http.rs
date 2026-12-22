@@ -5,7 +5,7 @@ use crate::credentials::KeychainAccess;
 use base64::Engine;
 use zeroize::{Zeroize, Zeroizing};
 
-pub(super) const ANTIGRAVITY_REFRESH_PENDING_MSG: &str = "Antigravity 60m session token expired (refresh token saved). Click Launch CLI once to refresh session, then Check quota now.";
+pub(super) const ANTIGRAVITY_REFRESH_PENDING_MSG: &str = "Antigravity 60m session token expired (refresh token saved). Click Launch CLI then Check quota now, or enable Background session keep-alive in Settings → Refresh.";
 
 /// Typed authentication failures allow the desktop collector's opt-in native Claude recovery
 /// and distinct Antigravity refresh-pending diagnostics without mutating credentials on disk.

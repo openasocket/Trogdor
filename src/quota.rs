@@ -1,6 +1,7 @@
 //! Trogdor-owned quota readers. HTTPS first, with an explicitly enabled, isolated
 //! Claude client fallback for authentication failures. Four total probes, two native clients.
 mod http;
+mod native_antigravity;
 pub(crate) mod native_claude;
 mod other;
 use crate::credentials::KeychainAccess;
@@ -643,6 +644,8 @@ pub struct PersistedQuota {
     pub rate_limit_attempts: u8,
     #[serde(default)]
     pub native_attempted_at_ms: i64,
+    #[serde(default)]
+    pub session_refresh_attempted_at_ms: i64,
 }
 
 /// Active accounts use the configured per-provider cadence; inactive standby accounts
@@ -1319,6 +1322,22 @@ async fn probe_native_checked(
     result.map(|p| (p, SOURCE_NATIVE_CLAUDE))
 }
 
+async fn refresh_antigravity_session_checked(config: &Path, expected_root: &Path) -> Result<()> {
+    // Always take the narrower native limit first; queued children cannot hold HTTP permits.
+    let _native = NATIVE_PROBES.acquire().await?;
+    let _probe = PROBES.acquire().await?;
+    ensure!(
+        canonicalize_async(config.to_path_buf()).await? == expected_root,
+        "Account alias changed before background session refresh."
+    );
+    let result = native_antigravity::refresh_session(expected_root).await;
+    ensure!(
+        canonicalize_async(config.to_path_buf()).await? == expected_root,
+        "Account alias changed during background session refresh."
+    );
+    result
+}
+
 fn native_fallback_eligible(provider: Provider, error: &anyhow::Error) -> bool {
     provider == Provider::Claude
         && matches!(
@@ -1371,15 +1390,34 @@ struct Cached {
     retry_at_ms: i64,
     rate_limit_attempts: u8,
     native_attempted_at_ms: i64,
+    session_refresh_attempted_at_ms: i64,
 }
 impl Cached {
+    #[cfg(test)]
     fn update(
         root: PathBuf,
         prior: Option<Self>,
         result: Result<(Probe, &'static str)>,
         now: i64,
     ) -> Self {
+        Self::update_with_session_refresh(root, prior, result, now, false)
+    }
+
+    fn update_with_session_refresh(
+        root: PathBuf,
+        prior: Option<Self>,
+        result: Result<(Probe, &'static str)>,
+        now: i64,
+        session_refresh_attempted: bool,
+    ) -> Self {
         let prior = prior.filter(|old| old.root == root);
+        let session_refresh_attempted_at_ms = if session_refresh_attempted {
+            now
+        } else {
+            prior
+                .as_ref()
+                .map_or(0, |old| old.session_refresh_attempted_at_ms)
+        };
         let native_attempted_at_ms = if result
             .as_ref()
             .is_ok_and(|(_, source)| *source == SOURCE_NATIVE_CLAUDE)
@@ -1481,6 +1519,7 @@ impl Cached {
             retry_at_ms,
             rate_limit_attempts,
             native_attempted_at_ms,
+            session_refresh_attempted_at_ms,
         }
     }
 
@@ -1514,6 +1553,7 @@ impl Cached {
             retry_at_ms: 0,
             rate_limit_attempts: 0,
             native_attempted_at_ms: 0,
+            session_refresh_attempted_at_ms: 0,
         }
     }
 
@@ -1527,6 +1567,8 @@ impl Cached {
             || p.rate_limit_attempts > 8
             || p.native_attempted_at_ms < 0
             || p.native_attempted_at_ms > p.checked_at_ms
+            || p.session_refresh_attempted_at_ms < 0
+            || p.session_refresh_attempted_at_ms > p.checked_at_ms
             || p.retry_at_ms < 0
             || (p.retry_at_ms > 0
                 && (p.confirmed
@@ -1594,6 +1636,7 @@ impl Cached {
             retry_at_ms: p.retry_at_ms,
             rate_limit_attempts: p.rate_limit_attempts,
             native_attempted_at_ms: p.native_attempted_at_ms,
+            session_refresh_attempted_at_ms: p.session_refresh_attempted_at_ms,
         })
     }
 
@@ -1612,6 +1655,7 @@ impl Cached {
             retry_at_ms: self.retry_at_ms,
             rate_limit_attempts: self.rate_limit_attempts,
             native_attempted_at_ms: self.native_attempted_at_ms,
+            session_refresh_attempted_at_ms: self.session_refresh_attempted_at_ms,
         }
     }
 
@@ -1737,6 +1781,9 @@ pub struct RefreshOptions<'a> {
     pub authorize_keychain: bool,
     /// Desktop quota-only Claude recovery; offline captures and generic probes stay in-process.
     pub allow_native_fallback: bool,
+    /// Opt-in silent background keep-alive for short-lived 60m provider sessions (e.g. Antigravity).
+    /// Offline captures, `--demo`, and generic probes keep this strictly false.
+    pub auto_refresh_sessions: bool,
     pub filter: RefreshFilter<'a>,
     pub standby_quota_secs: u64,
     pub active_defaults: Option<&'a crate::shim::ActiveDefaults>,
@@ -1750,6 +1797,7 @@ impl Default for RefreshOptions<'_> {
             only_key: None,
             authorize_keychain: false,
             allow_native_fallback: false,
+            auto_refresh_sessions: false,
             filter: RefreshFilter::All,
             standby_quota_secs: INACTIVE_QUOTA_SECS,
             active_defaults: None,
@@ -1889,7 +1937,8 @@ impl Collector {
         // never execute synchronous `canonicalize()` or `symlink_metadata()` calls.
         let home_owned = home.to_path_buf();
         let store_profiles_owned = opts.store_root.map(|r| r.join("profiles"));
-        let pre_inputs: Vec<(String, PathBuf, Option<i64>)> = snapshot
+        let auto_refresh_sessions = opts.auto_refresh_sessions;
+        let pre_inputs: Vec<(String, String, PathBuf, Option<i64>)> = snapshot
             .accounts
             .iter()
             .take(200)
@@ -1902,7 +1951,12 @@ impl Collector {
                         .is_some_and(needs_reauth)
                         .then_some(cached.checked_at_ms)
                 });
-                (account.harness.clone(), account.root.clone(), reauth_since)
+                (
+                    account.id.clone(),
+                    account.harness.clone(),
+                    account.root.clone(),
+                    reauth_since,
+                )
             })
             .collect();
         let Ok((home_canon, store_profiles_canon, native_tools_canon, pre_fs)) =
@@ -1924,9 +1978,9 @@ impl Collector {
                         native_c.insert(h, c);
                     }
                 }
-                let fs_info: Vec<(Option<PathBuf>, bool)> = pre_inputs
+                let fs_info: Vec<(Option<PathBuf>, bool, bool)> = pre_inputs
                     .into_iter()
-                    .map(|(harness, root_path, reauth_since)| {
+                    .map(|(id, harness, root_path, reauth_since)| {
                         let canon = root_path.canonicalize().ok();
                         let modified = match (&canon, reauth_since) {
                             (Some(r), Some(since)) => {
@@ -1934,7 +1988,26 @@ impl Collector {
                             }
                             _ => false,
                         };
-                        (canon, modified)
+                        let agy_expiring_soon = if auto_refresh_sessions
+                            && harness == "antigravity"
+                            && let Some(r) = canon.as_deref()
+                            && allowed_root(&home_c, store_c.as_deref(), "antigravity", r)
+                        {
+                            let native =
+                                is_native_account_root(is_private, &id, "antigravity", &home_c, r);
+                            http::inspect_credential_metadata(Provider::Antigravity, r, native)
+                                .is_some_and(|m| {
+                                    m.has_refresh_token
+                                        && m.expires_at_ms.is_some_and(|exp| {
+                                            exp <= now.saturating_add(
+                                                native_antigravity::SESSION_REFRESH_LEAD_MS,
+                                            )
+                                        })
+                                })
+                        } else {
+                            false
+                        };
+                        (canon, modified, agy_expiring_soon)
                     })
                     .collect();
                 (home_c, store_c, native_c, fs_info)
@@ -1945,7 +2018,8 @@ impl Collector {
         };
 
         let mut http_jobs = tokio::task::JoinSet::new();
-        for (account, (canon_opt, auth_modified)) in snapshot.accounts.iter().take(200).zip(pre_fs)
+        for (account, (canon_opt, auth_modified, agy_expiring_soon)) in
+            snapshot.accounts.iter().take(200).zip(pre_fs)
         {
             let ckey = cache_key(is_private, &account.key);
             let native_tool_canon = native_tools_canon
@@ -1996,6 +2070,17 @@ impl Collector {
             } else {
                 interval_secs_with_standby(account, settings, opts.standby_quota_secs, now)
             };
+            let session_refresh_cooldown_ms =
+                (native_antigravity::SESSION_REFRESH_RETRY_SECS * 1_000) as i64;
+            let prior_session_refresh_at = self
+                .cache
+                .get(&ckey)
+                .filter(|c| c.root == root)
+                .map_or(0, |c| c.session_refresh_attempted_at_ms);
+            let can_attempt_session_refresh = opts.auto_refresh_sessions
+                && (opts.force
+                    || prior_session_refresh_at == 0
+                    || now.saturating_sub(prior_session_refresh_at) >= session_refresh_cooldown_ms);
             if self.cache.get(&ckey).is_some_and(|cached| {
                 if cached.root != root {
                     return false;
@@ -2005,6 +2090,11 @@ impl Collector {
                     return true;
                 }
                 if opts.force {
+                    return false;
+                }
+                // Proactively wake up expiring-soon or expired Antigravity sessions ~5 min
+                // before the 60m access token expires when opt-in keep-alive is enabled.
+                if agy_expiring_soon && can_attempt_session_refresh {
                     return false;
                 }
                 if cached.error.is_some()
@@ -2059,17 +2149,75 @@ impl Collector {
             let harness = harness.to_string();
             let allow_native_fallback = opts.allow_native_fallback;
             http_jobs.spawn(async move {
+                let mut session_refresh_attempted = false;
                 let result = if let Ok(provider) = harness.parse::<Provider>() {
-                    let direct =
-                        probe_http_checked(provider, &requested, Some(&root), native, access).await;
-                    match direct {
-                        Err(error)
-                            if allow_native_fallback
-                                && native_fallback_eligible(provider, &error) =>
-                        {
-                            probe_native_checked(&requested, &root, native).await
+                    if provider == Provider::Antigravity
+                        && agy_expiring_soon
+                        && can_attempt_session_refresh
+                    {
+                        session_refresh_attempted = true;
+                        let _ = refresh_antigravity_session_checked(&requested, &root).await;
+                        probe_http_checked(provider, &requested, Some(&root), native, access).await
+                    } else {
+                        let direct =
+                            probe_http_checked(provider, &requested, Some(&root), native, access)
+                                .await;
+                        match direct {
+                            Err(error)
+                                if provider == Provider::Antigravity
+                                    && can_attempt_session_refresh
+                                    && matches!(
+                                        error.downcast_ref::<http::CredentialAccessError>(),
+                                        Some(
+                                            http::CredentialAccessError::AntigravityTokenRefreshPending
+                                        )
+                                    ) =>
+                            {
+                                session_refresh_attempted = true;
+                                match refresh_antigravity_session_checked(&requested, &root).await {
+                                    Ok(()) => {
+                                        probe_http_checked(
+                                            provider,
+                                            &requested,
+                                            Some(&root),
+                                            native,
+                                            access,
+                                        )
+                                        .await
+                                    }
+                                    Err(_) => Err(error),
+                                }
+                            }
+                            Err(error)
+                                if allow_native_fallback
+                                    && native_fallback_eligible(provider, &error) =>
+                            {
+                                let native_res =
+                                    probe_native_checked(&requested, &root, native).await;
+                                if auto_refresh_sessions
+                                    && provider == Provider::Claude
+                                    && native_res.is_ok()
+                                {
+                                    // If Claude refreshed its own OAuth token during the native check,
+                                    // promote immediately to confirmed direct HTTPS quota.
+                                    match probe_http_checked(
+                                        provider,
+                                        &requested,
+                                        Some(&root),
+                                        native,
+                                        access,
+                                    )
+                                    .await
+                                    {
+                                        Ok(confirmed) => Ok(confirmed),
+                                        Err(_) => native_res,
+                                    }
+                                } else {
+                                    native_res
+                                }
+                            }
+                            result => result,
                         }
-                        result => result,
                     }
                 } else {
                     let res = other::probe(&harness, &root).await.map(|p| (p, SOURCE));
@@ -2079,18 +2227,26 @@ impl Collector {
                         res
                     }
                 };
-                (ckey, root, result)
+                (ckey, root, result, session_refresh_attempted)
             });
         }
 
         let mut dirty = false;
         while let Some(joined) = http_jobs.join_next().await {
-            let Ok((ckey, root, result)) = joined else {
+            let Ok((ckey, root, result, session_refresh_attempted)) = joined else {
                 continue;
             };
             let prior = self.cache.remove(&ckey);
-            self.cache
-                .insert(ckey, Cached::update(root, prior, result, crate::now_ms()));
+            self.cache.insert(
+                ckey,
+                Cached::update_with_session_refresh(
+                    root,
+                    prior,
+                    result,
+                    crate::now_ms(),
+                    session_refresh_attempted,
+                ),
+            );
             dirty = true;
         }
 
@@ -3101,6 +3257,7 @@ mod tests {
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
                 native_attempted_at_ms: 0,
+                session_refresh_attempted_at_ms: 0,
             },
         );
         store.save_quota_cache(&first.export_persisted()).unwrap();
@@ -3386,6 +3543,7 @@ mod tests {
             retry_at_ms: 0,
             rate_limit_attempts: 0,
             native_attempted_at_ms: 0,
+            session_refresh_attempted_at_ms: 0,
         };
 
         let mut collector = Collector::default();
@@ -3678,6 +3836,7 @@ mod tests {
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
                 native_attempted_at_ms: 0,
+                session_refresh_attempted_at_ms: 0,
             },
         );
         // Standby account whose reset_at has already elapsed (past now)
@@ -3704,6 +3863,7 @@ mod tests {
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
                 native_attempted_at_ms: 0,
+                session_refresh_attempted_at_ms: 0,
             },
         );
         assert!(has_elapsed_reset(
@@ -3794,6 +3954,7 @@ mod tests {
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
                 native_attempted_at_ms: 0,
+                session_refresh_attempted_at_ms: 0,
             },
         );
         // A failed direct read remains throttled by the normal polling cadence.
@@ -3813,6 +3974,7 @@ mod tests {
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
                 native_attempted_at_ms: 0,
+                session_refresh_attempted_at_ms: 0,
             },
         );
 
@@ -3897,6 +4059,7 @@ mod tests {
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
                 native_attempted_at_ms: 0,
+                session_refresh_attempted_at_ms: 0,
             },
         );
         let mk_snap = || crate::crew::Snapshot {
@@ -4405,6 +4568,7 @@ Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
                 retry_at_ms: 0,
                 rate_limit_attempts: 0,
                 native_attempted_at_ms: 0,
+                session_refresh_attempted_at_ms: 0,
             },
         );
         let changed_on_file_update = collector
@@ -4964,6 +5128,141 @@ Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-04T08:15:14Z\n";
                 )
                 .await,
             "local projection without native CLI execution must not arm 15-minute NATIVE_RETRY_SECS"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_session_keepalive_defaults_off_validates_persisted_cooldown_and_respects_rate_limits()
+     {
+        assert!(!RefreshOptions::default().auto_refresh_sessions);
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let now = crate::now_ms();
+        let soon_iso = chrono::DateTime::from_timestamp_millis(now + 180_000)
+            .unwrap()
+            .to_rfc3339();
+        std::fs::write(
+            root.join("antigravity-oauth-token"),
+            format!(
+                r#"{{"token":{{"access_token":"ya29.expiring","refresh_token":"1//valid-rt","expiry":"{soon_iso}"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        // 1. PersistedQuota validation rejects negative or future session_refresh_attempted_at_ms.
+        let valid_persisted = PersistedQuota {
+            root: root.clone(),
+            checked_at_ms: now - 10_000,
+            limits: vec![crate::usage::Limit {
+                label: "Gemini · 5h".into(),
+                used_pct: 12.0,
+                reset_at: Some(now + 3_600_000),
+                observed_at: now - 10_000,
+                local_budget: false,
+                unconfirmed: false,
+            }],
+            plan: None,
+            confirmed: true,
+            error: None,
+            source: Some(SOURCE_ANTIGRAVITY.into()),
+            cli_attempted_at_ms: 0,
+            reset_credits: None,
+            extra_usage: None,
+            retry_at_ms: 0,
+            rate_limit_attempts: 0,
+            native_attempted_at_ms: 0,
+            session_refresh_attempted_at_ms: now - 20_000,
+        };
+        assert!(Cached::from_persisted(valid_persisted.clone()).is_some());
+
+        let mut bad_neg = valid_persisted.clone();
+        bad_neg.session_refresh_attempted_at_ms = -1;
+        assert!(Cached::from_persisted(bad_neg).is_none());
+
+        let mut bad_future = valid_persisted.clone();
+        bad_future.session_refresh_attempted_at_ms = bad_future.checked_at_ms + 1;
+        assert!(Cached::from_persisted(bad_future).is_none());
+
+        // 2. When auto_refresh_sessions is OFF, standby expiring-soon account stays skipped inside standby window.
+        let mut snap = crate::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![crate::crew::Account {
+                key: "antigravity:local".into(),
+                id: "local".into(),
+                harness: "antigravity".into(),
+                label: "Antigravity".into(),
+                root: root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut collector = Collector::default();
+        collector.load_persisted(BTreeMap::from([(
+            "antigravity:local".into(),
+            valid_persisted.clone(),
+        )]));
+        let dirty_off = collector
+            .refresh_with_options(
+                &mut snap,
+                &home,
+                &Default::default(),
+                RefreshOptions {
+                    auto_refresh_sessions: false,
+                    standby_quota_secs: 3_600,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            !dirty_off,
+            "opt-in disabled must not proactively wake standby"
+        );
+
+        // 3. Even when auto_refresh_sessions is ON, an active 15m session_refresh cooldown blocks re-attempt.
+        let dirty_cooldown = collector
+            .refresh_with_options(
+                &mut snap,
+                &home,
+                &Default::default(),
+                RefreshOptions {
+                    auto_refresh_sessions: true,
+                    standby_quota_secs: 3_600,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            !dirty_cooldown,
+            "recent session_refresh_attempted_at_ms must enforce 15m cooldown"
+        );
+
+        // 4. Even after cooldown expires, HTTP 429 retry_at_ms strictly blocks background session refresh.
+        let mut limited = valid_persisted;
+        limited.confirmed = false;
+        limited.limits[0].unconfirmed = true;
+        limited.session_refresh_attempted_at_ms = 0;
+        limited.retry_at_ms = now + 300_000;
+        limited.rate_limit_attempts = 1;
+        let mut limited_collector = Collector::default();
+        limited_collector.load_persisted(BTreeMap::from([("antigravity:local".into(), limited)]));
+        let dirty_429 = limited_collector
+            .refresh_with_options(
+                &mut snap,
+                &home,
+                &Default::default(),
+                RefreshOptions {
+                    auto_refresh_sessions: true,
+                    standby_quota_secs: 3_600,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            !dirty_429,
+            "HTTP 429 cooldown must never be bypassed by background session keep-alive"
         );
     }
 }

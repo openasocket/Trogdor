@@ -360,7 +360,7 @@ struct PrivateUnconfirmedTile {
     tooltip: &'static str,
 }
 
-const ANTIGRAVITY_REFRESH_PENDING_GUIDANCE: &str = "Signed in — Antigravity's 60m session token expired (refresh token saved). Click Launch CLI once to refresh, then Check quota now.";
+const ANTIGRAVITY_REFRESH_PENDING_GUIDANCE: &str = "Signed in — Antigravity's 60m session token expired (refresh token saved). Click Launch CLI once to refresh, or enable Background session keep-alive in Settings → Refresh.";
 
 fn private_unconfirmed_tile(
     authenticated: bool,
@@ -1317,6 +1317,8 @@ impl App {
         self.quota_polling = true;
         let settings = self.refresh.clone();
         let standby_quota_secs = self.standby_quota_secs;
+        let auto_refresh_sessions =
+            self.auto_refresh_sessions && !self.args.demo && self.args.capture.is_none();
         let active_defaults = self.shim_status.as_ref().map(|s| s.defaults.clone());
         let collector = self.quota_collector.clone();
         let persist_store =
@@ -1340,6 +1342,7 @@ impl App {
                                     only_key: None,
                                     authorize_keychain: false,
                                     allow_native_fallback: true,
+                                    auto_refresh_sessions,
                                     filter: trogdor::quota::RefreshFilter::All,
                                     standby_quota_secs,
                                     active_defaults: active_defaults.as_ref(),
@@ -1359,6 +1362,7 @@ impl App {
                                     only_key: None,
                                     authorize_keychain: false,
                                     allow_native_fallback: true,
+                                    auto_refresh_sessions,
                                     filter: trogdor::quota::RefreshFilter::All,
                                     standby_quota_secs,
                                     active_defaults: active_defaults.as_ref(),
@@ -1427,6 +1431,8 @@ impl App {
         self.quota_polling = true;
         let settings = self.refresh.clone();
         let standby_quota_secs = self.standby_quota_secs;
+        let auto_refresh_sessions =
+            self.auto_refresh_sessions && !self.args.demo && self.args.capture.is_none();
         let active_defaults = self.shim_status.as_ref().map(|s| s.defaults.clone());
         let collector = self.quota_collector.clone();
         let persist_store =
@@ -1451,6 +1457,7 @@ impl App {
                                     only_key: None,
                                     authorize_keychain: false,
                                     allow_native_fallback: true,
+                                    auto_refresh_sessions,
                                     filter: trogdor::quota::RefreshFilter::ProviderStandby(
                                         harness_key,
                                     ),
@@ -1472,6 +1479,7 @@ impl App {
                                     only_key: None,
                                     authorize_keychain: false,
                                     allow_native_fallback: true,
+                                    auto_refresh_sessions,
                                     filter: trogdor::quota::RefreshFilter::ProviderStandby(
                                         harness_key,
                                     ),
@@ -1598,6 +1606,8 @@ impl App {
             .map(|key| (crew_owner, key.clone()));
         let settings = self.refresh.clone();
         let standby_quota_secs = self.standby_quota_secs;
+        let auto_refresh_sessions =
+            self.auto_refresh_sessions && !self.args.demo && self.args.capture.is_none();
         let active_defaults = self.shim_status.as_ref().map(|s| s.defaults.clone());
         let collector = self.quota_collector.clone();
         let persist_store =
@@ -1618,6 +1628,7 @@ impl App {
                                 only_key: only_key.as_deref(),
                                 authorize_keychain,
                                 allow_native_fallback: true,
+                                auto_refresh_sessions,
                                 filter,
                                 standby_quota_secs,
                                 active_defaults: active_defaults.as_ref(),

@@ -55,10 +55,10 @@ impl App {
         let valid = self.refresh_values();
         let mut controls = column![
             text("Refresh rates")
-                .size(20)
+                .size(19)
                 .font(appearance::font_semibold()),
             text("Choose how often Trogdor reads each provider's local usage and quota.")
-                .size(12)
+                .size(11)
                 .color(c.muted),
             pick_list(
                 refresh::PROVIDERS
@@ -68,7 +68,7 @@ impl App {
                 Some(self.refresh_provider.clone()),
                 Message::RefreshProvider
             )
-            .padding(10)
+            .padding(8)
             .width(Fill),
             row![
                 column![
@@ -91,13 +91,13 @@ impl App {
                 .width(Fill),
                 text_input("5", &self.refresh_usage)
                     .on_input(Message::RefreshUsage)
-                    .padding(9)
-                    .width(120)
+                    .padding(8)
+                    .width(110)
             ]
-            .spacing(12)
+            .spacing(10)
             .align_y(Alignment::Center),
         ]
-        .spacing(11);
+        .spacing(8);
         if no_probe {
             controls = controls.push(
                 appearance::well_box(
@@ -130,10 +130,10 @@ impl App {
                     .width(Fill),
                     text_input(if cloud { "60" } else { "45" }, &self.refresh_quota)
                         .on_input(Message::RefreshQuota)
-                        .padding(9)
-                        .width(120)
+                        .padding(8)
+                        .width(110)
                 ]
-                .spacing(12)
+                .spacing(10)
                 .align_y(Alignment::Center),
             );
         }
@@ -146,15 +146,53 @@ impl App {
             Message::StandbyQuotaInterval,
             c,
         );
+        let session_keepalive_card = appearance::sub_card(
+            column![
+                row![
+                    appearance::tip(
+                        checkbox(self.auto_refresh_sessions)
+                            .label("Background session keep-alive")
+                            .size(15)
+                            .spacing(8)
+                            .style(appearance::checkbox_style)
+                            .on_toggle(Message::AutoRefreshSessions),
+                        "Runs headless `agy --no-server usage --json` in an isolated sandbox ~5 min before a 60m session expires (zero terminal windows, browser popups, Keychain prompts, or LLM requests; 15-minute backoff on failure).",
+                        iced::widget::tooltip::Position::Top,
+                        c,
+                    ),
+                    Space::new().width(Fill),
+                    appearance::status_pill(
+                        if self.auto_refresh_sessions {
+                            "Auto (~55m)"
+                        } else {
+                            "Manual"
+                        },
+                        if self.auto_refresh_sessions {
+                            c.positive
+                        } else {
+                            c.muted
+                        },
+                        c,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("Silently refreshes expiring 60m Antigravity tokens in the background — no terminal, browser, or LLM spend.")
+                    .size(11)
+                    .color(c.muted),
+            ]
+            .spacing(4),
+            c,
+        );
         controls = controls
             .push(appearance::sub_card(
                 column![
                     row![
                         column![
-                            text("Standby account check-ins")
+                            text("Standby check-ins")
                                 .size(13)
                                 .font(appearance::font_semibold()),
-                            text("Connected standby accounts · keeps sessions monitored & catches expired sign-ins")
+                            text("Standby cadence · catches expired sign-ins")
                                 .size(11)
                                 .color(c.muted),
                         ]
@@ -165,29 +203,32 @@ impl App {
                     .spacing(8)
                     .align_y(Alignment::Center),
                 ]
-                .spacing(4),
+                .spacing(3),
                 c,
             ))
-            .push(Space::new().height(Fill))
-            .push(
-                row![
-                    button(
-                        text("Save provider rates")
-                            .size(13)
-                            .font(appearance::font_semibold())
-                    )
-                    .padding([9, 14])
-                    .style(primary)
-                    .on_press_maybe(
-                        (valid.is_ok() && !self.preferences_saving).then_some(Message::SaveRefresh)
-                    ),
-                    button("Use defaults")
-                        .padding([9, 14])
-                        .style(secondary)
-                        .on_press(Message::ResetRefresh)
-                ]
-                .spacing(8),
-            );
+            .push(session_keepalive_card);
+        let controls = column![
+            scrollable(controls.padding(iced::padding::right(4))).height(Fill),
+            row![
+                button(
+                    text("Save provider rates")
+                        .size(13)
+                        .font(appearance::font_semibold())
+                )
+                .padding([8, 14])
+                .style(primary)
+                .on_press_maybe(
+                    (valid.is_ok() && !self.preferences_saving).then_some(Message::SaveRefresh)
+                ),
+                button("Use defaults")
+                    .padding([8, 14])
+                    .style(secondary)
+                    .on_press(Message::ResetRefresh)
+            ]
+            .spacing(8),
+        ]
+        .spacing(8)
+        .height(Fill);
 
         // Right panel: interactive all-9-providers schedule matrix (eliminates empty right void!)
         let mut matrix = column![

@@ -504,6 +504,7 @@ async fn claude_native_collector_recovers_large_home_dot_claude_json_without_con
             retry_at_ms: now + 60_000,
             rate_limit_attempts: 1,
             native_attempted_at_ms: now - 5_000,
+            session_refresh_attempted_at_ms: 0,
         },
     );
 
@@ -573,6 +574,7 @@ async fn claude_native_collector_recovers_large_home_dot_claude_json_without_con
                 retry_at_ms: now + 60_000,
                 rate_limit_attempts: 1,
                 native_attempted_at_ms: now - 5_000,
+                session_refresh_attempted_at_ms: 0,
             },
         );
         let mut sym_collector = Collector::default();

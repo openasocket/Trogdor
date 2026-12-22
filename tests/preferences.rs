@@ -401,12 +401,33 @@ fn standby_quota_interval_migrates_persists_and_enforces_bounds() {
     .unwrap();
     let mut prefs = store.desktop_preferences().unwrap();
     assert_eq!(prefs.standby_quota_secs, DEFAULT_STANDBY_QUOTA_SECS);
+    assert!(!prefs.auto_refresh_sessions);
+    assert!(!prefs.background_session_refresh(false, false));
     // Default omits key to keep JSON compact.
     assert!(
         !serde_json::to_string(&prefs)
             .unwrap()
             .contains("standby_quota_secs")
     );
+    assert!(
+        !serde_json::to_string(&prefs)
+            .unwrap()
+            .contains("auto_refresh_sessions")
+    );
+    prefs.auto_refresh_sessions = true;
+    assert!(prefs.background_session_refresh(false, false));
+    assert!(!prefs.background_session_refresh(true, false));
+    assert!(!prefs.background_session_refresh(false, true));
+    store.save_desktop_preferences(&prefs).unwrap();
+    assert!(
+        Store::open(dir.path())
+            .unwrap()
+            .desktop_preferences()
+            .unwrap()
+            .auto_refresh_sessions
+    );
+    prefs.auto_refresh_sessions = false;
+    store.save_desktop_preferences(&prefs).unwrap();
 
     for valid in [
         MIN_STANDBY_QUOTA_SECS,

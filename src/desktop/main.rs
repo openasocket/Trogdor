@@ -263,6 +263,7 @@ enum Message {
     AuthorizeQuotaAccess(bool, String),
     RefreshQuotas,
     StandbyQuotaInterval(u64),
+    AutoRefreshSessions(bool),
     OpenRouterModelSelected(accounts::ModelChoice),
     AccountTab(accounts::Detail),
     RemoveAccount(String),
@@ -583,6 +584,7 @@ struct App {
     settings_tab: settings::SettingsTab,
     refresh: refresh::Settings,
     standby_quota_secs: u64,
+    auto_refresh_sessions: bool,
     refresh_provider: String,
     refresh_usage: String,
     refresh_quota: String,
@@ -1295,6 +1297,7 @@ impl App {
             refresh_quota: preferences.refresh.get("claude").quota_secs.to_string(),
             refresh: preferences.refresh.clone(),
             standby_quota_secs: preferences.standby_quota_secs,
+            auto_refresh_sessions: preferences.auto_refresh_sessions,
             quota_polling: false,
             quota_authorizing: None,
             quota_refresh_pending: [true; 2],
@@ -2267,6 +2270,22 @@ impl App {
                     ));
                     return self.persist_preferences();
                 }
+            }
+            Message::AutoRefreshSessions(enabled) => {
+                self.auto_refresh_sessions = enabled;
+                self.notice = Some(if enabled {
+                    "Background session keep-alive enabled. Expiring 60m sessions will refresh silently (~5 min before expiry)."
+                        .into()
+                } else {
+                    "Background session keep-alive disabled. Quota monitoring remains strictly read-only."
+                        .into()
+                });
+                let save = self.persist_preferences();
+                if enabled && !self.args.demo && self.args.capture.is_none() {
+                    let refresh = self.load_quotas(false);
+                    return Task::batch([save, refresh]);
+                }
+                return save;
             }
             Message::OpenRouterLoaded(s) => {
                 self.openrouter_polling = false;
@@ -9411,6 +9430,7 @@ impl App {
             update_channel: self.update_channel,
             refresh: self.refresh.clone(),
             standby_quota_secs: self.standby_quota_secs,
+            auto_refresh_sessions: self.auto_refresh_sessions,
             charts: self.charts,
             celebration_level: self.celebration_level,
             milestone_records: self.milestone_records.clone(),

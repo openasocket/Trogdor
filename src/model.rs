@@ -677,6 +677,10 @@ pub struct DesktopPreferences {
         skip_serializing_if = "is_default_standby_quota_secs"
     )]
     pub standby_quota_secs: u64,
+    /// Opt-in silent background keep-alive for short-lived 60m provider sessions (e.g. Antigravity).
+    /// `--demo` and `--capture` keep this off via [`Self::background_session_refresh`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_refresh_sessions: bool,
     #[serde(default, skip_serializing_if = "ChartPreferences::is_default")]
     pub charts: ChartPreferences,
     #[serde(default, skip_serializing_if = "CelebrationLevel::is_default")]
@@ -698,6 +702,7 @@ impl Default for DesktopPreferences {
             update_channel: crate::updater::UpdateChannel::default(),
             refresh: Default::default(),
             standby_quota_secs: DEFAULT_STANDBY_QUOTA_SECS,
+            auto_refresh_sessions: false,
             charts: ChartPreferences::default(),
             celebration_level: CelebrationLevel::default(),
             milestone_records: MilestoneRecords::default(),
@@ -726,6 +731,11 @@ impl DesktopPreferences {
     /// even when the saved preference is true.
     pub fn background_update_check(&self, demo: bool, capture: bool) -> bool {
         self.auto_check_updates && !demo && !capture
+    }
+
+    /// True only for a live launch when the user opted into silent background session refresh.
+    pub fn background_session_refresh(&self, demo: bool, capture: bool) -> bool {
+        self.auto_refresh_sessions && !demo && !capture
     }
 }
 

@@ -79,6 +79,8 @@ lock isolates its OS dialog from silent Trogdor readers and restores the prior
 Keychain interaction setting afterwards. Trogdor never changes Keychain ACLs.
 Native Claude may request its own OS authorization if required.
 
+**Background session keep-alive** (`Settings → Refresh`, strictly **off by default** and always disabled in `--demo`, `--capture`, and generic library probes) lets the desktop proactively refresh expiring 60-minute Antigravity OAuth sessions ~5 minutes before expiry (or when a saved refresh token is pending) by invoking the real non-shim `agy --no-server usage --json` binary headlessly in the canonical profile directory. It runs with a private empty working directory, a minimal environment, `stdin`/`stdout`/`stderr` closed, `BROWSER=/usr/bin/false`, `NO_BROWSER=1`, `DISABLE_AUTOUPDATER=1`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` when file token storage is present (avoiding macOS Keychain prompts), a 15-second deadline, Unix process-group reaping, Windows `CREATE_NO_WINDOW`, and a 15-minute per-account cooldown. It sends zero inference requests, never launches a browser or terminal window, never bypasses HTTP 429 cooldowns, and immediately re-verifies quota via Trogdor's read-only HTTPS reader.
+
 A failed read keeps the previous observation and its original age. Unknown,
 stale, or partial quota is not treated as remaining capacity.
 
