@@ -898,6 +898,67 @@ fn write_defaults_atomic(data_dir: &Path, defaults: &ActiveDefaults) -> Result<(
     Ok(())
 }
 
+/// Outcome of updating `active-defaults.json` while reconciling stale auto-switched Maestro routes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultChangeOutcome {
+    pub defaults: ActiveDefaults,
+    /// Number of auto-switched Maestro agent routes cleared so those agents follow the new default.
+    pub maestro_auto_routes_cleared: usize,
+    /// Number of Maestro agent routes for this tool that remain explicitly pinned (`manual_pin` or `auto_switch: false`).
+    pub maestro_pinned_routes_remaining: usize,
+}
+
+/// Atomically persist a system-wide default for `tool` and reconcile any stale auto-switched
+/// Maestro per-agent routes for `tool` so Maestro agents follow the newly selected default
+/// (while preserving explicit manual pins and `auto_switch: false` opt-out pins).
+/// If `expected_tool_set_at_ms` is `Some(expected)`, aborts cleanly if `tool`'s current entry
+/// `set_at_ms` differs from `expected` (per-tool CAS so unrelated tool flips never self-cancel).
+pub fn set_default_reconciling_maestro_routes(
+    data_dir: &Path,
+    home: &Path,
+    tool: ShimTool,
+    mut entry: ToolDefault,
+    expected_tool_set_at_ms: Option<Option<i64>>,
+    now_ms: i64,
+) -> Result<DefaultChangeOutcome> {
+    entry.label = clean_label(&entry.label, 80)?;
+    let (env_canon, cfg_canon) = validate_tool_default(data_dir, home, tool, &entry)?;
+    entry.env_home = env_canon;
+    entry.config_root = cfg_canon;
+    entry.set_at_ms = now_ms;
+
+    let current = {
+        let _lock = acquire_defaults_lock(data_dir)?;
+        let mut current = read_defaults(data_dir)?.unwrap_or_else(|| ActiveDefaults::empty(0));
+        if let Some(expected) = expected_tool_set_at_ms {
+            let actual = current.get(tool).map(|d| d.set_at_ms);
+            ensure!(
+                actual == expected,
+                "System default for {} changed externally; queued switch was cancelled.",
+                tool.binary_name()
+            );
+        }
+        let prev_tool_ts = current.get(tool).map_or(0, |d| d.set_at_ms);
+        entry.set_at_ms = now_ms.max(prev_tool_ts.saturating_add(1));
+        current.version = SCHEMA_VERSION;
+        current.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
+        current.tools.insert(tool.provider_key().to_string(), entry);
+        write_defaults_atomic(data_dir, &current)?;
+        current
+    };
+
+    // Reconcile stale auto-switched Maestro routes AFTER releasing `active-defaults.lock`
+    // so lock acquisition order never nests. Fails closed on symlink/corrupt route files
+    // without undoing the committed system default.
+    let (cleared, remaining) =
+        clear_auto_maestro_routes_for_tool(data_dir, Some(tool), now_ms).unwrap_or((0, 0));
+    Ok(DefaultChangeOutcome {
+        defaults: current,
+        maestro_auto_routes_cleared: cleared,
+        maestro_pinned_routes_remaining: remaining,
+    })
+}
+
 /// Atomically persist a system-wide default for `tool`.
 /// If `expected_tool_set_at_ms` is `Some(expected)`, aborts cleanly if `tool`'s current entry
 /// `set_at_ms` differs from `expected` (per-tool CAS so unrelated tool flips never self-cancel).
@@ -905,33 +966,19 @@ pub fn set_default(
     data_dir: &Path,
     home: &Path,
     tool: ShimTool,
-    mut entry: ToolDefault,
+    entry: ToolDefault,
     expected_tool_set_at_ms: Option<Option<i64>>,
     now_ms: i64,
 ) -> Result<ActiveDefaults> {
-    entry.label = clean_label(&entry.label, 80)?;
-    let (env_canon, cfg_canon) = validate_tool_default(data_dir, home, tool, &entry)?;
-    entry.env_home = env_canon;
-    entry.config_root = cfg_canon;
-    entry.set_at_ms = now_ms;
-
-    let _lock = acquire_defaults_lock(data_dir)?;
-    let mut current = read_defaults(data_dir)?.unwrap_or_else(|| ActiveDefaults::empty(0));
-    if let Some(expected) = expected_tool_set_at_ms {
-        let actual = current.get(tool).map(|d| d.set_at_ms);
-        ensure!(
-            actual == expected,
-            "System default for {} changed externally; queued switch was cancelled.",
-            tool.binary_name()
-        );
-    }
-    let prev_tool_ts = current.get(tool).map_or(0, |d| d.set_at_ms);
-    entry.set_at_ms = now_ms.max(prev_tool_ts.saturating_add(1));
-    current.version = SCHEMA_VERSION;
-    current.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
-    current.tools.insert(tool.provider_key().to_string(), entry);
-    write_defaults_atomic(data_dir, &current)?;
-    Ok(current)
+    set_default_reconciling_maestro_routes(
+        data_dir,
+        home,
+        tool,
+        entry,
+        expected_tool_set_at_ms,
+        now_ms,
+    )
+    .map(|outcome| outcome.defaults)
 }
 
 fn default_true() -> bool {
@@ -946,6 +993,11 @@ pub struct MaestroAgentRoute {
     pub target: ToolDefault,
     #[serde(default = "default_true")]
     pub auto_switch: bool,
+    /// True when explicitly pinned by the user for this specific agent; false for
+    /// Trogdor auto-switch routes (and legacy pre-flag entries), which automatically
+    /// yield when the user changes the provider's system default.
+    #[serde(default)]
+    pub manual_pin: bool,
     pub updated_at_ms: i64,
 }
 
@@ -1113,17 +1165,20 @@ fn write_maestro_routes_atomic(data_dir: &Path, routes: &MaestroAgentRoutes) -> 
     Ok(())
 }
 
-/// Atomically persist a per-agent Maestro route override and return the updated route table
-/// along with the prior route (if any) captured inside the same exclusive file lock.
+/// Atomically persist a per-agent Maestro route override with explicit `manual_pin` provenance
+/// and return the updated route table along with the prior route (if any) captured inside the
+/// same exclusive file lock.
 /// When `auto_switch` is `None`, preserves the prior route's `auto_switch` or
 /// `!auto_switch_opt_out.contains(agent_id)`.
-pub fn set_maestro_agent_route_returning_prior(
+#[allow(clippy::too_many_arguments)]
+pub fn set_maestro_agent_route_with_pin_returning_prior(
     data_dir: &Path,
     home: &Path,
     agent_id: &str,
     tool: ShimTool,
     mut entry: ToolDefault,
     auto_switch: Option<bool>,
+    manual_pin: bool,
     now_ms: i64,
 ) -> Result<(MaestroAgentRoutes, Option<MaestroAgentRoute>)> {
     validate_maestro_agent_id(agent_id)?;
@@ -1173,6 +1228,7 @@ pub fn set_maestro_agent_route_returning_prior(
             tool,
             target: entry,
             auto_switch: effective_auto_switch,
+            manual_pin,
             updated_at_ms: next_ts,
         },
     );
@@ -1180,7 +1236,30 @@ pub fn set_maestro_agent_route_returning_prior(
     Ok((current, prior_route))
 }
 
-/// Atomically persist a per-agent Maestro route override.
+/// Atomically persist a manually pinned per-agent Maestro route override and return the updated
+/// route table along with the prior route (if any) captured inside the same exclusive file lock.
+pub fn set_maestro_agent_route_returning_prior(
+    data_dir: &Path,
+    home: &Path,
+    agent_id: &str,
+    tool: ShimTool,
+    entry: ToolDefault,
+    auto_switch: Option<bool>,
+    now_ms: i64,
+) -> Result<(MaestroAgentRoutes, Option<MaestroAgentRoute>)> {
+    set_maestro_agent_route_with_pin_returning_prior(
+        data_dir,
+        home,
+        agent_id,
+        tool,
+        entry,
+        auto_switch,
+        true,
+        now_ms,
+    )
+}
+
+/// Atomically persist a manually pinned per-agent Maestro route override.
 pub fn set_maestro_agent_route(
     data_dir: &Path,
     home: &Path,
@@ -1190,16 +1269,67 @@ pub fn set_maestro_agent_route(
     auto_switch: bool,
     now_ms: i64,
 ) -> Result<MaestroAgentRoutes> {
-    set_maestro_agent_route_returning_prior(
+    set_maestro_agent_route_with_pin_returning_prior(
         data_dir,
         home,
         agent_id,
         tool,
         entry,
         Some(auto_switch),
+        true,
         now_ms,
     )
     .map(|(routes, _)| routes)
+}
+
+/// Atomically remove all non-manual (`!manual_pin && auto_switch`) Maestro routes for `tool`
+/// (or all tools if `None`), so Maestro agents follow the updated provider system default while
+/// explicit user pins (`manual_pin == true`) and opt-out pins (`auto_switch == false`) stay intact.
+/// Returns `(cleared_count, remaining_pinned_count_for_tool)`.
+pub fn clear_auto_maestro_routes_for_tool(
+    data_dir: &Path,
+    tool: Option<ShimTool>,
+    now_ms: i64,
+) -> Result<(usize, usize)> {
+    let dst = maestro_agent_routes_path(data_dir);
+    match fs::symlink_metadata(&dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => {
+            ensure!(
+                !profiles::is_link(&meta) && meta.is_file(),
+                "maestro-agent-routes.json must be a regular file."
+            );
+        }
+    }
+    profiles::reject_symlink_ancestors(&dst, "maestro-agent-routes.json")?;
+    let _lock = acquire_maestro_routes_lock(data_dir)?;
+    let Some(mut current) = read_maestro_agent_routes(data_dir)? else {
+        return Ok((0, 0));
+    };
+
+    let mut cleared = 0usize;
+    let mut remaining = 0usize;
+    current.agents.retain(|_, route| {
+        let matches_tool = tool.is_none_or(|t| route.tool == t);
+        if !matches_tool {
+            return true;
+        }
+        if !route.manual_pin && route.auto_switch {
+            cleared += 1;
+            false
+        } else {
+            remaining += 1;
+            true
+        }
+    });
+
+    if cleared > 0 {
+        current.version = MAESTRO_ROUTES_VERSION;
+        current.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
+        write_maestro_routes_atomic(data_dir, &current)?;
+    }
+    Ok((cleared, remaining))
 }
 
 /// Toggle `auto_switch` for any valid Maestro agent ID. Persists opt-outs in
@@ -1883,6 +2013,22 @@ where
     let _ = record_maestro_turn(data_dir, &record);
 }
 
+/// Extract the parent Maestro agent ID from synthetic sub-agent IDs emitted by Maestro
+/// Auto Run (`<agent_id>-batch-<digits>`) and history synopsis (`<agent_id>-synopsis-<digits>`).
+pub fn maestro_parent_agent_id(agent_id: &str) -> Option<&str> {
+    for marker in ["-batch-", "-synopsis-"] {
+        if let Some((prefix, suffix)) = agent_id.rsplit_once(marker)
+            && !suffix.is_empty()
+            && suffix.len() <= 20
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && validate_maestro_agent_id(prefix).is_ok()
+        {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
 fn resolve_valid_maestro_route(
     data_dir: &Path,
     home: &Path,
@@ -1890,12 +2036,59 @@ fn resolve_valid_maestro_route(
     tool: ShimTool,
 ) -> Option<(ToolDefault, PathBuf, PathBuf)> {
     let routes = read_maestro_agent_routes(data_dir).ok()??;
-    let route = routes.agents.get(agent_id)?;
-    if route.tool != tool {
-        return None;
-    }
+    let route = routes
+        .agents
+        .get(agent_id)
+        .filter(|r| r.tool == tool)
+        .or_else(|| {
+            maestro_parent_agent_id(agent_id)
+                .and_then(|parent| routes.agents.get(parent))
+                .filter(|r| r.tool == tool)
+        })?;
     let (env_canon, cfg_canon) = validate_tool_default(data_dir, home, tool, &route.target).ok()?;
     Some((route.target.clone(), env_canon, cfg_canon))
+}
+
+/// Atomically clear one tool's system default (`Some(tool)`) or all defaults (`None`), and
+/// clear any stale auto-switched Maestro per-agent routes for the same scope.
+/// Recovers cleanly if `active-defaults.json` is a regular non-symlink corrupt file.
+pub fn clear_default_reconciling_maestro_routes(
+    data_dir: &Path,
+    tool: Option<ShimTool>,
+    now_ms: i64,
+) -> Result<DefaultChangeOutcome> {
+    let current = {
+        let _lock = acquire_defaults_lock(data_dir)?;
+        let dst = defaults_path(data_dir);
+        profiles::reject_symlink_ancestors(&dst, "active-defaults.json")?;
+        if let Ok(meta) = fs::symlink_metadata(&dst) {
+            ensure!(
+                !profiles::is_link(&meta) && meta.is_file(),
+                "active-defaults.json must be a regular file."
+            );
+        }
+        let mut current = match read_defaults(data_dir) {
+            Ok(Some(d)) => d,
+            Ok(None) | Err(_) => ActiveDefaults::empty(0),
+        };
+        match tool {
+            Some(t) => {
+                current.tools.remove(t.provider_key());
+            }
+            None => current.tools.clear(),
+        }
+        current.version = SCHEMA_VERSION;
+        current.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
+        write_defaults_atomic(data_dir, &current)?;
+        current
+    };
+    let (cleared, remaining) =
+        clear_auto_maestro_routes_for_tool(data_dir, tool, now_ms).unwrap_or((0, 0));
+    Ok(DefaultChangeOutcome {
+        defaults: current,
+        maestro_auto_routes_cleared: cleared,
+        maestro_pinned_routes_remaining: remaining,
+    })
 }
 
 /// Atomically clear one tool's system default (`Some(tool)`) or all defaults (`None`).
@@ -1905,29 +2098,7 @@ pub fn clear_default(
     tool: Option<ShimTool>,
     now_ms: i64,
 ) -> Result<ActiveDefaults> {
-    let _lock = acquire_defaults_lock(data_dir)?;
-    let dst = defaults_path(data_dir);
-    profiles::reject_symlink_ancestors(&dst, "active-defaults.json")?;
-    if let Ok(meta) = fs::symlink_metadata(&dst) {
-        ensure!(
-            !profiles::is_link(&meta) && meta.is_file(),
-            "active-defaults.json must be a regular file."
-        );
-    }
-    let mut current = match read_defaults(data_dir) {
-        Ok(Some(d)) => d,
-        Ok(None) | Err(_) => ActiveDefaults::empty(0),
-    };
-    match tool {
-        Some(t) => {
-            current.tools.remove(t.provider_key());
-        }
-        None => current.tools.clear(),
-    }
-    current.version = SCHEMA_VERSION;
-    current.updated_at_ms = now_ms.max(current.updated_at_ms.saturating_add(1));
-    write_defaults_atomic(data_dir, &current)?;
-    Ok(current)
+    clear_default_reconciling_maestro_routes(data_dir, tool, now_ms).map(|o| o.defaults)
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -2341,6 +2512,152 @@ fn non_symlink_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| !profiles::is_link(&m))
 }
 
+fn civil_from_unix_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+/// Extract UTC Unix day number from a standard RFC 9562 UUIDv7 session ID (`8-4-4-4-12`).
+fn uuid_v7_utc_days(session_id: &str) -> Option<i64> {
+    let b = session_id.as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    if b[14] != b'7' {
+        return None;
+    }
+    if !matches!(b[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B') {
+        return None;
+    }
+    let mut hex_ts = String::with_capacity(12);
+    for &byte in b[0..8].iter().chain(&b[9..13]) {
+        if !byte.is_ascii_hexdigit() {
+            return None;
+        }
+        hex_ts.push(byte as char);
+    }
+    let ms = u64::from_str_radix(&hex_ts, 16).ok()?;
+    // Sanity bounds: 2020-01-01 ..= 2100-01-01
+    if !(1_577_836_800_000..=4_102_444_800_000).contains(&ms) {
+        return None;
+    }
+    i64::try_from(ms / 86_400_000).ok()
+}
+
+fn match_codex_session_entry(
+    path: &Path,
+    name_str: &str,
+    session_id: &str,
+    require_jsonl: bool,
+) -> Option<bool> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if profiles::is_link(&meta) {
+        return None;
+    }
+    if name_str.contains(session_id)
+        && (!require_jsonl || (meta.is_file() && name_str.ends_with(".jsonl")))
+    {
+        return Some(true);
+    }
+    Some(false)
+}
+
+/// Locate a Codex session file under `<config_root>/sessions` without hitting premature
+/// arbitrary-order truncation on large session archives (10k+ rollouts):
+/// 1. O(1) UUIDv7 date-directory probe (`sessions/YYYY/MM/DD` for UTC day and ±1 day for local TZ).
+/// 2. Reverse-chronological (newest `YYYY/MM/DD` first) bounded DFS fallback (up to 32,768 entries).
+fn find_codex_session_file(
+    config_root: &Path,
+    session_id: &str,
+    require_jsonl: bool,
+) -> Option<PathBuf> {
+    const MAX_CODEX_DAY_DIR_ENTRIES: usize = 4_096;
+    const MAX_CODEX_FALLBACK_ENTRIES: usize = 32_768;
+
+    let sessions = config_root.join("sessions");
+    if !fs::symlink_metadata(&sessions).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir()) {
+        return None;
+    }
+
+    // 1. Fast path: UUIDv7 creation-date lookup (`YYYY/MM/DD` ± 1 day for local timezone offset).
+    if let Some(utc_days) = uuid_v7_utc_days(session_id) {
+        for delta in [0i64, -1, 1] {
+            let (year, month, day) = civil_from_unix_days(utc_days.saturating_add(delta));
+            let y_dir = sessions.join(format!("{year:04}"));
+            let m_dir = y_dir.join(format!("{month:02}"));
+            let d_dir = m_dir.join(format!("{day:02}"));
+            if !fs::symlink_metadata(&y_dir).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+                || !fs::symlink_metadata(&m_dir).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+                || !fs::symlink_metadata(&d_dir).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
+            {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&d_dir) else {
+                continue;
+            };
+            for entry in entries.flatten().take(MAX_CODEX_DAY_DIR_ENTRIES) {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let path = entry.path();
+                if match_codex_session_entry(&path, &name_str, session_id, require_jsonl)
+                    == Some(true)
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: newest-first bounded DFS so non-UUIDv7 or custom session layouts are found
+    //    deterministically without arbitrary-order truncation.
+    let mut stack = vec![(sessions, 0u8)];
+    let mut inspected = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut child_dirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten().take(MAX_CODEX_DAY_DIR_ENTRIES) {
+            inspected += 1;
+            if inspected > MAX_CODEX_FALLBACK_ENTRIES {
+                return None;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if profiles::is_link(&meta) {
+                continue;
+            }
+            if name_str.contains(session_id)
+                && (!require_jsonl || (meta.is_file() && name_str.ends_with(".jsonl")))
+            {
+                return Some(path);
+            }
+            if depth < 4 && meta.is_dir() {
+                child_dirs.push((name_str.into_owned(), path));
+            }
+        }
+        // Push ascending onto LIFO stack so highest (newest `YYYY`, `MM`, `DD`) pops first.
+        child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, child) in child_dirs {
+            stack.push((child, depth + 1));
+        }
+    }
+    None
+}
+
 fn session_exists_in_profile(tool: ShimTool, config_root: &Path, session_id: &str) -> bool {
     if !is_safe_session_id(session_id) || !non_symlink_exists(config_root) {
         return false;
@@ -2383,35 +2700,7 @@ fn session_exists_in_profile(tool: ShimTool, config_root: &Path, session_id: &st
             }
             false
         }
-        ShimTool::Codex => {
-            let sessions = config_root.join("sessions");
-            let mut stack = vec![(sessions, 0u8)];
-            let mut inspected = 0usize;
-            while let Some((dir, depth)) = stack.pop() {
-                let Ok(entries) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten().take(256) {
-                    inspected += 1;
-                    if inspected > 1024 {
-                        return false;
-                    }
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    let path = entry.path();
-                    if name_str.contains(session_id) && non_symlink_exists(&path) {
-                        return true;
-                    }
-                    if depth < 4
-                        && fs::symlink_metadata(&path)
-                            .is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())
-                    {
-                        stack.push((path, depth + 1));
-                    }
-                }
-            }
-            false
-        }
+        ShimTool::Codex => find_codex_session_file(config_root, session_id, false).is_some(),
         ShimTool::Grok => {
             let sessions = config_root.join("sessions");
             let Ok(entries) = fs::read_dir(&sessions) else {
@@ -2652,44 +2941,8 @@ fn find_session_transcript_in_profile(
                 None
             }
         }
-        ShimTool::Codex => {
-            let sessions = source_cfg_canon.join("sessions");
-            if !non_symlink_exists(&sessions) {
-                return None;
-            }
-            let mut stack = vec![(sessions, 0u8)];
-            let mut inspected = 0usize;
-            while let Some((dir, depth)) = stack.pop() {
-                let Ok(entries) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten().take(256) {
-                    inspected += 1;
-                    if inspected > 1024 {
-                        return None;
-                    }
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    let path = entry.path();
-                    let Ok(meta) = fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if profiles::is_link(&meta) {
-                        continue;
-                    }
-                    if meta.is_file()
-                        && name_str.contains(session_id)
-                        && name_str.ends_with(".jsonl")
-                    {
-                        return Some((crate::harvest::Harness::Codex, path));
-                    }
-                    if depth < 4 && meta.is_dir() {
-                        stack.push((path, depth + 1));
-                    }
-                }
-            }
-            None
-        }
+        ShimTool::Codex => find_codex_session_file(source_cfg_canon, session_id, true)
+            .map(|path| (crate::harvest::Harness::Codex, path)),
         ShimTool::Claude => {
             let projects = source_cfg_canon.join("projects");
             if !fs::symlink_metadata(&projects).is_ok_and(|m| !profiles::is_link(&m) && m.is_dir())

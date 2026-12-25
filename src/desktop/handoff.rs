@@ -232,6 +232,28 @@ impl App {
                             prefix == "private",
                         )
                     });
+                // Stale SQLite `observations` (e.g. if the standalone monitor paused or lagged)
+                // must never override fresher confirmed direct quota from `private_inventory`.
+                // Disabled accounts always stay fail-closed.
+                let standalone_readiness = standalone_view.and_then(|v| {
+                    if !v.account.enabled || v.readiness == trogdor::model::Readiness::Disabled {
+                        return Some(trogdor::model::Readiness::Disabled);
+                    }
+                    let obs_at = v.observation.as_ref().map_or(0, |o| o.observed_at_ms);
+                    let has_newer_confirmed_direct = a.limits.iter().any(|l| {
+                        !l.local_budget
+                            && !l.unconfirmed
+                            && l.used_pct.is_finite()
+                            && (0.0..=100.0).contains(&l.used_pct)
+                            && l.observed_at > obs_at
+                            && l.observed_at <= now.saturating_add(5_000)
+                    });
+                    if has_newer_confirmed_direct {
+                        None
+                    } else {
+                        Some(v.readiness.clone())
+                    }
+                });
                 out.push(CandidateAccount {
                     account_key: full_key,
                     account_id: a.id.clone(),
@@ -247,7 +269,7 @@ impl App {
                     cli_installed: is_installed(harness),
                     health: a.health.clone(),
                     limits: a.limits.clone(),
-                    standalone_readiness: standalone_view.map(|v| v.readiness.clone()),
+                    standalone_readiness,
                     env_home: env_home_for_account(a, harness),
                     config_root: a.root.clone(),
                 });

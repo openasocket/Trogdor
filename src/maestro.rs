@@ -2948,6 +2948,87 @@ fn try_resume_limit_paused_auto_run(cli_path: &Path, agent_id: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Resume up to 4 recently active Maestro Auto Runs for `tool` that are currently paused on a
+/// quota/usage limit (`errorPaused: true` + `is_limit_pause_error`), skipping any agent that still
+/// has an explicit overriding route in `maestro-agent-routes.json`.
+/// Called off the UI thread after a provider's system default changes so paused Auto Runs
+/// immediately pick up the new account without probing dormant agents.
+pub fn resume_limit_paused_auto_runs_for_tool(
+    data_dir: &Path,
+    tool: ShimTool,
+    now_ms: i64,
+) -> usize {
+    let cli = default_maestro_cli_path();
+    resume_limit_paused_auto_runs_for_tool_with_cli(data_dir, cli.as_deref(), tool, now_ms)
+}
+
+/// Testable variant accepting an explicit `maestro-cli` path.
+pub fn resume_limit_paused_auto_runs_for_tool_with_cli(
+    data_dir: &Path,
+    cli_path: Option<&Path>,
+    tool: ShimTool,
+    now_ms: i64,
+) -> usize {
+    const MAX_AUTO_RUN_RESUME_PROBES: usize = 4;
+    const AUTO_TURN_LOOKBACK_MS: i64 = 24 * 60 * 60 * 1_000;
+    const RECENT_TURN_LOOKBACK_MS: i64 = 60 * 60 * 1_000;
+
+    let Some(cli) = cli_path.filter(|p| p.is_file()) else {
+        return 0;
+    };
+    let pinned_for_tool: std::collections::BTreeSet<String> =
+        shim::read_maestro_agent_routes(data_dir)
+            .ok()
+            .flatten()
+            .map(|r| {
+                r.agents
+                    .into_iter()
+                    .filter(|(_, route)| route.tool == tool)
+                    .map(|(id, _)| id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+    let mut latest_by_parent: HashMap<String, i64> = HashMap::new();
+    for rec in shim::read_maestro_turn_records(data_dir) {
+        if rec.tool != tool {
+            continue;
+        }
+        let age_ms = now_ms.saturating_sub(rec.turn_started_at_ms);
+        let parent_id = shim::maestro_parent_agent_id(&rec.agent_id).unwrap_or(&rec.agent_id);
+        let is_auto = rec
+            .query_source
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+            || shim::maestro_parent_agent_id(&rec.agent_id).is_some();
+        let within_window = if is_auto {
+            age_ms <= AUTO_TURN_LOOKBACK_MS
+        } else {
+            age_ms <= RECENT_TURN_LOOKBACK_MS
+        };
+        if !within_window || pinned_for_tool.contains(parent_id) {
+            continue;
+        }
+        let entry = latest_by_parent
+            .entry(parent_id.to_string())
+            .or_insert(i64::MIN);
+        if rec.turn_started_at_ms > *entry {
+            *entry = rec.turn_started_at_ms;
+        }
+    }
+
+    let mut candidates: Vec<(String, i64)> = latest_by_parent.into_iter().collect();
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut resumed = 0usize;
+    for (agent_id, _) in candidates.into_iter().take(MAX_AUTO_RUN_RESUME_PROBES) {
+        if try_resume_limit_paused_auto_run(cli, &agent_id) {
+            resumed += 1;
+        }
+    }
+    resumed
+}
+
 pub fn execute_maestro_agent_switch_with_cli(
     home: &Path,
     data_dir: &Path,
@@ -3011,13 +3092,14 @@ pub fn execute_maestro_agent_switch_with_cli(
                     .map(str::to_string)
             });
 
-            shim::set_maestro_agent_route_returning_prior(
+            shim::set_maestro_agent_route_with_pin_returning_prior(
                 data_dir,
                 home,
                 &switch.agent_id,
                 switch.from_tool,
                 target.clone(),
                 None,
+                !switch.auto_triggered,
                 now_ms,
             )?;
 
@@ -3164,13 +3246,14 @@ pub fn execute_maestro_agent_switch_with_cli(
 
             // Atomically capture prior route & preserve auto_switch inside the routes lock,
             // pre-writing the destination route so the next turn under the new provider binds immediately.
-            let (_routes, prior_route) = shim::set_maestro_agent_route_returning_prior(
+            let (_routes, prior_route) = shim::set_maestro_agent_route_with_pin_returning_prior(
                 data_dir,
                 home,
                 &switch.agent_id,
                 *target_tool,
                 target_account.clone(),
                 None,
+                !switch.auto_triggered,
                 now_ms,
             )?;
 
@@ -3235,13 +3318,14 @@ pub fn execute_maestro_agent_switch_with_cli(
                 // Roll back the pre-written destination route so the agent stays on its prior route.
                 let rollback_ts = now_ms.saturating_add(1);
                 let rollback_res = match &prior_route {
-                    Some(prev) => shim::set_maestro_agent_route(
+                    Some(prev) => shim::set_maestro_agent_route_with_pin_returning_prior(
                         data_dir,
                         home,
                         &switch.agent_id,
                         prev.tool,
                         prev.target.clone(),
-                        prev.auto_switch,
+                        Some(prev.auto_switch),
+                        prev.manual_pin,
                         rollback_ts,
                     )
                     .map(|_| ()),

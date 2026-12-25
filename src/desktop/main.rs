@@ -1127,6 +1127,7 @@ fn main() -> anyhow::Result<()> {
     menu::shutdown();
     Ok(())
 }
+
 impl App {
     fn window_title(&self, id: iced::window::Id) -> String {
         if self.tray_window == Some(id) || self.capture_status_panel {
@@ -4093,7 +4094,12 @@ impl App {
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            trogdor::shim::clear_default(&data_dir, Some(tool), now_ms())?;
+                            let now = now_ms();
+                            let outcome = trogdor::shim::clear_default_reconciling_maestro_routes(
+                                &data_dir,
+                                Some(tool),
+                                now,
+                            )?;
                             let fallback = std::env::var_os("PATH");
                             let mut status = trogdor::shim::inspect_status(
                                 &data_dir,
@@ -4101,9 +4107,14 @@ impl App {
                                 cached_path.as_deref().or(fallback.as_deref()),
                             );
                             precanonicalize_shim_status_blocking(&mut status);
+                            let maestro_note = format_maestro_default_sync_note(
+                                outcome.maestro_auto_routes_cleared,
+                                outcome.maestro_pinned_routes_remaining,
+                                0,
+                            );
                             Ok::<_, anyhow::Error>((
                                 format!(
-                                    "Cleared {} system default. New launches use the native CLI profile.",
+                                    "Cleared {} system default. New launches use the native CLI profile.{maestro_note}",
                                     tool.binary_name()
                                 ),
                                 status,
@@ -4388,14 +4399,17 @@ impl App {
                         self.notice = Some(msg.clone());
                         let uuid_task = self.refresh_cached_default_claude_uuid();
                         if defaults_changed
-                            && has_defaults
                             && self.routing_target.is_none()
                             && !self.args.demo
                             && self.args.capture.is_none()
                         {
-                            let relay = self.trigger_ignition_relay(&msg);
-                            let quotas = self.load_quotas(false);
-                            return Task::batch([uuid_task, relay, quotas]);
+                            let fleet = self.load_maestro_fleet(true);
+                            if has_defaults {
+                                let relay = self.trigger_ignition_relay(&msg);
+                                let quotas = self.load_quotas(false);
+                                return Task::batch([uuid_task, relay, quotas, fleet]);
+                            }
+                            return Task::batch([uuid_task, fleet]);
                         }
                         return uuid_task;
                     }
@@ -4425,7 +4439,8 @@ impl App {
                         {
                             let relay = self.trigger_ignition_relay(&msg);
                             let quotas = self.load_quotas(false);
-                            return Task::batch([uuid_task, relay, quotas]);
+                            let fleet = self.load_maestro_fleet(true);
+                            return Task::batch([uuid_task, relay, quotas, fleet]);
                         }
                         return uuid_task;
                     }
@@ -6767,6 +6782,43 @@ fn precanonicalize_shim_status_blocking(status: &mut trogdor::shim::ShimSystemSt
     }
 }
 
+fn format_maestro_default_sync_note(
+    cleared_auto: usize,
+    remaining_pinned: usize,
+    resumed_auto_runs: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if cleared_auto > 0 {
+        let noun = if cleared_auto == 1 { "agent" } else { "agents" };
+        parts.push(format!(
+            "Updated {cleared_auto} Maestro {noun} to follow the new default."
+        ));
+    }
+    if remaining_pinned > 0 {
+        let noun = if remaining_pinned == 1 {
+            "agent keeps its manual pin"
+        } else {
+            "agents keep their manual pins"
+        };
+        parts.push(format!("{remaining_pinned} Maestro {noun}."));
+    }
+    if resumed_auto_runs > 0 {
+        let noun = if resumed_auto_runs == 1 {
+            "Auto Run"
+        } else {
+            "Auto Runs"
+        };
+        parts.push(format!(
+            "Resumed {resumed_auto_runs} limit-paused Maestro {noun}."
+        ));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" "))
+    }
+}
+
 impl App {
     fn load_shim_status(&mut self) -> Task<Message> {
         if self.args.demo || self.host_mutation_busy() || self.shim_loading {
@@ -7956,14 +8008,19 @@ impl App {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    trogdor::shim::set_default(
+                    let now = now_ms();
+                    let outcome = trogdor::shim::set_default_reconciling_maestro_routes(
                         &data_dir,
                         &home,
                         tool,
                         entry,
                         expected_tool_set_at_ms,
-                        now_ms(),
+                        now,
                     )?;
+                    let resumed_auto_runs =
+                        trogdor::maestro::resume_limit_paused_auto_runs_for_tool(
+                            &data_dir, tool, now,
+                        );
                     let (mut status, probed) = if let Some(cached) = cached_path {
                         (
                             trogdor::shim::inspect_status(
@@ -7978,6 +8035,11 @@ impl App {
                     };
                     precanonicalize_shim_status_blocking(&mut status);
                     let reload = status.reload_snippet.clone();
+                    let maestro_note = format_maestro_default_sync_note(
+                        outcome.maestro_auto_routes_cleared,
+                        outcome.maestro_pinned_routes_remaining,
+                        resumed_auto_runs,
+                    );
                     let suffix = match status.master {
                         trogdor::shim::MasterShimState::Active => {
                             format!(" Older tabs opened before shim install need '{reload}' once.")
@@ -7996,13 +8058,13 @@ impl App {
                     };
                     let msg = if is_drain {
                         format!(
-                            "Flipped {} system default → {} after active work settled.{suffix}",
+                            "Flipped {} system default → {} after active work settled.{maestro_note}{suffix}",
                             tool.binary_name(),
                             appearance::compact(&label, 32)
                         )
                     } else {
                         format!(
-                            "Set {} system default → {}. Running sessions stay pinned.{suffix}",
+                            "Set {} system default → {}. Running sessions stay pinned.{maestro_note}{suffix}",
                             tool.binary_name(),
                             appearance::compact(&label, 32)
                         )
@@ -14546,5 +14608,186 @@ mod ux_tests {
         };
         let _ = app.update(Message::ResetTrackersLoaded(invalid_cache));
         assert_eq!(app.reset_tracker_cache, valid_before);
+    }
+
+    #[test]
+    fn stale_sqlite_observation_does_not_block_auto_switch_when_private_direct_quota_is_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let codex_local_root = home.join(".codex");
+        std::fs::create_dir_all(&codex_local_root).unwrap();
+
+        let store = Store::open(dir.path().join("data")).unwrap();
+        store.add(Provider::Codex, "codex-fyc-200", None).unwrap();
+        let codex_fyc_root = store.root.join("profiles/codex-fyc-200");
+        let now = now_ms();
+
+        // Simulate a 3-day-old SQLite `observations` row at 100% (making standalone `readiness`
+        // return `Readiness::Limited`), as happens if the embedded monitor stopped earlier.
+        store
+            .observe(
+                "codex-fyc-200",
+                &Observation {
+                    observed_at_ms: now - 3 * 86_400_000,
+                    source: "provider_rate_limits".into(),
+                    windows: vec![QuotaWindow {
+                        key: "weekly".into(),
+                        label: "Weekly allowance".into(),
+                        used_pct: 100.0,
+                        resets_at_ms: Some(now - 3_600_000),
+                    }],
+                    usage_complete: false,
+                    quota_complete: true,
+                    tokens_24h: 0,
+                    tokens_per_minute: 0.0,
+                    note: None,
+                },
+            )
+            .unwrap();
+
+        let mut app = app(store.clone());
+        app.args.capture = None;
+        app.args.demo = false;
+        app.cli_installed = [true; 4];
+        app.crew_candidate = Some(trogdor::crew::Locations::new(
+            home.clone(),
+            home.join(".config/crew"),
+        ));
+        app.snapshot = Some(store.snapshot(now).unwrap());
+        assert_eq!(
+            app.snapshot.as_ref().unwrap().accounts[0].readiness,
+            Readiness::Limited
+        );
+
+        app.crew_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![trogdor::crew::Account {
+                key: "codex:codex-local".into(),
+                id: "codex-local".into(),
+                harness: "codex".into(),
+                label: "OpenAI Codex — Local CLI".into(),
+                root: codex_local_root.clone(),
+                health: "healthy".into(),
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly allowance".into(),
+                    used_pct: 100.0,
+                    reset_at: Some(now + 48 * 3_600_000),
+                    observed_at: now - 5_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        app.private_inventory = Some(trogdor::crew::Snapshot {
+            observed_at: now,
+            accounts: vec![trogdor::crew::Account {
+                key: "codex:codex-fyc-200".into(),
+                id: "codex-fyc-200".into(),
+                harness: "codex".into(),
+                label: "codex-fyc-200".into(),
+                root: codex_fyc_root.clone(),
+                health: "healthy".into(),
+                limits: vec![trogdor::usage::Limit {
+                    label: "Weekly allowance".into(),
+                    used_pct: 0.0,
+                    reset_at: Some(now + 7 * 86_400_000),
+                    observed_at: now - 5_000,
+                    local_budget: false,
+                    unconfirmed: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        app.maestro_status = Some(App::capture_maestro_fixture(Some(
+            CaptureMaestro::Connected,
+        )));
+        app.maestro_fleet = Some(trogdor::maestro::MaestroFleetSnapshot {
+            captured_at_ms: now,
+            maestro_installed: true,
+            maestro_running: true,
+            total_configured: 1,
+            running_count: 1,
+            active_recent_count: 1,
+            agents: vec![trogdor::maestro::MaestroAgentInfo {
+                id: "agent-codex-1".into(),
+                name: "Codex Agent".into(),
+                tool_type: "codex".into(),
+                shim_tool: Some(trogdor::shim::ShimTool::Codex),
+                cwd: home.display().to_string(),
+                group_id: None,
+                group_name: None,
+                group_emoji: None,
+                bookmarked: false,
+                remote: false,
+                busy: true,
+                in_flight_pid: Some(42424),
+                open_tabs: 1,
+                active_tab_title: None,
+                last_activity_at_ms: Some(now),
+                route_source: trogdor::maestro::MaestroRouteSource::PinnedAgent,
+                bound_account_key: Some("crew:codex:codex-local".into()),
+                bound_account_label: Some("OpenAI Codex — Local CLI".into()),
+                bound_config_root: Some(codex_local_root),
+                auto_switch: true,
+                shim_turns: 5,
+                stats: Default::default(),
+            }],
+            warnings: Vec::new(),
+        });
+
+        // 1. Fresh confirmed direct quota overrides the 3-day-old SQLite `observations` row.
+        let cands = app.handoff_candidates();
+        let fyc = cands
+            .iter()
+            .find(|c| c.account_key == "private:codex:codex-fyc-200")
+            .unwrap();
+        assert!(fyc.is_verified_ready(&app.policy, now));
+        let _ = app.evaluate_maestro_switches();
+        assert!(matches!(
+            app.maestro_pending_switches
+                .get("agent-codex-1")
+                .map(|p| &p.kind),
+            Some(trogdor::maestro::PendingMaestroSwitchKind::SameProviderAccount { target })
+                if target.account_key == "private:codex:codex-fyc-200"
+        ));
+
+        // 2. Fail-closed: unconfirmed direct quota must NOT override stale SQLite readiness.
+        app.maestro_pending_switches.clear();
+        app.private_inventory.as_mut().unwrap().accounts[0].limits[0].unconfirmed = true;
+        assert!(
+            !app.handoff_candidates()
+                .iter()
+                .find(|c| c.account_key == "private:codex:codex-fyc-200")
+                .unwrap()
+                .is_verified_ready(&app.policy, now)
+        );
+        let _ = app.evaluate_maestro_switches();
+        assert!(app.maestro_pending_switches.is_empty());
+
+        // 3. Fail-closed: stale direct quota (> stale_after_secs) must NEVER authorize routing.
+        app.private_inventory.as_mut().unwrap().accounts[0].limits[0].unconfirmed = false;
+        app.private_inventory.as_mut().unwrap().accounts[0].limits[0].observed_at = now - 3_600_000;
+        assert!(
+            !app.handoff_candidates()
+                .iter()
+                .find(|c| c.account_key == "private:codex:codex-fyc-200")
+                .unwrap()
+                .is_verified_ready(&app.policy, now)
+        );
+
+        // 4. Fail-closed: disabled account in SQLite stays blocked even with fresh 0% direct quota.
+        app.private_inventory.as_mut().unwrap().accounts[0].limits[0].observed_at = now - 2_000;
+        store.set_enabled("codex-fyc-200", false).unwrap();
+        app.snapshot = Some(store.snapshot(now).unwrap());
+        assert!(
+            !app.handoff_candidates()
+                .iter()
+                .find(|c| c.account_key == "private:codex:codex-fyc-200")
+                .unwrap()
+                .is_verified_ready(&app.policy, now)
+        );
     }
 }

@@ -113,35 +113,60 @@ async fn monitor_owned(store: Store, once: bool, _owner: File) -> Result<()> {
     let mut checked = BTreeMap::new();
     let mut active = BTreeSet::new();
     let mut tasks = tokio::task::JoinSet::<(Provider, Result<()>)>::new();
+    let mut last_tick_err_ms = 0i64;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = tick.tick() => {
-                let Some(settings) = blocking_store(&store, |s| {
-                    if s.monitor_stop_requested()? {
+                let tick_state = match blocking_store(&store, |s| {
+                    if s.is_demo()? || s.monitor_stop_requested()? {
                         return Ok(None);
                     }
                     s.heartbeat(now_ms())?;
                     Ok(Some(s.desktop_preferences()?.refresh))
                 })
-                .await?
-                else {
-                    break;
+                .await
+                {
+                    Ok(Some(settings)) => settings,
+                    Ok(None) => break,
+                    Err(err) => {
+                        let now = now_ms();
+                        if now.saturating_sub(last_tick_err_ms) >= 60_000 {
+                            last_tick_err_ms = now;
+                            eprintln!("Monitor storage tick failed transiently ({err}); retrying.");
+                        }
+                        continue;
+                    }
                 };
                 while let Some(done) = tasks.try_join_next() {
-                    let (provider, result) = done.context("Quota refresh worker stopped.")?;
-                    active.remove(&provider);
-                    checked.insert(provider, now_ms());
-                    if result.is_err() { eprintln!("A refresh failed; cached observations retain their freshness deadline."); }
+                    match done {
+                        Ok((provider, result)) => {
+                            active.remove(&provider);
+                            checked.insert(provider, now_ms());
+                            if result.is_err() {
+                                eprintln!("A refresh failed; cached observations retain their freshness deadline.");
+                            }
+                        }
+                        Err(_) => {
+                            active.clear();
+                            eprintln!("Quota refresh worker stopped unexpectedly; retrying on next schedule.");
+                        }
+                    }
                 }
                 for provider in Provider::ALL {
-                    if !active.contains(&provider) && crate::refresh::due(checked.get(&provider).copied(), settings.get(provider.as_str()).quota_secs, now_ms()) {
+                    if !active.contains(&provider) && crate::refresh::due(checked.get(&provider).copied(), tick_state.get(provider.as_str()).quota_secs, now_ms()) {
                         active.insert(provider);
                         let copy = store.clone();
                         tasks.spawn(async move { (provider, refresh_provider(&copy, provider).await) });
                     }
                 }
-                blocking_store(&store, |s| s.reconcile(now_ms())).await?;
+                if let Err(err) = blocking_store(&store, |s| s.reconcile(now_ms())).await {
+                    let now = now_ms();
+                    if now.saturating_sub(last_tick_err_ms) >= 60_000 {
+                        last_tick_err_ms = now;
+                        eprintln!("Monitor reconcile failed transiently ({err}); retrying.");
+                    }
+                }
             }
         }
     }

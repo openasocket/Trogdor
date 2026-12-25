@@ -511,9 +511,14 @@ async fn execute(cli: Cli) -> Result<u8> {
                     config_root: cfg,
                     set_at_ms: now_ms(),
                 };
-                let saved =
-                    crate::shim::set_default(&data_dir, &home, *tool, entry, None, now_ms())?;
-                let shown_label = saved
+                let now = now_ms();
+                let outcome = crate::shim::set_default_reconciling_maestro_routes(
+                    &data_dir, &home, *tool, entry, None, now,
+                )?;
+                let resumed =
+                    crate::maestro::resume_limit_paused_auto_runs_for_tool(&data_dir, *tool, now);
+                let shown_label = outcome
+                    .defaults
                     .get(*tool)
                     .map(|d| d.label.as_str())
                     .unwrap_or(account_key.as_str());
@@ -523,14 +528,41 @@ async fn execute(cli: Cli) -> Result<u8> {
                     shown_label,
                     account_key
                 );
+                if outcome.maestro_auto_routes_cleared > 0 {
+                    println!(
+                        "Updated {} auto-switched Maestro {} agent(s) to follow the new default.",
+                        outcome.maestro_auto_routes_cleared,
+                        tool.display_name()
+                    );
+                }
+                if outcome.maestro_pinned_routes_remaining > 0 {
+                    println!(
+                        "Note: {} manually pinned Maestro {} agent(s) keep their per-agent routes.",
+                        outcome.maestro_pinned_routes_remaining,
+                        tool.display_name()
+                    );
+                }
+                if resumed > 0 {
+                    println!("Resumed {resumed} limit-paused Maestro Auto Run(s).");
+                }
                 return Ok(0);
             }
             ShimsAction::Clear { tool } => {
                 check_not_demo(&data_dir)?;
-                crate::shim::clear_default(&data_dir, *tool, now_ms())?;
+                let outcome = crate::shim::clear_default_reconciling_maestro_routes(
+                    &data_dir,
+                    *tool,
+                    now_ms(),
+                )?;
                 match tool {
                     Some(t) => println!("Cleared system default for {}.", t.binary_name()),
                     None => println!("Cleared all system defaults."),
+                }
+                if outcome.maestro_auto_routes_cleared > 0 {
+                    println!(
+                        "Cleared {} auto-switched Maestro agent route(s) to follow the native default.",
+                        outcome.maestro_auto_routes_cleared
+                    );
                 }
                 return Ok(0);
             }

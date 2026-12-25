@@ -3168,3 +3168,602 @@ printf '{"success":true,"sessions":[{"agentId":"agent-saved-idle","state":"idle"
         snap_link.warnings
     );
 }
+
+#[test]
+fn manual_system_default_clears_auto_switched_maestro_routes_but_preserves_manual_pins_and_opt_outs()
+ {
+    use std::os::unix::fs::symlink;
+    use trogdor::shim::{
+        clear_auto_maestro_routes_for_tool, set_default_reconciling_maestro_routes,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let maestro_dir = root.join("maestro");
+    let real_bin = root.join("real-bin");
+    let codex_old = data.join("profiles/codex-old");
+    let codex_fyc = data.join("profiles/codex-fyc-200");
+    let claude_a = data.join("profiles/claude-a");
+    fs::create_dir_all(&codex_old).unwrap();
+    fs::create_dir_all(&codex_fyc).unwrap();
+    fs::create_dir_all(&claude_a).unwrap();
+    fs::create_dir_all(&maestro_dir).unwrap();
+    fs::create_dir_all(&real_bin).unwrap();
+
+    make_exec(
+        &real_bin.join("codex"),
+        r#"#!/bin/sh
+printf '{"codex_home":"%s","account":"%s"}\n' "$CODEX_HOME" "$TROGDOR_SHIM_ACCOUNT"
+"#,
+    );
+
+    let os_home = os_home_dir().expect("os home dir");
+    let now = 1_798_188_900_000i64;
+
+    // 1. Seed a legacy pre-flag auto-switched Codex route (omitting `manual_pin`, matching live disk files).
+    fs::write(
+        maestro_agent_routes_path(&data),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "updated_at_ms": now - 5_000,
+            "agents": {
+                "agent-legacy-auto": {
+                    "agent_id": "agent-legacy-auto",
+                    "tool": "codex",
+                    "target": {
+                        "account_key": "private:codex:codex-old",
+                        "label": "Codex Old",
+                        "env_home": codex_old,
+                        "config_root": codex_old,
+                        "set_at_ms": now - 5_000
+                    },
+                    "auto_switch": true,
+                    "updated_at_ms": now - 5_000
+                }
+            },
+            "auto_switch_opt_out": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Add a new auto-switched Codex route via execute_maestro_agent_switch_with_cli (auto_triggered: true).
+    let outcome_auto = execute_maestro_agent_switch_with_cli(
+        &os_home,
+        &data,
+        &maestro_dir,
+        None,
+        &PendingMaestroSwitch {
+            agent_id: "agent-new-auto".into(),
+            agent_name: "New Auto Agent".into(),
+            from_tool: ShimTool::Codex,
+            from_account_label: "Codex FYC".into(),
+            kind: PendingMaestroSwitchKind::SameProviderAccount {
+                target: ToolDefault {
+                    account_key: "private:codex:codex-old".into(),
+                    label: "Codex Old".into(),
+                    env_home: codex_old.clone(),
+                    config_root: codex_old.clone(),
+                    set_at_ms: now - 4_000,
+                },
+            },
+            reason: "Auto-switch: reached 95%".into(),
+            queued_at_ms: now - 4_000,
+            auto_triggered: true,
+        },
+        false,
+        now - 4_000,
+    )
+    .unwrap();
+    assert!(matches!(outcome_auto, MaestroSwitchOutcome::Applied { .. }));
+
+    // 3. Add a manually pinned Codex route (auto_triggered: false) and an opted-out Codex route.
+    let outcome_manual = execute_maestro_agent_switch_with_cli(
+        &os_home,
+        &data,
+        &maestro_dir,
+        None,
+        &PendingMaestroSwitch {
+            agent_id: "agent-manual-pin".into(),
+            agent_name: "Manual Pin Agent".into(),
+            from_tool: ShimTool::Codex,
+            from_account_label: "Codex FYC".into(),
+            kind: PendingMaestroSwitchKind::SameProviderAccount {
+                target: ToolDefault {
+                    account_key: "private:codex:codex-old".into(),
+                    label: "Codex Old".into(),
+                    env_home: codex_old.clone(),
+                    config_root: codex_old.clone(),
+                    set_at_ms: now - 3_000,
+                },
+            },
+            reason: "Manual switch".into(),
+            queued_at_ms: now - 3_000,
+            auto_triggered: false,
+        },
+        false,
+        now - 3_000,
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome_manual,
+        MaestroSwitchOutcome::Applied { .. }
+    ));
+
+    // Opt-out route (`auto_switch: false`) + another provider's auto-switched route (Claude).
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "agent-opt-out",
+        ShimTool::Codex,
+        ToolDefault {
+            account_key: "private:codex:codex-old".into(),
+            label: "Codex Old".into(),
+            env_home: codex_old.clone(),
+            config_root: codex_old.clone(),
+            set_at_ms: now - 2_000,
+        },
+        false,
+        now - 2_000,
+    )
+    .unwrap();
+    let _ = execute_maestro_agent_switch_with_cli(
+        &os_home,
+        &data,
+        &maestro_dir,
+        None,
+        &PendingMaestroSwitch {
+            agent_id: "agent-claude-auto".into(),
+            agent_name: "Claude Auto Agent".into(),
+            from_tool: ShimTool::Claude,
+            from_account_label: "Claude Other".into(),
+            kind: PendingMaestroSwitchKind::SameProviderAccount {
+                target: ToolDefault {
+                    account_key: "private:claude:claude-a".into(),
+                    label: "Claude A".into(),
+                    env_home: claude_a.clone(),
+                    config_root: claude_a.clone(),
+                    set_at_ms: now - 1_000,
+                },
+            },
+            reason: "Auto-switch".into(),
+            queued_at_ms: now - 1_000,
+            auto_triggered: true,
+        },
+        false,
+        now - 1_000,
+    )
+    .unwrap();
+
+    // 4. User manually sets codex-fyc-200 as system default.
+    let change = set_default_reconciling_maestro_routes(
+        &data,
+        &os_home,
+        ShimTool::Codex,
+        ToolDefault {
+            account_key: "private:codex:codex-fyc-200".into(),
+            label: "codex-fyc-200".into(),
+            env_home: codex_fyc.clone(),
+            config_root: codex_fyc.clone(),
+            set_at_ms: now,
+        },
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(change.maestro_auto_routes_cleared, 2);
+    assert_eq!(change.maestro_pinned_routes_remaining, 2);
+
+    let routes_after = read_maestro_agent_routes(&data).unwrap().unwrap();
+    assert!(!routes_after.agents.contains_key("agent-legacy-auto"));
+    assert!(!routes_after.agents.contains_key("agent-new-auto"));
+    assert!(routes_after.agents["agent-manual-pin"].manual_pin);
+    assert!(!routes_after.agents["agent-opt-out"].auto_switch);
+    assert!(routes_after.agents.contains_key("agent-claude-auto"));
+
+    // 5. Verify actual shim invocation routes formerly auto-switched Codex agents to codex-fyc-200,
+    //    while manually pinned Codex agents keep their explicit pin.
+    let bin = env!("CARGO_BIN_EXE_trogdor");
+    let test_path = format!("{}:/usr/bin:/bin", real_bin.display());
+    for (agent_id, expected_home, expected_key) in [
+        (
+            "agent-legacy-auto",
+            &codex_fyc,
+            "private:codex:codex-fyc-200",
+        ),
+        ("agent-new-auto", &codex_fyc, "private:codex:codex-fyc-200"),
+        ("agent-manual-pin", &codex_old, "private:codex:codex-old"),
+        ("agent-opt-out", &codex_old, "private:codex:codex-old"),
+    ] {
+        let out = Command::new(bin)
+            .env("HOME", &os_home)
+            .env("PATH", &test_path)
+            .env("MAESTRO_CALLER_AGENT_ID", agent_id)
+            .env_remove("CODEX_HOME")
+            .env_remove("TROGDOR_BYPASS_SHIM")
+            .env_remove("TROGDOR_SHIM_BYPASS")
+            .env_remove("TROGDOR_SHIM_PINNED_TOOL")
+            .env_remove("TROGDOR_SHIM_DEPTH")
+            .args(["--data-dir", data.to_str().unwrap(), "shim", "codex", "--"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            parsed["codex_home"],
+            expected_home.to_str().unwrap(),
+            "agent={agent_id}"
+        );
+        assert_eq!(parsed["account"], expected_key, "agent={agent_id}");
+    }
+
+    // 6. Adversarial: symlinked maestro-agent-routes.json must fail closed without touching target.
+    let sym_data = root.join("sym-data");
+    fs::create_dir_all(&sym_data).unwrap();
+    let victim = root.join("victim.json");
+    fs::write(&victim, b"sentinel").unwrap();
+    symlink(&victim, maestro_agent_routes_path(&sym_data)).unwrap();
+    assert!(clear_auto_maestro_routes_for_tool(&sym_data, Some(ShimTool::Codex), now).is_err());
+    assert_eq!(fs::read(&victim).unwrap(), b"sentinel");
+}
+
+#[test]
+fn maestro_batch_and_synopsis_turns_inherit_parent_route_and_resume_limit_paused_auto_runs() {
+    use trogdor::{
+        maestro::resume_limit_paused_auto_runs_for_tool_with_cli, shim::maestro_parent_agent_id,
+    };
+
+    assert_eq!(
+        maestro_parent_agent_id("a9e57aab-1d6f-4652-ad0e-5e33c60af435-batch-1798188805416"),
+        Some("a9e57aab-1d6f-4652-ad0e-5e33c60af435")
+    );
+    assert_eq!(
+        maestro_parent_agent_id("a9e57aab-1d6f-4652-ad0e-5e33c60af435-synopsis-1798188805416"),
+        Some("a9e57aab-1d6f-4652-ad0e-5e33c60af435")
+    );
+    for bad in [
+        "../escape-batch-123",
+        "agent-batch-abc",
+        "agent-batch-",
+        "agent-batch-123456789012345678901",
+        "plain-agent",
+    ] {
+        assert_eq!(
+            maestro_parent_agent_id(bad),
+            None,
+            "unexpected match for {bad:?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let real_bin = root.join("real-bin");
+    let codex_default = data.join("profiles/codex-default");
+    let codex_pinned = data.join("profiles/codex-pinned");
+    fs::create_dir_all(&codex_default).unwrap();
+    fs::create_dir_all(&codex_pinned).unwrap();
+    fs::create_dir_all(&real_bin).unwrap();
+
+    make_exec(
+        &real_bin.join("codex"),
+        r#"#!/bin/sh
+printf '{"codex_home":"%s","account":"%s"}\n' "$CODEX_HOME" "$TROGDOR_SHIM_ACCOUNT"
+"#,
+    );
+
+    let os_home = os_home_dir().expect("os home dir");
+    let now = 1_798_189_000_000i64;
+    set_default(
+        &data,
+        &os_home,
+        ShimTool::Codex,
+        ToolDefault {
+            account_key: "private:codex:default".into(),
+            label: "Codex Default".into(),
+            env_home: codex_default.clone(),
+            config_root: codex_default.clone(),
+            set_at_ms: now,
+        },
+        None,
+        now,
+    )
+    .unwrap();
+    set_maestro_agent_route(
+        &data,
+        &os_home,
+        "agent-codex-pinned",
+        ShimTool::Codex,
+        ToolDefault {
+            account_key: "private:codex:pinned".into(),
+            label: "Codex Pinned".into(),
+            env_home: codex_pinned.clone(),
+            config_root: codex_pinned.clone(),
+            set_at_ms: now,
+        },
+        true,
+        now,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_trogdor");
+    let test_path = format!("{}:/usr/bin:/bin", real_bin.display());
+    for synthetic_id in [
+        "agent-codex-pinned-batch-1798188805416",
+        "agent-codex-pinned-synopsis-1798188805416",
+    ] {
+        let out = Command::new(bin)
+            .env("HOME", &os_home)
+            .env("PATH", &test_path)
+            .env("MAESTRO_CALLER_AGENT_ID", synthetic_id)
+            .env_remove("CODEX_HOME")
+            .env_remove("TROGDOR_BYPASS_SHIM")
+            .env_remove("TROGDOR_SHIM_BYPASS")
+            .env_remove("TROGDOR_SHIM_PINNED_TOOL")
+            .env_remove("TROGDOR_SHIM_DEPTH")
+            .args(["--data-dir", data.to_str().unwrap(), "shim", "codex", "--"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["codex_home"], codex_pinned.to_str().unwrap());
+        assert_eq!(parsed["account"], "private:codex:pinned");
+    }
+
+    // Test limit-paused Auto Run resumption after default flip:
+    // - `agent-unpinned` had a recent `-batch-` turn and is limit-paused -> resumed!
+    // - `agent-codex-pinned` is still manually pinned -> NOT probed/resumed!
+    // - `agent-auth-err` is paused on an auth error (non-limit) -> NOT resumed!
+    for (aid, src) in [
+        ("agent-unpinned-batch-1798188805416", Some("auto")),
+        ("agent-codex-pinned-batch-1798188805417", Some("auto")),
+        ("agent-auth-err-batch-1798188805418", Some("auto")),
+    ] {
+        record_maestro_turn(
+            &data,
+            &MaestroTurnRecord {
+                agent_id: aid.into(),
+                tab_id: None,
+                query_source: src.map(str::to_string),
+                tool: ShimTool::Codex,
+                account_key: Some("private:codex:default".into()),
+                account_label: Some("Codex Default".into()),
+                config_root: Some(codex_default.clone()),
+                pid: dead_pid(),
+                turn_started_at_ms: now - 30_000,
+                turn_count: 1,
+            },
+        )
+        .unwrap();
+    }
+
+    let log_file = root.join("resume-cli.log");
+    let fake_cli = root.join("fake-maestro-cli");
+    make_exec(
+        &fake_cli,
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+if [ "$1" = "auto-run-status" ]; then
+  if [ "$3" = "agent-auth-err" ]; then
+    printf '{{"success":true,"state":{{"isRunning":true,"isStopping":false,"errorPaused":true,"errorMessage":"Unauthorized API key"}}}}\n'
+  else
+    printf '{{"success":true,"state":{{"isRunning":true,"isStopping":false,"errorPaused":true,"errorMessage":"Usage limit reached. Please wait or check your plan quota."}}}}\n'
+  fi
+  exit 0
+fi
+if [ "$1" = "resume-auto-run" ]; then
+  printf '{{"success":true}}\n'
+  exit 0
+fi
+exit 1
+"#,
+            log_file.display()
+        ),
+    );
+
+    let resumed = resume_limit_paused_auto_runs_for_tool_with_cli(
+        &data,
+        Some(&fake_cli),
+        ShimTool::Codex,
+        now,
+    );
+    assert_eq!(resumed, 1);
+    let logged = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        logged.contains("resume-auto-run -a agent-unpinned --json"),
+        "{logged}"
+    );
+    assert!(
+        !logged.contains("agent-codex-pinned"),
+        "manually pinned agent must not be touched: {logged}"
+    );
+    assert!(
+        !logged.contains("resume-auto-run -a agent-auth-err"),
+        "non-limit auth error must never auto-resume: {logged}"
+    );
+}
+
+#[test]
+fn codex_session_rollover_finds_uuidv7_session_beyond_1024_entries_and_rejects_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let real_bin = root.join("real-bin");
+    let codex_old = data.join("profiles/codex-old");
+    let codex_new = data.join("profiles/codex-new");
+    fs::create_dir_all(codex_old.join("sessions/2026/03/01")).unwrap();
+    fs::create_dir_all(codex_old.join("sessions/2026/12/25")).unwrap();
+    fs::create_dir_all(&codex_new).unwrap();
+    fs::create_dir_all(&real_bin).unwrap();
+
+    // Populate >1,024 older dummy files to guarantee the old 1024-entry cap would have missed Dec 25.
+    for i in 0..1_200 {
+        let p = codex_old
+            .join("sessions/2026/03/01")
+            .join(format!("rollout-2026-03-01T00-00-00-dummy-{i:04}.jsonl"));
+        fs::write(&p, b"{}\n").unwrap();
+    }
+
+    // Synthetic UUIDv7 session on 2026-12-25 (`01a2ac69-a858-7e72-b384-00000000cafe`) so it never collides with host ~/.codex.
+    let uuidv7_id = "01a2ac69-a858-7e72-b384-00000000cafe";
+    let transcript = codex_old
+        .join("sessions/2026/12/25")
+        .join(format!("rollout-2026-12-25T08-55-35-{uuidv7_id}.jsonl"));
+    fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"01a2ac69-a858-7e72-b384-00000000cafe","cwd":"/tmp/demo"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Please audit the codex rollover"}]}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Audited codex rollover path."}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    // Also place a hostile symlink in the same date dir for another synthetic UUIDv7 ID.
+    let secret_outside = root.join("secret-outside.jsonl");
+    fs::write(&secret_outside, b"TOP_SECRET_SHOULD_NOT_BE_READ\n").unwrap();
+    let symlink_id = "01a2ac69-a859-7e72-b384-00000000beef";
+    symlink(
+        &secret_outside,
+        codex_old
+            .join("sessions/2026/12/25")
+            .join(format!("rollout-2026-12-25T08-55-36-{symlink_id}.jsonl")),
+    )
+    .unwrap();
+
+    let args_dump = root.join("codex-args.txt");
+    let env_dump = root.join("codex-env.txt");
+    make_exec(
+        &real_bin.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s' "$CODEX_HOME" > '{}'
+printf '%s' "$*" > '{}'
+printf '{{"type":"thread.started","thread_id":"01a2ac70-0000-7000-8000-000000000001"}}\n'
+"#,
+            env_dump.display(),
+            args_dump.display()
+        ),
+    );
+
+    let os_home = os_home_dir().expect("os home dir");
+    let now = 1_798_189_100_000i64;
+    set_default(
+        &data,
+        &os_home,
+        ShimTool::Codex,
+        ToolDefault {
+            account_key: "private:codex:codex-new".into(),
+            label: "codex-fyc-200".into(),
+            env_home: codex_new.clone(),
+            config_root: codex_new.clone(),
+            set_at_ms: now,
+        },
+        None,
+        now,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_trogdor");
+    let test_path = format!("{}:/usr/bin:/bin", real_bin.display());
+    let out = Command::new(bin)
+        .env("HOME", &os_home)
+        .env("PATH", &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "agent-big-archive")
+        .env("MAESTRO_SESSION_ROLLOVER", "1")
+        .env_remove("CODEX_HOME")
+        .env_remove("TROGDOR_BYPASS_SHIM")
+        .env_remove("TROGDOR_SHIM_BYPASS")
+        .env_remove("TROGDOR_SHIM_PINNED_TOOL")
+        .env_remove("TROGDOR_SHIM_DEPTH")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "codex",
+            "--",
+            "exec",
+            "--json",
+            "resume",
+            uuidv7_id,
+            "continue work",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines.len() >= 2,
+        "expected rollover control frame + codex output, got: {stdout}"
+    );
+    let control: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(control["type"], "maestro_session_rollover");
+    assert_eq!(control["previous_session_id"], uuidv7_id);
+    assert_eq!(control["to_account"], "codex-fyc-200");
+    assert_eq!(
+        fs::read_to_string(&env_dump).unwrap(),
+        codex_new.to_str().unwrap()
+    );
+    let args_str = fs::read_to_string(&args_dump).unwrap();
+    assert!(
+        !args_str.contains("resume "),
+        "resume must be stripped on rollover: {args_str}"
+    );
+    assert!(
+        args_str.contains("Trogdor automatic account rollover"),
+        "{args_str}"
+    );
+    assert!(
+        args_str.contains("Audited codex rollover path"),
+        "{args_str}"
+    );
+
+    // Symlinked transcript in source profile must NEVER trigger rollover or read the symlink target.
+    let _ = fs::remove_file(&args_dump);
+    let out_sym = Command::new(bin)
+        .env("HOME", &os_home)
+        .env("PATH", &test_path)
+        .env("MAESTRO_CALLER_AGENT_ID", "agent-big-archive")
+        .env("MAESTRO_SESSION_ROLLOVER", "1")
+        .env_remove("CODEX_HOME")
+        .env_remove("TROGDOR_BYPASS_SHIM")
+        .env_remove("TROGDOR_SHIM_BYPASS")
+        .env_remove("TROGDOR_SHIM_PINNED_TOOL")
+        .env_remove("TROGDOR_SHIM_DEPTH")
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "shim",
+            "codex",
+            "--",
+            "exec",
+            "--json",
+            "resume",
+            symlink_id,
+            "continue work",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_sym.status.success());
+    let sym_stdout = String::from_utf8_lossy(&out_sym.stdout);
+    let sym_args = fs::read_to_string(&args_dump).unwrap();
+    assert!(!sym_stdout.contains("TOP_SECRET_SHOULD_NOT_BE_READ"));
+    assert!(!sym_args.contains("TOP_SECRET_SHOULD_NOT_BE_READ"));
+    assert!(!sym_stdout.contains("maestro_session_rollover"));
+}
