@@ -4,7 +4,7 @@
 
 # Trogdor
 
-**The Token Burninator.** Trogdor (`v0.1.15`) is a local account monitor and router for AI command-line tools. The desktop is one Rust/Iced process for the window, monitoring, and bundled music. Closing it stops that monitor and soundtrack. Native CLI sessions stay separate processes.
+**The Token Burninator.** Trogdor (`v0.1.16`) is a local account monitor and router for AI command-line tools. The desktop is one Rust/Iced process for the window, monitoring, and bundled music. Closing it stops that monitor and soundtrack. Native CLI sessions stay separate processes.
 
 Trogdor is not the Homestar Runner game, and it is not Apache Kafka's Trogdor test framework.
 
@@ -64,8 +64,8 @@ Build both binaries from source, then package them. Linux needs `libxkbcommon-de
 
 ```sh
 cargo build --locked --release --features desktop --bins
-python3 scripts/bundle-linux.py --binary target/release/trogdor-desktop --cli target/release/trogdor --prefix .local/linux-stage --exec-path trogdor-desktop --archive .local/trogdor-0.1.15-linux-x86_64.tar.gz --checksums .local/SHA256SUMS
-python3 scripts/bundle-windows.py --binary target/release/trogdor-desktop.exe --cli target/release/trogdor.exe --output .local/windows-stage --archive .local/trogdor-0.1.15-windows-x86_64.zip --checksums .local/SHA256SUMS
+python3 scripts/bundle-linux.py --binary target/release/trogdor-desktop --cli target/release/trogdor --prefix .local/linux-stage --exec-path trogdor-desktop --archive .local/trogdor-0.1.16-linux-x86_64.tar.gz --checksums .local/SHA256SUMS
+python3 scripts/bundle-windows.py --binary target/release/trogdor-desktop.exe --cli target/release/trogdor.exe --output .local/windows-stage --archive .local/trogdor-0.1.16-windows-x86_64.zip --checksums .local/SHA256SUMS
 ```
 
 `scripts/bundle-linux.py` installs into `--prefix` (default `~/.local`): `bin/trogdor-desktop`, optional `bin/trogdor`, `share/applications/dev.trogdor.Trogdor.desktop`, and hicolor icons. Pass `--exec-path trogdor-desktop` when the desktop entry should stay relocatable; `--archive` also bundles executable `install.sh` and `uninstall.sh` helpers from `packaging/`. `scripts/bundle-windows.py` fills `--output` with `trogdor-desktop.exe`, optional `trogdor.exe`, and `Trogdor.ico`; `--archive` includes `install.ps1` and `uninstall.ps1` in the `.zip` download while keeping the updater `.tar.gz` binaries-and-icon only.
@@ -390,7 +390,7 @@ cargo clippy --locked --all-targets --features desktop -- -D warnings
 
 Tests exercise SQLite concurrency, stale/unknown windows, failed-refresh retention, no-op previews, lease recovery, hostile paths, log parsers, detached monitor lifecycle, and fake CLI argument/exit behavior. See [architecture](docs/architecture.md) and [Crew parity](docs/crew-parity.md).
 
-[Changelog](CHANGELOG.md) documents releases through `v0.1.15` and is attached as the GitHub Release body by `.github/workflows/release.yml`. [Security](SECURITY.md) describes the read-only quota model, private files, and how to report a vulnerability in private.
+[Changelog](CHANGELOG.md) documents releases through `v0.1.16` and is attached as the GitHub Release body by `.github/workflows/release.yml`. [Security](SECURITY.md) describes the read-only quota model, private files, and how to report a vulnerability in private.
 
 Local validation is on macOS. Linux, macOS, and Windows checks are [`.github/workflows/ci.yml`](.github/workflows/ci.yml). A green remote run is still outstanding. Remaining-provider login/quota smoke tests, signed installers, launch-at-login registration, migration of existing opaque native sessions, additional provider adapters, and Windows/Linux tray runtime checks remain follow-up work. Native tray/status views and reviewed managed-turn handoffs are implemented. Live provider continuity still needs validation.
 

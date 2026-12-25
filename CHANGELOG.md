@@ -10,6 +10,20 @@ The release workflow attaches this file as the GitHub Release body
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-25
+
+### Fixed
+
+- **Maestro Codex account switching & system-default reconciliation (`src/shim.rs`, `src/maestro.rs`, `src/desktop/main.rs`, `src/cli.rs`):**
+  - Added backward-compatible `manual_pin` provenance to `MaestroAgentRoute` so manual system-default switches (`Set as system default` / `trogdor shims use` / `clear`) automatically release stale auto-switched Maestro per-agent routes for that provider while preserving explicit manual per-agent pins and `auto_switch: false` opt-outs.
+  - Added parent-agent route inheritance for synthetic Maestro Auto Run (`<agent_id>-batch-<digits>`) and history synopsis (`<agent_id>-synopsis-<digits>`) caller IDs.
+  - Reloaded `maestro_fleet` on system-default changes and added bounded post-switch resumption (up to 4 recently active unpinned agents) for Maestro Auto Runs paused on verified quota/usage limits.
+- **Private account readiness & embedded monitor resilience (`src/desktop/handoff.rs`, `src/service.rs`):**
+  - Prevented stale SQLite `observations` rows from overriding strictly newer confirmed direct quota in `handoff_candidates()`, unblocking automatic handoffs and Maestro auto-switches when a private account resets while keeping disabled, unconfirmed, and stale accounts fail-closed.
+  - Hardened `service::monitor_owned` to survive transient SQLite tick/reconcile errors with rate-limited warnings instead of terminating the embedded monitor thread permanently.
+- **Large Codex session archive rollover (`src/shim.rs`):**
+  - Replaced the 1,024-entry arbitrary-order Codex session scan with O(1) UUIDv7 `YYYY/MM/DD` (±1 day) lookup plus a newest-first bounded DFS fallback (32,768 entries) with strict symlink rejection, restoring cross-account rollover and session-alias verification on profiles with 10k+ rollouts.
+
 ## [0.1.15] - 2026-12-21
 
 ### Added
@@ -320,7 +334,8 @@ command-line accounts built in Rust/Iced + wgpu.
   rejects archive path escapes, and validates macOS bundle identifier
   `dev.trogdor.desktop`.
 
-[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.15...HEAD
+[Unreleased]: https://github.com/openasocket/Trogdor/compare/v0.1.16...HEAD
+[0.1.16]: https://github.com/openasocket/Trogdor/compare/v0.1.15...v0.1.16
 [0.1.15]: https://github.com/openasocket/Trogdor/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/openasocket/Trogdor/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/openasocket/Trogdor/compare/v0.1.12...v0.1.13
